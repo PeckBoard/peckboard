@@ -4590,7 +4590,7 @@ dependencies = [
 
 [[package]]
 name = "peckboard"
-version = "0.1.173"
+version = "0.1.174"
 dependencies = [
  "aes-gcm",
  "anyhow",

@@ -413,7 +413,7 @@ mod tests {
 
         // First claim wins and applies the step advance.
         let first = db
-            .claim_card_for_worker("c1", "w1", Some("in_progress".into()), &ts)
+            .claim_card_for_worker("c1", "w1", None, Some("in_progress".into()), &ts)
             .await
             .unwrap();
         assert!(first);
@@ -424,7 +424,7 @@ mod tests {
 
         // Second claim loses and changes nothing.
         let second = db
-            .claim_card_for_worker("c1", "w2", Some("research".into()), &ts)
+            .claim_card_for_worker("c1", "w2", None, Some("research".into()), &ts)
             .await
             .unwrap();
         assert!(!second);
@@ -443,8 +443,18 @@ mod tests {
         )
         .await
         .unwrap();
+        // A claim decided from a stale snapshot (the card has left the step
+        // the caller saw) loses and must not move the card back.
+        let stale = db
+            .claim_card_for_worker("c1", "w3", Some("research"), Some("research".into()), &ts)
+            .await
+            .unwrap();
+        assert!(!stale);
+        let card = db.get_card("c1").await.unwrap().unwrap();
+        assert_eq!(card.step, "in_progress");
+        assert_eq!(card.worker_session_id, None);
         let reclaimed = db
-            .claim_card_for_worker("c1", "w3", None, &ts)
+            .claim_card_for_worker("c1", "w3", Some("in_progress"), None, &ts)
             .await
             .unwrap();
         assert!(reclaimed);

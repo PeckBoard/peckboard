@@ -680,10 +680,29 @@ pub async fn run_server(
                                     // `limit_recovery`, before step 3 could
                                     // respawn onto it.)
                                     if let Some(card_id) = &session.card_id {
-                                        let _ = orchestrator_state
+                                        let cleared = orchestrator_state
                                             .db
                                             .clear_card_worker_if_matches(card_id, &sid)
-                                            .await;
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                        // A crash of a session the card has
+                                        // moved past (another session holds
+                                        // it now) is not the card's crash:
+                                        // it must not count toward blocking
+                                        // the healthy current worker.
+                                        let superseded = cleared.is_none()
+                                            && orchestrator_state
+                                                .db
+                                                .get_card(card_id)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                                .is_some_and(|c| {
+                                                    c.worker_session_id
+                                                        .as_deref()
+                                                        .is_some_and(|holder| holder != sid)
+                                                });
                                         // Close the run (no-op when a user
                                         // stop / move already closed it).
                                         let _ = orchestrator_state
@@ -699,14 +718,17 @@ pub async fn run_server(
                                         // running. Stderr from this run goes
                                         // into the block reason so the user
                                         // has a starting point.
-                                        let last_stderr =
-                                            last_crash_stderr(&orchestrator_state.db, &sid).await;
-                                        crate::worker::orchestrator::maybe_block_card_after_crash(
-                                            &orchestrator_state,
-                                            card_id,
-                                            last_stderr.as_deref(),
-                                        )
-                                        .await;
+                                        if !superseded {
+                                            let last_stderr =
+                                                last_crash_stderr(&orchestrator_state.db, &sid)
+                                                    .await;
+                                            crate::worker::orchestrator::maybe_block_card_after_crash(
+                                                &orchestrator_state,
+                                                card_id,
+                                                last_stderr.as_deref(),
+                                            )
+                                            .await;
+                                        }
                                     }
                                 }
                             }

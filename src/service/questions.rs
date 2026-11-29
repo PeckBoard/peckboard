@@ -446,6 +446,22 @@ pub async fn resolve_question(
 /// (money-loop defense, a human) is never unblocked by an answer.
 pub const ASK_USER_BLOCK_REASON: &str = "Waiting for your answer to the worker's question";
 
+/// Whether a question asked by `session` should park `card`: only while the
+/// session holds the card, or could be resumed on it (it worked the step the
+/// card is still on). Once the card moved to another step — the session
+/// called `finish_card` / `complete_step`, so the card now waits for a
+/// different session, e.g. the reviewer — a question from the old worker
+/// belongs to its own conversation only. A step change clears the old
+/// session's `worker_step` (`sever_worker_resume_link`), so `None` here
+/// means "can never run this card again".
+pub fn question_parks_card(
+    session: &crate::db::models::Session,
+    card: &crate::db::models::Card,
+) -> bool {
+    card.worker_session_id.as_deref() == Some(session.id.as_str())
+        || session.worker_step.as_deref() == Some(card.step.as_str())
+}
+
 /// True when `session_id` has at least one `question` event with no
 /// True when `session_id` has at least one `question` event with no
 /// matching `question-resolved`. Mirrors the resolution bookkeeping used
@@ -578,6 +594,14 @@ pub async fn clear_question_block(
         return;
     }
     if session_has_pending_question(db, session_id).await {
+        return;
+    }
+    // The block may belong to the session that holds the card now (e.g. the
+    // reviewer), not to this one: its question keeps the card parked.
+    if let Some(holder) = card.worker_session_id.as_deref()
+        && holder != session_id
+        && session_has_pending_question(db, holder).await
+    {
         return;
     }
     let update = crate::db::models::UpdateCard {

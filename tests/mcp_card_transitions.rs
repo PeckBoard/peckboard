@@ -680,10 +680,9 @@ async fn handle_worker_done_after_wont_do_is_idempotent() {
 async fn concurrent_finish_calls_are_idempotent() {
     // Two finish_card calls racing on the same session shouldn't
     // corrupt the card. The DB-level update_card_atomic serialises
-    // them, and the terminal-guard makes the second call a no-op (or a
-    // documented refusal). Either way, the card ends up at `done` with
-    // a sensible handoff_context and a single `step-change` describing
-    // the actual transition that happened.
+    // them: the first hands the card into `review`, and the second is
+    // refused because the session no longer has the card — it must not
+    // carry the card on to `done` and skip the independent review.
     let state = build_state().await;
     let (card_id, session_id) = seed_card_with_worker(&state, "in_progress", "task", "task").await;
     let registry = Arc::new(McpToolRegistry::new());
@@ -707,16 +706,15 @@ async fn concurrent_finish_calls_are_idempotent() {
     let ra = ra.unwrap();
     let rb = rb.unwrap();
 
-    // At least one of the two must succeed. `finish_card` on an already-
-    // `done` card is allowed (idempotent re-finish), so both can also
-    // succeed.
+    // Exactly one of the two succeeds; the loser is told it no longer has
+    // the card.
     assert!(
-        ra.is_ok() || rb.is_ok(),
-        "at least one concurrent finish_card must succeed"
+        ra.is_ok() != rb.is_ok(),
+        "exactly one concurrent finish_card must succeed"
     );
 
     let card = state.db.get_card(&card_id).await.unwrap().unwrap();
-    assert_eq!(card.step, "done");
+    assert_eq!(card.step, "review");
     assert!(card.worker_session_id.is_none());
 
     // Exactly one transition from in_progress → done happened. The

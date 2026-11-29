@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.1.174",
+    "date": "2026-11-29",
+    "highlights": [
+      "A finished card no longer waits in review because its worker still had a question open: the review starts as soon as a worker is free.",
+      "A worker that already handed its card on can keep talking to you, but can no longer move the card again or skip its review.",
+      "A card waiting for a usage limit to reset no longer keeps the other cards of the project from starting.",
+      "A card you move or block is no longer pulled back into work by a pick-up that was already under way."
+    ]
+  },
+  {
     "version": "0.1.173",
     "date": "2026-11-28",
     "highlights": [

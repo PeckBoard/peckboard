@@ -366,17 +366,37 @@ impl Db {
     /// spawn paths (orchestrator ticks, the completion listener, a manual
     /// restart) can both decide to pick the card up, but only one claim
     /// lands — the loser gets `false` and must skip its spawn.
+    ///
+    /// `expected_step` is the step the caller saw when it decided to pick the
+    /// card up. When given, the claim also loses if the card has since left
+    /// that step or been blocked: the orchestrator decides from a snapshot
+    /// taken at the start of its pass, and without this a card the user
+    /// dragged to `done` or blocked in the meantime was pulled back to work.
+    /// `None` skips the check (a deliberate re-attach of a blocked card).
     pub async fn claim_card_for_worker(
         &self,
         id: &str,
         session_id: &str,
+        expected_step: Option<&str>,
         new_step: Option<String>,
         now: &str,
     ) -> anyhow::Result<bool> {
         let id = id.to_string();
         let session_id = session_id.to_string();
+        let expected_step = expected_step.map(str::to_string);
         let now = now.to_string();
         self.with_conn(move |conn| {
+            // Same closure as the write, so nothing can change in between.
+            if let Some(expected) = expected_step {
+                let current: Option<(String, bool)> = cards::table
+                    .find(&id)
+                    .select((cards::step, cards::blocked))
+                    .first(conn)
+                    .optional()?;
+                if current.is_none_or(|(step, blocked)| step != expected || blocked) {
+                    return Ok(false);
+                }
+            }
             let update = UpdateCard {
                 worker_session_id: Some(Some(session_id.clone())),
                 last_worker_session_id: Some(Some(session_id)),

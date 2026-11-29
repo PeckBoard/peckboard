@@ -233,11 +233,21 @@ test('orchestrator: a model changed after the brain exists is used on the next r
   await expect.poll(brainModel, { timeout: 30_000 }).toBe('mock:happy-path')
 
   // Change the model on the orchestrator; the brain session already exists.
-  const updateRes = await request.post(`${BASE}/${id}`, {
-    headers: auth,
-    data: { model: 'mock:mcp' },
-  })
-  expect(updateRes.ok(), `update failed: ${await updateRes.text()}`).toBeTruthy()
+  // The plugin refuses an update while it is still writing the first run's
+  // result ("another orchestrator update is in flight"), so retry until it
+  // is taken.
+  await expect
+    .poll(
+      async () => {
+        const r = await request.post(`${BASE}/${id}`, {
+          headers: auth,
+          data: { model: 'mock:mcp' },
+        })
+        return r.ok() ? 'ok' : await r.text()
+      },
+      { timeout: 30_000, intervals: [500] },
+    )
+    .toBe('ok')
 
   // The next run moves the brain to it. A run is skipped while the brain is
   // still busy with the first one, so keep asking until one lands.

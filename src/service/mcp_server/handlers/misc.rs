@@ -183,9 +183,27 @@ impl McpToolRegistry {
         // question is unanswered, so answering resumes THIS session instead
         // of spawning a second worker. Released by
         // `questions::clear_question_block` on answer/dismiss.
+        // A worker whose card has already moved to another step (it finished
+        // and is now only talking to the user) does not park the card: the
+        // card waits for a different session. See `question_parks_card`.
         if let Some(ref card_id) = resolved_card_id {
-            crate::service::questions::block_card_for_question(&ctx.db, &ctx.broadcaster, card_id)
+            let parks = match (
+                ctx.db.get_session(&ctx.session_id).await,
+                ctx.db.get_card(card_id).await,
+            ) {
+                (Ok(Some(session)), Ok(Some(card))) => {
+                    crate::service::questions::question_parks_card(&session, &card)
+                }
+                _ => true,
+            };
+            if parks {
+                crate::service::questions::block_card_for_question(
+                    &ctx.db,
+                    &ctx.broadcaster,
+                    card_id,
+                )
                 .await;
+            }
         }
 
         Ok(serde_json::json!({

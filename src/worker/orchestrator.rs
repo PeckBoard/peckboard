@@ -336,7 +336,17 @@ pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::Date
             // question on a fresh billed run every tick. Normally the card
             // is still assigned and blocked and never reaches this filter —
             // this is the backstop for a card that lost either signal.
+            // Only a worker that would be resumed counts: once the card has
+            // moved to another step (e.g. `review`), a question its previous
+            // worker left open must not keep the next session from starting.
             if let Some(sid) = card.last_worker_session_id.as_deref()
+                && state
+                    .db
+                    .get_session(sid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none_or(|s| crate::service::questions::question_parks_card(&s, card))
                 && crate::service::questions::session_has_pending_question(&state.db, sid).await
             {
                 backing_off.insert(card.id.as_str());
@@ -382,13 +392,30 @@ pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::Date
             "Orchestrator check: project \"{}\"",
             project.name
         );
-        for card in available.iter().take(slots) {
-            if let Err(e) = spawn_worker_for_card(state, project, card).await {
-                tracing::error!(
-                    project_id = %project.id,
-                    card_id = %card.id,
-                    "Failed to spawn worker for card: {e}"
-                );
+        // A slot is used only by a worker that actually started. A card
+        // that defers (its account is on a usage-limit hold, its previous
+        // run is still winding down, …) must not take the slot every tick:
+        // with review cards sorted first, one card waiting days for a
+        // weekly reset otherwise kept every other card from starting.
+        let mut started = 0usize;
+        for card in &available {
+            if started >= slots {
+                break;
+            }
+            match spawn_worker_for_card(state, project, card).await {
+                Ok(true) => started += 1,
+                Ok(false) => {}
+                // A failed dispatch still used the slot for this tick: it
+                // made a session and counts toward the crash block, and
+                // moving on would do the same for every other card at once.
+                Err(e) => {
+                    started += 1;
+                    tracing::error!(
+                        project_id = %project.id,
+                        card_id = %card.id,
+                        "Failed to spawn worker for card: {e}"
+                    );
+                }
             }
         }
 
@@ -405,6 +432,12 @@ pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::Date
                 .await
                 .unwrap_or_default();
             for ws in &worker_sessions {
+                // A sealed session can never run again: `send_message_locked`
+                // refuses it, but only after a token, a config file and a
+                // prompt event had already been written for it.
+                if ws.sealed_at.is_some() {
+                    continue;
+                }
                 let lock = state.session_manager.lock_session(&ws.id).await;
                 if state.session_manager.is_running(&ws.id).await {
                     continue;
@@ -538,6 +571,10 @@ pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::Date
                     .await
                 {
                     tracing::error!(session_id = %ws.id, "Failed to resume for pending message: {e}");
+                    // No run was started: take back the token and config
+                    // issued for it above.
+                    mcp_server::delete_mcp_config(&state.config.data_dir, &ws.id);
+                    state.mcp_tokens.revoke_by_session(&ws.id).await;
                 }
             }
         }
@@ -638,11 +675,14 @@ async fn dispatch_model(state: &Arc<AppState>, card: &Card, model: String) -> St
 ///    the prompt. The lock is uncontested for a fresh uuid but routes us
 ///    through the single, proof-token-protected dispatch entry point.
 /// 7. Update `card.worker_session_id` to point at the new session.
+///
+/// Returns `Ok(true)` when a worker was dispatched and `Ok(false)` when the
+/// card was left for a later tick (nothing claimed, no slot used).
 async fn spawn_worker_for_card(
     state: &Arc<AppState>,
     project: &Project,
     card: &Card,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // 1. Get folder
     let folder = state
         .db
@@ -680,7 +720,7 @@ async fn spawn_worker_for_card(
                 running_session_id = %sibling.id,
                 "Card already has a running worker; deferring spawn to a later tick"
             );
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -773,9 +813,19 @@ async fn spawn_worker_for_card(
     };
 
     // A worker pinned to an out-of-quota account waits for the reset
-    // instead of spawning a run that dies within a second.
+    // instead of spawning a run that dies within a second. Judged on the
+    // model the run will really use: a review session is moved to the
+    // current reviewer pick below, so a hold on its old model must not make
+    // it wait, and a hold on the new pick must.
     if let Some(prev) = resume_session.as_ref().or(reusable_dead_session.as_ref())
-        && let Some(hold) = limits.hold_for(prev.model.as_deref(), now_utc)
+        && let run_model = if effective_step == crate::workflow::REVIEW_STEP {
+            reviewer_model(state, project, card)
+                .await
+                .or_else(|| prev.model.clone())
+        } else {
+            prev.model.clone()
+        }
+        && let Some(hold) = limits.hold_for(run_model.as_deref(), now_utc)
     {
         tracing::debug!(
             card_id = %card.id,
@@ -784,7 +834,7 @@ async fn spawn_worker_for_card(
             "Worker's account is rate-limited; deferring spawn"
         );
         defer_for_limit(state, &project.id, card, &hold);
-        return Ok(());
+        return Ok(false);
     }
 
     let (session, is_resume, created_now) = match resume_session {
@@ -881,7 +931,7 @@ async fn spawn_worker_for_card(
                         "Worker model's account is rate-limited; deferring spawn"
                     );
                     defer_for_limit(state, &project.id, card, &hold);
-                    return Ok(());
+                    return Ok(false);
                 }
                 let session = state
                     .db
@@ -977,7 +1027,7 @@ async fn spawn_worker_for_card(
     // first one a worker actually performs).
     let claimed = state
         .db
-        .claim_card_for_worker(&card.id, &session_id, new_step, &now)
+        .claim_card_for_worker(&card.id, &session_id, Some(&card.step), new_step, &now)
         .await?;
     if !claimed {
         tracing::info!(
@@ -990,7 +1040,7 @@ async fn spawn_worker_for_card(
         if created_now {
             let _ = state.db.delete_session(&session_id).await;
         }
-        return Ok(());
+        return Ok(false);
     }
     // The card is being dispatched: whatever limit it was waiting on is over.
     if crate::provider::rate_limits::clear_card_wait(&state.db, &card.id) {
@@ -1002,16 +1052,10 @@ async fn spawn_worker_for_card(
     let release_claim = |reason: &'static str| {
         let db = state.db.clone();
         let card_id = card.id.to_string();
+        let session_id = session_id.clone();
         async move {
-            let released = db
-                .update_card(
-                    &card_id,
-                    UpdateCard {
-                        worker_session_id: Some(None),
-                        ..Default::default()
-                    },
-                )
-                .await;
+            // Only our own claim: never wipe one another path has taken.
+            let released = db.clear_card_worker_if_matches(&card_id, &session_id).await;
             if let Err(e) = released {
                 tracing::error!(card_id = %card_id, "Failed to release claim after {reason}: {e}");
             }
@@ -1033,7 +1077,7 @@ async fn spawn_worker_for_card(
     if token_hook.is_cancelled() {
         tracing::info!(session_id = %session_id, "mcp.token.issue.before cancelled by plugin");
         release_claim("token hook cancel").await;
-        return Ok(());
+        return Ok(false);
     }
 
     let mcp_token = state
@@ -1061,7 +1105,7 @@ async fn spawn_worker_for_card(
     if config_hook.is_cancelled() {
         tracing::info!(session_id = %session_id, "mcp.config.write.before cancelled by plugin");
         release_claim("config hook cancel").await;
-        return Ok(());
+        return Ok(false);
     }
 
     let mcp_config_path = match mcp_server::write_mcp_config(
@@ -1197,7 +1241,7 @@ async fn spawn_worker_for_card(
             "Resume target is mid-run; releasing claim until it finishes"
         );
         release_claim("resume target still running").await;
-        return Ok(());
+        return Ok(false);
     }
     // A worker that ended its turn waiting on its own background task isn't
     // stalled: the task's exit report wakes it. Resuming it now would only
@@ -1210,7 +1254,7 @@ async fn spawn_worker_for_card(
             "Resume target is waiting on a background task; releasing claim"
         );
         release_claim("resume target has a running background task").await;
-        return Ok(());
+        return Ok(false);
     }
     // Record this run in the card's history. Opened only now — every
     // early return above released the claim without running anything —
@@ -1324,7 +1368,7 @@ async fn spawn_worker_for_card(
     // Broadcast card update to project page
     broadcast_card_update(state, &card.id, &project.id);
 
-    Ok(())
+    Ok(true)
 }
 
 /// Hard-cancel the worker assigned to `card_id`, if any, because an
@@ -1944,6 +1988,12 @@ pub async fn drain_queue_for_session(
         .list_queued_messages(session_id)
         .await
         .unwrap_or_default();
+    // Nothing to deliver: stop before `queued_resume_config` issues an MCP
+    // token and writes a config file. This runs after every completion, right
+    // behind `handle_worker_done`'s cleanup, and used to undo it each time.
+    if queued_peek.is_empty() {
+        return Ok(());
+    }
     let config = queued_resume_config(
         state,
         &session,
@@ -2540,11 +2590,10 @@ async fn maybe_write_expensive_model_report(state: &Arc<AppState>, session: &Ses
             }),
         )
         .await;
-    state.broadcaster.broadcast(WsEvent {
-        event_type: "card-update".into(),
-        session_id: card.project_id.clone(),
-        data: serde_json::json!({ "card": card }),
-    });
+    // Re-read the card: `card` is the snapshot from the start of
+    // `handle_worker_done`, before the step advance / assignment clear, and
+    // sending it would put the board back on the old step.
+    broadcast_card_update(state, &card.id, &card.project_id);
 }
 
 #[cfg(test)]
@@ -3008,6 +3057,173 @@ mod crash_block_tests {
         assert_eq!(spawned[0].card_id.as_deref(), Some("c2"));
         assert_eq!(spawned[0].name, "review: Finished work");
         assert_eq!(spawned[0].worker_step.as_deref(), Some("review"));
+    }
+
+    /// A card handed into `review` while its implementer still has an open
+    /// question gets its reviewer anyway: the question belongs to a session
+    /// that will never run this card again, so it must not hold the card.
+    #[tokio::test]
+    async fn review_starts_despite_the_implementers_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        seed_project(&state.db, None).await;
+        let ts = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .create_card(NewCard {
+                id: "c2".into(),
+                project_id: "p1".into(),
+                title: "Finished work".into(),
+                description: "".into(),
+                step: "in_progress".into(),
+                priority: 9,
+                workflow: "task".into(),
+                model: None,
+                effort: None,
+                blocked: false,
+                block_reason: None,
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+                system_prompt_name: None,
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .create_session(NewSession {
+                id: "impl".into(),
+                name: "worker: Finished work".into(),
+                folder_id: "f1".into(),
+                is_worker: true,
+                project_id: Some("p1".into()),
+                card_id: Some("c2".into()),
+                worker_step: Some("in_progress".into()),
+                created_at: ts.clone(),
+                last_activity: ts,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // The hand-over into review, as `finish_card` writes it: the step
+        // change severs the implementer's resume link (`worker_step` NULL).
+        state
+            .db
+            .update_card(
+                "c2",
+                UpdateCard {
+                    step: Some(crate::workflow::REVIEW_STEP.into()),
+                    last_worker_session_id: Some(Some("impl".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let implementer = state.db.get_session("impl").await.unwrap().unwrap();
+        assert_eq!(implementer.worker_step, None);
+        state
+            .db
+            .append_event(
+                "impl",
+                "question",
+                serde_json::json!({ "questions": [{ "question": "Which way?" }] }),
+            )
+            .await
+            .unwrap();
+        assert!(crate::service::questions::session_has_pending_question(&state.db, "impl").await);
+
+        check_and_spawn_workers_at(&state, chrono::Utc::now()).await;
+
+        let reviewers: Vec<_> = state
+            .db
+            .list_worker_sessions_by_project("p1")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.card_id.as_deref() == Some("c2") && s.id != "impl")
+            .collect();
+        assert_eq!(
+            reviewers.len(),
+            1,
+            "the open question must not hold the review"
+        );
+        assert_eq!(reviewers[0].worker_step.as_deref(), Some("review"));
+    }
+
+    /// A worker that handed its card into review cannot move it again: a
+    /// second `finish_card` used to push the card under review to `done`.
+    /// The refused call also leaves no `finish-requested` intent behind.
+    #[tokio::test]
+    async fn a_worker_that_handed_its_card_on_cannot_finish_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        seed_project(&state.db, None).await;
+        let ts = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .create_session(NewSession {
+                id: "impl".into(),
+                name: "worker: Add auth".into(),
+                folder_id: "f1".into(),
+                is_worker: true,
+                project_id: Some("p1".into()),
+                card_id: Some("c1".into()),
+                worker_step: Some("in_progress".into()),
+                created_at: ts.clone(),
+                last_activity: ts,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .update_card(
+                "c1",
+                UpdateCard {
+                    worker_session_id: Some(Some("impl".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let registry = crate::service::mcp_server::McpToolRegistry::new();
+        let ctx = crate::service::mcp_server::ToolCallContext {
+            session_id: "impl".into(),
+            project_id: Some("p1".into()),
+            card_id: Some("c1".into()),
+            db: Arc::new(state.db.clone()),
+            broadcaster: state.broadcaster.clone(),
+            provider_registry: None,
+            data_dir: None,
+            folder_id: "f1".into(),
+            device_registry: None,
+            background: None,
+        };
+
+        registry
+            .handle_finish_card(serde_json::json!({ "summary": "done" }), &ctx)
+            .await
+            .unwrap();
+        let card = state.db.get_card("c1").await.unwrap().unwrap();
+        assert_eq!(card.step, crate::workflow::REVIEW_STEP);
+
+        let again = registry
+            .handle_finish_card(serde_json::json!({ "summary": "again" }), &ctx)
+            .await;
+        assert!(again.unwrap_err().to_string().contains("card-owner-policy"));
+        let card = state.db.get_card("c1").await.unwrap().unwrap();
+        assert_eq!(
+            card.step,
+            crate::workflow::REVIEW_STEP,
+            "review not skipped"
+        );
+        let events = state.db.list_events_by_session("impl", None).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "finish-requested")
+                .count(),
+            1
+        );
     }
 
     /// Catalog for the model-selection tests: codex on two accounts, claude

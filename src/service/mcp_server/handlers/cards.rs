@@ -76,12 +76,73 @@ fn broadcast_card_update(ctx: &ToolCallContext, card: &Card) {
 /// still frees the worker slot via the DB write that precedes this
 /// call, so the next orchestrator tick spawns a fresh worker for the
 /// next step with a clean context window.
+///
+/// Also dismisses any question this session still has open. The three
+/// terminal tools are the only callers, and each has just handed the card
+/// on: a question left open (answered by a plain message instead of the
+/// form, or simply overtaken) would otherwise keep the card blocked and
+/// keep the next session — e.g. the reviewer — from ever starting.
 async fn shutdown_worker_after_turn(ctx: &ToolCallContext) {
+    crate::service::questions::dismiss_pending_questions(
+        &ctx.db,
+        &ctx.broadcaster,
+        &ctx.session_id,
+        "card handed on",
+    )
+    .await;
     if let Some(registry) = ctx.provider_registry.as_ref() {
         crate::provider::manager::finish_after_turn_via_registry(registry, &ctx.session_id).await;
     }
 }
 
+/// Refuse a terminal tool (`complete_step` / `finish_card` / `wont_do_card`)
+/// from a session that no longer has the card. A worker stays chattable
+/// after it hands its card on, and its MCP context keeps the card id for
+/// life; without this check a second `finish_card` from the implementer
+/// moved a card under review straight to `done` (review skipped, the
+/// reviewer left running), and a stale `complete_step` advanced a step some
+/// other session was working.
+///
+/// The caller has the card when it holds the claim, or when nobody does and
+/// it is the session that would be resumed on the card's current step (its
+/// turn ended and it was woken again by a message). `own_step` is the
+/// session's `worker_step` read BEFORE the update (a step change clears
+/// it); `None` means no session row, which only tests have.
+fn ensure_caller_has_card(
+    card: &crate::db::models::Card,
+    session_id: &str,
+    own_step: Option<&Option<String>>,
+) -> anyhow::Result<()> {
+    let Some(own_step) = own_step else {
+        return Ok(());
+    };
+    let has_card = match card.worker_session_id.as_deref() {
+        Some(holder) => holder == session_id,
+        None => own_step.as_deref() == Some(card.step.as_str()),
+    };
+    if !has_card {
+        anyhow::bail!(
+            "card-owner-policy: this session no longer has the card (it is on step '{}'{}). \
+             Your part is done; do not move the card again.",
+            card.step,
+            match card.worker_session_id.as_deref() {
+                Some(_) => ", worked by another session",
+                None => ", waiting for another session",
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The calling session's `worker_step`, for [`ensure_caller_has_card`].
+async fn caller_step(ctx: &ToolCallContext) -> Option<Option<String>> {
+    ctx.db
+        .get_session(&ctx.session_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.worker_step)
+}
 /// Hard-cancel a worker that just lost its task because the calling
 /// MCP tool moved its card out from under it (e.g. `move_card_to_done`
 /// from a non-worker session, or `update_card` with a step change).
@@ -97,16 +158,28 @@ async fn shutdown_worker_after_turn(ctx: &ToolCallContext) {
 /// The conditional clear in the completion listener
 /// (`Db::clear_card_worker_if_matches`) makes the cancel race-safe even
 /// if the orchestrator spawns a replacement before the listener fires.
+///
+/// The cancelled worker's open questions are dismissed too: the run that
+/// asked is gone, and an unanswered question would keep the card blocked
+/// with nothing left to answer it (same as `cancel_worker_for_card_move`).
 fn cancel_stale_worker(ctx: &ToolCallContext, session_id: &str) {
-    let Some(registry) = ctx.provider_registry.clone() else {
-        return;
-    };
+    let registry = ctx.provider_registry.clone();
     let db = ctx.db.clone();
+    let broadcaster = ctx.broadcaster.clone();
     let session_id = session_id.to_string();
     tracing::info!(session_id = %session_id, "MCP: cancelling worker after card move");
     tokio::spawn(async move {
-        crate::provider::manager::cancel_via_registry(&registry, &session_id).await;
+        if let Some(registry) = registry {
+            crate::provider::manager::cancel_via_registry(&registry, &session_id).await;
+        }
         let _ = db.clear_queued_messages(&session_id).await;
+        crate::service::questions::dismiss_pending_questions(
+            &db,
+            &broadcaster,
+            &session_id,
+            "card moved",
+        )
+        .await;
     });
 }
 
@@ -138,6 +211,13 @@ fn seal_restarted_worker(ctx: &ToolCallContext, session_id: &str, reason: &'stat
                 data: serde_json::to_value(&s).unwrap_or(serde_json::Value::Null),
             });
         }
+        crate::service::questions::dismiss_pending_questions(
+            &db,
+            &broadcaster,
+            &session_id,
+            "card moved",
+        )
+        .await;
     });
 }
 
@@ -238,24 +318,17 @@ impl McpToolRegistry {
             .ok_or_else(|| anyhow::anyhow!("complete_step requires card context"))?;
 
         tracing::info!(session_id = %ctx.session_id, card_id = %card_id, "MCP tool: complete_step");
+        // Checked here so a refused call leaves no `*-requested` event behind,
+        // and again inside the atomic update, where it is authoritative.
+        let own_step = caller_step(ctx).await;
+        if let Some(card) = ctx.db.get_card(card_id).await? {
+            ensure_caller_has_card(&card, &ctx.session_id, own_step.as_ref())?;
+        }
 
         let handoff_context = args
             .get("handoff_context")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-
-        // Audit/replay event. Bounded by the step-change appended below
-        // so a later `handle_worker_done` doesn't re-fire the intent.
-        ctx.db
-            .append_event(
-                &ctx.session_id,
-                "complete-step-requested",
-                serde_json::json!({
-                    "cardId": card_id,
-                    "handoffContext": handoff_context,
-                }),
-            )
-            .await?;
 
         // Atomic read-then-advance: the closure runs while the DB
         // connection mutex is held, so two concurrent `complete_step`
@@ -270,6 +343,7 @@ impl McpToolRegistry {
         let updated = ctx
             .db
             .update_card_atomic(card_id, move |card| {
+                ensure_caller_has_card(card, &session_id, own_step.as_ref())?;
                 // Refuse if the card is already terminal — the agent
                 // raced a manual user action or another worker. Idempotent
                 // re-calls on `done` / `wont_do` are intentionally a
@@ -316,6 +390,21 @@ impl McpToolRegistry {
             .await?;
 
         let card = updated.ok_or_else(|| anyhow::anyhow!("card not found: {card_id}"))?;
+
+        // Audit/replay event, written only once the move went through: a
+        // refused call must leave no intent behind, or `handle_worker_done`
+        // would act on it at the end of every later turn. Bounded by the
+        // step-change appended below.
+        ctx.db
+            .append_event(
+                &ctx.session_id,
+                "complete-step-requested",
+                serde_json::json!({
+                    "cardId": card_id,
+                    "handoffContext": handoff_context,
+                }),
+            )
+            .await?;
         let prev_step = prev_step_cell.lock().unwrap().clone().unwrap_or_default();
 
         let outcome = if card.step == "done" {
@@ -381,6 +470,12 @@ impl McpToolRegistry {
             .ok_or_else(|| anyhow::anyhow!("finish_card requires card context"))?;
 
         tracing::info!(session_id = %ctx.session_id, card_id = %card_id, "MCP tool: finish_card");
+        // Checked here so a refused call leaves no `*-requested` event behind,
+        // and again inside the atomic update, where it is authoritative.
+        let own_step = caller_step(ctx).await;
+        if let Some(card) = ctx.db.get_card(card_id).await? {
+            ensure_caller_has_card(&card, &ctx.session_id, own_step.as_ref())?;
+        }
 
         let summary = args
             .get("summary")
@@ -395,17 +490,6 @@ impl McpToolRegistry {
                 "invalid verdict `{other}` — use `pass` or `changes_requested` (or omit it)"
             ),
         };
-
-        ctx.db
-            .append_event(
-                &ctx.session_id,
-                "finish-requested",
-                serde_json::json!({
-                    "cardId": card_id,
-                    "summary": summary,
-                }),
-            )
-            .await?;
 
         // From the review step, record the review apart from the handoff:
         // the verdict defaults to `pass`, or `changes_requested` when this
@@ -451,6 +535,7 @@ impl McpToolRegistry {
         let updated = ctx
             .db
             .update_card_atomic(card_id, move |card| {
+                ensure_caller_has_card(card, &session_id, own_step.as_ref())?;
                 *prev_step_writer.lock().unwrap() = Some(card.step.clone());
                 // Already `done` → leave handoff context alone but treat
                 // as idempotent. Already `wont_do` → the agent is
@@ -490,6 +575,18 @@ impl McpToolRegistry {
             .await?;
 
         let card = updated.ok_or_else(|| anyhow::anyhow!("card not found: {card_id}"))?;
+
+        // Written only once the move went through (see `complete_step`).
+        ctx.db
+            .append_event(
+                &ctx.session_id,
+                "finish-requested",
+                serde_json::json!({
+                    "cardId": card_id,
+                    "summary": summary,
+                }),
+            )
+            .await?;
         let prev_step = prev_step_cell.lock().unwrap().clone().unwrap_or_default();
         let target = target_cell.lock().unwrap().clone();
 
@@ -577,23 +674,18 @@ impl McpToolRegistry {
             .ok_or_else(|| anyhow::anyhow!("wont_do_card requires card context"))?;
 
         tracing::info!(session_id = %ctx.session_id, card_id = %card_id, "MCP tool: wont_do_card");
+        // Checked here so a refused call leaves no `*-requested` event behind,
+        // and again inside the atomic update, where it is authoritative.
+        let own_step = caller_step(ctx).await;
+        if let Some(card) = ctx.db.get_card(card_id).await? {
+            ensure_caller_has_card(&card, &ctx.session_id, own_step.as_ref())?;
+        }
 
         let reason = args
             .get("reason")
             .and_then(|v| v.as_str())
             .unwrap_or("no reason given")
             .to_string();
-
-        ctx.db
-            .append_event(
-                &ctx.session_id,
-                "wont-do-requested",
-                serde_json::json!({
-                    "cardId": card_id,
-                    "reason": reason,
-                }),
-            )
-            .await?;
 
         let session_id = ctx.session_id.clone();
         let reason_for_update = reason.clone();
@@ -602,6 +694,7 @@ impl McpToolRegistry {
         let updated = ctx
             .db
             .update_card_atomic(card_id, move |card| {
+                ensure_caller_has_card(card, &session_id, own_step.as_ref())?;
                 *prev_step_writer.lock().unwrap() = Some(card.step.clone());
                 if card.step == "done" {
                     anyhow::bail!("wont-do-card-policy: card is already done, cannot mark wont_do");
@@ -618,6 +711,18 @@ impl McpToolRegistry {
             .await?;
 
         let card = updated.ok_or_else(|| anyhow::anyhow!("card not found: {card_id}"))?;
+
+        // Written only once the move went through (see `complete_step`).
+        ctx.db
+            .append_event(
+                &ctx.session_id,
+                "wont-do-requested",
+                serde_json::json!({
+                    "cardId": card_id,
+                    "reason": reason,
+                }),
+            )
+            .await?;
         let prev_step = prev_step_cell.lock().unwrap().clone().unwrap_or_default();
 
         append_step_change(ctx, card_id, &prev_step, "wont_do").await?;

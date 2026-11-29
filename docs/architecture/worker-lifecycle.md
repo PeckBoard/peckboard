@@ -60,6 +60,13 @@ would be handed back to the orchestrator every ~90s and the worker respawned
 to re-ask the same question, with no backoff (the ask-user path appends no
 `no-progress` event).
 
+A question only parks the card while its session still works the card's step
+(`questions::question_parks_card`). The three terminal tools dismiss the
+session's open questions as they hand the card on, and a worker that asks after
+that (the user kept chatting with it) neither blocks the card nor trips the
+orchestrator's pending-question backstop — otherwise a card in `review` never
+gets its reviewer.
+
 Fallback: message ending with "DONE" (works but less preferred)
 
 On done event, `handleWorkerDone`:

@@ -64,6 +64,20 @@ pub async fn reattach_worker(
     {
         anyhow::bail!("session {session_id} belongs to another card ({other})");
     }
+    // A review is independent only if the reviewer did not do the work:
+    // putting the implementer on a card in `review` would have it resumed
+    // as its own reviewer.
+    if card.step == crate::workflow::REVIEW_STEP
+        && db
+            .latest_card_run(card_id, session_id)
+            .await?
+            .is_some_and(|run| run.role != "review")
+    {
+        anyhow::bail!(
+            "card {card_id} is in review and session {session_id} did the work under review; \
+             a different session must review it"
+        );
+    }
     for other in db.list_worker_sessions_by_project(project.as_str()).await? {
         if other.id != session_id
             && other.card_id.as_deref() == Some(card_id)
@@ -79,7 +93,7 @@ pub async fn reattach_worker(
     let now = chrono::Utc::now().to_rfc3339();
     if card.worker_session_id.is_none()
         && !db
-            .claim_card_for_worker(card_id, session_id, None, &now)
+            .claim_card_for_worker(card_id, session_id, None, None, &now)
             .await?
     {
         anyhow::bail!("card {card_id} was claimed by another worker meanwhile");
