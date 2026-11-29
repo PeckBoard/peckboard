@@ -46,35 +46,203 @@ pub struct AssistantPatch {
     pub icon: Option<Option<String>>,
     pub position: Option<i32>,
 }
+/// Why an assistant write was refused. The routes map each kind to a status
+/// and pass [`AssistantError::code`] on, so the UI can put the message under
+/// the field it is about.
+#[derive(Debug, thiserror::Error)]
+pub enum AssistantError {
+    /// Another assistant has the name, or one that sounds the same.
+    #[error("{0}")]
+    NameTaken(String),
+    /// The name is a word the call-by-name matcher listens for.
+    #[error("{0}")]
+    ReservedName(String),
+    /// [`MAX_ASSISTANTS`] already exist.
+    #[error("{0}")]
+    LimitReached(String),
+    /// The default assistant can't be deleted.
+    #[error("{0}")]
+    IsDefault(String),
+    /// A field is malformed (empty, too long, bad characters).
+    #[error("{0}")]
+    Invalid(String),
+    /// The database failed.
+    #[error(transparent)]
+    Db(#[from] anyhow::Error),
+}
+
+impl AssistantError {
+    /// Stable machine-readable kind, sent as `code` next to `error`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            AssistantError::NameTaken(_) => "name_taken",
+            AssistantError::ReservedName(_) => "reserved_name",
+            AssistantError::LimitReached(_) => "limit_reached",
+            AssistantError::IsDefault(_) => "is_default",
+            AssistantError::Invalid(_) => "invalid",
+            AssistantError::Db(_) => "internal",
+        }
+    }
+}
+
+impl From<diesel::result::Error> for AssistantError {
+    fn from(e: diesel::result::Error) -> Self {
+        AssistantError::Db(e.into())
+    }
+}
+
+/// Words the browser's call-by-name matcher reads before or instead of a
+/// name, folded with [`fold_name`]: the greetings of `GREETINGS` in
+/// `web/src/voice/assistantName.ts` and the room words of `EVERYONE` in
+/// `web/src/store/voice.ts`. An assistant with one of these as its name
+/// could never be called.
+const RESERVED_WORDS: &[&str] = &[
+    // greetings
+    "hey",
+    "hi",
+    "hello",
+    "ok",
+    "okay",
+    "yo",
+    // room words
+    "everyone",
+    "everybody",
+    "all of you",
+    "team",
+];
+
+/// A name as the call-by-name matcher hears it: lower case, accents and
+/// other combining marks dropped, and only letters and digits kept (so
+/// spaces, `-`, `'` and `’` go). "Zoë" and "Zoe" fold alike, as do
+/// "Jo-Ann" and "JoAnn". Two assistants whose names fold alike can't be
+/// told apart by voice.
+///
+/// Must stay in step with `fold` / `bare` in `web/src/voice/assistantName.ts`
+/// (which uses `normalize('NFD')`). There is no Unicode normalisation crate
+/// here, so precomposed letters are mapped by hand for the Latin-1 and
+/// Latin Extended-A blocks; accented letters of other scripts are kept as
+/// they are (a stricter fold would only refuse more names, never fewer).
+pub fn fold_name(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !is_combining_mark(*c))
+        .map(strip_accent)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// The base letter of a lower-case precomposed Latin letter whose NFD form
+/// is that letter plus combining marks; any other char unchanged. Letters
+/// with no canonical decomposition (`æ`, `ø`, `ł`, `đ`, `ß`) stay, as
+/// they do under NFD.
+fn strip_accent(c: char) -> char {
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' => 'd',
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' => 'h',
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò'..='ö' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' => 't',
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
+}
 
 /// A name must be sayable and recognisable in a transcript: it starts with
 /// a letter and holds only letters, digits, spaces, `-` and `'`.
-fn validate_name(raw: &str) -> anyhow::Result<String> {
+fn validate_name(raw: &str) -> Result<String, AssistantError> {
+    let bad = |msg: String| Err(AssistantError::Invalid(msg));
     let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
-        anyhow::bail!("name must not be empty");
+        return bad("name must not be empty".into());
     }
     let len = name.chars().count();
     if len > MAX_ASSISTANT_NAME_CHARS {
-        anyhow::bail!("name is {len} chars; the limit is {MAX_ASSISTANT_NAME_CHARS}");
+        return bad(format!(
+            "name is {len} chars; the limit is {MAX_ASSISTANT_NAME_CHARS}"
+        ));
     }
     if !name.chars().next().is_some_and(char::is_alphabetic) {
-        anyhow::bail!("name must start with a letter");
+        return bad("name must start with a letter".into());
     }
-    if let Some(bad) = name
+    if let Some(c) = name
         .chars()
         .find(|c| !(c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'')))
     {
-        anyhow::bail!("name can't contain '{bad}': use letters, digits, spaces, - and '");
+        return bad(format!(
+            "name can't contain '{c}': use letters, digits, spaces, - and '"
+        ));
     }
     Ok(name)
 }
 
-fn validate_job(raw: &str) -> anyhow::Result<String> {
+/// The checks a new or changed name must pass against the roster: not a
+/// word the matcher listens for, and not sounding like another assistant's
+/// name. Only run when a name is created or changed, so rows saved before
+/// these rules keep working.
+fn check_name(
+    all: &[Assistant],
+    name: &str,
+    except_id: Option<&str>,
+) -> Result<(), AssistantError> {
+    let folded = fold_name(name);
+    // The first word counts too: "Hey Nova" is heard as a greeting plus
+    // "Nova", and "Team Lead" as the room word.
+    let first = fold_name(name.split(' ').next().unwrap_or(""));
+    if RESERVED_WORDS
+        .iter()
+        .map(|w| fold_name(w))
+        .any(|w| w == folded || w == first)
+    {
+        return Err(AssistantError::ReservedName(format!(
+            "\"{name}\" can't be a name: it is a word the Assistant listens for"
+        )));
+    }
+    if let Some(other) = name_taken(all, name, except_id) {
+        return Err(AssistantError::NameTaken(
+            if other.name.to_lowercase() == name.to_lowercase() {
+                format!("an assistant named \"{name}\" already exists")
+            } else {
+                format!(
+                    "\"{name}\" sounds the same as the existing assistant \"{}\"",
+                    other.name
+                )
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn validate_job(raw: &str) -> Result<String, AssistantError> {
     let job = raw.trim();
     let len = job.chars().count();
     if len > MAX_ASSISTANT_JOB_CHARS {
-        anyhow::bail!("job is {len} chars; the limit is {MAX_ASSISTANT_JOB_CHARS}");
+        return Err(AssistantError::Invalid(format!(
+            "job is {len} chars; the limit is {MAX_ASSISTANT_JOB_CHARS}"
+        )));
     }
     Ok(job.to_string())
 }
@@ -151,10 +319,15 @@ fn ensure_default(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn name_taken(all: &[Assistant], name: &str, except_id: Option<&str>) -> bool {
-    let wanted = name.to_lowercase();
+/// The other assistant whose name folds like `name` ([`fold_name`]), if any.
+fn name_taken<'a>(
+    all: &'a [Assistant],
+    name: &str,
+    except_id: Option<&str>,
+) -> Option<&'a Assistant> {
+    let wanted = fold_name(name);
     all.iter()
-        .any(|a| Some(a.id.as_str()) != except_id && a.name.to_lowercase() == wanted)
+        .find(|a| Some(a.id.as_str()) != except_id && fold_name(&a.name) == wanted)
 }
 
 impl Db {
@@ -206,23 +379,22 @@ impl Db {
         .await
     }
 
-    /// Add an assistant after the existing ones. Refuses a name already in
-    /// use (ignoring case) and more than [`MAX_ASSISTANTS`].
-    pub async fn create_assistant(&self, new: NewAssistant) -> anyhow::Result<Assistant> {
+    /// Add an assistant after the existing ones. Refuses a name that sounds
+    /// like one already in use ([`fold_name`]), a reserved word, and more
+    /// than [`MAX_ASSISTANTS`].
+    pub async fn create_assistant(&self, new: NewAssistant) -> Result<Assistant, AssistantError> {
         let name = validate_name(&new.name)?;
         let job = validate_job(&new.job)?;
         self.with_conn(move |conn| {
-            conn.transaction::<_, anyhow::Error, _>(|conn| {
+            Ok(conn.transaction::<_, AssistantError, _>(|conn| {
                 ensure_default(conn)?;
                 let all = load_all(conn)?;
                 if all.len() >= MAX_ASSISTANTS {
-                    anyhow::bail!(
+                    return Err(AssistantError::LimitReached(format!(
                         "there are already {MAX_ASSISTANTS} assistants; delete one first"
-                    );
+                    )));
                 }
-                if name_taken(&all, &name, None) {
-                    anyhow::bail!("an assistant named \"{name}\" already exists");
-                }
+                check_name(&all, &name, None)?;
                 let at = now();
                 let row = Assistant {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -242,29 +414,31 @@ impl Db {
                     .values(&row)
                     .execute(conn)?;
                 Ok(row)
-            })
+            }))
         })
-        .await
+        .await?
     }
 
-    /// Apply `patch`; `None` when there is no such assistant.
+    /// Apply `patch`; `None` when there is no such assistant. A name is
+    /// checked only when it changes, so a name saved before today's rules
+    /// can still be kept while other fields are edited.
     pub async fn update_assistant(
         &self,
         id: &str,
         patch: AssistantPatch,
-    ) -> anyhow::Result<Option<Assistant>> {
+    ) -> Result<Option<Assistant>, AssistantError> {
         let name = patch.name.as_deref().map(validate_name).transpose()?;
         let job = patch.job.as_deref().map(validate_job).transpose()?;
         let id = id.to_string();
         self.with_conn(move |conn| {
-            conn.transaction::<_, anyhow::Error, _>(|conn| {
+            Ok(conn.transaction::<_, AssistantError, _>(|conn| {
                 let Some(mut row) = load_one(conn, &id)? else {
                     return Ok(None);
                 };
-                if let Some(name) = name {
-                    if name_taken(&load_all(conn)?, &name, Some(&id)) {
-                        anyhow::bail!("an assistant named \"{name}\" already exists");
-                    }
+                if let Some(name) = name
+                    && name != row.name
+                {
+                    check_name(&load_all(conn)?, &name, Some(&id))?;
                     row.name = name;
                 }
                 if let Some(job) = job {
@@ -295,9 +469,9 @@ impl Db {
                     ))
                     .execute(conn)?;
                 Ok(Some(row))
-            })
+            }))
         })
-        .await
+        .await?
     }
 
     /// Make `id` the default assistant; `None` when there is no such one.
@@ -344,30 +518,36 @@ impl Db {
         .await
     }
 
-    /// Delete an assistant and return its row (the caller removes its
-    /// session). The default assistant can't be deleted: make another one
-    /// the default first. `None` when there is no such assistant.
-    pub async fn delete_assistant(&self, id: &str) -> anyhow::Result<Option<Assistant>> {
+    /// Delete an assistant's row and return it. The default assistant can't
+    /// be deleted: make another one the default first. `None` when there is
+    /// no such assistant. The caller deletes its session first
+    /// (`routes::assistants::remove`), so a failed session delete leaves
+    /// the row in place to retry.
+    pub async fn delete_assistant(&self, id: &str) -> Result<Option<Assistant>, AssistantError> {
         let id = id.to_string();
         self.with_conn(move |conn| {
-            conn.transaction::<_, anyhow::Error, _>(|conn| {
+            Ok(conn.transaction::<_, AssistantError, _>(|conn| {
                 let Some(row) = load_one(conn, &id)? else {
                     return Ok(None);
                 };
                 if row.is_default {
-                    anyhow::bail!(
-                        "\"{}\" is the default assistant; make another one the default first",
-                        row.name
-                    );
+                    return Err(is_default_error(&row));
                 }
                 diesel::delete(assistants::table.find(&id)).execute(conn)?;
                 Ok(Some(row))
-            })
+            }))
         })
-        .await
+        .await?
     }
 }
 
+/// The refusal to delete the default assistant.
+pub fn is_default_error(row: &Assistant) -> AssistantError {
+    AssistantError::IsDefault(format!(
+        "\"{}\" is the default assistant; make another one the default first",
+        row.name
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +703,101 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(db.create_assistant(named("One Too Many")).await.is_err());
+        assert!(matches!(
+            db.create_assistant(named("One Too Many")).await,
+            Err(AssistantError::LimitReached(_))
+        ));
+    }
+
+    /// Names that sound alike collide; the matcher's own words are refused;
+    /// a row saved before those rules keeps working.
+    #[tokio::test]
+    async fn names_fold_like_the_matcher_and_old_rows_keep_working() {
+        assert_eq!(fold_name("Zoë"), "zoe");
+        assert_eq!(fold_name("Jo-Ann"), fold_name("JoAnn"));
+        assert_eq!(fold_name("O’Neil"), fold_name("o'neil"));
+        assert_eq!(fold_name("Zoe\u{0308}"), "zoe");
+
+        let db = Db::in_memory().unwrap();
+        db.default_assistant().await.unwrap();
+        db.create_assistant(named("Zoe")).await.unwrap();
+        db.create_assistant(named("JoAnn")).await.unwrap();
+        let e = db.create_assistant(named("Zoë")).await.unwrap_err();
+        assert_eq!(e.code(), "name_taken");
+        assert_eq!(
+            e.to_string(),
+            "\"Zoë\" sounds the same as the existing assistant \"Zoe\""
+        );
+        assert!(matches!(
+            db.create_assistant(named("Jo-Ann")).await,
+            Err(AssistantError::NameTaken(_))
+        ));
+        let e = db.create_assistant(named("zoe")).await.unwrap_err();
+        assert_eq!(e.to_string(), "an assistant named \"zoe\" already exists");
+        for word in ["Team", "hey", "OKAY", "Everybody", "All of You"] {
+            let e = db.create_assistant(named(word)).await.unwrap_err();
+            assert_eq!(e.code(), "reserved_name", "{word}");
+        }
+        assert_eq!(
+            db.create_assistant(named("Team"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "\"Team\" can't be a name: it is a word the Assistant listens for"
+        );
+        assert_eq!(
+            db.create_assistant(named("")).await.unwrap_err().code(),
+            "invalid"
+        );
+
+        // Rows from before the rules: a reserved name and a sound-alike pair.
+        let old = |id: &str, name: &str| Assistant {
+            id: id.into(),
+            name: name.into(),
+            job: String::new(),
+            voice: None,
+            color: None,
+            icon: None,
+            template: None,
+            session_id: None,
+            is_default: false,
+            position: 50,
+            created_at: now(),
+            updated_at: now(),
+        };
+        let rows = vec![old("old-team", "Team"), old("old-zoe", "Zoë")];
+        db.with_conn(move |conn| {
+            for row in &rows {
+                diesel::insert_into(assistants::table)
+                    .values(row)
+                    .execute(conn)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let edit = |name: Option<&str>| AssistantPatch {
+            name: name.map(Into::into),
+            job: Some("Still here.".into()),
+            ..Default::default()
+        };
+        for (id, name) in [("old-team", "Team"), ("old-zoe", "Zoë")] {
+            let row = db
+                .update_assistant(id, edit(Some(name)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((row.name.as_str(), row.job.as_str()), (name, "Still here."));
+            db.update_assistant(id, edit(None)).await.unwrap().unwrap();
+        }
+        // Changing the name runs the rules again.
+        assert!(matches!(
+            db.update_assistant("old-zoe", edit(Some("Zoe"))).await,
+            Err(AssistantError::NameTaken(_))
+        ));
+        assert!(matches!(
+            db.update_assistant("old-team", edit(Some("team"))).await,
+            Err(AssistantError::ReservedName(_))
+        ));
     }
 }

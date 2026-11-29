@@ -53,7 +53,7 @@ import {
 } from '../voice/thinking'
 import { mediaAudible, pauseAllMedia } from '../media/playback'
 import { setActiveAssistantId } from '../voice/activeAssistant'
-import { addressedAssistant } from '../voice/assistantName'
+import { addressedAssistant, addressedEveryone } from '../voice/assistantName'
 
 /** How long a stream stalled inside a pronunciation hint is waited on
  *  before the tail is spoken anyway (with the hint's bare word). */
@@ -196,6 +196,13 @@ export interface AssistantDraft {
   is_default?: boolean
 }
 
+/** Why an assistant could not be saved. `code` is the server's reason
+ *  (`name_taken`, `reserved_name`, `invalid`, `limit_reached`, `is_default`),
+ *  `null` when it gave none or could not be reached. */
+export interface AssistantSaveError {
+  message: string
+  code: string | null
+}
 /** A gated tool call parked server-side until the user confirms it. */
 export interface VoiceAction {
   id: string
@@ -222,11 +229,15 @@ interface VoiceState {
    *  says which one is the default. */
   assistantId: string | null
   loadAssistants: () => Promise<void>
-  /** Talk to another assistant: its own conversation, voice and model. */
-  switchAssistant: (id: string, opts?: { speakFromSeq?: number }) => Promise<void>
-  /** Create (`id` null) or change an assistant. Resolves to an error
-   *  message, or `null`. */
-  saveAssistant: (id: string | null, draft: AssistantDraft) => Promise<string | null>
+  /** Talk to another assistant: its own conversation, voice and model.
+   *  Resolves to `false` when that did not happen — the switch failed (the
+   *  page is back on the previous assistant and `error` says why) or a
+   *  newer switch replaced it. A caller that sends right after must not
+   *  send on `false`. */
+  switchAssistant: (id: string, opts?: { speakFromSeq?: number }) => Promise<boolean>
+  /** Create (`id` null) or change an assistant. Resolves to what went
+   *  wrong, or `null`. */
+  saveAssistant: (id: string | null, draft: AssistantDraft) => Promise<AssistantSaveError | null>
   /** Delete an assistant and its conversation. Error message, or `null`. */
   deleteAssistant: (id: string) => Promise<string | null>
   /** Room mode: every assistant is in the conversation. Whoever starts to
@@ -295,9 +306,6 @@ function loadRoomMode(): boolean {
 }
 /** Most assistants asked in one "everyone" round: each is a model call. */
 const MAX_ROOM_ASSISTANTS = 4
-/** An utterance addressed to all assistants: "everyone, …", "hey team …". */
-const EVERYONE =
-  /^(?:(?:hey|hi|hello|ok|okay)\s+)?(?:everyone|everybody|all of you|team)\b[\s,.:;!?-]*/i
 // ── Loop internals (module-level; not reactive state) ──────────────────────
 installKokoroEngine()
 const engine = () => getSpeechEngine()
@@ -381,6 +389,19 @@ let historyRequestId = 0
 /** History has loaded; until then live events are held in `heldEvents`. */
 let historyReady = false
 let heldEvents: Event[] = []
+
+// Which assistant is being talked to.
+/** Bumped by every assistant switch, and again when a failed one is undone:
+ *  a session answer that was asked for under an older number is dropped. */
+let switchGen = 0
+/** The switch in flight. While it is set there is no conversation to post
+ *  to (`sessionId` is null) and the floor is not free. */
+let switchPromise: Promise<boolean> | null = null
+/** The session the panel's live-stream subscription is on — at most one. */
+let activeSub: string | null = null
+/** The last roster load failed (so the error is shown once, not per poll). */
+let rosterLoadFailed = false
+const ROSTER_ERROR = "Couldn't load your assistants."
 /** Events at or below this seq were already there when the panel opened
  *  (history, or a WS resume replaying them) — shown, never spoken. */
 let speakAfterSeq = Number.MAX_SAFE_INTEGER
@@ -1261,6 +1282,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       spokenSeqs = new Set()
       set({ events: [] })
     })
+    // An assistant was added, changed or deleted — here, in another tab, or
+    // by an agent. The roster reload also moves off a deleted assistant.
+    window.addEventListener('peckboard:assistants-changed', () => {
+      void get().loadAssistants()
+    })
   }
   // ── Room mode (every assistant in one conversation) ──
   /** Set by a room-mode switch: speak the new assistant's events after this
@@ -1277,6 +1303,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
   /** Nobody is talking, thinking or being listened to. */
   const floorIsFree = () =>
+    !switchPromise &&
     !speakingNow &&
     !awaitingReply &&
     !agentRunning &&
@@ -1336,11 +1363,27 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
   /** Send one utterance to the assistant being talked to. */
   const sendNow = async (text: string, source: 'voice-mic' | 'voice-typed') => {
+    // Mid-switch there is no conversation to post to: wait for the switch,
+    // and send only if it ended on the assistant this was meant for.
+    const meant = get().assistantId
+    if (switchPromise) await switchPromise
+    const movedOn = () => meant !== null && get().assistantId !== meant
+    if (movedOn()) {
+      if (!get().error) set({ error: 'The assistant changed — nothing was sent.' })
+      return
+    }
     let { sessionId } = get()
     if (!sessionId) {
       const info = await get().ensureSession()
-      if (!info) return
+      if (!info || movedOn()) {
+        if (!get().error) set({ error: "Couldn't open the Assistant — nothing was sent." })
+        return
+      }
       sessionId = info.session_id
+      if (get().panelOpen) {
+        setActiveSub(sessionId)
+        if (!historyReady) await loadHistory(sessionId)
+      }
     }
     const tempId = `voice-${Date.now()}-${Math.random().toString(36).slice(2)}`
     // The utterance that talked over the assistant tells the model so:
@@ -1417,7 +1460,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       ].slice(0, MAX_ROOM_ASSISTANTS)
       for (const a of order) {
         if (round !== everyoneRound || !get().roomMode) return
-        if (get().assistantId !== a.id) await get().switchAssistant(a.id)
+        // A failed switch ends the round: its error stays up, and nothing
+        // is sent to whoever the page went back to.
+        if (get().assistantId !== a.id && !(await get().switchAssistant(a.id))) return
         if (round !== everyoneRound || get().assistantId !== a.id) return
         await sendNow(text, source)
         await untilFloorFree(round)
@@ -1425,6 +1470,176 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     } finally {
       if (round === everyoneRound) roundActive = false
     }
+  }
+  // ── Which assistant is being talked to ──
+  /** Keep the panel's live-stream subscription on exactly one session
+   *  (`null` = none), so a switch can never leak one. */
+  const setActiveSub = (sessionId: string | null) => {
+    if (activeSub === sessionId) return
+    const ws = useWsStore.getState()
+    if (activeSub) ws.unsubscribe(activeSub)
+    if (sessionId) ws.subscribe(sessionId)
+    activeSub = sessionId
+  }
+
+  type SessionResult =
+    | { ok: true; info: VoiceSessionInfo }
+    | {
+        ok: false
+        /** The whole message, as shown when opening the Assistant fails. */
+        message: string
+        /** The cause alone, to put inside a longer sentence. */
+        reason: string
+        /** The server no longer has this assistant. */
+        gone: boolean
+      }
+
+  /** Get-or-create `assistant`'s voice session (`null` = the default
+   *  one). Changes no state: the caller decides whether the answer still
+   *  counts. */
+  const requestSession = async (
+    assistant: string | null,
+    model?: string,
+  ): Promise<SessionResult> => {
+    try {
+      const res = await authedFetch('/api/voice/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(model ? { model } : {}),
+          ...(assistant ? { assistant } : {}),
+        }),
+      })
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null
+        return {
+          ok: false,
+          message: err?.error ?? `Couldn't open the Assistant (${res.status}).`,
+          reason: err?.error?.replace(/[.\s]+$/, '') || `the server answered ${res.status}`,
+          gone:
+            res.status === 404 && assistant !== null && /no such assistant/i.test(err?.error ?? ''),
+        }
+      }
+      return { ok: true, info: (await res.json()) as VoiceSessionInfo }
+    } catch {
+      return {
+        ok: false,
+        message: "Couldn't reach the server to open the Assistant.",
+        reason: "the server can't be reached",
+        gone: false,
+      }
+    }
+  }
+
+  const applySession = (info: VoiceSessionInfo) => {
+    setActiveAssistantId(info.assistant_id)
+    set((s) => ({
+      sessionId: info.session_id,
+      model: info.model,
+      assistantId: info.assistant_id,
+      // A different session id means a fresh transcript.
+      events: s.sessionId === info.session_id ? s.events : [],
+      pending: s.sessionId === info.session_id ? s.pending : [],
+    }))
+  }
+
+  /** The open conversation, in the shape `ensureSession` answers with. */
+  const currentSession = (): VoiceSessionInfo | null => {
+    const { sessionId, model, assistantId } = get()
+    if (!sessionId || !assistantId) return null
+    return { session_id: sessionId, model: model ?? '', assistant_id: assistantId }
+  }
+
+  interface SwitchOptions {
+    speakFromSeq?: number
+    /** Shown while and after the switch ("Nova was deleted. Now …"). */
+    notice?: string
+    /** The previous assistant is gone: there is nothing to go back to. */
+    noRevert?: boolean
+  }
+
+  /** Talk to assistant `id`. From its first line until it resolves, nothing
+   *  can be posted to the previous assistant: `sessionId` is null and the
+   *  old stream is dropped. `false` = the page is not on `id`. */
+  const doSwitch = (id: string, opts: SwitchOptions = {}): Promise<boolean> => {
+    const prev = get()
+    if (id === prev.assistantId) {
+      if (switchPromise) return switchPromise
+      if (prev.sessionId) return Promise.resolve(true)
+    }
+    const gen = ++switchGen
+    const nameOf = (assistant: string | null) =>
+      prev.assistants.find((a) => a.id === assistant)?.name
+    const target = nameOf(id) ?? 'that assistant'
+    // The other assistant's reply must not keep talking over this one, and
+    // its held events and running turn are not this one's.
+    resetLoop()
+    speakFromSeq = opts.speakFromSeq ?? null
+    historyRequestId++
+    setActiveSub(null)
+    setActiveAssistantId(id)
+    set({
+      assistantId: id,
+      sessionId: null,
+      events: [],
+      pending: [],
+      interim: '',
+      error: opts.notice ?? null,
+      actions: [],
+    })
+    refreshStatus()
+
+    const attempt = async (): Promise<boolean> => {
+      const r = await requestSession(id)
+      // A newer switch took over (A→B→C by fast clicks ends on C).
+      if (gen !== switchGen) return false
+      if (r.ok) {
+        applySession(r.info)
+        if (get().panelOpen) {
+          setActiveSub(r.info.session_id)
+          if (get().prefs.thinkingFiller) prepareFillers(activeVoice(), thinkingOut())
+          void get().refreshActions()
+          await loadHistory(r.info.session_id)
+          if (gen !== switchGen) return false
+        }
+        syncRoomSubscriptions()
+        void get().loadAssistants()
+        return true
+      }
+      // Nothing to go back to (or this was a retry of the same assistant).
+      if (opts.noRevert || !prev.assistantId || prev.assistantId === id) {
+        set({ error: `Couldn't open ${target}: ${r.reason}.` })
+        return false
+      }
+      // Back to the previous assistant: its id, session, stream, transcript.
+      switchGen++
+      const back = nameOf(prev.assistantId) ?? 'the previous assistant'
+      setActiveAssistantId(prev.assistantId)
+      set({
+        assistantId: prev.assistantId,
+        sessionId: prev.sessionId,
+        model: prev.model,
+        events: [],
+        pending: [],
+        actions: [],
+        error: `Couldn't switch to ${target}: ${r.reason}. Still talking to ${back}.`,
+      })
+      refreshStatus()
+      if (prev.sessionId && get().panelOpen) {
+        setActiveSub(prev.sessionId)
+        void get().refreshActions()
+        await loadHistory(prev.sessionId)
+      }
+      syncRoomSubscriptions()
+      // The roster still listed an assistant the server no longer has.
+      if (r.gone) void get().loadAssistants()
+      return false
+    }
+    const run: Promise<boolean> = attempt().finally(() => {
+      if (switchPromise === run) switchPromise = null
+    })
+    switchPromise = run
+    return run
   }
   // ── Pending actions (gated tool calls waiting on the user) ──
   const onActionEvent = () => {
@@ -1510,85 +1725,74 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     actions: [],
 
     ensureSession: async (model) => {
-      try {
-        const res = await authedFetch('/api/voice/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...(model ? { model } : {}),
-            ...(get().assistantId ? { assistant: get().assistantId } : {}),
-          }),
-        })
-        if (!res.ok) {
-          const err = (await res.json().catch(() => null)) as { error?: string } | null
-          set({ error: err?.error ?? `Couldn't open the Assistant (${res.status}).` })
-          return null
-        }
-        const info = (await res.json()) as VoiceSessionInfo
-        setActiveAssistantId(info.assistant_id)
-        set((s) => ({
-          sessionId: info.session_id,
-          model: info.model,
-          assistantId: info.assistant_id,
-          // A different session id means a fresh transcript.
-          events: s.sessionId === info.session_id ? s.events : [],
-          pending: s.sessionId === info.session_id ? s.pending : [],
-        }))
-        return info
-      } catch {
-        set({ error: "Couldn't reach the server to open the Assistant." })
-        return null
+      // A switch in flight opens the session itself.
+      if (switchPromise) {
+        await switchPromise
+        if (!model) return currentSession()
       }
+      const gen = switchGen
+      const wanted = get().assistantId
+      const r = await requestSession(wanted, model)
+      if (gen !== switchGen) {
+        // Asked for the assistant talked to before a switch: that answer
+        // must not replace the new assistant's session.
+        if (switchPromise) await switchPromise
+        return currentSession()
+      }
+      if (r.ok) {
+        applySession(r.info)
+        return r.info
+      }
+      if (r.gone && wanted) {
+        // Deleted elsewhere: the roster reload moves to the default one.
+        await get().loadAssistants()
+        if (get().assistantId !== wanted) return currentSession()
+      }
+      set({ error: r.message })
+      return null
     },
     setModel: async (model) => {
       await get().ensureSession(model)
     },
 
     loadAssistants: async () => {
+      let body: { assistants: AssistantInfo[]; max: number; templates: AssistantTemplate[] }
       try {
         const res = await authedFetch('/api/assistants')
-        if (!res.ok) return
-        const body = (await res.json()) as {
-          assistants: AssistantInfo[]
-          max: number
-          templates: AssistantTemplate[]
-        }
-        set({
-          assistants: body.assistants,
-          assistantTemplates: body.templates,
-          maxAssistants: body.max,
-        })
-        syncRoomSubscriptions()
+        if (!res.ok) throw new Error(`roster ${res.status}`)
+        body = (await res.json()) as typeof body
       } catch {
-        // The page still works with the default assistant.
+        // Keep the roster already shown; say so once, not on every poll.
+        if (!rosterLoadFailed && !get().error) set({ error: ROSTER_ERROR })
+        rosterLoadFailed = true
+        return
       }
-    },
-
-    switchAssistant: async (id, opts) => {
-      const { assistantId, sessionId, panelOpen } = get()
-      if (id === assistantId) return
-      // The other assistant's reply must not keep talking over this one.
-      resetLoop()
-      speakFromSeq = opts?.speakFromSeq ?? null
-      historyRequestId++
-      setActiveAssistantId(id)
-      set({ assistantId: id, events: [], pending: [], interim: '', error: null, actions: [] })
-      refreshStatus()
-      const info = await get().ensureSession()
-      if (!info || get().assistantId !== id) return
-      if (get().panelOpen && panelOpen) {
-        const ws = useWsStore.getState()
-        if (sessionId !== info.session_id) {
-          if (sessionId) ws.unsubscribe(sessionId)
-          ws.subscribe(info.session_id)
+      rosterLoadFailed = false
+      const before = get().assistants
+      set((s) => ({
+        assistants: body.assistants,
+        assistantTemplates: body.templates,
+        maxAssistants: body.max,
+        error: s.error === ROSTER_ERROR ? null : s.error,
+      }))
+      // The assistant being talked to was deleted elsewhere: move to the
+      // default one and say so. (A switch in flight settles this itself.)
+      const current = get().assistantId
+      if (current && !switchPromise && !body.assistants.some((a) => a.id === current)) {
+        const fallback = body.assistants.find((a) => a.is_default) ?? body.assistants[0]
+        if (fallback) {
+          const old = before.find((a) => a.id === current)?.name ?? 'That assistant'
+          await doSwitch(fallback.id, {
+            noRevert: true,
+            notice: `${old} was deleted. Now talking to ${fallback.name}.`,
+          })
+          return
         }
-        if (get().prefs.thinkingFiller) prepareFillers(activeVoice(), thinkingOut())
-        void get().refreshActions()
-        await loadHistory(info.session_id)
       }
       syncRoomSubscriptions()
-      void get().loadAssistants()
     },
+
+    switchAssistant: (id, opts) => doSwitch(id, { speakFromSeq: opts?.speakFromSeq }),
 
     saveAssistant: async (id, draft) => {
       try {
@@ -1601,8 +1805,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           },
         )
         if (!res.ok) {
-          const err = (await res.json().catch(() => null)) as { error?: string } | null
-          return err?.error ?? `Couldn't save the assistant (${res.status}).`
+          const err = (await res.json().catch(() => null)) as {
+            error?: string
+            code?: string
+          } | null
+          return {
+            message: err?.error ?? `Couldn't save the assistant (${res.status}).`,
+            code: err?.code ?? null,
+          }
         }
         const saved = (await res.json()) as AssistantInfo
         await get().loadAssistants()
@@ -1610,7 +1820,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (!id) await get().switchAssistant(saved.id)
         return null
       } catch {
-        return "Couldn't reach the server to save the assistant."
+        return { message: "Couldn't reach the server to save the assistant.", code: null }
       }
     },
 
@@ -1618,7 +1828,10 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       try {
         if (get().assistantId === id) {
           const fallback = get().assistants.find((a) => a.is_default && a.id !== id)
-          if (fallback) await get().switchAssistant(fallback.id)
+          // Never delete the assistant the page is still talking to.
+          if (fallback && !(await get().switchAssistant(fallback.id))) {
+            return get().error ?? `Couldn't switch to ${fallback.name}, so nothing was deleted.`
+          }
         }
         const res = await authedFetch(`/api/assistants/${encodeURIComponent(id)}`, {
           method: 'DELETE',
@@ -1652,7 +1865,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         liveListener = onLiveEvent
         ws.addEventListener(liveListener)
       }
-      ws.subscribe(info.session_id)
+      setActiveSub(info.session_id)
       window.removeEventListener('peckboard:voice-action', onActionEvent)
       window.addEventListener('peckboard:voice-action', onActionEvent)
       startPresence()
@@ -1664,7 +1877,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     },
 
     closePanel: () => {
-      const { sessionId, panelOpen } = get()
+      const { panelOpen } = get()
       if (!panelOpen) return
       micWanted = false
       stopRecognition()
@@ -1677,7 +1890,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       }
       window.removeEventListener('peckboard:voice-action', onActionEvent)
       stopPresence()
-      if (sessionId) ws.unsubscribe(sessionId)
+      setActiveSub(null)
       set({ panelOpen: false, micOn: false, status: 'idle', interim: '' })
       syncRoomSubscriptions()
       stopRoomTimer()
@@ -1710,20 +1923,28 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       // A new utterance ends an "everyone" round in progress.
       everyoneRound++
       roundActive = false
-      if (get().roomMode) {
-        const all = EVERYONE.exec(text)
-        const rest = all ? text.slice(all[0].length).trim() : ''
-        if (rest) {
-          await askEveryone(rest, source)
+      // Call by name: "Hey Nova, …" goes to Nova, in Nova's conversation.
+      // Names are looked for before "everyone".
+      const called = addressedAssistant(text, get().assistants)
+      if (!called && get().roomMode) {
+        const all = addressedEveryone(text)
+        if (all?.rest) {
+          await askEveryone(all.rest, source)
           return
         }
       }
-      // Call by name: "Hey Nova, …" goes to Nova, in Nova's conversation.
       // Naming the assistant already being talked to changes nothing.
-      const called = addressedAssistant(text, get().assistants)
       if (called && called.id !== get().assistantId) {
+        const name = get().assistants.find((a) => a.id === called.id)?.name ?? 'that assistant'
         await get().switchAssistant(called.id)
-        if (get().assistantId !== called.id) return
+        if (get().assistantId !== called.id) {
+          // Never fall through to whoever is being talked to instead. A
+          // failed switch already said why; keep that.
+          const why = get().error
+          if (!why) set({ error: `Couldn't reach ${name} — nothing was sent.` })
+          else if (called.rest) set({ error: `${why} Nothing was sent.` })
+          return
+        }
         // Only the name was said: that assistant is listening now.
         if (!called.rest) return
         text = called.rest
@@ -1751,7 +1972,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (!res.ok) return
         const body = (await res.json()) as { actions: VoiceAction[] }
         const { sessionId } = get()
-        set({ actions: body.actions.filter((a) => !sessionId || a.session_id === sessionId) })
+        // Only the open conversation's actions; none while there is none
+        // (mid-switch), or a spoken "yes" could press another assistant's.
+        set({ actions: sessionId ? body.actions.filter((a) => a.session_id === sessionId) : [] })
       } catch {
         /* best-effort; the next voice-action event refetches */
       }

@@ -500,6 +500,10 @@ impl Db {
             // forever and could be re-attached to a recycled id.
             diesel::delete(queued_messages::table.filter(queued_messages::session_id.eq(&id)))
                 .execute(conn)?;
+            // `voice_topics` has no FK either: a deleted voice session's
+            // topic ring goes with it.
+            diesel::delete(voice_topics::table.filter(voice_topics::session_id.eq(&id)))
+                .execute(conn)?;
             // A doc review outlives the review session driving it — its
             // document and history are the user's work, so only the link is
             // severed; the next pass creates a fresh session.

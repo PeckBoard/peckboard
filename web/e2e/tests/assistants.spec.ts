@@ -12,7 +12,13 @@ import path from 'node:path'
  *  - a name already in use is refused at the field, before saving;
  *  - switching back and forth asks the server for that assistant's topics;
  *  - an assistant can be renamed and deleted; deleting returns to the
- *    default one, which itself cannot be deleted.
+ *    default one, which itself cannot be deleted;
+ *  - a switch that fails leaves the user on the previous assistant, says
+ *    so, and what is typed next goes to that previous assistant;
+ *  - an assistant deleted elsewhere while it is being talked to: the page
+ *    moves to the default one and says so;
+ *  - a name the matcher listens for ("Team") or one that sounds like
+ *    another assistant's ("No-va" next to "Nova") is refused at the field.
  */
 
 const E2E_USER = 'e2e-user'
@@ -55,6 +61,60 @@ async function listAssistants(
 
 async function openMenu(page: Page) {
   await page.getByTestId('assistant-switcher').click()
+}
+/** The default assistant on `model`, and no other assistant but a fresh
+ *  "Nova". Returns both, and the default's voice session. */
+async function defaultAndNova(
+  request: APIRequestContext,
+  authHeader: Record<string, string>,
+  model: string,
+) {
+  const first = await request.post('/api/voice/session', { headers: authHeader, data: { model } })
+  expect(first.ok(), await first.text()).toBeTruthy()
+  const defaultSession = ((await first.json()) as { session_id: string }).session_id
+  for (const a of await listAssistants(request, authHeader)) {
+    if (!a.is_default) await request.delete(`/api/assistants/${a.id}`, { headers: authHeader })
+  }
+  const created = await request.post('/api/assistants', {
+    headers: authHeader,
+    data: { name: 'Nova' },
+  })
+  expect(created.status(), await created.text()).toBe(201)
+  const nova = (await created.json()) as AssistantRow
+  const def = (await listAssistants(request, authHeader)).find((a) => a.is_default)!
+  return { def, nova, defaultSession }
+}
+
+async function openAssistantPage(page: Page, token: string) {
+  await page.addInitScript((t) => {
+    localStorage.setItem('peckboard_token', t)
+  }, token)
+  await page.goto('/assistant')
+  await expect(page.getByTestId('assistant-page')).toBeVisible({ timeout: 10_000 })
+}
+
+/** The store's errors and notices are shown in the transcript drawer
+ *  (`voice-error`), which starts closed. */
+async function openTranscript(page: Page) {
+  const drawer = page.getByTestId('assistant-transcript')
+  if ((await drawer.getAttribute('data-open')) !== 'true') {
+    await page.getByTestId('assistant-transcript-toggle').click()
+  }
+  await expect(drawer).toHaveAttribute('data-open', 'true')
+  return drawer
+}
+
+async function userTexts(
+  request: APIRequestContext,
+  authHeader: Record<string, string>,
+  sessionId: string,
+): Promise<string[]> {
+  const res = await request.get(`/api/sessions/${sessionId}/events?limit=200`, {
+    headers: authHeader,
+  })
+  expect(res.ok()).toBeTruthy()
+  const events = (await res.json()) as { kind: string; data: { text?: unknown } }[]
+  return events.filter((e) => e.kind === 'user').map((e) => String(e.data.text ?? ''))
 }
 
 test('add, switch between, rename and delete assistants', async ({ request, page }) => {
@@ -167,4 +227,118 @@ test('add, switch between, rename and delete assistants', async ({ request, page
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   const refused = await request.delete(`/api/assistants/${defaultId}`, { headers: authHeader })
   expect(refused.status()).toBe(409)
+})
+
+test('a switch that fails keeps the previous assistant, says so, and sends nothing to the new one', async ({
+  request,
+  page,
+}) => {
+  const { token, authHeader } = await authenticate(request)
+  const { def, nova, defaultSession } = await defaultAndNova(request, authHeader, 'mock:echo')
+
+  // Opening Nova's conversation fails; everything else reaches the server.
+  await page.route('**/api/voice/session', async (route) => {
+    const body = route.request().postDataJSON() as { assistant?: string } | null
+    if (body?.assistant === nova.id) {
+      await route.fulfill({ status: 500, json: { error: 'session store offline' } })
+    } else {
+      await route.continue()
+    }
+  })
+
+  await openAssistantPage(page, token)
+  const chipName = page.getByTestId('assistant-switcher-name')
+  await expect(chipName).toHaveText(def.name)
+
+  await openMenu(page)
+  await page.getByTestId('assistant-switch-Nova').click()
+  const drawer = await openTranscript(page)
+  const error = drawer.getByTestId('voice-error')
+  await expect(error).toContainText("Couldn't switch to Nova: session store offline.")
+  await expect(error).toContainText(`Still talking to ${def.name}.`)
+  await expect(chipName).toHaveText(def.name)
+
+  // What is typed next goes to the assistant the page says it is talking to.
+  await drawer.getByTestId('assistant-text-input').fill('still for the first one')
+  await drawer.getByTestId('voice-type-send').click()
+  await expect
+    .poll(async () => userTexts(request, authHeader, defaultSession))
+    .toContain('still for the first one')
+  // Nova never got a conversation, so nothing can have been posted to her.
+  const novaNow = (await listAssistants(request, authHeader)).find((a) => a.id === nova.id)!
+  expect(novaNow.session_id).toBeNull()
+
+  await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
+})
+
+test('an assistant deleted elsewhere while active: the page moves to the default one and says so', async ({
+  request,
+  page,
+}) => {
+  const { token, authHeader } = await authenticate(request)
+  const { def, nova } = await defaultAndNova(request, authHeader, 'mock:echo')
+
+  await openAssistantPage(page, token)
+  const chipName = page.getByTestId('assistant-switcher-name')
+  await expect(chipName).toHaveText(def.name)
+  await openMenu(page)
+  await page.getByTestId('assistant-switch-Nova').click()
+  await expect(chipName).toHaveText('Nova')
+  await expect
+    .poll(
+      async () =>
+        (await listAssistants(request, authHeader)).find((a) => a.id === nova.id)?.session_id ??
+        null,
+    )
+    .not.toBeNull()
+
+  // Deleted from somewhere else (another tab, an agent): not by this page.
+  const deleted = await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
+  expect(deleted.ok(), await deleted.text()).toBeTruthy()
+
+  await expect(chipName).toHaveText(def.name, { timeout: 20_000 })
+  const drawer = await openTranscript(page)
+  await expect(drawer.getByTestId('voice-error')).toContainText(
+    `Nova was deleted. Now talking to ${def.name}.`,
+  )
+})
+
+test('a reserved name and a name that sounds like another are refused at the field', async ({
+  request,
+  page,
+}) => {
+  const { token, authHeader } = await authenticate(request)
+  const { nova } = await defaultAndNova(request, authHeader, 'mock:happy-path')
+
+  await openAssistantPage(page, token)
+  await openMenu(page)
+  // The roster (with Nova) has loaded before the dialog checks against it.
+  await expect(page.getByTestId('assistant-switch-Nova')).toBeVisible()
+  await page.getByTestId('assistant-add').click()
+  const dialog = page.getByTestId('assistant-dialog')
+  const nameInput = dialog.getByTestId('assistant-name')
+  const nameError = dialog.getByTestId('assistant-name-error')
+
+  // "Team" is what addresses every assistant in room mode.
+  await nameInput.fill('Team')
+  await nameInput.blur()
+  await expect(nameError).toContainText('is a word the assistants listen for')
+  await expect(dialog.getByTestId('assistant-save')).toBeDisabled()
+  await expect(dialog.getByTestId('assistant-dialog-reason')).toContainText('listen for')
+
+  // "No-va" is "Nova" once spoken.
+  await nameInput.fill('No-va')
+  await nameInput.blur()
+  await expect(nameError).toContainText('sounds the same as Nova')
+  await expect(dialog.getByTestId('assistant-save')).toBeDisabled()
+
+  // A name that is neither is accepted by the field.
+  await nameInput.fill('Atlas')
+  await nameInput.blur()
+  await expect(nameError).toHaveCount(0)
+  await expect(dialog.getByTestId('assistant-save')).toBeEnabled()
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toBeHidden()
+
+  await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
 })

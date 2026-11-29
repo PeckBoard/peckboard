@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.1.175",
+    "date": "2026-11-29",
+    "highlights": [
+      "Switching to another assistant can no longer send what you say to the one you were talking to before. If the switch fails, you stay where you were and are told why.",
+      "Calling an assistant by name is more careful: \"Hey Nova\" no longer reaches Novak, and a sentence that just starts with a name like Will or May is not taken as a call.",
+      "With several assistants in the room, the updates and topics on screen are always those of the assistant you are talking to.",
+      "If an assistant is deleted on another device, this one moves to your default assistant and says so.",
+      "A new assistant can't take a name that sounds the same as another one, or a word the Assistant listens for, such as \"Hey\" or \"Team\"."
+    ]
+  },
+  {
     "version": "0.1.174",
     "date": "2026-11-29",
     "highlights": [

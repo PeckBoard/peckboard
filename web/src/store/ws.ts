@@ -256,21 +256,40 @@ export const useWsStore = create<WsState>((set, get) => ({
         window.dispatchEvent(new CustomEvent('peckboard:views-changed', { detail: msg.data }))
         return
       }
+      if (msg.type === 'assistants-changed') {
+        // An assistant was created, changed, made default or deleted (here,
+        // in another tab, or by an agent): the voice store reloads its
+        // roster, and moves off an assistant that no longer exists.
+        window.dispatchEvent(new CustomEvent('peckboard:assistants-changed'))
+        return
+      }
       if (msg.type === 'voice-action') {
         // A gated voice tool call was parked or resolved: the voice panel
         // refetches its Confirm / Cancel cards.
         window.dispatchEvent(new CustomEvent('peckboard:voice-action', { detail: msg.data }))
         return
       }
+      // The two frames below arrive on one assistant's voice session stream.
+      // In room mode the browser listens to every assistant's stream, so the
+      // detail says whose it is (`sessionId`) and the stores drop frames that
+      // are not the active assistant's.
       if (msg.type === 'voice-topics') {
         // The Assistant's topic ring changed (its tool, or a topic picked on
         // the Assistant page): the full `{currentId, topics}` payload.
-        window.dispatchEvent(new CustomEvent('peckboard:voice-topics', { detail: msg.data }))
+        window.dispatchEvent(
+          new CustomEvent('peckboard:voice-topics', {
+            detail: { ...(msg.data as object), sessionId: msg.session_id },
+          }),
+        )
         return
       }
       if (msg.type === 'voice-queue') {
         // The relays held back for the Assistant changed: `{count, items}`.
-        window.dispatchEvent(new CustomEvent('peckboard:voice-queue', { detail: msg.data }))
+        window.dispatchEvent(
+          new CustomEvent('peckboard:voice-queue', {
+            detail: { ...(msg.data as object), sessionId: msg.session_id },
+          }),
+        )
         return
       }
       if (msg.type === 'plugin-data') {

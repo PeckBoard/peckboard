@@ -7,6 +7,7 @@ import {
 } from '../../store/voice'
 import { getSpeechEngine, type VoiceOption } from '../../voice/engine'
 import { isKokoroVoice, isServerVoice, isStudioVoice } from '../../voice/kokoro'
+import { foldAssistantName, isReservedAssistantName } from '../../voice/assistantName'
 import ConfirmDialog from '../ConfirmDialog'
 import FieldError from '../FieldError'
 import Modal from '../Modal'
@@ -27,15 +28,24 @@ const ASSISTANT_COLORS: { value: string; label: string }[] = [
 ]
 
 /** Same rules as the server (`db::crud::assistants::validate_name`): the
- *  name is spoken and matched against speech. */
+ *  name is spoken and matched against speech, so it may not be a word the
+ *  matcher listens for (`RESERVED_ASSISTANT_NAMES`, shared with it) nor
+ *  sound like another assistant's. */
 function nameProblem(raw: string, others: AssistantInfo[]): string {
   const name = raw.trim().replace(/\s+/g, ' ')
   if (!name) return 'Give the assistant a name'
   if (name.length > MAX_NAME) return `Use ${MAX_NAME} characters or fewer`
   if (!/^\p{L}/u.test(name)) return 'Start the name with a letter'
   if (!/^[\p{L}\p{N} '-]+$/u.test(name)) return "Use only letters, digits, spaces, - and '"
-  if (others.some((a) => a.name.toLowerCase() === name.toLowerCase()))
-    return `Another assistant is already called ${name}`
+  if (isReservedAssistantName(name))
+    return `“${name}” is a word the assistants listen for. Pick another name`
+  const folded = foldAssistantName(name)
+  const twin = others.find((a) => foldAssistantName(a.name) === folded)
+  if (twin) {
+    return twin.name.toLowerCase() === name.toLowerCase()
+      ? `Another assistant is already called ${name}`
+      : `${name} sounds the same as ${twin.name}. Pick another name`
+  }
   return ''
 }
 
@@ -66,6 +76,9 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   const [touched, setTouched] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // What the server said about a name it refused, until the name is edited.
+  const [refusedName, setRefusedName] = useState<{ name: string; message: string } | null>(null)
+  const [limitErr, setLimitErr] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [voices, setVoices] = useState<VoiceOption[]>(() => getSpeechEngine().getVoices())
@@ -76,8 +89,11 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   }, [])
 
   const others = assistants.filter((a) => a.id !== assistant?.id)
-  const nameErr = nameProblem(name, others)
+  const nameErr =
+    nameProblem(name, others) || (refusedName?.name === name.trim() ? refusedName.message : '')
   const jobErr = job.length > MAX_JOB ? `Use ${MAX_JOB} characters or fewer` : ''
+  // `reason` blocks saving until the field is fixed; the limit does not (an
+  // assistant may have been deleted elsewhere since), it is only stated.
   const reason = nameErr || jobErr
 
   const applyTemplate = (t: AssistantTemplate) => {
@@ -106,6 +122,7 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
     if (reason || busy) return
     setBusy(true)
     setError(null)
+    setLimitErr('')
     const draft: AssistantDraft = {
       name: name.trim(),
       job: job.trim(),
@@ -116,8 +133,13 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
     }
     void saveAssistant(assistant?.id ?? null, draft).then((err) => {
       setBusy(false)
-      if (err) setError(err)
-      else onClose()
+      if (!err) onClose()
+      // The server's reason goes where the user can act on it: a refused
+      // name under the name field, the limit on the reason line.
+      else if (err.code === 'name_taken' || err.code === 'reserved_name' || err.code === 'invalid')
+        setRefusedName({ name: draft.name, message: err.message })
+      else if (err.code === 'limit_reached') setLimitErr(err.message)
+      else setError(err.message)
     })
   }
 
@@ -337,9 +359,9 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
               Delete
             </button>
           )}
-          {touched && reason && (
+          {((touched && reason) || limitErr) && (
             <span className="form-actions-reason" data-testid="assistant-dialog-reason">
-              {reason}
+              {(touched && reason) || limitErr}
             </span>
           )}
           <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>

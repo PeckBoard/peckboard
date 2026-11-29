@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { authedFetch } from './auth'
-import { withAssistant } from '../voice/activeAssistant'
+import { useVoiceStore } from './voice'
+import { getActiveAssistantId, withAssistant } from '../voice/activeAssistant'
 
 /** One relay the server's gate is holding back for the Assistant
  *  (`GET /api/voice/queue`, the `voice-queue` WS event). */
@@ -65,8 +66,11 @@ export const useAssistantActivity = create<AssistantActivityState>((set, get) =>
   const applyQueue = (p: QueuePayload) => set({ queue: Array.isArray(p.items) ? p.items : [] })
 
   const onQueueEvent = (ev: Event) => {
-    const detail = (ev as CustomEvent<QueuePayload>).detail
+    const detail = (ev as CustomEvent<QueuePayload & { sessionId?: string }>).detail
     if (!detail) return
+    // Room mode listens to every assistant's stream: only the queue of the
+    // one being talked to is shown.
+    if (detail.sessionId && detail.sessionId !== useVoiceStore.getState().sessionId) return
     applyQueue(detail)
     // A delivered question or a finished turn often changes who is working.
     void get().loadLinked()
@@ -89,20 +93,27 @@ export const useAssistantActivity = create<AssistantActivityState>((set, get) =>
       }
     },
 
+    // Both loads are per assistant: an answer that arrives after a switch is
+    // the previous assistant's and is dropped (the switch starts its own).
     loadQueue: async () => {
+      const asked = getActiveAssistantId()
       try {
         const res = await authedFetch(withAssistant('/api/voice/queue'))
-        if (res.ok) applyQueue((await res.json()) as QueuePayload)
+        if (!res.ok) return
+        const payload = (await res.json()) as QueuePayload
+        if (asked === getActiveAssistantId()) applyQueue(payload)
       } catch {
         /* best-effort; the next voice-queue push refreshes it */
       }
     },
 
     loadLinked: async () => {
+      const asked = getActiveAssistantId()
       try {
         const res = await authedFetch(withAssistant('/api/voice/linked'))
         if (!res.ok) return
         const body = (await res.json()) as { sessions: LinkedSession[] }
+        if (asked !== getActiveAssistantId()) return
         set({ linked: Array.isArray(body.sessions) ? body.sessions : [] })
       } catch {
         /* best-effort; polled */
@@ -112,13 +123,15 @@ export const useAssistantActivity = create<AssistantActivityState>((set, get) =>
     releaseNext: async () => {
       if (get().busy) return
       set({ busy: true, error: null })
+      const asked = getActiveAssistantId()
       try {
         const res = await authedFetch(withAssistant('/api/voice/queue/next'), { method: 'POST' })
         if (!res.ok) {
           set({ error: await errorOf(res, "Couldn't hand over the next update") })
           return
         }
-        applyQueue((await res.json()) as QueuePayload)
+        const payload = (await res.json()) as QueuePayload
+        if (asked === getActiveAssistantId()) applyQueue(payload)
       } catch {
         set({ error: "Couldn't reach the server to hand over the next update." })
       } finally {

@@ -23,7 +23,9 @@ use axum::{
 use serde::Deserialize;
 
 use crate::auth::middleware::{require_admin, require_auth};
-use crate::db::crud::assistants::{AssistantPatch, MAX_ASSISTANTS, NewAssistant};
+use crate::db::crud::assistants::{
+    AssistantError, AssistantPatch, MAX_ASSISTANTS, NewAssistant, is_default_error,
+};
 use crate::db::models::{Assistant, UpdateSession};
 use crate::service::assistants::TEMPLATES;
 use crate::state::AppState;
@@ -46,6 +48,55 @@ fn err(status: StatusCode, msg: impl ToString) -> Response {
 
 fn internal(e: impl ToString) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, e)
+}
+
+/// A refused or failed assistant write: name taken, limit reached and
+/// is-default are 409, a malformed field 400, a database failure 500. The
+/// body carries `code` next to `error` so the UI can put the message under
+/// the field it is about.
+fn assistant_err(e: AssistantError) -> Response {
+    let status = match &e {
+        AssistantError::NameTaken(_)
+        | AssistantError::ReservedName(_)
+        | AssistantError::LimitReached(_)
+        | AssistantError::IsDefault(_) => StatusCode::CONFLICT,
+        AssistantError::Invalid(_) => StatusCode::BAD_REQUEST,
+        AssistantError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": e.to_string(), "code": e.code() })),
+    )
+        .into_response()
+}
+
+/// WS event: the roster changed (an assistant was added, edited, made the
+/// default or deleted). Data `{}`: the browser reloads `GET /api/assistants`.
+pub const ASSISTANTS_CHANGED_EVENT: &str = "assistants-changed";
+
+/// Send [`ASSISTANTS_CHANGED_EVENT`] to every open tab of every admin (the
+/// roster is server-wide and admin-only). A per-user frame with an empty
+/// `session_id`, like `views-changed`, so it reaches tabs that are not
+/// subscribed to any assistant's session.
+async fn notify_roster_changed(state: &AppState) {
+    let users = match state.db.list_users().await {
+        Ok(users) => users,
+        Err(e) => {
+            tracing::warn!("assistants-changed: listing users failed: {e}");
+            return;
+        }
+    };
+    for u in users.iter().filter(|u| u.role == "admin") {
+        state.broadcaster.send_to_user(
+            &u.id,
+            crate::ws::broadcaster::UserAudience::AllTabs,
+            crate::ws::broadcaster::WsEvent {
+                event_type: ASSISTANTS_CHANGED_EVENT.into(),
+                session_id: String::new(),
+                data: serde_json::json!({}),
+            },
+        );
+    }
 }
 
 /// An assistant as the UI sees it: the row, the model its session runs,
@@ -126,12 +177,11 @@ async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>
         icon: body.icon,
         template: body.template,
     };
-    // Every failure here is about what was sent (name taken, too long, the
-    // limit reached): the message says which.
     let created = match state.db.create_assistant(new).await {
         Ok(a) => a,
-        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        Err(e) => return assistant_err(e),
     };
+    notify_roster_changed(&state).await;
     if let Err(r) = refresh_prompts(&state).await {
         return r;
     }
@@ -178,23 +228,37 @@ async fn update(
     let mut updated = match state.db.update_assistant(&id, patch).await {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
-        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        Err(e) => return assistant_err(e),
     };
     if body.is_default == Some(true) && !updated.is_default {
+        // Same lock as delete: an assistant can't become the default
+        // between delete's check and its row removal.
+        let _guard = crate::routes::voice::GET_OR_CREATE.lock().await;
         updated = match state.db.set_default_assistant(&id).await {
             Ok(Some(a)) => a,
             Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
             Err(e) => return internal(e),
         };
     }
+    notify_roster_changed(&state).await;
     // Its session carries its name in the sessions list.
     if let Some(sid) = updated.session_id.as_deref() {
         let rename = UpdateSession {
             name: Some(updated.name.clone()),
             ..Default::default()
         };
-        if let Err(e) = state.db.update_session(sid, rename).await {
-            return internal(e);
+        match state.db.update_session(sid, rename).await {
+            Ok(Some(session)) => {
+                state
+                    .broadcaster
+                    .broadcast(crate::ws::broadcaster::WsEvent {
+                        event_type: "session-updated".into(),
+                        session_id: session.id.clone(),
+                        data: serde_json::to_value(&session).unwrap_or(serde_json::Value::Null),
+                    });
+            }
+            Ok(None) => {}
+            Err(e) => return internal(e),
         }
     }
     if let Err(r) = refresh_prompts(&state).await {
@@ -203,18 +267,31 @@ async fn update(
     Json(to_json(&state, &updated).await).into_response()
 }
 
+/// Session first, then the row: a failed session delete leaves the
+/// assistant in place (and owning its session) for a retry, instead of a
+/// live voice session with no owner. Holds the voice get-or-create lock so
+/// an open racing the delete can't create a session for the departing row.
 async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let removed = match state.db.delete_assistant(&id).await {
+    let _guard = crate::routes::voice::GET_OR_CREATE.lock().await;
+    let row = match state.db.get_assistant(&id).await {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
-        // Only the default assistant is refused.
-        Err(e) => return err(StatusCode::CONFLICT, e),
+        Err(e) => return internal(e),
     };
-    if let Some(sid) = removed.session_id.as_deref() {
-        if let Err(e) = crate::routes::sessions::delete_session_core(&state, sid).await {
-            return internal(e);
-        }
+    if row.is_default {
+        return assistant_err(is_default_error(&row));
     }
+    if let Some(sid) = row.session_id.as_deref()
+        && let Err(e) = crate::routes::sessions::delete_session_core(&state, sid).await
+    {
+        return internal(e);
+    }
+    match state.db.delete_assistant(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
+        Err(e) => return assistant_err(e),
+    }
+    notify_roster_changed(&state).await;
     if let Err(r) = refresh_prompts(&state).await {
         return r;
     }
@@ -294,6 +371,18 @@ mod tests {
         assert_eq!(body["assistants"][0]["is_default"], true);
         assert!(!body["templates"].as_array().unwrap().is_empty());
 
+        // Every tab of every admin hears about roster changes.
+        let admin_id = state
+            .db
+            .list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|u| u.role == "admin")
+            .unwrap()
+            .id;
+        let mut frames = state.broadcaster.subscribe_user_frames();
+        state.broadcaster.register_connection(4242, &admin_id);
         let (s, nova) = call(
             &state,
             &admin,
@@ -303,17 +392,56 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED);
+        let frame = frames.try_recv().expect("assistants-changed after create");
+        assert!(frame.is_for(4242));
+        assert_eq!(frame.event().event_type, ASSISTANTS_CHANGED_EVENT);
+        assert_eq!(frame.event().session_id, "");
         let nova_id = nova["id"].as_str().unwrap().to_string();
-        let (s, dup) = call(
+        // Taken, also when it only sounds the same: 409 with a code.
+        for name in ["nova", "Nóva"] {
+            let (s, dup) = call(
+                &state,
+                &admin,
+                "POST",
+                "/api/assistants",
+                Some(serde_json::json!({ "name": name })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CONFLICT, "{dup}");
+            assert_eq!(dup["code"], "name_taken");
+        }
+        let (s, bad) = call(
             &state,
             &admin,
             "POST",
             "/api/assistants",
-            Some(serde_json::json!({ "name": "nova" })),
+            Some(serde_json::json!({ "name": "" })),
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        assert!(dup["error"].as_str().unwrap().contains("already exists"));
+        assert_eq!(bad["code"], "invalid");
+
+        // An unknown `?assistant=` is 404 on reads and writes alike.
+        let (s, gone) = call(
+            &state,
+            &admin,
+            "GET",
+            "/api/voice/topics?assistant=nope",
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(gone["error"], "no such assistant");
+        let (s, gone) = call(
+            &state,
+            &admin,
+            "POST",
+            "/api/voice/topics/focus?assistant=nope",
+            Some(serde_json::json!({ "id": "t" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(gone["error"], "no such assistant");
 
         // Opening each one creates its own session.
         let open = |assistant: Option<String>| {
@@ -399,7 +527,7 @@ mod tests {
         assert!(topics["topics"].as_array().unwrap().is_empty());
 
         // The default can't be deleted; the other one takes its session along.
-        let (s, _) = call(
+        let (s, refused) = call(
             &state,
             &admin,
             "DELETE",
@@ -408,6 +536,7 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::CONFLICT);
+        assert_eq!(refused["code"], "is_default");
         let (s, _) = call(
             &state,
             &admin,
@@ -418,6 +547,7 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         assert!(state.db.get_session(&nova_sid).await.unwrap().is_none());
+        assert!(state.db.get_assistant(&nova_id).await.unwrap().is_none());
         assert!(!prompt(default_sid).await.contains("Max"));
     }
 

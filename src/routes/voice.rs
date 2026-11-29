@@ -537,8 +537,10 @@ async fn voice_activity(
 }
 
 /// Serialises get-or-create so two concurrent first calls can't both
-/// create the voice session.
-static GET_OR_CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// create the voice session. Deleting an assistant takes it too
+/// (`routes::assistants::remove`), so an open racing the delete can't give
+/// a session to a row that is going away.
+pub(crate) static GET_OR_CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn err(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": msg.into() })))
@@ -549,12 +551,28 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 }
 
 /// The assistant a call is about, with its voice session; `None` before
-/// that session was first created, or for an unknown assistant id.
+/// that session was first created. An `?assistant=<id>` naming no
+/// assistant is 404 `no such assistant` — never the default one.
 async fn voice_ref(
     state: &Arc<AppState>,
     which: &WhichAssistant,
 ) -> Result<Option<crate::service::assistants::AssistantRef>, ApiError> {
-    crate::service::assistants::resolve(&state.db, which.assistant.as_deref())
+    let id = which
+        .assistant
+        .as_deref()
+        .map(str::trim)
+        .filter(|i| !i.is_empty());
+    if let Some(id) = id
+        && state
+            .db
+            .get_assistant(id)
+            .await
+            .map_err(internal)?
+            .is_none()
+    {
+        return Err(err(StatusCode::NOT_FOUND, "no such assistant"));
+    }
+    crate::service::assistants::resolve(&state.db, id)
         .await
         .map_err(internal)
 }
@@ -738,11 +756,21 @@ async fn voice_session(
                 })
                 .await
                 .map_err(internal)?;
-            state
+            let owned = state
                 .db
                 .set_assistant_session(&assistant.id, Some(&session.id))
                 .await
                 .map_err(internal)?;
+            if !owned {
+                // The assistant went between the lookup and here: don't
+                // leave a voice session nobody owns.
+                if let Err(e) =
+                    crate::routes::sessions::delete_session_core(&state, &session.id).await
+                {
+                    tracing::warn!("dropping orphaned voice session {}: {e}", session.id);
+                }
+                return Err(err(StatusCode::NOT_FOUND, "no such assistant"));
+            }
             session
         }
     };

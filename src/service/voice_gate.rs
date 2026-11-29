@@ -223,6 +223,12 @@ fn with_gate<R>(voice_id: &str, now: Instant, f: impl FnOnce(&mut Gate) -> R) ->
         .or_insert_with(|| Gate::new(now)))
 }
 
+/// Drop `session_id`'s gate and everything it holds: its session was
+/// deleted (`routes::sessions::delete_session_core`). No-op for a session
+/// that never had one.
+pub fn forget(session_id: &str) {
+    gates().remove(session_id);
+}
 /// Record a browser activity report for `voice_id`.
 pub fn note_activity(voice_id: &str, activity: Activity) {
     note_activity_at(voice_id, activity, Instant::now());

@@ -944,6 +944,8 @@ pub async fn delete_session_core(state: &AppState, id: &str) -> anyhow::Result<b
     crate::service::shared_files::remove_session_dir(&state.config.data_dir, id);
     // Clean up MCP config and tokens
     crate::service::mcp_server::delete_mcp_config(&state.config.data_dir, id);
+    // Relays held for a voice session die with it.
+    crate::service::voice_gate::forget(id);
     state.mcp_tokens.revoke_by_session(id).await;
 
     let deleted = state.db.delete_session(id).await?;
