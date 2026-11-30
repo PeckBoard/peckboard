@@ -82,6 +82,7 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   const [limitErr, setLimitErr] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
+  const [previewError, setPreviewError] = useState('')
   const [voices, setVoices] = useState<VoiceOption[]>(() => getSpeechEngine().getVoices())
 
   useEffect(() => {
@@ -108,11 +109,17 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   const preview = () => {
     const engine = getSpeechEngine()
     engine.unlockSynthesis()
+    setPreviewError('')
     engine.speak(`Hi, I'm ${name.trim() || 'your assistant'}.`, {
       voiceURI: voice || prefs.voiceURI,
       rate: prefs.rate,
       pitch: prefs.pitch,
-      onError: () => {},
+      onError: (code) =>
+        setPreviewError(
+          code === 'not-allowed'
+            ? 'The browser blocked the sound. Press Preview again.'
+            : `Couldn't play this voice (${code}). Pick another one, or check the speech settings.`,
+        ),
       onEnd: () => {},
     })
   }
@@ -261,8 +268,11 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
             <select
               id="assistant-voice"
               className="form-input"
+              onChange={(e) => {
+                setVoice(e.target.value)
+                setPreviewError('')
+              }}
               value={voice}
-              onChange={(e) => setVoice(e.target.value)}
               data-testid="assistant-voice"
             >
               <option value="">Same as this browser&rsquo;s voice</option>
@@ -312,6 +322,7 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
               Preview
             </button>
           </div>
+          <FieldError message={previewError} testId="assistant-voice-error" />
         </div>
 
         <div className="form-field">

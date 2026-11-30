@@ -1,19 +1,52 @@
 import { useEffect, useState } from 'react'
 import { useVoiceStore, type AssistantInfo } from '../../store/voice'
+import { oneLine } from '../../voice/text'
 import { MenuButton, type MenuItem } from '../Dropdown'
 import AssistantDialog from './AssistantDialog'
+import { updatesWaiting } from './waitingWords'
 
 /** How often the other assistants' "something waiting" counts refresh. */
 const POLL_MS = 10_000
 
-/** What a row says after the name: default, working, updates waiting. */
+const ROOM_MODE = 'Room mode: every assistant can answer'
+
+/** What a row says after the name: default, working, updates waiting, and
+ *  that it has no conversation yet (creating one failed). */
 function rowHint(a: AssistantInfo): string | undefined {
   const parts = [
     a.is_default ? 'Default' : '',
     a.working ? 'Working' : '',
-    a.waiting > 0 ? `${a.waiting} waiting` : '',
+    a.waiting > 0 ? updatesWaiting(a.waiting) : '',
+    a.session_id === null ? 'Not ready — open it once' : '',
   ].filter(Boolean)
   return parts.length > 0 ? parts.join(' · ') : undefined
+}
+
+/** The lines under a row's name: its job, then what is waiting for it
+ *  ("From Atlas: check the build", "+2 more"). */
+function rowDescription(a: AssistantInfo): string | undefined {
+  const lines: string[] = []
+  if (a.job) lines.push(a.job.split('\n')[0])
+  const items = a.waiting_items ?? []
+  for (const it of items) {
+    const what = oneLine(it.summary, 48) || 'A scheduled task'
+    lines.push(it.from ? `From ${it.from}: ${what}` : what)
+  }
+  if (items.length > 0 && a.waiting > items.length) lines.push(`+${a.waiting - items.length} more`)
+  return lines.length > 0 ? lines.join('\n') : undefined
+}
+
+/** "3 updates waiting for Nova" / "… for Nova and Atlas" / "… for your
+ *  other assistants": what the bare count on the chip stands for. */
+function waitingElsewhereLabel(others: AssistantInfo[], count: number): string {
+  const names = others.filter((a) => a.waiting > 0).map((a) => a.name)
+  const who =
+    names.length === 1
+      ? names[0]
+      : names.length === 2
+        ? `${names[0]} and ${names[1]}`
+        : 'your other assistants'
+  return `${updatesWaiting(count)} for ${who}`
 }
 
 /**
@@ -21,7 +54,7 @@ function rowHint(a: AssistantInfo): string | undefined {
  * assistant, switches between them, and opens the add / edit dialog. A
  * count on the chip says how many updates the OTHER assistants are holding
  * (a scheduled task that came due, a hand-off), since only the active one
- * speaks.
+ * speaks; each one's row in the menu says what they are.
  */
 export default function AssistantSwitcher() {
   const assistants = useVoiceStore((s) => s.assistants)
@@ -42,16 +75,17 @@ export default function AssistantSwitcher() {
 
   const active = assistants.find((a) => a.id === assistantId) ?? null
   const full = assistants.length >= max
-  const waitingElsewhere = assistants
-    .filter((a) => a.id !== assistantId)
-    .reduce((n, a) => n + a.waiting, 0)
+  const others = assistants.filter((a) => a.id !== assistantId)
+  const waitingElsewhere = others.reduce((n, a) => n + a.waiting, 0)
+  const waitingLabel = waitingElsewhere > 0 ? waitingElsewhereLabel(others, waitingElsewhere) : ''
+  const roomOn = roomMode && assistants.length > 1
 
   const items: MenuItem[] = [
     ...assistants.map(
       (a): MenuItem => ({
         label: a.name,
         hint: rowHint(a),
-        description: a.job ? a.job.split('\n')[0] : undefined,
+        description: rowDescription(a),
         active: a.id === assistantId,
         onSelect: () => void switchAssistant(a.id),
         testId: `assistant-switch-${a.name}`,
@@ -59,9 +93,9 @@ export default function AssistantSwitcher() {
     ),
     { divider: true, hidden: assistants.length < 2 },
     {
-      label: 'Room: everyone joins in',
+      label: 'Room mode — every assistant can answer',
       description:
-        'Any assistant can speak up when it has news. Say "everyone, …" to ask them all in turn.',
+        'Whoever has news speaks up when the floor is free. Say "everyone, …" to ask them all in turn.',
       hint: roomMode ? 'On' : 'Off',
       active: roomMode,
       hidden: assistants.length < 2,
@@ -90,7 +124,8 @@ export default function AssistantSwitcher() {
         items={items}
         ariaLabel={
           (active ? `Assistant: ${active.name}. Switch assistant` : 'Switch assistant') +
-          (waitingElsewhere > 0 ? `. ${waitingElsewhere} waiting with other assistants` : '')
+          (roomOn ? `. ${ROOM_MODE}` : '') +
+          (waitingLabel ? `. ${waitingLabel}` : '')
         }
         triggerClassName="assistant-chip assistant-chip-button assistant-switcher"
         testId="assistant-switcher"
@@ -102,12 +137,24 @@ export default function AssistantSwitcher() {
           style={active?.color ? { background: active.color } : undefined}
           aria-hidden
         />
-        <span data-testid="assistant-switcher-name">{active?.name ?? 'Assistant'}</span>
+        <span className="assistant-switcher-name" data-testid="assistant-switcher-name">
+          {active?.name ?? 'Assistant'}
+        </span>
+        {roomOn && (
+          <span
+            className="assistant-chip-count assistant-room-badge"
+            data-testid="assistant-room-badge"
+            title={ROOM_MODE}
+          >
+            Room
+          </span>
+        )}
         {waitingElsewhere > 0 && (
           <span
             className="assistant-chip-count"
             data-testid="assistant-switcher-waiting"
-            title="Updates waiting with your other assistants"
+            title={waitingLabel}
+            aria-label={waitingLabel}
           >
             {waitingElsewhere}
           </span>

@@ -35,6 +35,8 @@ interface AssistantActivityState {
   /** A release / snooze is in flight. */
   busy: boolean
   error: string | null
+  /** What just happened ("Snoozed until 3:40 PM."); clears itself. */
+  note: string | null
   /** Start listening for queue pushes and polling linked sessions; returns
    *  the matching stop. */
   start: () => () => void
@@ -50,7 +52,9 @@ interface AssistantActivityState {
 /** Linked sessions change with other sessions' turns, which the page has no
  *  stream for: poll while it is open. */
 const LINKED_POLL_MS = 10_000
-
+/** How long `note` stays up. */
+const NOTE_MS = 8000
+let noteTimer: ReturnType<typeof setTimeout> | null = null
 async function errorOf(res: Response, fallback: string): Promise<string> {
   const body = (await res.json().catch(() => null)) as { error?: string } | null
   return body?.error ?? `${fallback} (${res.status}).`
@@ -81,6 +85,7 @@ export const useAssistantActivity = create<AssistantActivityState>((set, get) =>
     linked: [],
     busy: false,
     error: null,
+    note: null,
 
     start: () => {
       window.addEventListener('peckboard:voice-queue', onQueueEvent)
@@ -152,7 +157,16 @@ export const useAssistantActivity = create<AssistantActivityState>((set, get) =>
           set({ error: msg })
           return msg
         }
-        set((s) => ({ queue: s.queue.filter((h) => h.question_id !== questionId) }))
+        const until = new Date(Date.now() + minutes * 60_000).toLocaleTimeString([], {
+          hour: 'numeric',
+          minute: '2-digit',
+        })
+        const note = `Snoozed until ${until}.`
+        if (noteTimer) clearTimeout(noteTimer)
+        noteTimer = setTimeout(() => {
+          if (get().note === note) set({ note: null })
+        }, NOTE_MS)
+        set((s) => ({ queue: s.queue.filter((h) => h.question_id !== questionId), note }))
         return null
       } catch {
         const msg = "Couldn't reach the server to snooze that question."

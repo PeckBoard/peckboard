@@ -275,6 +275,24 @@
   cursor: pointer;
   text-decoration: underline;
 }
+/* Information that is not a failure ("Now talking to Nova."), and why the
+   mic button is disabled — as text, since a touch screen has no hover. */
+.voice-notice {
+  margin: 0 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface2);
+  color: var(--text2);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.voice-mic-reason {
+  min-width: 0;
+  color: var(--text2);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
 
 /* A gated tool call the assistant parked for the user: the confirm-dialog
    title / message / actions, inline in the panel so it never blocks the

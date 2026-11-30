@@ -328,7 +328,7 @@ test('a speech server that cannot recognize speech stops the mic with its reason
     await expect(page.getByTestId('voice-error')).toContainText(
       'No speech-to-text model is installed',
     )
-    await expect(page.getByTestId('voice-error')).toContainText('Settings → Voice')
+    await expect(page.getByTestId('voice-error')).toContainText('Settings → Assistant')
     await expect(page.getByTestId('voice-status')).not.toHaveText('Listening')
     // No reconnect loop: the mic stays off, one socket only.
     await page.waitForTimeout(3000)

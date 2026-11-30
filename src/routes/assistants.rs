@@ -2,7 +2,7 @@
 //! voice session itself: an assistant can act on every session.
 //!
 //! - `GET    /api/assistants` → `{assistants: [Assistant + model, waiting,
-//!   working, scheduled_tasks], max, templates}`
+//!   waiting_items, working, scheduled_tasks], max, templates}`
 //! - `POST   /api/assistants {name, job?, voice?, color?, icon?, template?}` → 201
 //!   assistant (+ `warning` when its conversation could not be made yet)
 //! - `PATCH  /api/assistants/{id} {name?, job?, voice?, color?, icon?, position?, is_default?}` → assistant
@@ -122,14 +122,26 @@ fn scheduled_tasks(a: &Assistant, tasks: &[RepeatingTask], roster: &[Assistant])
         .count()
 }
 
+/// How many of the updates held for an assistant the roster names
+/// (`waiting_items`); `waiting` counts them all.
+const WAITING_PREVIEW: usize = 3;
+
+/// The name the gate gives a held scheduled task, which came from nobody
+/// (`service::voice_gate::SCHEDULED_SOURCE_NAME`; private there, and the
+/// roster test fails if the two drift apart).
+const NO_SENDER: &str = "scheduled task";
+
 /// An assistant as the UI sees it: the row, the model its session runs,
 /// how many updates are held for it (`waiting`: scheduled tasks that came
-/// due, hand-offs, other sessions' news), whether it is working on
-/// something right now (`working`) and how many repeating tasks it
-/// performs (`scheduled_tasks`).
+/// due, hand-offs, other sessions' news), the first few of them in queue
+/// order (`waiting_items`: `{summary, from}`, `from` = the assistant or
+/// session it came from, `null` for a scheduled task), whether it is
+/// working on something right now (`working`) and how many repeating tasks
+/// it performs (`scheduled_tasks`).
 async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
     let mut model = None;
     let mut waiting = 0;
+    let mut waiting_items: Vec<serde_json::Value> = Vec::new();
     let mut working = false;
     if let Some(sid) = a.session_id.as_deref() {
         model = state
@@ -139,7 +151,17 @@ async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
             .ok()
             .flatten()
             .and_then(|s| s.model);
-        waiting = crate::service::voice_gate::list(sid).len();
+        let held = crate::service::voice_gate::list(sid);
+        waiting = held.len();
+        waiting_items = held
+            .iter()
+            .take(WAITING_PREVIEW)
+            .map(|h| {
+                let from = h.source_name.as_str();
+                let named = !from.is_empty() && from != NO_SENDER;
+                serde_json::json!({ "summary": h.summary, "from": named.then_some(from) })
+            })
+            .collect();
         let manager = &state.session_manager;
         working = manager.is_running(sid).await && !manager.is_lingering(sid).await;
     }
@@ -148,6 +170,7 @@ async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
     let mut v = serde_json::to_value(a).unwrap_or_default();
     v["model"] = model.into();
     v["waiting"] = waiting.into();
+    v["waiting_items"] = waiting_items.into();
     v["working"] = working.into();
     v["scheduled_tasks"] = scheduled_tasks(a, &tasks, &roster).into();
     v
@@ -966,6 +989,74 @@ mod tests {
         voice_gate::forget(&nova_sid);
     }
 
+    /// The roster says what is waiting for an assistant, not only how many:
+    /// the first three in queue order, a hand-off with its sender's name, a
+    /// scheduled task with none.
+    #[tokio::test]
+    async fn the_roster_names_what_waits_for_an_assistant() {
+        use crate::service::voice_gate;
+        let _gate = voice_gate::GATE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, admin, default_sid, nova_id, nova_sid) = two_assistants(dir.path()).await;
+
+        voice_gate::enqueue_handoff(
+            &state.db,
+            &nova_sid,
+            "Atlas",
+            "[relay] hand-off from assistant \"Atlas\": check the build",
+            "check the build",
+        )
+        .await;
+        {
+            let lock = lock_voice_sessions().await;
+            voice_gate::enqueue_scheduled(
+                &lock,
+                &state.db,
+                &nova_sid,
+                "[relay] say the weather",
+                "say the weather",
+                None,
+            )
+            .await;
+        }
+        for n in 0..2 {
+            voice_gate::enqueue_handoff(
+                &state.db,
+                &nova_sid,
+                "Atlas",
+                "[relay] hand-off",
+                &format!("extra {n}"),
+            )
+            .await;
+        }
+
+        let (s, listed) = call(&state, &admin, "GET", "/api/assistants", None).await;
+        assert_eq!(s, StatusCode::OK);
+        let row = |id: &str| {
+            listed["assistants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let nova = row(&nova_id);
+        assert_eq!(nova["waiting"], 4);
+        let items = nova["waiting_items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0]["from"], "Atlas");
+        assert_eq!(items[0]["summary"], "check the build");
+        assert!(items[1]["from"].is_null(), "{items:?}");
+        assert_eq!(items[1]["summary"], "say the weather");
+        assert_eq!(items[2]["from"], "Atlas");
+        // Nothing waits for the default assistant: an empty list, not null.
+        let default_id = state.db.default_assistant().await.unwrap().id;
+        assert_eq!(row(&default_id)["waiting_items"], serde_json::json!([]));
+
+        voice_gate::forget(&nova_sid);
+        voice_gate::forget(&default_sid);
+    }
     /// State with a folder, an admin, an open default assistant and Nova.
     /// → `(state, admin token, default session, Nova's id, Nova's session)`.
     async fn two_assistants(

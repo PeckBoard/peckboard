@@ -99,6 +99,17 @@
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
+/* "Nova · Listening": a long name is cut, never the state. */
+.assistant-status-label {
+  display: inline-flex;
+  min-width: 0;
+  white-space: pre;
+}
+.assistant-status-name {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .assistant-status-dot {
   width: 28px;
   height: 28px;
@@ -553,20 +564,51 @@
   }
 }
 
-.assistant-page-notice {
+/* Everything the page says in words, stacked under the toolbar on the
+   right (the activity strip mirrors it on the left), so two messages never
+   cover each other, the status label or the chips. */
+.assistant-page-notices {
   position: absolute;
-  z-index: 12;
-  top: 24px;
-  left: 50%;
-  max-width: min(420px, 70vw);
-  transform: translateX(-50%);
+  z-index: 13;
+  top: 66px;
+  right: 24px;
+  display: flex;
+  max-width: min(420px, calc(50% - 40px));
+  max-height: 34vh;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  overflow-y: auto;
+  transition: right 350ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.assistant-page-notices:empty {
+  display: none;
+}
+.assistant-page[data-transcript-open='true'] .assistant-page-notices {
+  right: calc(var(--assistant-drawer-width) + 22px);
+}
+.assistant-page-notice {
+  display: flex;
+  max-width: 100%;
+  align-items: flex-start;
+  gap: 8px;
   padding: 7px 12px;
   border: 1px solid rgba(225, 241, 245, 0.24);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-md);
   background: rgba(8, 18, 24, 0.62);
   color: #eefbff;
   font-size: var(--text-xs);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
   backdrop-filter: blur(12px);
+}
+.assistant-page-notice a {
+  color: inherit;
+  text-decoration: underline;
+}
+.assistant-page-notice .assistant-chip-dismiss {
+  flex: none;
+  line-height: 1.2;
 }
 .assistant-page-error {
   border-color: rgba(255, 104, 117, 0.55);
@@ -1020,9 +1062,16 @@
       ),
       linear-gradient(160deg, color-mix(in srgb, var(--surface) 96%, #dff8ff 4%), var(--bg));
   }
+  /* Row 1 on a phone: the status, alone, so a long assistant name has the
+     whole width. The chips go on row 2, the activity strip on row 3. */
   .assistant-status {
     top: 15px;
+    right: 16px;
     left: 16px;
+  }
+  .assistant-status-name {
+    max-width: none;
+    min-width: 0;
   }
   .assistant-status-dot {
     width: 22px;
@@ -1125,21 +1174,45 @@
     padding-left: env(safe-area-inset-left, 0);
   }
   .assistant-transcript-drawer .voice-panel-header {
-    padding-right: 124px;
+    /* Room for the Transcript button that floats over this corner. */
+    padding-right: 148px;
   }
   .assistant-toolbar {
-    top: 10px;
+    top: 46px;
     right: 12px;
+    left: 12px;
+    justify-content: flex-end;
     gap: 6px;
+  }
+  /* The chips share one row: the names give way, the buttons stay. */
+  .assistant-toolbar > .assistant-chip {
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .assistant-toolbar > [data-testid='assistant-upcoming-toggle'] {
+    flex: none;
+  }
+  .assistant-switcher-name {
+    max-width: 96px;
+    min-width: 2ch;
+    flex: 0 1 auto;
   }
   .assistant-model-trigger {
     max-width: 132px;
   }
   .assistant-activity {
-    top: 52px;
+    top: 88px;
     left: 12px;
     right: 12px;
     max-width: none;
+  }
+  .assistant-page-notices {
+    top: 128px;
+    right: 12px;
+    left: 12px;
+    max-width: none;
+    max-height: 30vh;
+    align-items: center;
   }
   .assistant-chip {
     min-height: 32px;
@@ -1281,9 +1354,10 @@
     top: 52%;
   }
   .assistant-media-stage {
-    top: 56px;
+    /* Below the toolbar row (46px + a 32px chip). */
+    top: 88px;
     width: calc(100% - 24px);
-    height: calc(52% - 62px);
+    height: calc(52% - 94px);
   }
 }
 
@@ -1411,4 +1485,22 @@
   .assistant-switcher-dot {
     display: none;
   }
+}
+
+/* A name can be 24 characters: cut it, so the chip keeps its place. */
+.assistant-switcher-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 767px) {
+  .assistant-switcher-name {
+    max-width: 96px;
+  }
+}
+/* "Room" on the switcher chip while room mode is on. */
+.assistant-room-badge {
+  flex: none;
+  letter-spacing: 0.02em;
 }

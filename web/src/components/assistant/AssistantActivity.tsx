@@ -6,18 +6,19 @@ import { MenuButton, type MenuItem } from '../Dropdown'
 import { describeTool, toolInFlight } from './assistantToolWords'
 import { openInApp } from './openInApp'
 import { SNOOZE_CHOICES, snoozeQuestion } from './snooze'
+import { heldSource, updatesWaiting } from './waitingWords'
 
-function plural(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`
-}
 function heldItem(h: HeldRelay): MenuItem {
-  const base = { label: h.summary || h.kind, hint: h.source_name }
+  const base = {
+    label: h.summary || h.kind,
+    hint: heldSource(h),
+    testId: `assistant-queue-item-${h.id}`,
+  }
   if (h.kind !== 'question' || !h.source_session_id || !h.question_id) return base
   const sessionId = h.source_session_id
   const questionId = h.question_id
   return {
     ...base,
-    testId: `assistant-queue-item-${h.id}`,
     submenu: SNOOZE_CHOICES.map((c) => ({
       label: c.label,
       testId: `assistant-snooze-${c.minutes}`,
@@ -38,6 +39,7 @@ export default function AssistantActivity() {
   const linked = useAssistantActivity((s) => s.linked)
   const busy = useAssistantActivity((s) => s.busy)
   const error = useAssistantActivity((s) => s.error)
+  const note = useAssistantActivity((s) => s.note)
 
   const tool = useMemo(() => toolInFlight(events), [events])
   const toolText = useMemo(
@@ -58,7 +60,7 @@ export default function AssistantActivity() {
   )
   const queueItems = useMemo(() => queue.map(heldItem), [queue])
 
-  if (!toolText && linked.length === 0 && queue.length === 0 && !error) return null
+  if (!toolText && linked.length === 0 && queue.length === 0 && !error && !note) return null
   return (
     <div className="assistant-activity" data-testid="assistant-activity">
       {toolText && (
@@ -94,7 +96,7 @@ export default function AssistantActivity() {
             disabled={busy}
             onClick={() => void useAssistantActivity.getState().releaseNext()}
           >
-            {plural(queue.length, 'update waiting', 'updates waiting')}
+            {updatesWaiting(queue.length)}
           </button>
           <MenuButton
             items={queueItems}
@@ -105,6 +107,11 @@ export default function AssistantActivity() {
           >
             <span aria-hidden>▾</span>
           </MenuButton>
+        </span>
+      )}
+      {note && (
+        <span className="assistant-chip" role="status" data-testid="assistant-activity-note">
+          {note}
         </span>
       )}
       {error && (

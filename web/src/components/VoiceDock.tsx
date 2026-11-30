@@ -1,18 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useVoiceStore, type VoiceStatus } from '../store/voice'
+import { authedFetch } from '../store/auth'
+import { useVoiceStore } from '../store/voice'
 import { foldVoiceTranscript, type RelayQuestionRef, type VoiceTranscriptItem } from '../voice/text'
+import { VOICE_STATUS_LABEL } from '../voice/statusLabel'
 import { MenuButton, type MenuItem } from './Dropdown'
 import VoiceActionCard from './VoiceActionCard'
 import LinkPreviews from './LinkPreview'
 import KokoroStatusNotice from './KokoroStatusNotice'
 import { SNOOZE_CHOICES, snoozeQuestion } from './assistant/snooze'
 
-const STATUS_LABEL: Record<VoiceStatus, string> = {
-  idle: 'Idle',
-  listening: 'Listening',
-  thinking: 'Thinking',
-  speaking: 'Speaking',
-}
+/** Shown wherever the mic can't be used, as text: a touch screen has no
+ *  hover to read a tooltip with. */
+export const NO_VOICE_INPUT = "Voice input isn't available in this browser — you can still type."
 
 function MicIcon({ size = 18 }: { size?: number }) {
   return (
@@ -60,7 +59,7 @@ export function VoiceListenButton({
     ? onAssistantPage && panelOpen
       ? 'End the conversation'
       : 'Assistant'
-    : 'The Assistant needs a browser with speech recognition (Chrome, Edge, or Safari).'
+    : `Assistant. ${NO_VOICE_INPUT}`
 
   return (
     <button
@@ -71,9 +70,7 @@ export function VoiceListenButton({
       title={title}
       aria-label="Listen"
       aria-pressed={panelOpen}
-      aria-disabled={!supported}
       onClick={() => {
-        if (!supported) return
         if (!onAssistantPage) {
           if (!panelOpen) void openPanel()
           onOpenAssistant()
@@ -126,6 +123,45 @@ function AskLaterButton({ questions }: { questions: RelayQuestionRef[] }) {
     </span>
   )
 }
+/** "Retry now" on a turn waiting for a usage limit to reset — for a limit
+ *  the user knows is over already. A 409 only means nothing waits any more. */
+function LimitRetryButton({ sessionId }: { sessionId: string }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const retry = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await authedFetch(`/api/sessions/${sessionId}/retry-limit`, { method: 'POST' })
+      if (!res.ok && res.status !== 409) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null
+        setError(body?.error ?? `Couldn't retry (${res.status}).`)
+      }
+    } catch {
+      setError("Couldn't reach the server to retry.")
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <span className="voice-ask-later">
+      <button
+        type="button"
+        className="voice-ask-later-button"
+        data-testid="voice-limit-retry"
+        disabled={busy}
+        onClick={() => void retry()}
+      >
+        {busy ? 'Retrying…' : 'Retry now'}
+      </button>
+      {error && (
+        <span className="voice-ask-later-note" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
+  )
+}
 
 /**
  * Assistant panel: the voice session's transcript, a status indicator, the
@@ -153,6 +189,8 @@ export default function VoiceDock({
   const events = useVoiceStore((s) => s.events)
   const pending = useVoiceStore((s) => s.pending)
   const error = useVoiceStore((s) => s.error)
+  const notice = useVoiceStore((s) => s.notice)
+  const sessionId = useVoiceStore((s) => s.sessionId)
   const actions = useVoiceStore((s) => s.actions)
   const closePanel = useVoiceStore((s) => s.closePanel)
   const toggleMic = useVoiceStore((s) => s.toggleMic)
@@ -165,7 +203,7 @@ export default function VoiceDock({
   const listRef = useRef<HTMLDivElement>(null)
 
   const transcript = useMemo<VoiceTranscriptItem[]>(() => {
-    const folded = foldVoiceTranscript(events)
+    const folded = foldVoiceTranscript(events, assistantName)
     const extras: VoiceTranscriptItem[] = pending.map((p) => ({
       kind: 'user',
       key: p.tempId,
@@ -174,7 +212,7 @@ export default function VoiceDock({
       pending: true,
     }))
     return [...folded, ...extras]
-  }, [events, pending])
+  }, [events, pending, assistantName])
 
   useEffect(() => {
     const el = listRef.current
@@ -210,7 +248,7 @@ export default function VoiceDock({
           role="status"
         >
           <span className="voice-status-dot" aria-hidden />
-          {STATUS_LABEL[status]}
+          {VOICE_STATUS_LABEL[status]}
         </span>
         {onExpand && (
           <button
@@ -243,6 +281,19 @@ export default function VoiceDock({
           </p>
         )}
         {transcript.map((it) => {
+          if (it.kind === 'limit') {
+            return (
+              <div
+                key={it.key}
+                className="voice-line voice-line-status"
+                data-testid="voice-line-limit"
+                role="status"
+              >
+                {it.text}
+                {it.active && sessionId && <LimitRetryButton sessionId={sessionId} />}
+              </div>
+            )
+          }
           if (it.kind === 'status') {
             return (
               <div
@@ -314,6 +365,11 @@ export default function VoiceDock({
           </button>
         </div>
       )}
+      {notice && (
+        <div className="voice-notice" role="status" data-testid="voice-notice">
+          {notice}
+        </div>
+      )}
       <KokoroStatusNotice />
 
       <div className="voice-controls">
@@ -329,6 +385,11 @@ export default function VoiceDock({
         >
           <MicIcon size={26} />
         </button>
+        {!supported && (
+          <span className="voice-mic-reason" data-testid="voice-mic-reason">
+            {NO_VOICE_INPUT}
+          </span>
+        )}
         {(status === 'speaking' || status === 'thinking') && (
           <button
             type="button"

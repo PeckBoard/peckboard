@@ -39,7 +39,12 @@ import {
   stripInterruptMarker,
   stripPronunciationHints,
   takeSpeakable,
+  limitParkedText,
+  turnFailure,
+  turnFailureText,
+  type TurnFailure,
 } from '../voice/text'
+import { spokenLimitReset } from '../utils/limitReset'
 import {
   FILLER_DELAY_MS,
   pickFiller,
@@ -171,6 +176,9 @@ export interface AssistantInfo {
   /** Updates held for it: a scheduled task that came due, a hand-off,
    *  news from a session it started. */
   waiting: number
+  /** The first few of them, in queue order: what each is, and who it is
+   *  from (`null` for a scheduled task). Absent on an older server. */
+  waiting_items?: { summary: string; from: string | null }[]
   /** Scheduled tasks that belong to it (absent on an older server). */
   scheduled_tasks?: number
   /** Its agent is running a turn right now. */
@@ -239,10 +247,10 @@ interface VoiceState {
   switchAssistant: (id: string, opts?: { speakFromSeq?: number }) => Promise<boolean>
   /** Create (`id` null) or change an assistant. Resolves to what went
    *  wrong, or `null`. An assistant that was created but whose conversation
-   *  could not be opened yet resolves to `null` and says so in `error`. */
+   *  could not be opened yet resolves to `null` and says so in `notice`. */
   saveAssistant: (id: string | null, draft: AssistantDraft) => Promise<AssistantSaveError | null>
   /** Delete an assistant and its conversation. Error message, or `null`.
-   *  On success `error` says which scheduled tasks and waiting updates moved
+   *  On success `notice` says which scheduled tasks and waiting updates moved
    *  to the default assistant, when any did. */
   deleteAssistant: (id: string) => Promise<string | null>
   /** Room mode: every assistant is in the conversation. Whoever starts to
@@ -270,7 +278,15 @@ interface VoiceState {
    *  into transcript lines (see `foldVoiceTranscript`). */
   events: Event[]
   pending: PendingUtterance[]
+  /** Something went wrong. Stays until dismissed or replaced. */
   error: string | null
+  /** Information, not a failure ("Now talking to Nova."). Clears itself
+   *  after a few seconds, or on the next send. */
+  notice: string | null
+  /** The "everyone" round in progress: who is being asked right now. */
+  round: { index: number; total: number; name: string } | null
+  /** The conversation could not be opened: there is no model to show. */
+  sessionFailed: boolean
   openPanel: () => Promise<void>
   closePanel: () => void
   /** Get-or-create the user's voice session; with `model`, also switch it. */
@@ -287,6 +303,7 @@ interface VoiceState {
   /** Speak a sample sentence with the current prefs. */
   testVoice: () => void
   clearError: () => void
+  clearNotice: () => void
   /** Gated tool calls the assistant parked for this user's confirmation
    *  (`/api/voice/actions`), oldest first. */
   actions: VoiceAction[]
@@ -354,6 +371,26 @@ let interruptInFlight: Promise<void> | null = null
 let userOverSpeech = false
 /** The next utterance sent interrupted the assistant (barge-in / Stop). */
 let interruptPending = false
+/** Fires when a sent utterance never got an `agent-start`. */
+let noAnswerTimer: ReturnType<typeof setTimeout> | null = null
+/** Why the last sent utterance got no answer; `null` while it still may. */
+let turnFailed: string | null = null
+/** A usage-limit stop waiting briefly for its `limit-parked` event, which
+ *  knows the reset time, before it is said aloud without one. */
+let limitStopTimer: ReturnType<typeof setTimeout> | null = null
+/** The usage limit of the current stop was already said aloud. */
+let limitSpoken = false
+/** The usage-limit message on screen, so `limit-resumed` can take it down. */
+let limitErrorShown: string | null = null
+/** Clears `notice`. */
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
+/** A sent utterance with no `agent-start` after this long has no answer
+ *  coming: the status leaves "Thinking" and the page says so. */
+const NO_ANSWER_MS = 30_000
+/** How long a notice stays up. */
+const NOTICE_MS = 8000
+/** How long a usage-limit stop waits for its `limit-parked` event. */
+const LIMIT_PARKED_WAIT_MS = 2000
 
 // Always-on recognition.
 let micWanted = false
@@ -486,6 +523,66 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     if (get().status !== status) set({ status })
   }
 
+  /** The name of the assistant being talked to, for messages. */
+  const activeName = () => {
+    const { assistants, assistantId } = get()
+    return assistants.find((a) => a.id === assistantId)?.name ?? 'Assistant'
+  }
+
+  /** Show information that is not a failure; it clears itself. */
+  const showNotice = (text: string | null) => {
+    if (noticeTimer) clearTimeout(noticeTimer)
+    noticeTimer = null
+    if (get().notice !== text) set({ notice: text })
+    if (!text) return
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null
+      if (get().notice === text) set({ notice: null })
+    }, NOTICE_MS)
+  }
+
+  const clearNoAnswer = () => {
+    if (noAnswerTimer) clearTimeout(noAnswerTimer)
+    noAnswerTimer = null
+  }
+  const clearLimitStop = () => {
+    if (limitStopTimer) clearTimeout(limitStopTimer)
+    limitStopTimer = null
+  }
+
+  /** Say one short line of Peckboard's own (not the model's) through the
+   *  normal speech path — only while the voice loop is on. */
+  const sayAside = (text: string) => {
+    if (!micWanted || !get().panelOpen) return
+    const spoken = stripForSpeech(text)
+    if (!spoken) return
+    speakQueue.push(spoken)
+    pump()
+  }
+
+  /** The turn ended without an answer: say so on the page, and aloud once.
+   *  Only ever called for a live event, never for history. */
+  const reportTurnFailure = (failure: TurnFailure) => {
+    turnFailed = failure.reason
+    const text = turnFailureText(failure, activeName())
+    if (failure.kind !== 'limit') {
+      set({ error: text })
+      sayAside("Something went wrong, I couldn't answer.")
+      return
+    }
+    // The `limit-parked` event right behind knows the reset time: it
+    // completes the message and says it. Without one, say it plainly.
+    limitErrorShown = text
+    set({ error: text })
+    clearLimitStop()
+    limitStopTimer = setTimeout(() => {
+      limitStopTimer = null
+      if (limitSpoken) return
+      limitSpoken = true
+      sayAside("I've hit my usage limit.")
+    }, LIMIT_PARKED_WAIT_MS)
+  }
+
   // ── Speech output ──
   const rememberSpoken = (text: string) => {
     const now = Date.now()
@@ -504,6 +601,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
   const reportSpeakError = (code: string) => {
     if (speakErrorShown) return
+    // Never over a failure already showing: "couldn't answer" matters more
+    // than not being able to say it aloud. It is reported the next time.
+    if (get().error) return
     speakErrorShown = true
     set({ error: speakErrorMessage(code) })
   }
@@ -1077,7 +1177,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
               interim: '',
               error:
                 code === STT_UNAVAILABLE
-                  ? `Speech-server recognition isn't available: ${serverSttProblem()}. Choose Browser under Speech recognition in Settings → Voice, or fix the speech server.`
+                  ? `Speech-server recognition isn't available: ${serverSttProblem()}. Choose Browser under Speech recognition in Settings → Assistant, or fix the speech server.`
                   : code === 'audio-capture'
                     ? 'No microphone was found. Connect one and turn the mic back on.'
                     : code === 'unsupported'
@@ -1139,6 +1239,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     switch (ev.kind) {
       case 'agent-start': {
         agentRunning = true
+        clearNoAnswer()
+        clearLimitStop()
+        limitSpoken = false
         muteTurn = false
         speakBuffer = ''
         mergeBuffer = ''
@@ -1184,11 +1287,41 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         agentRunning = false
         awaitingReply = false
         muteTurn = false
+        const failure = turnFailure(ev.data)
+        if (failure) reportTurnFailure(failure)
         pump()
         // Nothing to say: the thinking cue has nothing left to wait for.
         if (!speakingNow && speakQueue.length === 0)
           stopThinking('turn ended with no speech', false)
         refreshStatus()
+        break
+      }
+      case 'limit-parked': {
+        // The turn stopped on a usage limit and waits for the reset: nothing
+        // is thinking any more, and the floor is free.
+        clearLimitStop()
+        clearNoAnswer()
+        agentRunning = false
+        awaitingReply = false
+        muteTurn = false
+        stopThinking('turn parked on a usage limit', false)
+        const until = typeof ev.data.until === 'string' ? ev.data.until : ''
+        turnFailed = turnFailed ?? 'usage limit'
+        limitErrorShown = `${turnFailureText({ kind: 'limit', reason: '' }, activeName(), until)} ${limitParkedText(ev.data)}`
+        set({ error: limitErrorShown })
+        if (!limitSpoken) {
+          limitSpoken = true
+          const when = spokenLimitReset(until)
+          sayAside(when ? `I've hit my usage limit until ${when}.` : "I've hit my usage limit.")
+        }
+        refreshStatus()
+        break
+      }
+      case 'limit-resumed': {
+        clearLimitStop()
+        limitSpoken = false
+        if (limitErrorShown && get().error === limitErrorShown) set({ error: null })
+        limitErrorShown = null
         break
       }
       default:
@@ -1272,6 +1405,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     ttsReported = false
     userOverSpeech = false
     interruptPending = false
+    clearNoAnswer()
+    clearLimitStop()
+    turnFailed = null
+    limitSpoken = false
+    limitErrorShown = null
     clearSendTimer()
     clearKeepalive()
     set({ heard: '', turnUnfinished: false })
@@ -1353,7 +1491,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const pumpRoom = () => {
     if (!get().roomMode || roundActive || roomQueue.length === 0 || !floorIsFree()) return
     const next = roomQueue.shift()!
-    void get().switchAssistant(next.id, { speakFromSeq: next.fromSeq })
+    const name = get().assistants.find((a) => a.id === next.id)?.name
+    // Nobody clicked: say who has the floor now.
+    void doSwitch(next.id, {
+      speakFromSeq: next.fromSeq,
+      notice: name ? `Now talking to ${name}.` : undefined,
+    })
   }
 
   const noteRoomSpeaker = (speakerSessionId: string, seq: number) => {
@@ -1376,13 +1519,19 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   }
 
   /** Send one utterance to the assistant being talked to. */
-  const sendNow = async (text: string, source: 'voice-mic' | 'voice-typed') => {
+  const sendNow = async (
+    text: string,
+    source: 'voice-mic' | 'voice-typed',
+    opts: { keepNotice?: boolean } = {},
+  ) => {
+    turnFailed = null
     // Mid-switch there is no conversation to post to: wait for the switch,
     // and send only if it ended on the assistant this was meant for.
     const meant = get().assistantId
     if (switchPromise) await switchPromise
     const movedOn = () => meant !== null && get().assistantId !== meant
     if (movedOn()) {
+      turnFailed = 'not sent'
       if (!get().error) set({ error: 'The assistant changed — nothing was sent.' })
       return
     }
@@ -1390,6 +1539,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     if (!sessionId) {
       const info = await get().ensureSession()
       if (!info || movedOn()) {
+        turnFailed = 'not sent'
         if (!get().error) set({ error: "Couldn't open the Assistant — nothing was sent." })
         return
       }
@@ -1405,8 +1555,24 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     const interrupted = interruptPending
     interruptPending = false
     awaitingReply = true
+    // Safety net: an utterance that never gets an `agent-start` must not
+    // leave the status on "Thinking" (and the room floor taken) for good.
+    clearNoAnswer()
+    clearLimitStop()
+    const sentTo = get().assistantId
+    noAnswerTimer = setTimeout(() => {
+      noAnswerTimer = null
+      // A turn that is running will end by itself and free the status.
+      if (!awaitingReply || agentRunning || get().assistantId !== sentTo) return
+      awaitingReply = false
+      turnFailed = 'no answer'
+      stopThinking('no answer')
+      set({ error: `No answer from ${activeName()} — try again.` })
+      refreshStatus()
+    }, NO_ANSWER_MS)
     startThinking()
     reportActivity('sent')
+    if (!opts.keepNotice) showNotice(null)
     set((s) => ({
       pending: [...s.pending, { tempId, text, ts: Date.now() }],
       interim: '',
@@ -1431,6 +1597,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       }
     } catch (e) {
       awaitingReply = false
+      clearNoAnswer()
+      turnFailed = 'send failed'
       stopThinking('send failed')
       set((s) => ({
         pending: s.pending.filter((p) => p.tempId !== tempId),
@@ -1466,23 +1634,55 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const askEveryone = async (text: string, source: 'voice-mic' | 'voice-typed') => {
     const round = ++everyoneRound
     roundActive = true
+    /** Not replaced by a newer utterance, and still in room mode. */
+    const live = () => round === everyoneRound && get().roomMode && get().panelOpen
+    const { assistants, assistantId: origin } = get()
+    const ready = [
+      ...assistants.filter((a) => a.id === origin),
+      ...assistants.filter((a) => a.id !== origin && a.session_id),
+    ]
+    const order = ready.slice(0, MAX_ROOM_ASSISTANTS)
+    // Who is left out, and why.
+    const notes = assistants
+      .filter((a) => a.id !== origin && !a.session_id)
+      .map((a) => `Skipped ${a.name}: not ready.`)
+    if (ready.length > order.length) {
+      notes.push(`Only the first ${MAX_ROOM_ASSISTANTS} assistants are asked.`)
+    }
+    const failed: string[] = []
     try {
-      const { assistants, assistantId } = get()
-      const order = [
-        ...assistants.filter((a) => a.id === assistantId),
-        ...assistants.filter((a) => a.id !== assistantId && a.session_id),
-      ].slice(0, MAX_ROOM_ASSISTANTS)
-      for (const a of order) {
-        if (round !== everyoneRound || !get().roomMode) return
-        // A failed switch ends the round: its error stays up, and nothing
-        // is sent to whoever the page went back to.
-        if (get().assistantId !== a.id && !(await get().switchAssistant(a.id))) return
-        if (round !== everyoneRound || get().assistantId !== a.id) return
+      for (const [i, a] of order.entries()) {
+        if (!live()) return
+        set({ round: { index: i + 1, total: order.length, name: a.name } })
+        // A failed switch says why (in `error`) and leaves the page on the
+        // previous assistant: nothing is sent there, the round goes on.
+        if (get().assistantId !== a.id && !(await doSwitch(a.id))) {
+          if (!live()) return
+          failed.push(a.name)
+          continue
+        }
+        if (!live() || get().assistantId !== a.id) return
         await sendNow(text, source)
         await untilFloorFree(round)
+        if (round === everyoneRound && turnFailed) failed.push(a.name)
       }
+      if (!live()) return
+      set({ round: null })
+      // Back to whoever the user was talking to before the round.
+      let back = ''
+      const home = origin ? get().assistants.find((a) => a.id === origin) : undefined
+      if (home && get().assistantId !== home.id) {
+        if (await doSwitch(home.id)) back = `Now talking to ${home.name}.`
+        if (round !== everyoneRound) return
+      }
+      if (failed.length > 0) notes.push(`No answer from ${failed.join(', ')}.`)
+      const summary = [...notes, back].filter(Boolean).join(' ')
+      if (summary) showNotice(summary)
     } finally {
-      if (round === everyoneRound) roundActive = false
+      if (round === everyoneRound) {
+        roundActive = false
+        if (get().round) set({ round: null })
+      }
     }
   }
   // ── Which assistant is being talked to ──
@@ -1554,6 +1754,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       // A different session id means a fresh transcript.
       events: s.sessionId === info.session_id ? s.events : [],
       pending: s.sessionId === info.session_id ? s.pending : [],
+      sessionFailed: false,
     }))
   }
 
@@ -1598,9 +1799,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       events: [],
       pending: [],
       interim: '',
-      error: opts.notice ?? null,
+      error: null,
+      sessionFailed: false,
       actions: [],
     })
+    showNotice(opts.notice ?? null)
     refreshStatus()
 
     const attempt = async (): Promise<boolean> => {
@@ -1622,7 +1825,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       }
       // Nothing to go back to (or this was a retry of the same assistant).
       if (opts.noRevert || !prev.assistantId || prev.assistantId === id) {
-        set({ error: `Couldn't open ${target}: ${r.reason}.` })
+        showNotice(null)
+        set({ error: `Couldn't open ${target}: ${r.reason}.`, sessionFailed: true })
         return false
       }
       // Back to the previous assistant: its id, session, stream, transcript.
@@ -1638,6 +1842,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         actions: [],
         error: `Couldn't switch to ${target}: ${r.reason}. Still talking to ${back}.`,
       })
+      showNotice(null)
       refreshStatus()
       if (prev.sessionId && get().panelOpen) {
         setActiveSub(prev.sessionId)
@@ -1725,6 +1930,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         stopRoomTimer()
         everyoneRound++
         roundActive = false
+        if (get().round) set({ round: null })
       }
     },
     status: 'idle',
@@ -1736,6 +1942,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     events: [],
     pending: [],
     error: null,
+    notice: null,
+    round: null,
+    sessionFailed: false,
     actions: [],
 
     ensureSession: async (model) => {
@@ -1762,11 +1971,20 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         await get().loadAssistants()
         if (get().assistantId !== wanted) return currentSession()
       }
-      set({ error: r.message })
+      set({ error: r.message, sessionFailed: get().sessionId === null })
       return null
     },
     setModel: async (model) => {
-      await get().ensureSession(model)
+      const info = await get().ensureSession(model)
+      // The picker closed on the new choice: say that it did not take.
+      if (!info) {
+        const why = get().error
+        set({
+          error: why
+            ? `Couldn't change the model. ${why}`
+            : "Couldn't change the model — try again.",
+        })
+      }
     },
 
     loadAssistants: async () => {
@@ -1829,14 +2047,27 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           }
         }
         const saved = (await res.json()) as AssistantInfo & { warning?: string }
+        const before = id ? get().assistants.find((a) => a.id === id) : undefined
         await get().loadAssistants()
         // A new assistant is the one the user wants to talk to next.
-        if (!id) await get().switchAssistant(saved.id)
-        // Created, but its conversation could not be opened yet: say so,
-        // ahead of what the failed switch itself reported.
+        const opened = id ? true : await get().switchAssistant(saved.id)
         if (typeof saved.warning === 'string' && saved.warning) {
-          const warning = saved.warning
-          set((s) => ({ error: s.error ? `${warning} ${s.error}` : warning }))
+          // Created, but its conversation could not be opened yet. What the
+          // failed switch itself reported stays in `error`.
+          showNotice(saved.warning)
+        } else if (!id) {
+          if (opened) showNotice(`${saved.name} is ready.`)
+        } else {
+          const said: string[] = []
+          if (before && before.name !== saved.name) {
+            said.push(`${before.name} is now called ${saved.name}.`)
+          }
+          if (saved.is_default && before && !before.is_default) {
+            said.push(
+              `${saved.name} now answers when no name is said. Scheduled tasks with no assistant run with ${saved.name}.`,
+            )
+          }
+          if (said.length > 0) showNotice(said.join(' '))
         }
         return null
       } catch {
@@ -1847,6 +2078,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     deleteAssistant: async (id) => {
       try {
         const name = get().assistants.find((a) => a.id === id)?.name ?? 'The assistant'
+        const wasActive = get().assistantId === id
         if (get().assistantId === id) {
           const fallback = get().assistants.find((a) => a.is_default && a.id !== id)
           // Never delete the assistant the page is still talking to.
@@ -1872,13 +2104,17 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
               } | null)
         await get().loadAssistants()
         const what = describeMoved(moved?.moved_tasks ?? 0, moved?.moved_updates ?? 0)
-        if (what) {
-          const to =
-            moved?.moved_to ||
-            get().assistants.find((a) => a.is_default)?.name ||
-            'the default assistant'
-          set({ error: `${name} was deleted. Its ${what} moved to ${to}.` })
-        }
+        const to =
+          moved?.moved_to ||
+          get().assistants.find((a) => a.is_default)?.name ||
+          'the default assistant'
+        showNotice(
+          what
+            ? `${name} was deleted. Its ${what} moved to ${to}.`
+            : wasActive
+              ? `${name} was deleted. Now talking to ${activeName()}.`
+              : `${name} was deleted.`,
+        )
         return null
       } catch {
         return "Couldn't reach the server to delete the assistant."
@@ -1929,7 +2165,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       window.removeEventListener('peckboard:voice-action', onActionEvent)
       stopPresence()
       setActiveSub(null)
-      set({ panelOpen: false, micOn: false, status: 'idle', interim: '' })
+      set({ panelOpen: false, micOn: false, status: 'idle', interim: '', round: null })
       syncRoomSubscriptions()
       stopRoomTimer()
     },
@@ -1961,6 +2197,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       // A new utterance ends an "everyone" round in progress.
       everyoneRound++
       roundActive = false
+      if (get().round) set({ round: null })
       // Call by name: "Hey Nova, …" goes to Nova, in Nova's conversation.
       // Names are looked for before "everyone".
       const called = addressedAssistant(text, get().assistants)
@@ -1974,7 +2211,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       // Naming the assistant already being talked to changes nothing.
       if (called && called.id !== get().assistantId) {
         const name = get().assistants.find((a) => a.id === called.id)?.name ?? 'that assistant'
-        await get().switchAssistant(called.id)
+        // Nobody clicked: say who is being talked to now.
+        await doSwitch(called.id, { notice: `Now talking to ${name}.` })
         if (get().assistantId !== called.id) {
           // Never fall through to whoever is being talked to instead. A
           // failed switch already said why; keep that.
@@ -1986,6 +2224,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         // Only the name was said: that assistant is listening now.
         if (!called.rest) return
         text = called.rest
+        // The switch was announced a moment ago: this send keeps it up.
+        await sendNow(text, source, { keepNotice: true })
+        return
       }
       await sendNow(text, source)
     },
@@ -2023,6 +2264,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     cancelAction: (id) => resolveAction(id, 'cancel'),
 
     clearError: () => set({ error: null }),
+
+    clearNotice: () => showNotice(null),
 
     unlockSpeech: () => engine().unlockSynthesis(),
   }

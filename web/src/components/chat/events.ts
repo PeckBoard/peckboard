@@ -1607,13 +1607,5 @@ export function formatTime(ts: number): string {
   })
 }
 
-/** A usage-limit reset time for the viewer: the time in their locale, with
- *  the date when that is not today. Empty when `until` does not parse. */
-export function formatLimitReset(until: string, now: Date = new Date()): string {
-  const d = new Date(until)
-  if (Number.isNaN(d.getTime())) return ''
-  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-  if (d.toDateString() === now.toDateString()) return time
-  const date = d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
-  return `${date}, ${time}`
-}
+// Lives in `utils/limitReset` so the voice transcript can share it.
+export { formatLimitReset } from '../../utils/limitReset'

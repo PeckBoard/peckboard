@@ -75,6 +75,8 @@ export function describeTool(
     case 'list_sessions':
     case 'search_sessions':
       return 'Looking for the right session…'
+    case 'assistant_handoff':
+      return `Passing it to ${str(tool.input, 'name') || 'another assistant'}…`
     case 'answer_question':
       return 'Answering a question…'
     case 'search_web':

@@ -122,6 +122,9 @@ export default function AssistantMemorySection() {
   // Each assistant has its own memory; '' = the default assistant.
   const assistants = useVoiceStore((s) => s.assistants)
   const [who, setWho] = useState('')
+  // Whose memory is shown: `''` is the default assistant.
+  const whoName =
+    assistants.find((a) => (who ? a.id === who : a.is_default))?.name ?? 'the Assistant'
   const query = who ? `?assistant=${encodeURIComponent(who)}` : ''
   useEffect(() => {
     void useVoiceStore.getState().loadAssistants()
@@ -253,6 +256,11 @@ export default function AssistantMemorySection() {
         >
           Clear all
         </button>
+        {entries.length === 0 && (
+          <span className="form-actions-reason" data-testid="voice-memory-clear-reason">
+            Nothing to clear
+          </span>
+        )}
       </div>
       <p className="form-hint">
         When a topic ends, the Assistant notes what it did, learned, and left open, then starts a
@@ -400,7 +408,7 @@ export default function AssistantMemorySection() {
 
       {confirmClear && (
         <ConfirmDialog
-          title="Clear Memory"
+          title={`Clear everything ${whoName} remembers?`}
           message={`Forget all ${entries.length} ${entries.length === 1 ? 'memory' : 'memories'}? The Assistant stops seeing them from its next turn; what was said in the current conversation stays until it is cleared.`}
           confirmLabel="Clear all"
           danger

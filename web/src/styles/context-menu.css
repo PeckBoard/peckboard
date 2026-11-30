@@ -131,7 +131,10 @@
   font-size: var(--text-xs);
   color: var(--text3);
   line-height: 1.35;
-  white-space: normal;
+  /* A description may be several short lines (an assistant's job, then
+     what is waiting for it). */
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 .dropdown-item-active .dropdown-item-desc {
   color: color-mix(in srgb, var(--accent) 70%, var(--text2));

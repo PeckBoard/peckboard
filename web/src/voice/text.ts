@@ -1,4 +1,5 @@
 import type { Event } from '../types/api'
+import { formatLimitReset } from '../utils/limitReset'
 
 /** Prefix the backend puts on messages it injects into the voice session on
  *  behalf of other sessions (their questions / progress updates). */
@@ -372,6 +373,10 @@ export type VoiceTranscriptItem =
   | { kind: 'assistant'; key: string; text: string; ts: number; streaming: boolean }
   /** A small system status line, e.g. "Context cleared after …". */
   | { kind: 'status'; key: string; text: string; ts: number }
+  /** The turn waits for a provider usage limit to reset (`limit-parked`).
+   *  `active` until a `limit-resumed` follows: only then is "Retry now"
+   *  offered. */
+  | { kind: 'limit'; key: string; text: string; ts: number; active: boolean }
 
 /** `data.kind` of the `system` event posted when the Assistant's context is
  *  cleared after a topic ends (`assistant_memory::lifecycle`). */
@@ -388,12 +393,90 @@ export function relayFailedText(data: Record<string, unknown>): string {
   const what = stripPronunciationHints(stripRelayPrefix(text)) || 'a queued task'
   return reason ? `Couldn't start: ${what} — ${reason}` : `Couldn't start: ${what}`
 }
+
+/** Why a turn ended without an answer. */
+export interface TurnFailure {
+  /** `limit` = the provider's usage limit, anything else is `error`. */
+  kind: 'limit' | 'error'
+  /** The provider's own words. */
+  reason: string
+}
+
+/** What went wrong in an `agent-end`; `null` for a turn that finished or
+ *  that the user interrupted. Same reading as the chat view's. */
+export function turnFailure(data: Record<string, unknown>): TurnFailure | null {
+  const reason = typeof data.reason === 'string' ? data.reason.trim() : ''
+  if (reason === 'interrupted') return null
+  const error = typeof data.error === 'string' ? data.error.trim() : ''
+  const crashed = data.status === 'crashed'
+  if (!crashed && !error) return null
+  return {
+    kind: data.errorKind === 'rate_limit' ? 'limit' : 'error',
+    reason: (crashed ? reason || error : error) || 'unknown error',
+  }
+}
+
+/** One line, at most `max` characters, ending in "…" when cut. */
+export function oneLine(text: string, max = 80): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat
+}
+
+/** The line an errored turn is shown as, on the page and in the transcript. */
+export function turnFailureText(failure: TurnFailure, name: string, until = ''): string {
+  if (failure.kind === 'limit') {
+    const when = formatLimitReset(until)
+    return when ? `Out of usage until ${when}.` : `${name} is out of usage for now.`
+  }
+  return `${name} couldn't answer: ${oneLine(failure.reason, 160)}`
+}
+
+/** The waiting line of a `limit-parked` event. */
+export function limitParkedText(data: Record<string, unknown>): string {
+  const when = formatLimitReset(typeof data.until === 'string' ? data.until : '')
+  return `Your message is sent again when the limit resets${when ? ` at ${when}` : ''}.`
+}
+
+const HANDOFF_TOOL = 'assistant_handoff'
+
+/** `mcp__peckboard__assistant_handoff` → is the hand-off tool. */
+export function isHandoffTool(name: unknown): boolean {
+  return typeof name === 'string' && (name.split('__').pop() ?? name) === HANDOFF_TOOL
+}
+
+/** The transcript line for a finished `assistant_handoff` call. */
+export function handoffText(
+  input: Record<string, unknown> | undefined,
+  error: string | undefined,
+): string {
+  const to = typeof input?.name === 'string' && input.name.trim() ? input.name.trim() : 'them'
+  if (error) return `Couldn't hand it to ${to}: ${oneLine(error, 160)}`
+  const task = typeof input?.task === 'string' ? oneLine(input.task) : ''
+  return task ? `Handed to ${to}: ${task}` : `Handed to ${to}.`
+}
+
+/** A tool call's error text, when it failed. */
+function toolError(data: Record<string, unknown>): string | undefined {
+  if (typeof data.error === 'string' && data.error.trim()) return data.error.trim()
+  const out = data.output
+  if (out && typeof out === 'object') {
+    const e = (out as Record<string, unknown>).error
+    if (typeof e === 'string' && e.trim()) return e.trim()
+  }
+  return undefined
+}
+
 /**
  * Fold the voice session's raw events into transcript lines: user
  * utterances, backend-relayed updates, assistant replies (one line per
- * turn, concatenating streamed `agent-text` chunks), and status lines.
+ * turn, concatenating streamed `agent-text` chunks), and status lines —
+ * a turn that failed or stopped on a usage limit, a hand-off to another
+ * assistant. `name` is the assistant's, for "Nova couldn't answer".
  */
-export function foldVoiceTranscript(events: Event[]): VoiceTranscriptItem[] {
+export function foldVoiceTranscript(
+  events: Event[],
+  name = 'The assistant',
+): VoiceTranscriptItem[] {
   const items: VoiceTranscriptItem[] = []
   let open: Extract<VoiceTranscriptItem, { kind: 'assistant' }> | null = null
   const close = () => {
@@ -402,10 +485,18 @@ export function foldVoiceTranscript(events: Event[]): VoiceTranscriptItem[] {
       open = null
     }
   }
+  /** The `limit-parked` line no `limit-resumed` has lifted yet. */
+  let parked: Extract<VoiceTranscriptItem, { kind: 'limit' }> | null = null
+  /** The usage-limit line of the turn that just ended: the `limit-parked`
+   *  event after it knows the reset time. */
+  let limitStop: Extract<VoiceTranscriptItem, { kind: 'status' }> | null = null
+  /** Hand-off calls still running, by tool-use id. */
+  const handoffs = new Map<string, Record<string, unknown> | undefined>()
   for (const ev of events) {
     switch (ev.kind) {
       case 'user': {
         close()
+        limitStop = null
         const text = typeof ev.data.text === 'string' ? ev.data.text : ''
         if (isRelayText(text)) {
           items.push({
@@ -429,9 +520,77 @@ export function foldVoiceTranscript(events: Event[]): VoiceTranscriptItem[] {
         open.text += chunk
         break
       }
-      case 'agent-end':
-        close()
+      case 'agent-start':
+        handoffs.clear()
+        limitStop = null
         break
+      case 'agent-tool-start': {
+        if (ev.data.parent_tool_use_id || ev.data.parentToolUseId) break
+        if (!isHandoffTool(ev.data.name ?? ev.data.tool_name)) break
+        const id = (ev.data.toolUseId as string) ?? (ev.data.tool_use_id as string) ?? ev.id
+        // The later (snapshot) start of the same call carries the full input.
+        handoffs.set(id, ev.data.input as Record<string, unknown> | undefined)
+        break
+      }
+      case 'agent-tool-end': {
+        const id = (ev.data.toolUseId as string) ?? (ev.data.tool_use_id as string) ?? ''
+        if (!handoffs.has(id)) break
+        close()
+        items.push({
+          kind: 'status',
+          key: ev.id,
+          text: handoffText(handoffs.get(id), toolError(ev.data)),
+          ts: ev.ts,
+        })
+        handoffs.delete(id)
+        break
+      }
+      case 'agent-end': {
+        close()
+        handoffs.clear()
+        const failure = turnFailure(ev.data)
+        if (failure) {
+          const line: Extract<VoiceTranscriptItem, { kind: 'status' }> = {
+            kind: 'status',
+            key: ev.id,
+            text: turnFailureText(failure, name),
+            ts: ev.ts,
+          }
+          items.push(line)
+          limitStop = failure.kind === 'limit' ? line : null
+        }
+        break
+      }
+      case 'limit-parked': {
+        close()
+        if (parked) parked.active = false
+        if (limitStop) {
+          const until = typeof ev.data.until === 'string' ? ev.data.until : ''
+          limitStop.text = turnFailureText({ kind: 'limit', reason: '' }, name, until)
+          limitStop = null
+        }
+        parked = {
+          kind: 'limit',
+          key: ev.id,
+          text: limitParkedText(ev.data),
+          ts: ev.ts,
+          active: true,
+        }
+        items.push(parked)
+        break
+      }
+      case 'limit-resumed': {
+        close()
+        if (parked) parked.active = false
+        parked = null
+        items.push({
+          kind: 'status',
+          key: ev.id,
+          text: ev.data.trigger === 'manual' ? 'Retrying now.' : 'Limit reset — continuing.',
+          ts: ev.ts,
+        })
+        break
+      }
       case 'system': {
         // Server notices meant for this transcript (the automatic context
         // clear after a topic ends); other system events stay hidden.

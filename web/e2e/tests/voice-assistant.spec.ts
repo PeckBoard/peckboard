@@ -288,7 +288,7 @@ test('Listen opens an always-on mic; an utterance is answered, spoken, and the m
   // The page's Listen button mutes the always-on mic.
   const listen = page.getByTestId('assistant-listen')
   await listen.click()
-  await expect(page.getByTestId('voice-status')).toHaveText('Idle')
+  await expect(page.getByTestId('voice-status')).toHaveText('Ready')
   await expect(listen).toHaveAttribute('aria-pressed', 'false')
 
   // On the Assistant page the rail's Listen button ends the conversation:

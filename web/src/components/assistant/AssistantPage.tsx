@@ -5,10 +5,11 @@ import { useAssistantTopics } from '../../store/assistantTopics'
 import { useRepeatingTasksStore } from '../../store/repeatingTasks'
 import { useResourcesStore } from '../../store/resources'
 import { useVoiceStore } from '../../store/voice'
-import type { OrbState } from '../../voice/assistantContract'
 import { audioLevels, useOrbState } from '../../voice/levels'
+import { VOICE_STATUS_LABEL } from '../../voice/statusLabel'
 import '../../styles/assistant.css'
 import ModelPicker from '../ModelPicker'
+import { NO_VOICE_INPUT } from '../VoiceDock'
 import AssistantActivity from './AssistantActivity'
 import AssistantSwitcher from './AssistantSwitcher'
 import AssistantCaptions from './AssistantCaptions'
@@ -21,14 +22,6 @@ import TopicRing from './TopicRing'
 import { upcomingAssistantTasks } from './upcoming'
 import { useActiveTaskOwner } from './useActiveTaskOwner'
 import { useAbsorbAnimation } from './useAbsorbAnimation'
-
-const STATUS_LABEL: Record<OrbState, string> = {
-  offline: 'Offline',
-  idle: 'Ready',
-  listening: 'Listening',
-  thinking: 'Thinking',
-  speaking: 'Speaking',
-}
 
 function MicIcon() {
   return (
@@ -64,6 +57,19 @@ export default function AssistantPage() {
   const assistantId = useVoiceStore((state) => state.assistantId)
   const [transcriptOpen, setTranscriptOpen] = useState(false)
   const [upcomingOpen, setUpcomingOpen] = useState(false)
+  const [micNoteDismissed, setMicNoteDismissed] = useState(false)
+  const voiceError = useVoiceStore((state) => state.error)
+  const voiceNotice = useVoiceStore((state) => state.notice)
+  const round = useVoiceStore((state) => state.round)
+  const sessionFailed = useVoiceStore((state) => state.sessionFailed)
+  const clearError = useVoiceStore((state) => state.clearError)
+  const clearNotice = useVoiceStore((state) => state.clearNotice)
+  // With several assistants the status says whose it is.
+  const activeName = useVoiceStore((state) =>
+    state.assistants.length > 1
+      ? (state.assistants.find((a) => a.id === state.assistantId)?.name ?? null)
+      : null,
+  )
   const model = useVoiceStore((state) => state.model)
   const setModel = useVoiceStore((state) => state.setModel)
   const models = useResourcesStore((state) => state.models)
@@ -122,14 +128,23 @@ export default function AssistantPage() {
       <div className="assistant-ambient assistant-ambient-one" aria-hidden />
       <div className="assistant-ambient assistant-ambient-two" aria-hidden />
 
-      <div className="assistant-status">
+      <div
+        className="assistant-status"
+        data-testid="assistant-status"
+        role="status"
+        aria-live="polite"
+      >
         <span
           className="assistant-status-dot"
           data-testid="assistant-status-dot"
           data-state={orbState}
           aria-hidden
         />
-        <span>{STATUS_LABEL[orbState]}</span>
+        <span className="assistant-status-label" data-testid="assistant-status-label">
+          {activeName && <span className="assistant-status-name">{activeName}</span>}
+          {activeName && <span className="assistant-status-sep"> · </span>}
+          <span>{VOICE_STATUS_LABEL[orbState]}</span>
+        </span>
       </div>
 
       <AssistantActivity />
@@ -148,7 +163,7 @@ export default function AssistantPage() {
           align="right"
           emptyHint="Loading models…"
           onOpen={fetchModels}
-          valueLabel={model === null ? 'Loading…' : undefined}
+          valueLabel={model === null ? (sessionFailed ? 'No model' : 'Loading…') : undefined}
         />
         <button
           type="button"
@@ -181,16 +196,89 @@ export default function AssistantPage() {
         />
       </TopicRing>
 
-      {loading && topics.length === 0 && (
-        <div className="assistant-page-notice" role="status">
-          Gathering topics…
-        </div>
-      )}
-      {error && (
-        <div className="assistant-page-notice assistant-page-error" role="alert">
-          {error}
-        </div>
-      )}
+      {/* Everything the page has to say, in one stack so two messages never
+          sit on top of each other: failures stay until dismissed, the rest
+          comes and goes. */}
+      <div className="assistant-page-notices" data-testid="assistant-page-notices">
+        {loading && topics.length === 0 && (
+          <div className="assistant-page-notice" role="status">
+            Gathering topics…
+          </div>
+        )}
+        {error && (
+          <div className="assistant-page-notice assistant-page-error" role="alert">
+            {error}
+          </div>
+        )}
+        {/* With the transcript open, the voice panel in it shows these: the
+            same message is never on screen twice. */}
+        {voiceError && !transcriptOpen && (
+          <div
+            className="assistant-page-notice assistant-page-error"
+            role="alert"
+            data-testid="assistant-page-error"
+          >
+            <span>{voiceError}</span>
+            <button
+              type="button"
+              className="assistant-chip-dismiss"
+              aria-label="Dismiss this error"
+              data-testid="assistant-page-error-dismiss"
+              onClick={clearError}
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {round && (
+          <div
+            className="assistant-page-notice"
+            role="status"
+            aria-live="polite"
+            data-testid="assistant-page-round"
+          >
+            Asking everyone — {round.name} ({round.index} of {round.total})
+          </div>
+        )}
+        {voiceNotice && !transcriptOpen && (
+          <div
+            className="assistant-page-notice"
+            role="status"
+            aria-live="polite"
+            data-testid="assistant-page-notice-voice"
+          >
+            <span>{voiceNotice}</span>
+            <button
+              type="button"
+              className="assistant-chip-dismiss"
+              aria-label="Dismiss this message"
+              data-testid="assistant-page-notice-dismiss"
+              onClick={clearNotice}
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {!recognitionSupported && !micNoteDismissed && (
+          <div
+            className="assistant-page-notice"
+            id="assistant-mic-reason"
+            data-testid="assistant-mic-reason"
+          >
+            <span>
+              {NO_VOICE_INPUT} <a href="/settings/assistant">Speech settings</a>
+            </span>
+            <button
+              type="button"
+              className="assistant-chip-dismiss"
+              aria-label="Dismiss this message"
+              onClick={() => setMicNoteDismissed(true)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </div>
       <AssistantCaptions />
       <AssistantEmbedCard />
       <button
@@ -201,12 +289,11 @@ export default function AssistantPage() {
         aria-label={micOn ? 'Mute microphone' : 'Start listening'}
         aria-pressed={micOn}
         disabled={!recognitionSupported}
+        aria-describedby={
+          !recognitionSupported && !micNoteDismissed ? 'assistant-mic-reason' : undefined
+        }
         title={
-          recognitionSupported
-            ? micOn
-              ? 'Mute microphone'
-              : 'Start listening'
-            : 'Speech recognition is not available in this browser'
+          recognitionSupported ? (micOn ? 'Mute microphone' : 'Start listening') : NO_VOICE_INPUT
         }
         onClick={handleListen}
       >

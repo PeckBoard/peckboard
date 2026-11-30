@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.1.177",
+    "date": "2026-11-30",
+    "highlights": [
+      "The Assistant page now tells you when something goes wrong, without opening the transcript: a refused microphone, a conversation that can't be opened, a reply that failed, or a usage limit (with when it resets and a Retry now button).",
+      "With more than one assistant, the status shows who is listening, thinking or speaking, and you are told when the assistant you are talking to changes.",
+      "Tasks passed between assistants are visible: the one who passed it says \"Handed to Nova\", and the switcher lists what is waiting for each assistant and who it is from.",
+      "Room mode shows a Room badge, and asking \"everyone\" shows who is being asked and who was skipped.",
+      "Adding, renaming, deleting or changing the default assistant is confirmed with a short message."
+    ]
+  },
+  {
     "version": "0.1.176",
     "date": "2026-11-29",
     "highlights": [
