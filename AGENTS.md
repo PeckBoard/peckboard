@@ -257,13 +257,18 @@ cargo impact run    # run them; when they pass, HEAD is recorded as tested
   depend on a changed file). When it cannot tell, it runs the whole
   package; a missing or old map never makes the selection smaller.
 - Neither the map nor the graph is committed (both are in `.gitignore`).
-  The map lives in the main checkout; a worktree reads it through
-  `CARGO_IMPACT_MAP=/home/infra/peckboard/.impact/map.json` (set as a
-  project variable for card workers). Bring it to HEAD after merges with
-  `cargo impact map update`; rebuild it from nothing now and then with
-  `cargo impact map build --jobs 8` on `main` with a clean tree (one
-  instrumented build in `.impact/target` and one process per test: slow,
-  and tens of GB, so check `df -h /` first).
+  The map lives in the main checkout (`.impact/map.json`). In a worktree,
+  where that file does not exist, name it:
+  `CARGO_IMPACT_MAP=/home/infra/peckboard/.impact/map.json cargo impact run`.
+- The map is built for a commit and needs a clean tree, which the main
+  checkout rarely is (other sessions' uncommitted files). So it is built in
+  a worktree of `main` kept at `.impact/wt` and copied into place:
+  `cd .impact/wt && git checkout --detach origin/main && cargo impact map
+update --jobs 8 && cp .impact/map.json ../map.json` (`map build` instead
+  of `map update` to rebuild from nothing: one instrumented build and one
+  process per test, slow and tens of GB, so check `df -h /` first; the
+  worktree needs a copy of `web/dist`). `rustup` and the LLVM tools are in
+  `~/.cargo/bin`, which is not on every shell's PATH.
 - The root crate is the only package it sees. `impact.toml` maps the path
   crates (`peckboard-skill-format`, `peckboard-team-format`,
   `peckboard-skills-hub`, the provider plugins, the relay) to the root

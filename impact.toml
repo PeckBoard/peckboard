@@ -43,6 +43,28 @@ ignore = [
   ".mcp.json",
   "binaryen/**",
   "orcaref/**",
+  # Plugin sources that are not Rust: the root tests only see a plugin
+  # through its built blob in peck-plugins-wasm/ (which is NOT ignored).
+  "peck-plugins/**/*.ts",
+  "peck-plugins/**/*.tsx",
+  "peck-plugins/**/*.js",
+  "peck-plugins/**/*.mjs",
+  "peck-plugins/**/*.json",
+  "peck-plugins/**/*.md",
+  "peck-plugins/**/*.html",
+  "peck-plugins/**/*.css",
+  "peck-plugins/**/*.sh",
+  "peck-plugins/**/*.svg",
+  "peck-plugins/**/*.png",
+  # Plugins and bridges that live in their own repos or are workspaces of
+  # their own, not linked into the root crate. (An untracked directory is
+  # reported as `dir/`, hence both forms.)
+  "peck-plugins/mcpx", "peck-plugins/mcpx/**",
+  "peck-plugins/print-bridge", "peck-plugins/print-bridge/**",
+  "peck-plugins/homekit-bridge", "peck-plugins/homekit-bridge/**",
+  "peck-plugins/github-bridge", "peck-plugins/github-bridge/**",
+  "peck-plugins/homekit", "peck-plugins/homekit/**",
+  "peck-plugins/print-farm", "peck-plugins/print-farm/**",
 ]
 
 [widen]
