@@ -9,6 +9,20 @@
 //! - `DELETE /api/assistants/{id}` → 200 `{moved_tasks, moved_updates,
 //!   moved_to}`: its conversation goes, what waited for it and its
 //!   scheduled tasks go to the default assistant (which can't be deleted)
+//! - `GET    /api/assistant-presets` → `{presets}`: this install's presets
+//!   besides the built-ins (private ones, and added team / public ones)
+//! - `POST   /api/assistant-presets {title, summary?, name?, color?, job}` → 201
+//!   a new private preset; `PUT /api/assistant-presets/{id}` changes one
+//! - `DELETE /api/assistant-presets/{id}` → 204: deletes a private preset,
+//!   or takes a team / public one out of the gallery
+//! - `GET    /api/assistant-presets/browse?q=&source_id=` → `{items, errors}`:
+//!   the team and public catalogs
+//! - `GET    /api/assistant-presets/preview?source_id=&name=` → one catalog
+//!   preset with its job, without adding it
+//! - `POST   /api/assistant-presets/add {source_id, name}` → 201: add a
+//!   catalog preset to the gallery
+//! - `POST   /api/assistant-presets/{id}/share {target_source_id}`: share it
+//!   with a team source or the public registry
 //!
 //! An assistant's voice session is made when it is created
 //! (`routes::voice::create_assistant_session`); when that is not possible
@@ -19,11 +33,11 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, post, put},
 };
 use serde::Deserialize;
 
@@ -36,13 +50,25 @@ use crate::repeating::TARGET_ASSISTANT;
 use crate::routes::voice::{
     create_assistant_session, ensure_assistant_session, error_text, lock_voice_sessions,
 };
-use crate::service::assistants::TEMPLATES;
+use crate::service::skills::{Actor, SkillError, presets};
 use crate::state::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/assistants", get(list).post(create))
         .route("/api/assistants/{id}", patch(update).delete(remove))
+        .route(
+            "/api/assistant-presets",
+            get(list_presets).post(create_preset),
+        )
+        .route("/api/assistant-presets/browse", get(browse_presets))
+        .route("/api/assistant-presets/preview", get(preview_preset))
+        .route("/api/assistant-presets/add", post(add_preset))
+        .route(
+            "/api/assistant-presets/{id}",
+            put(update_preset).delete(remove_preset),
+        )
+        .route("/api/assistant-presets/{id}/share", post(share_preset))
         .route_layer(middleware::from_fn(require_admin))
         .route_layer(middleware::from_fn_with_state(state, require_auth))
 }
@@ -198,7 +224,7 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
     Json(serde_json::json!({
         "assistants": assistants,
         "max": MAX_ASSISTANTS,
-        "templates": TEMPLATES,
+        "templates": presets::gallery(&state.db).await,
     }))
     .into_response()
 }
@@ -446,6 +472,169 @@ async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
         "moved_to": default.name,
     }))
     .into_response()
+}
+
+// ── Presets ───────────────────────────────────────────────────────────────
+//
+// The "Start from" gallery. Presets are items of the skills system
+// (`service::skills::presets`), so these are thin wrappers, as
+// `routes::skills` is for skills. Admin-only like the rest of this file: a
+// preset is the instructions of something that can act on every session.
+
+/// The actor every preset call runs as. The router already requires an
+/// admin; the user id is kept as the preset's author.
+fn preset_actor(user: &AuthUser) -> Actor {
+    Actor {
+        user_id: Some(user.user_id.clone()),
+        is_admin: user.is_admin(),
+    }
+}
+
+fn preset_err(e: SkillError) -> Response {
+    if let SkillError::Internal(inner) = &e {
+        tracing::warn!("assistant presets route: {inner:#}");
+    }
+    (
+        StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(e.body()),
+    )
+        .into_response()
+}
+
+async fn list_presets(State(state): State<Arc<AppState>>) -> Response {
+    match presets::installed(&state.db).await {
+        Ok(items) => Json(serde_json::json!({ "presets": items })).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BrowseQuery {
+    q: Option<String>,
+    source_id: Option<String>,
+}
+
+async fn browse_presets(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<BrowseQuery>,
+) -> Response {
+    match presets::browse(
+        &state.db,
+        &state.config.data_dir,
+        q.q.as_deref(),
+        q.source_id.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CatalogRef {
+    source_id: String,
+    name: String,
+}
+
+async fn preview_preset(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CatalogRef>,
+) -> Response {
+    match presets::preview(&state.db, &state.config.data_dir, &q.source_id, &q.name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+async fn create_preset(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<presets::PresetInput>,
+) -> Response {
+    match presets::create(&state.db, &preset_actor(&user), body).await {
+        Ok(v) => {
+            notify_roster_changed(&state).await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(e) => preset_err(e),
+    }
+}
+
+async fn add_preset(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<CatalogRef>,
+) -> Response {
+    match presets::add(
+        &state.db,
+        &state.config.data_dir,
+        &preset_actor(&user),
+        &body.source_id,
+        &body.name,
+    )
+    .await
+    {
+        Ok(v) => {
+            notify_roster_changed(&state).await;
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Err(e) => preset_err(e),
+    }
+}
+
+async fn update_preset(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<presets::PresetInput>,
+) -> Response {
+    match presets::update(&state.db, &preset_actor(&user), &id, body).await {
+        Ok(v) => {
+            notify_roster_changed(&state).await;
+            Json(v).into_response()
+        }
+        Err(e) => preset_err(e),
+    }
+}
+
+async fn remove_preset(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> Response {
+    match presets::remove(&state.db, &preset_actor(&user), &id).await {
+        Ok(()) => {
+            notify_roster_changed(&state).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => preset_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareBody {
+    target_source_id: String,
+}
+
+async fn share_preset(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<ShareBody>,
+) -> Response {
+    match presets::share(
+        &state.db,
+        &state.config.data_dir,
+        &preset_actor(&user),
+        &id,
+        &body.target_source_id,
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
 }
 #[cfg(test)]
 mod tests {

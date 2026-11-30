@@ -1115,5 +1115,9 @@ async fn assistant_target_task_queues_into_the_voice_gate_without_a_session() {
         })
         .collect();
     assert_eq!(delivered, vec![expected.to_string()]);
-    assert!(env.db.list_voice_relays().await.unwrap().is_empty());
+    // A delivered relay keeps its row, marked delivered, until the turn that
+    // got it ends (so a restart mid-turn can deliver it again); no turn
+    // runs in this test.
+    let rows = env.db.list_voice_relays().await.unwrap();
+    assert!(rows.len() == 1 && rows[0].delivered_at.is_some());
 }

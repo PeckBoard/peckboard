@@ -427,6 +427,7 @@ mod tests {
             version: "1.0.0".into(),
             tags: vec![],
             groups: vec![],
+            kind: Default::default(),
             body: "How we deploy:\nssh into pg01.prod.internal first\nthen export AWS_KEY=AKIAABCDEFGHIJKLMNOP\n".into(),
         };
         let f = check_skill(&doc, &NoSecrets);

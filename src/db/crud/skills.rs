@@ -5,6 +5,8 @@
 
 use diesel::prelude::*;
 
+use peckboard_skill_format::format::Kind;
+
 use crate::db::Db;
 use crate::db::models::*;
 use crate::db::schema::*;
@@ -104,9 +106,13 @@ impl Db {
 
     // ── Skills + versions ───────────────────────────────────────────────
 
-    pub async fn list_skills(&self) -> anyhow::Result<Vec<SkillRow>> {
+    /// Every installed item of one kind. The kind is a required argument on
+    /// purpose: a caller cannot list "all skills" and get assistant presets
+    /// mixed in by forgetting a filter.
+    pub async fn list_skills(&self, kind: Kind) -> anyhow::Result<Vec<SkillRow>> {
         self.with_conn(move |conn| {
             skills::table
+                .filter(skills::kind.eq(kind.as_str()))
                 .order((skills::name.asc(), skills::id.asc()))
                 .select(SkillRow::as_select())
                 .load(conn)
@@ -115,11 +121,14 @@ impl Db {
         .await
     }
 
-    pub async fn get_skill(&self, id: &str) -> anyhow::Result<Option<SkillRow>> {
+    /// The item with this id, only if it is of `kind` (an assistant
+    /// preset's id is "not found" to every skill path, and the reverse).
+    pub async fn get_skill(&self, id: &str, kind: Kind) -> anyhow::Result<Option<SkillRow>> {
         let id = id.to_string();
         self.with_conn(move |conn| {
             skills::table
                 .find(&id)
+                .filter(skills::kind.eq(kind.as_str()))
                 .select(SkillRow::as_select())
                 .first(conn)
                 .optional()
@@ -128,7 +137,10 @@ impl Db {
         .await
     }
 
-    /// The installed skill named `name` from `source_id` (None = local).
+    /// The installed item named `name` from `source_id` (None = local), of
+    /// either kind: a name is unique per source across kinds, so this is
+    /// also the "is the name taken" check. Callers that need one kind
+    /// compare `row.kind`.
     pub async fn find_skill(
         &self,
         source_id: Option<&str>,
@@ -562,6 +574,7 @@ mod tests {
             tags: "[]".into(),
             version: "1.0.0".into(),
             created_by: None,
+            kind: "skill".into(),
             created_at: now.clone(),
             updated_at: now,
         }
@@ -609,14 +622,36 @@ mod tests {
                 .await
                 .is_err()
         );
-        let head = db.get_skill("s1").await.unwrap().unwrap();
+        let head = db.get_skill("s1", Kind::Skill).await.unwrap().unwrap();
         assert_eq!(head.version, "1.1.0");
         assert_eq!(head.description, "new");
         assert_eq!(db.list_skill_versions("s1").await.unwrap().len(), 2);
 
+        // An assistant preset shares the table but is invisible to every
+        // skill lookup, and its name is still unique within the source.
+        let mut preset = skill("p1", "coder", None);
+        preset.kind = Kind::Assistant.as_str().into();
+        db.insert_skill_with_version(preset, version("p1", "1.0.0"))
+            .await
+            .unwrap();
+        assert!(db.get_skill("p1", Kind::Skill).await.unwrap().is_none());
+        assert!(db.get_skill("p1", Kind::Assistant).await.unwrap().is_some());
+        assert!(
+            db.list_skills(Kind::Skill)
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.id != "p1")
+        );
+        assert_eq!(db.list_skills(Kind::Assistant).await.unwrap().len(), 1);
+        assert_eq!(
+            db.find_skill(None, "coder").await.unwrap().unwrap().kind,
+            "assistant"
+        );
+
         // Deleting the source cascades its skills.
         assert!(db.delete_skill_source("public").await.unwrap());
-        assert!(db.get_skill("s3").await.unwrap().is_none());
-        assert!(db.get_skill("s1").await.unwrap().is_some());
+        assert!(db.get_skill("s3", Kind::Skill).await.unwrap().is_none());
+        assert!(db.get_skill("s1", Kind::Skill).await.unwrap().is_some());
     }
 }

@@ -2,7 +2,9 @@
 //! info, forks, merge requests — is in [`crate::collab`]).
 //!
 //! Read side (public, cacheable): `GET /index.json`,
-//! `GET /skills/<name>/<version>/SKILL.md`, `GET /groups/<slug>.json`.
+//! `GET /skills/<name>/<version>/SKILL.md`, `GET /groups/<slug>.json`, and
+//! for assistant presets `GET /assistants/index.json`,
+//! `GET /assistants/<name>/<version>/ASSISTANT.md`.
 //!
 //! Write side: `GET /api/challenge?public_key=…` hands out a single-use
 //! nonce (and the PoW a new key must solve); `POST /api/publish` and
@@ -122,6 +124,11 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/index.json", get(index))
         .route("/skills/{name}/{version}/SKILL.md", get(skill_md))
         .route("/groups/{file}", get(group))
+        .route("/assistants/index.json", get(assistants_index))
+        .route(
+            "/assistants/{name}/{version}/ASSISTANT.md",
+            get(assistant_md),
+        )
         .route("/api/challenge", get(challenge))
         .route("/api/publish", post(publish))
         .route("/api/yank", post(yank));
@@ -150,7 +157,9 @@ async fn skill_md(
     // `main` = the current head (after a sync or an unpublished merge), not
     // a release: never cached, gone with the skill.
     if version == "main" {
-        crate::collab::visible(&hub.store(), &name)?;
+        if crate::collab::visible(&hub.store(), &name)?.kind != format::Kind::Skill {
+            return Err(ApiError::not_found("Skill"));
+        }
         let text = hub.repos.open_repo(&name).ok().and_then(|r| {
             crate::git::main_head(&r).and_then(|h| crate::git::skill_at(&r, h).ok().flatten())
         });
@@ -166,17 +175,7 @@ async fn skill_md(
             None => Err(ApiError::not_found("Skill")),
         };
     }
-    match hub.store().served_skill(&hub.repos, &name, &version)? {
-        Some(text) => Ok((
-            [
-                (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
-                (header::CACHE_CONTROL, "public, max-age=300"),
-            ],
-            text,
-        )
-            .into_response()),
-        None => Err(ApiError::not_found("Skill version")),
-    }
+    served_doc(&hub, format::Kind::Skill, &name, &version)
 }
 
 async fn group(State(hub): State<Arc<Hub>>, Path(file): Path<String>) -> ApiResult<Response> {
@@ -189,6 +188,52 @@ async fn group(State(hub): State<Arc<Hub>>, Path(file): Path<String>) -> ApiResu
     match hub.index()?.groups.into_iter().find(|g| g.slug == slug) {
         Some(g) => Ok(([(header::CACHE_CONTROL, "public, max-age=60")], Json(g)).into_response()),
         None => Err(ApiError::not_found("Group")),
+    }
+}
+/// "a skill" / "an assistant preset", for error messages.
+pub(crate) fn kind_phrase(kind: format::Kind) -> &'static str {
+    match kind {
+        format::Kind::Skill => "a skill",
+        format::Kind::Assistant => "an assistant preset",
+    }
+}
+
+async fn assistants_index(State(hub): State<Arc<Hub>>) -> ApiResult<Response> {
+    let idx = hub.assistants_index()?;
+    Ok(([(header::CACHE_CONTROL, "public, max-age=60")], Json(idx)).into_response())
+}
+
+async fn assistant_md(
+    State(hub): State<Arc<Hub>>,
+    Path((name, version)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    served_doc(&hub, format::Kind::Assistant, &name, &version)
+}
+
+/// A released version of `name`, only when the name is of `kind`: a preset
+/// is never served at a skill URL, nor a skill at a preset URL.
+fn served_doc(hub: &Hub, kind: format::Kind, name: &str, version: &str) -> ApiResult<Response> {
+    let what = match kind {
+        format::Kind::Skill => "Skill version",
+        format::Kind::Assistant => "Assistant preset version",
+    };
+    if !format::valid_skill_name(name) {
+        return Err(ApiError::not_found(what));
+    }
+    let store = hub.store();
+    if store.skill(name)?.is_none_or(|r| r.kind != kind) {
+        return Err(ApiError::not_found(what));
+    }
+    match store.served_skill(&hub.repos, name, version)? {
+        Some(text) => Ok((
+            [
+                (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+                (header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            text,
+        )
+            .into_response()),
+        None => Err(ApiError::not_found(what)),
     }
 }
 
@@ -382,6 +427,26 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
         )));
     }
     let fork = format::split_fork_name(&doc.name).is_some();
+    if doc.kind == format::Kind::Assistant {
+        // Forks and merge requests are skill-only for now.
+        if fork {
+            return Err(ApiError::bad_request(
+                "An assistant preset can't have a fork name (name@handle).",
+            ));
+        }
+        if !doc.groups.is_empty() {
+            return Err(ApiError::bad_request(
+                "An assistant preset can't be in a skill group. Remove the groups line.",
+            ));
+        }
+        format::validate_preset(&format::parse_preset_body(&doc.body)).map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_preset",
+                format!("Assistant preset: {e}."),
+            )
+        })?;
+    }
 
     let today = crate::today_utc();
     // Repo lock first (it serializes this name's check-then-write), then
@@ -424,6 +489,18 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
                 ),
             ));
         }
+        // A name keeps the kind of its first publish: installs file the two
+        // kinds apart, so a switch would orphan what they already hold.
+        Some(r) if r.kind != doc.kind => {
+            return Err(ApiError::conflict(
+                "kind_mismatch",
+                format!(
+                    "'{}' was published as {} and stays one. Publish this under another name.",
+                    doc.name,
+                    kind_phrase(r.kind)
+                ),
+            ));
+        }
         _ => {}
     }
     if store.version(&doc.name, &doc.version)?.is_some() {
@@ -435,6 +512,7 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
             ),
         ));
     }
+    // Over the whole document: a preset's title and job are in its body.
     let findings = guard::check_skill(&doc, &NoSecrets);
     if !findings.is_empty() {
         return Err(content_findings(findings));
@@ -458,14 +536,14 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
     drop(store);
     drop(lock);
     hub.invalidate_index();
-    info!(name = %doc.name, version = %doc.version, "published");
+    info!(name = %doc.name, version = %doc.version, kind = doc.kind.as_str(), "published");
     if let Some(parent) = row.and_then(|r| r.parent) {
         crate::collab::refresh_fork(&hub, &doc.name, &parent);
     }
     Ok((
         StatusCode::CREATED,
         Json(PublishResponse {
-            url: hub.skill_url(&doc.name, &doc.version),
+            url: hub.doc_url(doc.kind, &doc.name, &doc.version),
             name: doc.name,
             version: doc.version,
         }),

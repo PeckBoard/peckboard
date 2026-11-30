@@ -676,6 +676,26 @@ and is required to be idempotent.
   (`web/src/voice/assistantName.ts`), matched on the transcript in the
   browser. Room mode (others take the floor when they start answering;
   "everyone, …" asks each in turn) is client-side in the same store.
+- **Assistant presets** (the "Start from" gallery) are items of the skills
+  system with `Kind::Assistant` (`peckboard-skill-format`), not a separate
+  feature: same `skills` table (`kind` column), sources, versions, publish
+  and content guard, so they have the same scopes — private, team (a team
+  skill source) and public (the hub). The wrapper is
+  `src/service/skills/presets.rs`; routes are `/api/assistant-presets*` in
+  `src/routes/assistants.rs`. Rules that keep the two kinds apart:
+  - `Db::list_skills` / `get_skill` and the `service::skills` functions
+    take a **required** `Kind`. Never add a lookup without one: that is
+    what stops a preset being attached to a session as a skill.
+  - A preset is filed under `assistants/<slug>/<version>/ASSISTANT.md` (team
+    repo and hub `/assistants/index.json`), never under `skills/`, so an
+    install that predates presets cannot list one as a skill.
+  - The body of a preset document is a `PresetBody` (title, suggested name,
+    colour, job). `validate_preset` runs wherever one is stored or fetched;
+    change the rules in the format crate only (the hub runs the same check).
+  - Using a preset **copies** its job into the new assistant. Do not add a
+    live link: a changed public preset must never rewrite the instructions
+    of a running assistant.
+  - The five built-ins stay in `service::assistants::TEMPLATES`.
 
 ## Database Upkeep
 

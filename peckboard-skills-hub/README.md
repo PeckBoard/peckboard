@@ -26,6 +26,16 @@ original catalog and publish endpoints:
 | POST   | `/api/publish`                      | `{skill_md, public_key, nonce, pow?, signature}` → 201 `{name, version, url}`                                                              |
 | POST   | `/api/yank`                         | `{name, version, public_key, nonce, signature}` → 200; owner only                                                                          |
 
+Assistant presets (documents with `kind: assistant`, see `API.md`) go
+through the same `/api/publish` and `/api/yank`, but are listed and
+served on their own routes and never in `/index.json`, `/groups/` or at a
+`SKILL.md` URL:
+
+- `GET /assistants/index.json` — the `/index.json` shape, presets only;
+  each entry adds `title`, `assistant_name`, `color` and `author`.
+- `GET /assistants/<name>/<version>/ASSISTANT.md` — `text/markdown`,
+  served like `SKILL.md`.
+
 Signatures are Ed25519 over the UTF-8 bytes of:
 
 ```text

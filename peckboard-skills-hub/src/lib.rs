@@ -13,6 +13,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use peckboard_skill_format::format::Kind;
+
 pub mod admin;
 pub mod api;
 pub mod auth;
@@ -61,6 +63,7 @@ pub fn repos_dir(data_dir: &std::path::Path) -> PathBuf {
 }
 
 type IndexCache = Option<((i64, i64), store::RepoIndex)>;
+type AssistantCache = Option<((i64, i64), store::AssistantIndex)>;
 
 /// The running hub: config, the store, the repos and the in-memory nonce
 /// table.
@@ -69,6 +72,7 @@ pub struct Hub {
     pub store: Mutex<store::Store>,
     pub repos: git::Repos,
     pub nonces: Mutex<auth::Nonces>,
+    assistants_cache: Mutex<AssistantCache>,
     index_cache: Mutex<IndexCache>,
 }
 
@@ -86,6 +90,7 @@ impl Hub {
             store: Mutex::new(store),
             repos,
             nonces: Mutex::new(auth::Nonces::default()),
+            assistants_cache: Mutex::new(None),
             index_cache: Mutex::new(None),
         }))
     }
@@ -122,14 +127,47 @@ impl Hub {
         Ok(idx)
     }
 
-    /// Drop the cached `index.json` (after a write).
+    /// `/assistants/index.json`, cached like [`Hub::index`].
+    pub fn assistants_index(&self) -> anyhow::Result<store::AssistantIndex> {
+        let store = self.store();
+        let stamp = store.change_stamp()?;
+        let mut cache = self
+            .assistants_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((s, idx)) = cache.as_ref()
+            && *s == stamp
+        {
+            return Ok(idx.clone());
+        }
+        let idx = store.assistants_index(&self.repos)?;
+        *cache = Some((stamp, idx.clone()));
+        Ok(idx)
+    }
+
+    /// Drop the cached `index.json` and `assistants/index.json` (after a
+    /// write).
     pub fn invalidate_index(&self) {
         *self.index_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .assistants_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// `https://<domain>/skills/<name>/<version>/SKILL.md`.
     pub fn skill_url(&self, name: &str, version: &str) -> String {
         format!("{}/skills/{name}/{version}/SKILL.md", self.cfg.public_url)
+    }
+
+    /// Where a published version of `kind` is served.
+    pub fn doc_url(&self, kind: Kind, name: &str, version: &str) -> String {
+        format!(
+            "{}/{}/{name}/{version}/{}",
+            self.cfg.public_url,
+            kind.dir(),
+            kind.file()
+        )
     }
 }
 

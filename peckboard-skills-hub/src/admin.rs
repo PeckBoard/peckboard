@@ -153,92 +153,113 @@ pub fn import(
     dir: &Path,
     owner: &str,
 ) -> anyhow::Result<ImportReport> {
-    if !dir.join("skills").is_dir() && !dir.join("groups").is_dir() {
+    if ["skills", "assistants", "groups"]
+        .iter()
+        .all(|d| !dir.join(d).is_dir())
+    {
         anyhow::bail!(
-            "{} has neither skills/ nor groups/ — not a skills repo checkout",
+            "{} has none of skills/, assistants/, groups/ — not a skills repo checkout",
             dir.display()
         );
     }
     let mut rep = ImportReport::default();
-    for skill_dir in subdirs(&dir.join("skills")) {
-        let name = skill_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        if name.contains('@') {
-            rep.skipped.push(format!("{name}: forks can't be imported"));
-            continue;
-        }
-        // Oldest first, so the repo's history runs in version order.
-        let mut labels: Vec<String> = subdirs(&skill_dir)
-            .iter()
-            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-            .collect();
-        format::sort_versions_desc(&mut labels);
-        labels.reverse();
-        for ver_dir in labels.iter().map(|l| skill_dir.join(l)) {
-            let ver = ver_dir
+    // Each kind from its own directory; the document's `kind` must agree.
+    for kind in [format::Kind::Skill, format::Kind::Assistant] {
+        for skill_dir in subdirs(&dir.join(kind.dir())) {
+            let name = skill_dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            let label = format!("{name}@{ver}");
-            let Ok(text) = std::fs::read_to_string(ver_dir.join("SKILL.md")) else {
-                rep.skipped.push(format!("{label}: no SKILL.md"));
-                continue;
-            };
-            let doc = match format::parse_skill(&text) {
-                Ok(d) if d.name == name && d.version == ver => d,
-                Ok(d) => {
-                    rep.skipped.push(format!(
-                        "{label}: frontmatter says {}@{}",
-                        d.name, d.version
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    rep.skipped.push(format!("{label}: {e}"));
-                    continue;
-                }
-            };
-            if let Some(o) = store.skill_owner(&name)?
-                && o != owner
-            {
-                rep.skipped
-                    .push(format!("{label}: name owned by another key"));
+            if name.contains('@') {
+                rep.skipped.push(format!("{name}: forks can't be imported"));
                 continue;
             }
-            if store.version(&name, &ver)?.is_some() {
-                rep.skipped.push(format!("{label}: already present"));
-                continue;
-            }
-            let groups: Vec<String> = doc
-                .groups
+            // Oldest first, so the repo's history runs in version order.
+            let mut labels: Vec<String> = subdirs(&skill_dir)
                 .iter()
-                .filter(|g| format::valid_name(g))
-                .cloned()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
                 .collect();
-            let doc = format::SkillDoc { groups, ..doc };
-            for f in guard::check_skill(&doc, &NoSecrets) {
-                rep.warnings.push(format!(
-                    "{label}: line {} {}: {}",
-                    f.line, f.kind, f.excerpt
-                ));
+            format::sort_versions_desc(&mut labels);
+            labels.reverse();
+            for ver_dir in labels.iter().map(|l| skill_dir.join(l)) {
+                let ver = ver_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let label = format!("{name}@{ver}");
+                let Ok(text) = std::fs::read_to_string(ver_dir.join(kind.file())) else {
+                    rep.skipped.push(format!("{label}: no {}", kind.file()));
+                    continue;
+                };
+                let doc = match format::parse_skill(&text) {
+                    Ok(d) if d.kind != kind => {
+                        rep.skipped.push(format!(
+                            "{label}: kind '{}' filed under {}/",
+                            d.kind.as_str(),
+                            kind.dir()
+                        ));
+                        continue;
+                    }
+                    Ok(d) if d.name == name && d.version == ver => d,
+                    Ok(d) => {
+                        rep.skipped.push(format!(
+                            "{label}: frontmatter says {}@{}",
+                            d.name, d.version
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        rep.skipped.push(format!("{label}: {e}"));
+                        continue;
+                    }
+                };
+                if let Some(r) = store.skill(&name)? {
+                    if r.owner_key != owner {
+                        rep.skipped
+                            .push(format!("{label}: name owned by another key"));
+                        continue;
+                    }
+                    if r.kind != kind {
+                        rep.skipped.push(format!(
+                            "{label}: name already holds {}",
+                            crate::api::kind_phrase(r.kind)
+                        ));
+                        continue;
+                    }
+                }
+                if store.version(&name, &ver)?.is_some() {
+                    rep.skipped.push(format!("{label}: already present"));
+                    continue;
+                }
+                let groups: Vec<String> = doc
+                    .groups
+                    .iter()
+                    .filter(|g| format::valid_name(g))
+                    .cloned()
+                    .collect();
+                let doc = format::SkillDoc { groups, ..doc };
+                for f in guard::check_skill(&doc, &NoSecrets) {
+                    rep.warnings.push(format!(
+                        "{label}: line {} {}: {}",
+                        f.line, f.kind, f.excerpt
+                    ));
+                }
+                let lock = repos.lock(&name);
+                commit_version(
+                    store,
+                    repos,
+                    &lock,
+                    owner,
+                    &doc,
+                    &text,
+                    None,
+                    &format!("Import {ver}"),
+                    None,
+                )?;
+                rep.imported.push(label);
             }
-            let lock = repos.lock(&name);
-            commit_version(
-                store,
-                repos,
-                &lock,
-                owner,
-                &doc,
-                &text,
-                None,
-                &format!("Import {ver}"),
-                None,
-            )?;
-            rep.imported.push(label);
         }
     }
 
@@ -283,7 +304,11 @@ pub fn import(
         }
         rep.groups += 1;
         for member in &g.skills {
-            if store.skill_owner(member)?.as_deref() != Some(owner) {
+            // A preset is never a group member (see `Store::insert_version`).
+            if store
+                .skill(member)?
+                .is_none_or(|r| r.owner_key != owner || r.kind != format::Kind::Skill)
+            {
                 continue;
             }
             for v in store.versions_of(member)? {
@@ -314,8 +339,15 @@ pub fn list(store: &Store) -> anyhow::Result<String> {
     let mut last = String::new();
     for v in store.all_versions()? {
         if v.name != last {
-            let owner = store.skill_owner(&v.name)?.unwrap_or_default();
-            out.push_str(&format!("{}  owner={owner}\n", v.name));
+            let (owner, kind) = store
+                .skill(&v.name)?
+                .map(|r| (r.owner_key, r.kind))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "{}  kind={}  owner={owner}\n",
+                v.name,
+                kind.as_str()
+            ));
             last = v.name.clone();
         }
         let flags = match (v.yanked, v.removed) {

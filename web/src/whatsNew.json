@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.1.178",
+    "date": "2026-11-30",
+    "highlights": [
+      "Assistant presets are now yours to make and share. In the assistant dialog, \"Save as preset…\" keeps a job you want to reuse, and it then shows up under \"Start from\" next to the built-in ones.",
+      "\"Browse more…\" lists your own presets, your team's and public ones. You can read a preset's job before using it.",
+      "A preset can be shared with a team repository or published for everyone, the same way a skill is. The text is checked for secrets first.",
+      "Using a preset copies its job into the new assistant, so a later change to a shared preset never changes an assistant you already have."
+    ]
+  },
+  {
     "version": "0.1.177",
     "date": "2026-11-30",
     "highlights": [

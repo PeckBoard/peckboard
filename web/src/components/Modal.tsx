@@ -45,6 +45,9 @@ interface ModalProps {
   children: ReactNode
 }
 
+/** Escape presses a modal already closed on (see the key handler). */
+const escapesHandled = new WeakSet<KeyboardEvent>()
+
 /**
  * Portal-rendered modal shell. All app modals should go through this so
  * they escape any scrollable / transformed ancestor (e.g. the kanban
@@ -85,8 +88,13 @@ export default function Modal({
     if (!handleEscape || !onClose) return
     const onKey = (e: KeyboardEvent) => {
       // Stacked modals (e.g. New Folder over New Session) each listen on
-      // `document`; only the top-most one should close.
-      if (e.key === 'Escape' && isTopDialog(panelRef.current)) onClose()
+      // `document`; only the top-most one should close. One key press closes
+      // one modal: React re-renders between two listeners of the same event,
+      // so once the top modal is gone the one under it would see itself on
+      // top and close too.
+      if (e.key !== 'Escape' || escapesHandled.has(e) || !isTopDialog(panelRef.current)) return
+      escapesHandled.add(e)
+      onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)

@@ -98,6 +98,7 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_lookup_indexes(conn)?;
     ensure_provider_limits_table(conn)?;
     ensure_project_status_log_table(conn)?;
+    ensure_skills_kind_column(conn)?;
     Ok(())
 }
 
@@ -461,6 +462,23 @@ fn ensure_remote_device_enrollments_table(conn: &mut SqliteConnection) -> anyhow
          ON remote_device_enrollments(state)",
     )
     .execute(conn)?;
+    Ok(())
+}
+
+/// Heal DBs that predate `1796058552_skills_kind`, whose `ALTER TABLE …
+/// ADD COLUMN` can't be made idempotent. Every existing row is a skill, as
+/// in the migration. Skipped when the `skills` table itself is missing.
+fn ensure_skills_kind_column(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(skills)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    if !existing.iter().any(|c| c == "kind") {
+        tracing::info!("Repairing schema: adding skills.kind");
+        sql_query("ALTER TABLE skills ADD COLUMN kind TEXT NOT NULL DEFAULT 'skill'")
+            .execute(conn)?;
+    }
     Ok(())
 }
 

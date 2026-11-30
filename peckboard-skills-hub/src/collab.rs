@@ -95,6 +95,16 @@ pub(crate) fn visible(store: &Store, name: &str) -> ApiResult<SkillRow> {
     Ok(row)
 }
 
+/// Forks and merge requests are skill-only in this version: a preset
+/// fork would need its own merge rules (the body is a preset, not prose).
+fn unsupported_kind() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "unsupported_kind",
+        "Assistant presets can't be forked or merged into. Publish your own preset instead.",
+    )
+}
+
 fn not_mergeable(msg: impl Into<String>) -> ApiError {
     ApiError::conflict("not_mergeable", msg)
 }
@@ -380,7 +390,9 @@ async fn fork(
     };
     let handle = {
         let store = hub.store();
-        visible(&store, &req.name)?;
+        if visible(&store, &req.name)?.kind != format::Kind::Skill {
+            return Err(unsupported_kind());
+        }
         if store.fork_by(&req.name, &s.key)?.is_some() {
             return Err(already());
         }
@@ -682,7 +694,13 @@ async fn open_mr(
                 "Only the fork's owner can open a merge request from it.",
             ));
         }
-        let owner = store.skill_owner(&parent)?.unwrap_or_default();
+        let target = store
+            .skill(&parent)?
+            .ok_or_else(|| ApiError::not_found("Skill"))?;
+        if target.kind != format::Kind::Skill {
+            return Err(unsupported_kind());
+        }
+        let owner = target.owner_key;
         (parent, owner)
     };
     refresh_fork(&hub, &req.fork, &parent);

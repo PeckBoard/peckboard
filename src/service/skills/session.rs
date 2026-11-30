@@ -58,7 +58,9 @@ pub async fn resolve(db: &Db, session_id: &str) -> anyhow::Result<Vec<ResolvedSk
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let skills = db.list_skills().await?;
+    // Skills only: an assistant preset shares the table but is never
+    // something a session loads.
+    let skills = db.list_skills(super::Kind::Skill).await?;
     let groups = db.list_skill_groups().await?;
     let members = super::group_members(&groups, &db.list_skill_group_members().await?);
     let subs = db.list_skill_subscriptions().await?;

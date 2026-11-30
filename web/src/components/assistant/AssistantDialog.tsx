@@ -12,21 +12,14 @@ import { foldAssistantName, isReservedAssistantName } from '../../voice/assistan
 import ConfirmDialog from '../ConfirmDialog'
 import FieldError from '../FieldError'
 import Modal from '../Modal'
+import { originLabel, presetTemplateKey } from '../../store/assistantPresets'
+import AssistantColorPicker from './AssistantColorPicker'
+import AssistantPresetBrowser from './AssistantPresetBrowser'
+import AssistantPresetEditor from './AssistantPresetEditor'
+import { ASSISTANT_COLORS } from './assistantColors'
 
 const MAX_NAME = 24
 const MAX_JOB = 4000
-
-/** The colours an assistant can wear on its chip. */
-const ASSISTANT_COLORS: { value: string; label: string }[] = [
-  { value: '#3b82f6', label: 'Blue' },
-  { value: '#10b981', label: 'Green' },
-  { value: '#f59e0b', label: 'Amber' },
-  { value: '#ef4444', label: 'Red' },
-  { value: '#8b5cf6', label: 'Violet' },
-  { value: '#ec4899', label: 'Pink' },
-  { value: '#14b8a6', label: 'Teal' },
-  { value: '#64748b', label: 'Slate' },
-]
 
 /** Same rules as the server (`db::crud::assistants::validate_name`): the
  *  name is spoken and matched against speech, so it may not be a word the
@@ -67,12 +60,18 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   const saveAssistant = useVoiceStore((s) => s.saveAssistant)
   const deleteAssistant = useVoiceStore((s) => s.deleteAssistant)
   const prefs = useVoiceStore((s) => s.prefs)
+  const loadAssistants = useVoiceStore((s) => s.loadAssistants)
 
   const [name, setName] = useState(assistant?.name ?? '')
   const [job, setJob] = useState(assistant?.job ?? '')
   const [voice, setVoice] = useState(assistant?.voice ?? '')
   const [color, setColor] = useState(assistant?.color ?? ASSISTANT_COLORS[0].value)
   const [template, setTemplate] = useState<string | null>(assistant?.template ?? null)
+  // The gallery card picked (its id), shown pressed; `template` is what is sent.
+  const [pickedId, setPickedId] = useState<string | null>(null)
+  const [browsing, setBrowsing] = useState(false)
+  const [savingPreset, setSavingPreset] = useState(false)
+  const [savedPreset, setSavedPreset] = useState<string | null>(null)
   const [makeDefault, setMakeDefault] = useState(false)
   const [touched, setTouched] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -98,12 +97,15 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   // assistant may have been deleted elsewhere since), it is only stated.
   const reason = nameErr || jobErr
 
-  const applyTemplate = (t: AssistantTemplate) => {
-    setTemplate(t.id)
+  /** Fill the form from a gallery card or a preset picked in the browser.
+   *  The assistant records the preset's slug (a built-in has only its id). */
+  const applyTemplate = (t: Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'>) => {
+    setPickedId(t.id)
+    setTemplate(presetTemplateKey({ id: t.id, slug: t.slug ?? null }))
     setJob(t.job)
     setColor(t.color)
     // Keep a name the user already typed; suggest one otherwise, unless taken.
-    if (!name.trim() && !nameProblem(t.name, others)) setName(t.name)
+    if (!name.trim() && t.name && !nameProblem(t.name, others)) setName(t.name)
   }
 
   const preview = () => {
@@ -195,7 +197,7 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
         Each assistant has its own name, job, voice and conversation. Say its name to talk to it.
       </p>
       <form onSubmit={submit}>
-        {!assistant && templates.length > 0 && (
+        {!assistant && (
           <div className="form-field">
             <span className="form-label" id="assistant-template-label">
               Start from
@@ -205,20 +207,44 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
               role="group"
               aria-labelledby="assistant-template-label"
             >
-              {templates.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className="assistant-template"
-                  aria-pressed={template === t.id}
-                  data-testid={`assistant-template-${t.id}`}
-                  onClick={() => applyTemplate(t)}
-                >
-                  <span className="assistant-template-dot" style={{ background: t.color }} />
-                  <span className="assistant-template-title">{t.title}</span>
-                  <span className="assistant-template-summary">{t.summary}</span>
-                </button>
-              ))}
+              {templates.map((t) => {
+                const tag = t.origin
+                  ? originLabel({ origin: t.origin, source_name: t.source_name ?? null })
+                  : null
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="assistant-template"
+                    aria-pressed={pickedId === t.id}
+                    data-testid={`assistant-template-${t.id}`}
+                    onClick={() => applyTemplate(t)}
+                  >
+                    <span className="assistant-template-dot" style={{ background: t.color }} />
+                    <span className="assistant-template-title">{t.title}</span>
+                    {tag && (
+                      <span
+                        className="assistant-template-origin"
+                        data-testid={`assistant-template-origin-${t.id}`}
+                      >
+                        {tag}
+                      </span>
+                    )}
+                    <span className="assistant-template-summary">{t.summary}</span>
+                  </button>
+                )
+              })}
+              <button
+                type="button"
+                className="assistant-template assistant-template--more"
+                onClick={() => setBrowsing(true)}
+                data-testid="assistant-presets-browse"
+              >
+                <span className="assistant-template-title">Browse more…</span>
+                <span className="assistant-template-summary">
+                  Your presets, your team&rsquo;s, and public ones
+                </span>
+              </button>
             </div>
           </div>
         )}
@@ -258,6 +284,31 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
             data-testid="assistant-job"
           />
           <FieldError message={jobErr} testId="assistant-job-error" />
+          <div className="assistant-save-preset-row">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => {
+                setSavedPreset(null)
+                setSavingPreset(true)
+              }}
+              disabled={!job.trim() || busy}
+              data-testid="assistant-save-preset"
+            >
+              Save as preset…
+            </button>
+            {!job.trim() ? (
+              <span className="form-actions-reason" data-testid="assistant-save-preset-reason">
+                Write a job first
+              </span>
+            ) : (
+              savedPreset && (
+                <span className="form-hint" role="status" data-testid="assistant-save-preset-done">
+                  Saved “{savedPreset}” as a preset.
+                </span>
+              )
+            )}
+          </div>
         </div>
 
         <div className="form-field">
@@ -329,26 +380,12 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
           <span className="form-label" id="assistant-color-label">
             Colour
           </span>
-          <div
-            className="assistant-color-row"
-            role="radiogroup"
-            aria-labelledby="assistant-color-label"
-          >
-            {ASSISTANT_COLORS.map((c) => (
-              <button
-                key={c.value}
-                type="button"
-                role="radio"
-                aria-checked={color === c.value}
-                aria-label={c.label}
-                title={c.label}
-                className="assistant-color-swatch"
-                style={{ background: c.value }}
-                data-testid={`assistant-color-${c.label.toLowerCase()}`}
-                onClick={() => setColor(c.value)}
-              />
-            ))}
-          </div>
+          <AssistantColorPicker
+            value={color}
+            onChange={setColor}
+            labelledBy="assistant-color-label"
+            testIdPrefix="assistant-color"
+          />
         </div>
 
         {assistant && !assistant.is_default && (
@@ -398,6 +435,27 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
           </button>
         </div>
       </form>
+      {browsing && (
+        <AssistantPresetBrowser
+          onUse={(p) => {
+            applyTemplate(p)
+            setBrowsing(false)
+          }}
+          onClose={() => setBrowsing(false)}
+        />
+      )}
+      {savingPreset && (
+        <AssistantPresetEditor
+          initial={{ title: '', summary: '', name: name.trim(), color, job: job.trim() }}
+          onClose={() => setSavingPreset(false)}
+          onSaved={(p) => {
+            setSavingPreset(false)
+            setSavedPreset(p.title)
+            // The gallery shows it now, not only after the WS push.
+            void loadAssistants()
+          }}
+        />
+      )}
     </Modal>
   )
 }

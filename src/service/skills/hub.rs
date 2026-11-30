@@ -906,14 +906,23 @@ mod tests {
             body: "# Changelog\n\nOne line per change.\n".into(),
             version: None,
         };
-        let mine = skills::create(&db, &admin, mk("my-skill")).await.unwrap();
-        let taken = skills::create(&db, &admin, mk("taken-skill"))
+        let mine = skills::create(&db, &admin, skills::Kind::Skill, mk("my-skill"))
+            .await
+            .unwrap();
+        let taken = skills::create(&db, &admin, skills::Kind::Skill, mk("taken-skill"))
             .await
             .unwrap();
 
-        let ok = skills::publish(&db, data_dir.path(), &admin, &mine.id.unwrap(), &source.id)
-            .await
-            .unwrap();
+        let ok = skills::publish(
+            &db,
+            data_dir.path(),
+            &admin,
+            skills::Kind::Skill,
+            &mine.id.unwrap(),
+            &source.id,
+        )
+        .await
+        .unwrap();
         assert_eq!(ok["published"], true);
         assert_eq!(ok["name"], "my-skill");
         assert_eq!(ok["version"], "1.0.0");
@@ -926,15 +935,62 @@ mod tests {
         );
         assert!(!data_dir.path().join("skills/public-outbox").exists());
 
-        let err = skills::publish(&db, data_dir.path(), &admin, &taken.id.unwrap(), &source.id)
-            .await
-            .unwrap_err();
+        let err = skills::publish(
+            &db,
+            data_dir.path(),
+            &admin,
+            skills::Kind::Skill,
+            &taken.id.unwrap(),
+            &source.id,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.status(), 409);
         assert_eq!(err.body()["code"], "name_taken");
         assert!(
             err.to_string()
                 .contains("Another PeckBoard already published a skill called taken-skill"),
             "{err}"
+        );
+
+        // An assistant preset goes through the same signed publish; only
+        // where it is filed differs.
+        let preset = skills::presets::create(
+            &db,
+            &admin,
+            skills::presets::PresetInput {
+                title: "Release Manager".into(),
+                summary: "Keeps releases moving".into(),
+                name: "Rel".into(),
+                color: "#10b981".into(),
+                job: "You look after releases.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let shared = skills::presets::share(&db, data_dir.path(), &admin, &preset.id, &source.id)
+            .await
+            .unwrap();
+        assert_eq!(shared["published"], true);
+        assert_eq!(shared["name"], "release-manager");
+        assert_eq!(
+            shared["path"],
+            "assistants/release-manager/1.0.0/ASSISTANT.md"
+        );
+        // A preset's id is not a skill: the skill publish path refuses it.
+        assert_eq!(
+            skills::publish(
+                &db,
+                data_dir.path(),
+                &admin,
+                skills::Kind::Skill,
+                &preset.id,
+                &source.id
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            404
         );
     }
 

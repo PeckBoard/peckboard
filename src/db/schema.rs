@@ -1038,6 +1038,7 @@ diesel::table! {
         created_by -> Nullable<Text>,
         created_at -> Text,
         updated_at -> Text,
+        kind -> Text,
     }
 }
 

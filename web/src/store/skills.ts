@@ -95,7 +95,9 @@ export class GuardError extends Error {
   }
 }
 
-async function readJson<T>(res: Response): Promise<T> {
+/** Shared with `store/assistantPresets.ts`: the same error shapes (`{error}`,
+ *  and the content check's 422 `{findings}`) come back from both. */
+export async function readJson<T>(res: Response): Promise<T> {
   if (res.ok) {
     if (res.status === 204) return undefined as T
     const text = await res.text()
@@ -116,7 +118,7 @@ function listOf<T>(body: unknown, key: string): T[] {
   return Array.isArray(v) ? (v as T[]) : []
 }
 
-function send(url: string, method: string, data?: unknown): Promise<Response> {
+export function send(url: string, method: string, data?: unknown): Promise<Response> {
   return authedFetch(url, {
     method,
     headers: data === undefined ? undefined : { 'Content-Type': 'application/json' },
@@ -124,7 +126,7 @@ function send(url: string, method: string, data?: unknown): Promise<Response> {
   })
 }
 
-function qs(params: Record<string, string | undefined>): string {
+export function qs(params: Record<string, string | undefined>): string {
   const p = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) if (v) p.set(k, v)
   const s = p.toString()

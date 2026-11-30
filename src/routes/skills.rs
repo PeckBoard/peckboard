@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::auth::middleware::{AuthUser, require_auth, require_session_access};
-use crate::service::skills::{self, Actor, SkillError, collab};
+use crate::service::skills::{self, Actor, Kind, SkillError, collab};
 use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -131,6 +131,7 @@ async fn list_skills(
 ) -> Result<impl IntoResponse, ApiError> {
     let items = skills::list(
         &state.db,
+        Kind::Skill,
         q.q.as_deref(),
         q.scope.as_deref(),
         q.group.as_deref(),
@@ -166,7 +167,7 @@ async fn create_skill(
     Extension(user): Extension<AuthUser>,
     Json(body): Json<skills::CreateSkill>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let v = skills::create(&state.db, &actor(&user), body)
+    let v = skills::create(&state.db, &actor(&user), Kind::Skill, body)
         .await
         .map_err(api_err)?;
     Ok((StatusCode::CREATED, Json(v)))
@@ -176,7 +177,10 @@ async fn get_skill(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    skills::get(&state.db, &id).await.map(Json).map_err(api_err)
+    skills::get(&state.db, Kind::Skill, &id)
+        .await
+        .map(Json)
+        .map_err(api_err)
 }
 
 async fn get_version(
@@ -195,7 +199,7 @@ async fn update_skill(
     Path(id): Path<String>,
     Json(body): Json<skills::UpdateSkill>,
 ) -> Result<impl IntoResponse, ApiError> {
-    skills::update(&state.db, &actor(&user), &id, body)
+    skills::update(&state.db, &actor(&user), Kind::Skill, &id, body)
         .await
         .map(Json)
         .map_err(api_err)
@@ -206,7 +210,7 @@ async fn delete_skill(
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    skills::delete(&state.db, &actor(&user), &id)
+    skills::delete(&state.db, &actor(&user), Kind::Skill, &id)
         .await
         .map_err(api_err)?;
     Ok(StatusCode::NO_CONTENT)
@@ -229,6 +233,7 @@ async fn subscribe(
         &state.db,
         &state.config.data_dir,
         &actor(&user),
+        Kind::Skill,
         &body.source_id,
         &body.name,
         body.version,
@@ -267,7 +272,7 @@ async fn unsubscribe(
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    skills::unsubscribe(&state.db, &actor(&user), &id)
+    skills::unsubscribe(&state.db, &actor(&user), Kind::Skill, &id)
         .await
         .map_err(api_err)?;
     Ok(StatusCode::NO_CONTENT)
@@ -288,6 +293,7 @@ async fn publish(
         &state.db,
         &state.config.data_dir,
         &actor(&user),
+        Kind::Skill,
         &id,
         &body.target_source_id,
     )

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { Event } from '../types/api'
 import { authedFetch } from './auth'
+import type { AssistantPreset } from './assistantPresets'
 import { useWsStore } from './ws'
 import {
   getSpeechEngine,
@@ -185,8 +186,13 @@ export interface AssistantInfo {
   working: boolean
 }
 
-/** A ready-made assistant in the "Add assistant" gallery. */
-export interface AssistantTemplate {
+/** A ready-made assistant in the "Add assistant" gallery: the built-ins
+ *  first, then this install's presets (`store/assistantPresets.ts`). Every
+ *  gallery entry is installed, so its job is always there. The preset fields
+ *  are optional: an older server sends built-ins without them. */
+export interface AssistantTemplate extends Partial<
+  Omit<AssistantPreset, 'id' | 'title' | 'summary' | 'name' | 'job' | 'icon' | 'color'>
+> {
   id: string
   title: string
   summary: string

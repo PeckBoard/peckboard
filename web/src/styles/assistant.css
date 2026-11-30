@@ -1425,6 +1425,9 @@
   box-shadow: 0 0 0 1px var(--ring);
 }
 .assistant-template-dot {
+  /* On the first line of the title, also when a long title wraps. */
+  align-self: start;
+  margin-top: 5px;
   width: 10px;
   height: 10px;
   border-radius: var(--radius-full);
@@ -1438,6 +1441,93 @@
   font-size: var(--text-xs);
   line-height: 1.35;
   opacity: 0.75;
+}
+/* Where a preset came from ("Private", a team's name, "Public"); built-ins
+   have none. It sits after the title and wraps under it on a narrow card. */
+.assistant-template-origin {
+  grid-column: 2;
+  justify-self: start;
+  max-width: 100%;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+.assistant-template--more {
+  grid-template-columns: 1fr;
+  border-style: dashed;
+  background: transparent;
+}
+.assistant-save-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.assistant-save-preset-row .form-actions-reason,
+.assistant-save-preset-row .form-hint {
+  margin: 0;
+}
+.assistant-preset-tabs {
+  flex-wrap: wrap;
+}
+/* The catalog list scrolls inside the browser so its tabs, search and Close
+   stay on screen. */
+.assistant-preset-list {
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+  margin-bottom: var(--space-3);
+}
+/* A row is two lines: the title, then where it is from and its summary.
+   Both wrap instead of pushing the row menu out of the dialog (a long
+   title, a phone-width screen). */
+.assistant-preset-list .list-view-item {
+  flex-wrap: wrap;
+  min-width: 0;
+  row-gap: 2px;
+}
+.assistant-preset-list .list-view-name {
+  display: flex;
+  flex: 1 1 100%;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.assistant-preset-list .list-view-meta {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.assistant-preset-list .skill-row-desc {
+  white-space: normal;
+}
+.assistant-preset-list .assistant-template-dot {
+  flex: none;
+}
+.assistant-preset-job {
+  max-height: 240px;
+  overflow-y: auto;
+  margin: var(--space-1) 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.assistant-preset-detail-actions {
+  flex-wrap: wrap;
 }
 .assistant-voice-row {
   display: flex;

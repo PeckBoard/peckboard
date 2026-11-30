@@ -10,7 +10,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use peckboard::db::Db;
 use peckboard::db::models::{NewFolder, NewSession};
-use peckboard::service::skills::{self, Actor, CreateSkill, SkillError, SourceInput, UpdateSkill};
+use peckboard::service::skills::{
+    self, Actor, CreateSkill, Kind, SkillError, SourceInput, UpdateSkill,
+};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -78,9 +80,14 @@ fn git(dir: &Path, args: &[&str]) {
 async fn local_skills_version_group_and_resolve_for_a_session() {
     let db = Db::in_memory().unwrap();
     seed_session(&db, "s1").await;
-    let a = skills::create(&db, &admin(), create("alpha", "v1 body", &["g1"]))
-        .await
-        .unwrap();
+    let a = skills::create(
+        &db,
+        &admin(),
+        Kind::Skill,
+        create("alpha", "v1 body", &["g1"]),
+    )
+    .await
+    .unwrap();
     assert_eq!(a.version, "1.0.0");
     assert_eq!(a.groups, vec!["g1"]);
     let id = a.id.clone().unwrap();
@@ -88,6 +95,7 @@ async fn local_skills_version_group_and_resolve_for_a_session() {
     let a2 = skills::update(
         &db,
         &admin(),
+        Kind::Skill,
         &id,
         UpdateSkill {
             body: Some("v2 body".into()),
@@ -109,14 +117,19 @@ async fn local_skills_version_group_and_resolve_for_a_session() {
         user_id: Some("u2".into()),
         is_admin: false,
     };
-    let err = skills::update(&db, &other, &id, UpdateSkill::default())
+    let err = skills::update(&db, &other, Kind::Skill, &id, UpdateSkill::default())
         .await
         .unwrap_err();
     assert!(matches!(err, SkillError::Forbidden(_)), "{err}");
 
-    skills::create(&db, &admin(), create("beta", "beta body", &["g1"]))
-        .await
-        .unwrap();
+    skills::create(
+        &db,
+        &admin(),
+        Kind::Skill,
+        create("beta", "beta body", &["g1"]),
+    )
+    .await
+    .unwrap();
     // Direct alpha + group g1 (alpha, beta): alpha stays direct, beta comes
     // in through the group.
     let out = skills::set_session_skills(&db, "s1", vec!["alpha".into()], vec!["g1".into()])
@@ -198,11 +211,16 @@ async fn team_source_publish_sync_subscribe_pin_and_guard() {
     .unwrap();
 
     // Publish a local skill to the (empty) team repo.
-    let local = skills::create(&db, &admin(), create("deploy-notes", "Step one", &[]))
-        .await
-        .unwrap();
+    let local = skills::create(
+        &db,
+        &admin(),
+        Kind::Skill,
+        create("deploy-notes", "Step one", &[]),
+    )
+    .await
+    .unwrap();
     let lid = local.id.clone().unwrap();
-    let r = skills::publish(&db, &data_dir, &admin(), &lid, &team.id)
+    let r = skills::publish(&db, &data_dir, &admin(), Kind::Skill, &lid, &team.id)
         .await
         .unwrap();
     assert_eq!(r["committed"], true);
@@ -210,6 +228,7 @@ async fn team_source_publish_sync_subscribe_pin_and_guard() {
     skills::update(
         &db,
         &admin(),
+        Kind::Skill,
         &lid,
         UpdateSkill {
             body: Some("Step two".into()),
@@ -218,7 +237,7 @@ async fn team_source_publish_sync_subscribe_pin_and_guard() {
     )
     .await
     .unwrap();
-    skills::publish(&db, &data_dir, &admin(), &lid, &team.id)
+    skills::publish(&db, &data_dir, &admin(), Kind::Skill, &lid, &team.id)
         .await
         .unwrap();
 
@@ -246,6 +265,7 @@ async fn team_source_publish_sync_subscribe_pin_and_guard() {
         &db,
         &data_dir,
         &admin(),
+        Kind::Skill,
         &team.id,
         "deploy-notes",
         Some("1.0.0".into()),
@@ -301,13 +321,21 @@ async fn team_source_publish_sync_subscribe_pin_and_guard() {
     let leaky = skills::create(
         &db,
         &admin(),
+        Kind::Skill,
         create("leaky", "use ghp_abcdefghijklmnopqrstuvwxyz0123456789", &[]),
     )
     .await
     .unwrap();
-    let err = skills::publish(&db, &data_dir, &admin(), &leaky.id.unwrap(), &team.id)
-        .await
-        .unwrap_err();
+    let err = skills::publish(
+        &db,
+        &data_dir,
+        &admin(),
+        Kind::Skill,
+        &leaky.id.unwrap(),
+        &team.id,
+    )
+    .await
+    .unwrap_err();
     match &err {
         SkillError::Proprietary(f) => assert_eq!(f[0].kind, "github_token"),
         other => panic!("expected proprietary_content, got {other}"),
@@ -355,6 +383,199 @@ async fn team_source_publish_sync_subscribe_pin_and_guard() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// An assistant preset travels through a team source like a skill, in its
+/// own directory: a teammate's install finds it in the catalog, reads its
+/// job, adds it to its gallery, and follows a later version. No skill
+/// surface ever lists it.
+#[tokio::test]
+async fn a_team_shares_an_assistant_preset() {
+    use skills::presets::{self, PresetInput};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("remote.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare"]);
+    let source = |name: &str| SourceInput {
+        kind: "team".into(),
+        name: name.into(),
+        url: bare.to_string_lossy().to_string(),
+        branch: Some("main".into()),
+        secret_ref: None,
+    };
+
+    // The author's install.
+    let author_db = Db::in_memory().unwrap();
+    let author_dir = tmp.path().join("author");
+    let team = skills::create_source(&author_db, &admin(), source("Team"))
+        .await
+        .unwrap();
+    let input = |job: &str| PresetInput {
+        title: "Release Manager".into(),
+        summary: "Keeps the release train moving".into(),
+        name: "Rel".into(),
+        color: "#10b981".into(),
+        job: job.into(),
+    };
+    let mine = presets::create(&author_db, &admin(), input("You look after releases."))
+        .await
+        .unwrap();
+    let r = presets::share(&author_db, &author_dir, &admin(), &mine.id, &team.id)
+        .await
+        .unwrap();
+    assert_eq!(r["committed"], true);
+    assert_eq!(r["path"], "assistants/release-manager/1.0.0/ASSISTANT.md");
+    // A skill shared to the same repo, to prove the two stay apart.
+    let skill = skills::create(
+        &author_db,
+        &admin(),
+        Kind::Skill,
+        create("deploy-notes", "Step one", &[]),
+    )
+    .await
+    .unwrap();
+    skills::publish(
+        &author_db,
+        &author_dir,
+        &admin(),
+        Kind::Skill,
+        &skill.id.unwrap(),
+        &team.id,
+    )
+    .await
+    .unwrap();
+
+    // The repo: each kind in its own directory, and the generated skill
+    // index (what an install that predates presets reads) has no preset.
+    let check = tmp.path().join("check");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "main",
+            &bare.to_string_lossy(),
+            "check",
+        ],
+    );
+    assert!(
+        check
+            .join("assistants/release-manager/1.0.0/ASSISTANT.md")
+            .is_file()
+    );
+    assert!(!check.join("skills/release-manager").exists());
+    let index = std::fs::read_to_string(check.join("index.json")).unwrap();
+    assert!(index.contains("deploy-notes"), "{index}");
+    assert!(!index.contains("release-manager"), "{index}");
+
+    // A teammate's install.
+    let db = Db::in_memory().unwrap();
+    let data_dir = tmp.path().join("mate");
+    seed_session(&db, "s1").await;
+    let mate_team = skills::create_source(&db, &admin(), source("Team"))
+        .await
+        .unwrap();
+    let found = presets::browse(&db, &data_dir, None, None).await.unwrap();
+    let items = found["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{found}");
+    assert_eq!(items[0]["title"], "Release Manager");
+    assert_eq!(items[0]["origin"], "team");
+    assert_eq!(items[0]["source_name"], "Team");
+    assert_eq!(items[0]["installed"], false);
+    assert_eq!(items[0]["job"], Value::Null);
+    // The skill catalog of the same repo lists the skill only.
+    let catalog = skills::search(&db, &data_dir, None, Some(&mate_team.id))
+        .await
+        .unwrap();
+    let names: Vec<&str> = catalog["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["deploy-notes"]);
+
+    // Read the job before using it, then add it.
+    let seen = presets::preview(&db, &data_dir, &mate_team.id, "release-manager")
+        .await
+        .unwrap();
+    assert_eq!(seen.job.as_deref(), Some("You look after releases."));
+    assert!(!seen.installed);
+    let added = presets::add(&db, &data_dir, &admin(), &mate_team.id, "release-manager")
+        .await
+        .unwrap();
+    assert_eq!(added.origin, "team");
+    assert!(added.installed && !added.editable);
+    assert_eq!(added.name, "Rel");
+    let gallery = presets::gallery(&db).await;
+    assert_eq!(gallery.last().unwrap().id, added.id);
+    // It is not a skill here either: not listed, not assignable.
+    assert!(
+        skills::list(&db, Kind::Skill, None, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        skills::set_session_skills(&db, "s1", vec![added.id.clone()], vec![])
+            .await
+            .is_err()
+    );
+    // A shared preset is read-only where it was added.
+    assert!(
+        presets::update(&db, &admin(), &added.id, input("Changed here."))
+            .await
+            .is_err()
+    );
+
+    // The author changes it and shares again; a sync moves the teammate's
+    // copy to the new version.
+    presets::update(
+        &author_db,
+        &admin(),
+        &mine.id,
+        input("You look after releases and hotfixes."),
+    )
+    .await
+    .unwrap();
+    presets::share(&author_db, &author_dir, &admin(), &mine.id, &team.id)
+        .await
+        .unwrap();
+    let synced = skills::sync_source(&db, &data_dir, &admin(), &mate_team.id)
+        .await
+        .unwrap();
+    assert_eq!(synced.last_error, None);
+    let now = presets::installed(&db).await.unwrap();
+    assert_eq!(now[0].version.as_deref(), Some("1.0.1"));
+    assert_eq!(
+        now[0].job.as_deref(),
+        Some("You look after releases and hotfixes.")
+    );
+
+    // A job carrying a credential is refused before it leaves the host.
+    let leaky = presets::create(
+        &author_db,
+        &admin(),
+        PresetInput {
+            title: "Leaky".into(),
+            job: "Log in with ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            ..input("x")
+        },
+    )
+    .await
+    .unwrap();
+    let err = presets::share(&author_db, &author_dir, &admin(), &leaky.id, &team.id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SkillError::Proprietary(_)), "{err}");
+
+    // Removing it only takes it out of this gallery.
+    presets::remove(&db, &admin(), &added.id).await.unwrap();
+    assert!(presets::installed(&db).await.unwrap().is_empty());
+    let again = presets::browse(&db, &data_dir, None, None).await.unwrap();
+    assert_eq!(again["items"][0]["installed"], false);
 }
 
 async fn build_state() -> (Arc<peckboard::state::AppState>, String) {

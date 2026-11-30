@@ -1283,3 +1283,152 @@ async fn blob_storage_migrates_into_git() {
         StatusCode::NOT_FOUND
     );
 }
+
+// ── assistant presets ───────────────────────────────────────────────────
+
+fn preset(name: &str, version: &str, color: &str, job: &str) -> String {
+    format!(
+        "---\nname: {name}\ndescription: Keeps the project moving\nversion: {version}\ntags: [work]\ngroups: []\nkind: assistant\n---\n---\ntitle: Project Manager\nassistant_name: Pam\ncolor: \"{color}\"\n---\n{job}\n"
+    )
+}
+
+#[tokio::test]
+async fn assistant_presets_are_listed_and_served_apart_from_skills() {
+    let t = setup();
+    let sk = new_key();
+    let md = preset(
+        "project-manager",
+        "1.0.0",
+        "#22c55e",
+        "Track the open cards.",
+    );
+    let (s, v) = publish(&t.app, &sk, &md).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        v["url"],
+        "https://skills.test/assistants/project-manager/1.0.0/ASSISTANT.md"
+    );
+    publish(
+        &t.app,
+        &sk,
+        &skill("pr-review", "1.0.0", "pack", "Read it."),
+    )
+    .await;
+
+    let (s, idx) = get_json(&t.app, "/assistants/index.json").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(idx["schema"], 1);
+    assert_eq!(idx["groups"], json!([]));
+    let skills = idx["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1, "{idx}");
+    let a = &skills[0];
+    assert_eq!(a["name"], "project-manager");
+    assert_eq!(a["description"], "Keeps the project moving");
+    assert_eq!(a["versions"], json!(["1.0.0"]));
+    assert_eq!(a["latest"], "1.0.0");
+    assert_eq!(a["groups"], json!([]));
+    assert_eq!(a["title"], "Project Manager");
+    assert_eq!(a["assistant_name"], "Pam");
+    assert_eq!(a["color"], "#22c55e");
+    assert_eq!(
+        a["author"],
+        peckboard_skills_hub::store::default_handle(&pk(&sk))
+    );
+
+    let (s, body) = get(&t.app, "/assistants/project-manager/1.0.0/ASSISTANT.md").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, md);
+    // Never at a skill URL, and a skill never at a preset URL.
+    assert_eq!(
+        get(&t.app, "/skills/project-manager/1.0.0/SKILL.md")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&t.app, "/skills/project-manager/main/SKILL.md").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&t.app, "/assistants/pr-review/1.0.0/ASSISTANT.md")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // An install that predates kinds must never see it.
+    let (_, raw) = get(&t.app, "/index.json").await;
+    assert!(raw.contains("pr-review"), "{raw}");
+    assert!(!raw.contains("project-manager"), "{raw}");
+    let (_, g) = get(&t.app, "/groups/pack.json").await;
+    assert!(!g.contains("project-manager"), "{g}");
+
+    // Forks and merge requests are skill-only.
+    let other = new_key();
+    let r = signed(
+        &t.app,
+        &other,
+        "POST",
+        "/api/fork",
+        Some(json!({ "name": "project-manager" })),
+    )
+    .await;
+    assert_eq!(
+        code(&r),
+        (StatusCode::BAD_REQUEST, "unsupported_kind".into()),
+        "{}",
+        r.1
+    );
+
+    // Yanking the only version takes it out of the gallery.
+    assert_eq!(
+        yank(&t.app, &sk, "project-manager", "1.0.0").await.0,
+        StatusCode::OK
+    );
+    let (_, idx) = get_json(&t.app, "/assistants/index.json").await;
+    assert_eq!(idx["skills"], json!([]));
+}
+
+#[tokio::test]
+async fn invalid_presets_and_kind_switches_are_refused() {
+    let t = setup();
+    let sk = new_key();
+    for md in [
+        preset("bad-colour", "1.0.0", "green", "Do things."),
+        preset("no-job", "1.0.0", "#22c55e", "   "),
+    ] {
+        let r = publish(&t.app, &sk, &md).await;
+        assert_eq!(
+            code(&r),
+            (StatusCode::BAD_REQUEST, "invalid_preset".into()),
+            "{}",
+            r.1
+        );
+    }
+    let grouped =
+        preset("grouped", "1.0.0", "#22c55e", "Do things.").replace("groups: []", "groups: [pack]");
+    assert_eq!(
+        publish(&t.app, &sk, &grouped).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let forked = preset("x@k-1234abcd", "1.0.0", "#22c55e", "Do things.");
+    assert_eq!(
+        publish(&t.app, &sk, &forked).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // A name keeps the kind of its first publish, both ways.
+    let (s, _) = publish(&t.app, &sk, &skill("helper", "1.0.0", "", "Help.")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let r = publish(&t.app, &sk, &preset("helper", "1.1.0", "#22c55e", "Help.")).await;
+    assert_eq!(
+        code(&r),
+        (StatusCode::CONFLICT, "kind_mismatch".into()),
+        "{}",
+        r.1
+    );
+    let (s, _) = publish(&t.app, &sk, &preset("pam", "1.0.0", "#22c55e", "Help.")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let r = publish(&t.app, &sk, &skill("pam", "1.1.0", "", "Help.")).await;
+    assert_eq!(code(&r), (StatusCode::CONFLICT, "kind_mismatch".into()));
+}

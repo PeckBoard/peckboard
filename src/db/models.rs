@@ -2129,8 +2129,10 @@ pub struct SkillSourceRow {
     pub created_at: String,
 }
 
-/// An installed skill (local, or a subscribed remote one). `version` is the
-/// newest stored version; `tags` is a JSON string array.
+/// An installed item of the skills system (local, or a subscribed remote
+/// one): a skill, or an assistant preset (`kind`, see
+/// `service::skills::Kind`). `version` is the newest stored version; `tags`
+/// is a JSON string array.
 #[derive(Queryable, Selectable, Insertable, Serialize, Debug, Clone, PartialEq)]
 #[diesel(table_name = skills)]
 pub struct SkillRow {
@@ -2144,6 +2146,8 @@ pub struct SkillRow {
     pub created_by: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// `skill` or `assistant`. Read it through `service::skills::Kind`.
+    pub kind: String,
 }
 
 /// One immutable stored version of a skill body.

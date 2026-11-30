@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::super::McpToolRegistry;
 use crate::service::mcp_server::context::{McpToolDef, ToolCallContext};
-use crate::service::skills::{self, Actor, SkillError, collab};
+use crate::service::skills::{self, Actor, Kind, SkillError, collab};
 
 /// A merge request id (`id`, a number or a numeric string).
 fn mr_id(args: &Value, tool: &str) -> anyhow::Result<u64> {
@@ -192,9 +192,15 @@ impl McpToolRegistry {
                 }))
             }
             "skill_list" => {
-                let items = skills::list(db, s(&args, "q"), s(&args, "scope"), s(&args, "group"))
-                    .await
-                    .map_err(e)?;
+                let items = skills::list(
+                    db,
+                    Kind::Skill,
+                    s(&args, "q"),
+                    s(&args, "scope"),
+                    s(&args, "group"),
+                )
+                .await
+                .map_err(e)?;
                 let items: Vec<Value> = items.iter().map(skills::compact).collect();
                 Ok(json!({ "skills": items, "count": items.len() }))
             }
@@ -219,7 +225,7 @@ impl McpToolRegistry {
                 match s(&args, "version") {
                     Some(v) => skills::get_version(db, &skill.id, v).await.map_err(e),
                     None => Ok(serde_json::to_value(
-                        skills::get(db, &skill.id).await.map_err(e)?,
+                        skills::get(db, Kind::Skill, &skill.id).await.map_err(e)?,
                     )?),
                 }
             }
@@ -237,7 +243,9 @@ impl McpToolRegistry {
                         .to_string(),
                     version: s(&args, "version").map(str::to_string),
                 };
-                let v = skills::create(db, &actor, input).await.map_err(e)?;
+                let v = skills::create(db, &actor, Kind::Skill, input)
+                    .await
+                    .map_err(e)?;
                 Ok(json!({ "status": "ok", "skill": skills::compact(&v) }))
             }
             "skill_update" => {
@@ -259,7 +267,7 @@ impl McpToolRegistry {
                     bump: s(&args, "bump").map(str::to_string),
                     version: s(&args, "version").map(str::to_string),
                 };
-                let v = skills::update(db, &actor, &skill.id, input)
+                let v = skills::update(db, &actor, Kind::Skill, &skill.id, input)
                     .await
                     .map_err(e)?;
                 let publish = args
@@ -269,9 +277,16 @@ impl McpToolRegistry {
                 let published = if publish {
                     let source = collab::public_source(db).await.map_err(e)?;
                     Some(
-                        skills::publish(db, &data_dir(ctx)?, &actor, &skill.id, &source.id)
-                            .await
-                            .map_err(e)?,
+                        skills::publish(
+                            db,
+                            &data_dir(ctx)?,
+                            &actor,
+                            Kind::Skill,
+                            &skill.id,
+                            &source.id,
+                        )
+                        .await
+                        .map_err(e)?,
                     )
                 } else {
                     None
@@ -283,7 +298,9 @@ impl McpToolRegistry {
                 let skill = skills::find_ref(db, skill_ref(&args, tool)?)
                     .await
                     .map_err(e)?;
-                skills::delete(db, &actor, &skill.id).await.map_err(e)?;
+                skills::delete(db, &actor, Kind::Skill, &skill.id)
+                    .await
+                    .map_err(e)?;
                 Ok(json!({ "status": "ok", "deleted": skill.name }))
             }
             "skill_group_list" => {
@@ -345,6 +362,7 @@ impl McpToolRegistry {
                     db,
                     &data_dir(ctx)?,
                     &actor,
+                    Kind::Skill,
                     &source,
                     req(&args, "name", tool)?,
                     s(&args, "version").map(str::to_string),
@@ -358,7 +376,7 @@ impl McpToolRegistry {
                 let skill = skills::find_ref(db, skill_ref(&args, tool)?)
                     .await
                     .map_err(e)?;
-                skills::unsubscribe(db, &actor, &skill.id)
+                skills::unsubscribe(db, &actor, Kind::Skill, &skill.id)
                     .await
                     .map_err(e)?;
                 Ok(json!({ "status": "ok", "unsubscribed": skill.name }))
@@ -409,7 +427,7 @@ impl McpToolRegistry {
                     .await
                     .map_err(e)?;
                 let target = source_ref(ctx, &args, "target_", false).await?;
-                skills::publish(db, &data_dir(ctx)?, &actor, &skill.id, &target)
+                skills::publish(db, &data_dir(ctx)?, &actor, Kind::Skill, &skill.id, &target)
                     .await
                     .map_err(e)
             }

@@ -9,11 +9,11 @@
 //! Data dirs from before git storage kept bodies as `blobs/<sha256>`;
 //! [`migrate_to_git`] commits those into repos on startup.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use peckboard_skill_format::format::{self, SkillDoc};
+use peckboard_skill_format::format::{self, Kind, SkillDoc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +98,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("publishers", "handle", "TEXT"),
     ("skills", "parent", "TEXT"),
     ("versions", "commit_id", "TEXT"),
+    // NULL = skill (every name published before kinds). Fixed at a name's
+    // first publish.
+    ("skills", "kind", "TEXT"),
 ];
 
 /// Indexes on added columns (created once the columns exist).
@@ -138,6 +141,29 @@ pub struct RepoIndex {
     pub groups: Vec<IndexGroup>,
 }
 
+/// One `/assistants/index.json` entry: a skill-index entry plus the
+/// preset fields a gallery card shows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IndexAssistant {
+    #[serde(flatten)]
+    pub skill: IndexSkill,
+    pub title: String,
+    pub assistant_name: String,
+    pub color: String,
+    /// The publisher's handle.
+    pub author: String,
+}
+
+/// `/assistants/index.json`: the [`RepoIndex`] shape, so a client reads it
+/// with the same type; `groups` is always empty.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AssistantIndex {
+    pub schema: u32,
+    pub generated_at: Option<String>,
+    pub skills: Vec<IndexAssistant>,
+    pub groups: Vec<IndexGroup>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Publisher {
     pub public_key: String,
@@ -155,6 +181,7 @@ pub struct SkillRow {
     pub created_at: String,
     /// The original, for a fork.
     pub parent: Option<String>,
+    pub kind: Kind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -265,12 +292,20 @@ fn mr_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MrRow> {
     })
 }
 
+const SKILL_COLS: &str = "name, owner_key, created_at, parent, kind";
+
 fn skill_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRow> {
     Ok(SkillRow {
         name: r.get(0)?,
         owner_key: r.get(1)?,
         created_at: r.get(2)?,
         parent: r.get(3)?,
+        // An unknown kind (a newer hub's row read by an older admin build)
+        // reads as an assistant, never as a skill the index would list.
+        kind: r
+            .get::<_, Option<String>>(4)?
+            .map(|k| format::Kind::parse(&k).unwrap_or(Kind::Assistant))
+            .unwrap_or_default(),
     })
 }
 
@@ -427,7 +462,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT name, owner_key, created_at, parent FROM skills WHERE name = ?1",
+                &format!("SELECT {SKILL_COLS} FROM skills WHERE name = ?1"),
                 [name],
                 skill_from_row,
             )
@@ -439,9 +474,9 @@ impl Store {
     }
 
     pub fn forks_of(&self, parent: &str) -> anyhow::Result<Vec<SkillRow>> {
-        let mut st = self.conn.prepare(
-            "SELECT name, owner_key, created_at, parent FROM skills WHERE parent = ?1 ORDER BY name",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SKILL_COLS} FROM skills WHERE parent = ?1 ORDER BY name"
+        ))?;
         let rows = st.query_map([parent], skill_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -451,8 +486,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT name, owner_key, created_at, parent FROM skills
-                 WHERE parent = ?1 AND owner_key = ?2",
+                &format!("SELECT {SKILL_COLS} FROM skills WHERE parent = ?1 AND owner_key = ?2"),
                 [parent, key],
                 skill_from_row,
             )
@@ -522,10 +556,19 @@ impl Store {
         let sha = crate::auth::sha256_hex(skill_md.as_bytes());
         let now = crate::now_rfc3339();
         let is_fork = format::split_fork_name(&doc.name).is_some();
+        // A preset belongs to no group: an install that predates kinds
+        // would list a group member as a skill.
+        let groups: &[String] = if doc.kind == Kind::Skill {
+            &doc.groups
+        } else {
+            &[]
+        };
+        // NULL = skill, so rows from before kinds need no backfill.
+        let kind = (doc.kind != Kind::Skill).then(|| doc.kind.as_str());
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR IGNORE INTO skills (name, owner_key, created_at) VALUES (?1, ?2, ?3)",
-            params![doc.name, owner, now],
+            "INSERT OR IGNORE INTO skills (name, owner_key, created_at, kind) VALUES (?1, ?2, ?3, ?4)",
+            params![doc.name, owner, now, kind],
         )?;
         tx.execute(
             r#"INSERT INTO versions (name, version, sha256, description, tags, "groups", published_at, commit_id)
@@ -536,13 +579,13 @@ impl Store {
                 sha,
                 doc.description,
                 serde_json::to_string(&doc.tags)?,
-                serde_json::to_string(&doc.groups)?,
+                serde_json::to_string(groups)?,
                 now,
                 commit_id
             ],
         )?;
         if !is_fork {
-            for slug in &doc.groups {
+            for slug in groups {
                 tx.execute(
                     r#"INSERT OR IGNORE INTO "groups" (slug, name, description, owner_key)
                        VALUES (?1, ?1, '', ?2)"#,
@@ -897,14 +940,33 @@ impl Store {
 
     // ── catalog ─────────────────────────────────────────────────────────
 
-    /// The generated catalog: every skill (forks excluded) with at least
-    /// one listed (neither yanked nor removed) version, its description
-    /// and tags read from the newest listed version in git; groups with
-    /// the listed skills whose newest version names them.
-    pub fn index(&self, repos: &Repos) -> anyhow::Result<RepoIndex> {
+    /// Names whose kind is `kind` (a NULL kind is a skill).
+    fn names_of_kind(&self, kind: Kind) -> anyhow::Result<HashSet<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name FROM skills WHERE COALESCE(kind, 'skill') = ?1")?;
+        let rows = st.query_map([kind.as_str()], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every name of `kind` (forks excluded) with at least one listed
+    /// (neither yanked nor removed) version: its entry, with description and
+    /// tags read from the newest listed version in git, and that version's
+    /// parsed document.
+    fn listed(
+        &self,
+        repos: &Repos,
+        kind: Kind,
+    ) -> anyhow::Result<Vec<(IndexSkill, Option<SkillDoc>)>> {
+        let names = self.names_of_kind(kind)?;
         let mut by_name: BTreeMap<String, Vec<VersionRow>> = BTreeMap::new();
         for v in self.all_versions()? {
-            if !v.yanked && !v.removed && v.commit_id.is_some() && !v.name.contains('@') {
+            if !v.yanked
+                && !v.removed
+                && v.commit_id.is_some()
+                && !v.name.contains('@')
+                && names.contains(&v.name)
+            {
                 by_name.entry(v.name.clone()).or_default().push(v);
             }
         }
@@ -918,8 +980,7 @@ impl Store {
                 forks.insert(p, n);
             }
         }
-        let mut skills = Vec::new();
-        let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut out = Vec::new();
         for (name, rows) in by_name {
             let mut labels: Vec<String> = rows.iter().map(|r| r.version.clone()).collect();
             format::sort_versions_desc(&mut labels);
@@ -933,14 +994,11 @@ impl Store {
                 .as_deref()
                 .and_then(|c| repos.read_skill(&name, c).ok().flatten())
                 .and_then(|t| format::parse_skill(&t).ok());
-            let (description, tags) = match doc {
-                Some(d) => (d.description, d.tags),
+            let (description, tags) = match &doc {
+                Some(d) => (d.description.clone(), d.tags.clone()),
                 None => (head.description.clone(), head.tags.clone()),
             };
-            for g in &head.groups {
-                members.entry(g.clone()).or_default().push(name.clone());
-            }
-            skills.push(IndexSkill {
+            let entry = IndexSkill {
                 forks: forks.get(&name).copied().unwrap_or(0),
                 name,
                 description,
@@ -948,7 +1006,27 @@ impl Store {
                 groups: head.groups.clone(),
                 versions: labels,
                 latest: Some(latest),
-            });
+            };
+            out.push((entry, doc));
+        }
+        Ok(out)
+    }
+
+    /// The generated catalog (`/index.json`): every listed skill — never an
+    /// assistant preset, which an install that predates kinds would take
+    /// for a skill — and groups with the listed skills whose newest version
+    /// names them.
+    pub fn index(&self, repos: &Repos) -> anyhow::Result<RepoIndex> {
+        let mut skills = Vec::new();
+        let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (entry, _) in self.listed(repos, Kind::Skill)? {
+            for g in &entry.groups {
+                members
+                    .entry(g.clone())
+                    .or_default()
+                    .push(entry.name.clone());
+            }
+            skills.push(entry);
         }
         let groups = self
             .groups()?
@@ -965,6 +1043,36 @@ impl Store {
             generated_at: Some(crate::now_rfc3339()),
             skills,
             groups,
+        })
+    }
+
+    /// `/assistants/index.json`: the listed assistant presets, in the
+    /// skill index's shape plus what a gallery card shows.
+    pub fn assistants_index(&self, repos: &Repos) -> anyhow::Result<AssistantIndex> {
+        let mut skills = Vec::new();
+        for (mut entry, doc) in self.listed(repos, Kind::Assistant)? {
+            let preset = doc
+                .map(|d| format::parse_preset_body(&d.body))
+                .unwrap_or_default();
+            let author = match self.skill_owner(&entry.name)? {
+                Some(k) => self.handle(&k)?,
+                None => String::new(),
+            };
+            // A preset is in no group, whatever an old row says.
+            entry.groups.clear();
+            skills.push(IndexAssistant {
+                skill: entry,
+                title: preset.title,
+                assistant_name: preset.assistant_name,
+                color: preset.color,
+                author,
+            });
+        }
+        Ok(AssistantIndex {
+            schema: 1,
+            generated_at: Some(crate::now_rfc3339()),
+            skills,
+            groups: Vec::new(),
         })
     }
 

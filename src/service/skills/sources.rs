@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! skills/<name>/<version>/SKILL.md
+//! assistants/<name>/<version>/ASSISTANT.md   (assistant presets)
 //! groups/<slug>.json      {"slug","name","description","skills":[name,...]}
 //! memory/<slug>.md        (team repos only)
 //! index.json              generated catalog
@@ -24,7 +25,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::format::{self, SkillDoc};
+use super::format::{self, Kind, SkillDoc};
 use crate::db::Db;
 use crate::db::models::SkillSourceRow;
 
@@ -60,6 +61,17 @@ pub struct IndexSkill {
     pub versions: Vec<String>,
     #[serde(default)]
     pub latest: Option<String>,
+    /// Assistant presets only (`assistants/index.json`): what the gallery
+    /// shows without fetching each document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The publisher's handle on the hosted registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 impl IndexSkill {
@@ -147,10 +159,33 @@ async fn http_get_text(url: &str, cap: usize) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Fetch a public source's catalog.
-pub async fn fetch_public_index(source: &SkillSourceRow) -> anyhow::Result<RepoIndex> {
-    let url = effective_url(source);
-    let text = http_get_text(&url, MAX_INDEX_BYTES).await?;
+/// Fetch one kind's catalog from a public source. Skills are at the
+/// source's own URL (`…/index.json`); assistant presets at
+/// `…/assistants/index.json` next to it, so a server that predates presets
+/// simply has none (reported as an empty catalog, not an error).
+pub async fn fetch_public_index(source: &SkillSourceRow, kind: Kind) -> anyhow::Result<RepoIndex> {
+    let url = match kind {
+        Kind::Skill => effective_url(source),
+        other => format!(
+            "{}{}/index.json",
+            base_url(&effective_url(source)),
+            other.dir()
+        ),
+    };
+    let text = match http_get_text(&url, MAX_INDEX_BYTES).await {
+        Ok(t) => t,
+        Err(e)
+            if kind != Kind::Skill
+                && e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                    == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            return Ok(RepoIndex {
+                schema: 1,
+                ..Default::default()
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let mut index: RepoIndex =
         serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("bad index.json: {e}"))?;
     for s in &mut index.skills {
@@ -159,25 +194,28 @@ pub async fn fetch_public_index(source: &SkillSourceRow) -> anyhow::Result<RepoI
     Ok(index)
 }
 
-/// Fetch one `SKILL.md` from a public source.
+/// Fetch one document from a public source.
 pub async fn fetch_public_skill(
     source: &SkillSourceRow,
+    kind: Kind,
     name: &str,
     version: &str,
 ) -> anyhow::Result<SkillDoc> {
     if !format::valid_name(name) || semver::Version::parse(version).is_err() {
-        anyhow::bail!("invalid skill name or version");
+        anyhow::bail!("invalid name or version");
     }
     let url = format!(
-        "{}skills/{name}/{version}/SKILL.md",
-        base_url(&effective_url(source))
+        "{}{}/{name}/{version}/{}",
+        base_url(&effective_url(source)),
+        kind.dir(),
+        kind.file()
     );
     let text = http_get_text(&url, MAX_SKILL_BYTES).await?;
     let doc = format::parse_skill(&text).map_err(|e| anyhow::anyhow!("{url}: {e}"))?;
     if doc.name != name || doc.version != version {
         anyhow::bail!("{url} declares {}@{}", doc.name, doc.version);
     }
-    Ok(doc)
+    expect_kind(doc, kind)
 }
 
 // ── Repo layout on disk (team clones, the public outbox) ────────────────
@@ -186,18 +224,20 @@ pub fn repo_dir(data_dir: &Path, source_id: &str) -> PathBuf {
     data_dir.join("skills").join(source_id)
 }
 
-fn skill_path(repo: &Path, name: &str, version: &str) -> PathBuf {
-    repo.join("skills")
+fn skill_path(repo: &Path, kind: Kind, name: &str, version: &str) -> PathBuf {
+    repo.join(kind.dir())
         .join(name)
         .join(version)
-        .join("SKILL.md")
+        .join(kind.file())
 }
 
-/// Read the catalog straight from a checkout (authoritative for team repos —
-/// a hand-edited repo may lack an up-to-date `index.json`).
-pub fn scan_repo(repo: &Path) -> RepoIndex {
+/// Read one kind's catalog straight from a checkout (authoritative for team
+/// repos — a hand-edited repo may lack an up-to-date `index.json`). Each
+/// kind has its own top-level directory, so an install that predates
+/// assistant presets, scanning `skills/`, never sees one.
+pub fn scan_repo(repo: &Path, kind: Kind) -> RepoIndex {
     let mut skills = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(repo.join("skills")) {
+    if let Ok(entries) = std::fs::read_dir(repo.join(kind.dir())) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if !format::valid_name(&name) {
@@ -209,14 +249,18 @@ pub fn scan_repo(repo: &Path) -> RepoIndex {
                 .flatten()
                 .map(|v| v.file_name().to_string_lossy().to_string())
                 .filter(|v| semver::Version::parse(v).is_ok())
-                .filter(|v| skill_path(repo, &name, v).is_file())
+                .filter(|v| skill_path(repo, kind, &name, v).is_file())
                 .collect();
             if versions.is_empty() {
                 continue;
             }
             format::sort_versions_desc(&mut versions);
             let latest = versions[0].clone();
-            let doc = read_skill(repo, &name, &latest).ok();
+            let doc = read_skill(repo, kind, &name, &latest).ok();
+            let preset = doc
+                .as_ref()
+                .filter(|_| kind == Kind::Assistant)
+                .map(|d| format::parse_preset_body(&d.body));
             skills.push(IndexSkill {
                 name: name.clone(),
                 description: doc
@@ -227,12 +271,19 @@ pub fn scan_repo(repo: &Path) -> RepoIndex {
                 groups: doc.as_ref().map(|d| d.groups.clone()).unwrap_or_default(),
                 versions,
                 latest: Some(latest),
+                title: preset.as_ref().map(|p| p.title.clone()),
+                assistant_name: preset.as_ref().map(|p| p.assistant_name.clone()),
+                color: preset.as_ref().map(|p| p.color.clone()),
+                author: None,
             });
         }
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     let mut groups = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(repo.join("groups")) {
+    // Groups bundle skills only.
+    if kind == Kind::Skill
+        && let Ok(entries) = std::fs::read_dir(repo.join("groups"))
+    {
         for e in entries.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -256,18 +307,36 @@ pub fn scan_repo(repo: &Path) -> RepoIndex {
     }
 }
 
-pub fn read_skill(repo: &Path, name: &str, version: &str) -> anyhow::Result<SkillDoc> {
-    if !format::valid_name(name) || semver::Version::parse(version).is_err() {
-        anyhow::bail!("invalid skill name or version");
+/// A document of the wrong kind in a kind's directory is refused: the
+/// directory decides who lists it, the `kind` line decides how it is read,
+/// and the two must agree.
+fn expect_kind(doc: SkillDoc, kind: Kind) -> anyhow::Result<SkillDoc> {
+    if doc.kind != kind {
+        anyhow::bail!(
+            "{} is filed as {} but declares kind {}",
+            doc.name,
+            kind.as_str(),
+            doc.kind.as_str()
+        );
     }
-    let text = std::fs::read_to_string(skill_path(repo, name, version))?;
-    format::parse_skill(&text).map_err(|e| anyhow::anyhow!(e))
+    Ok(doc)
 }
 
-/// Write `doc` at `skills/<name>/<version>/SKILL.md`. A version is
+pub fn read_skill(repo: &Path, kind: Kind, name: &str, version: &str) -> anyhow::Result<SkillDoc> {
+    if !format::valid_name(name) || semver::Version::parse(version).is_err() {
+        anyhow::bail!("invalid name or version");
+    }
+    let text = std::fs::read_to_string(skill_path(repo, kind, name, version))?;
+    expect_kind(
+        format::parse_skill(&text).map_err(|e| anyhow::anyhow!(e))?,
+        kind,
+    )
+}
+
+/// Write `doc` at `<kind dir>/<name>/<version>/<kind file>`. A version is
 /// immutable: an existing file with different content is refused.
 pub fn write_skill(repo: &Path, doc: &SkillDoc) -> anyhow::Result<PathBuf> {
-    let path = skill_path(repo, &doc.name, &doc.version);
+    let path = skill_path(repo, doc.kind, &doc.name, &doc.version);
     let text = format::serialize_skill(doc);
     if let Ok(existing) = std::fs::read_to_string(&path) {
         if existing == text {
@@ -296,7 +365,7 @@ pub fn write_group(repo: &Path, group: &IndexGroup) -> anyhow::Result<()> {
 
 /// Regenerate `index.json` from the checkout.
 pub fn write_index(repo: &Path) -> anyhow::Result<()> {
-    let index = scan_repo(repo);
+    let index = scan_repo(repo, Kind::Skill);
     std::fs::write(
         repo.join("index.json"),
         serde_json::to_string_pretty(&index)? + "\n",
@@ -568,18 +637,13 @@ async fn sync_clone(repo: &Path, source: &SkillSourceRow, auth: &GitAuth) -> any
     Ok(())
 }
 
-/// Sync a team source's clone and return its catalog.
-pub async fn sync_team(
-    db: &Db,
-    data_dir: &Path,
-    source: &SkillSourceRow,
-) -> anyhow::Result<RepoIndex> {
+/// Sync a team source's clone (read its catalog with [`scan_repo`]).
+pub async fn sync_team(db: &Db, data_dir: &Path, source: &SkillSourceRow) -> anyhow::Result<()> {
     let lock = source_lock(&source.id);
     let _g = lock.lock().await;
     let auth = resolve_auth(db, data_dir, source).await?;
     let repo = repo_dir(data_dir, &source.id);
-    sync_clone(&repo, source, &auth).await?;
-    Ok(scan_repo(&repo))
+    sync_clone(&repo, source, &auth).await
 }
 
 /// Sync, apply `edit` to the checkout, then commit + push. `edit` returns the
@@ -687,6 +751,7 @@ mod tests {
             version: v.into(),
             tags: vec!["t".into()],
             groups: vec!["g".into()],
+            kind: Kind::Skill,
             body: body.into(),
         };
         write_skill(tmp.path(), &doc("1.0.0", "a")).unwrap();
@@ -705,10 +770,49 @@ mod tests {
             },
         )
         .unwrap();
-        let idx = scan_repo(tmp.path());
+        let idx = scan_repo(tmp.path(), Kind::Skill);
         assert_eq!(idx.skills.len(), 1);
         assert_eq!(idx.skills[0].versions, vec!["1.1.0", "1.0.0"]);
         assert_eq!(idx.skills[0].latest.as_deref(), Some("1.1.0"));
         assert_eq!(idx.groups[0].skills, vec!["alpha"]);
+
+        // An assistant preset is filed in its own directory: the skill
+        // catalog never lists it, and each kind refuses the other's file.
+        let preset = SkillDoc {
+            name: "coder".into(),
+            description: "Starts coding sessions".into(),
+            version: "1.0.0".into(),
+            tags: vec![],
+            groups: vec![],
+            kind: Kind::Assistant,
+            body: format::serialize_preset_body(&format::PresetBody {
+                title: "Coder".into(),
+                assistant_name: "Dev".into(),
+                color: "#3b82f6".into(),
+                job: "Look after the code.".into(),
+            }),
+        };
+        let path = write_skill(tmp.path(), &preset).unwrap();
+        assert!(path.ends_with("assistants/coder/1.0.0/ASSISTANT.md"));
+        assert_eq!(scan_repo(tmp.path(), Kind::Skill).skills.len(), 1);
+        let presets = scan_repo(tmp.path(), Kind::Assistant);
+        assert_eq!(presets.skills.len(), 1);
+        assert_eq!(presets.skills[0].title.as_deref(), Some("Coder"));
+        assert_eq!(presets.skills[0].color.as_deref(), Some("#3b82f6"));
+        assert!(presets.groups.is_empty());
+        assert!(read_skill(tmp.path(), Kind::Skill, "coder", "1.0.0").is_err());
+        assert_eq!(
+            read_skill(tmp.path(), Kind::Assistant, "coder", "1.0.0").unwrap(),
+            preset
+        );
+        // A document whose kind line disagrees with its directory is refused.
+        let stray = tmp.path().join("assistants/alpha/1.0.0");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(
+            stray.join("ASSISTANT.md"),
+            format::serialize_skill(&doc("1.0.0", "a")),
+        )
+        .unwrap();
+        assert!(read_skill(tmp.path(), Kind::Assistant, "alpha", "1.0.0").is_err());
     }
 }

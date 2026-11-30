@@ -42,11 +42,13 @@ empty.
 ## Errors
 
 JSON `{error, code, findings?}`, `error` in plain words. Codes:
-`bad_request` 400, `bad_signature` 401, `nonce_invalid` 401,
-`pow_required` 403, `banned` 403, `not_owner` 403, `not_found` 404,
-`name_taken` 409, `version_exists` 409, `handle_taken` 409,
+`bad_request` 400, `invalid_preset` 400, `unsupported_kind` 400,
+`bad_signature` 401, `nonce_invalid` 401, `pow_required` 403,
+`banned` 403, `not_owner` 403, `not_found` 404, `name_taken` 409,
+`version_exists` 409, `kind_mismatch` 409, `handle_taken` 409,
 `already_forked` 409, `not_mergeable` 409, `too_large` 413,
-`content_findings` 422, `rate_limited` 429.
+`content_findings` 422, `rate_limited` 429 (assistant-preset codes:
+see Assistant Presets).
 
 ## Handles
 
@@ -60,6 +62,8 @@ JSON `{error, code, findings?}`, `error` in plain words. Codes:
 - `GET /index.json`, `GET /skills/<name>/<version>/SKILL.md`,
   `GET /groups/<slug>.json`: unchanged. Forks are **not** top-level
   entries in `index.json`; each skill entry gains `forks: <count>`.
+  Assistant presets are never listed or served here (see Assistant
+  Presets).
   `/skills/<fork>/<version>/SKILL.md` serves fork versions.
 - `GET /api/skills/<name>` → `{name, owner_handle, owner_key, parent?
 (fork's original), latest, versions, description, tags, groups}`
@@ -136,6 +140,53 @@ description}` → 201 `<MergeRequest>`. At most one open MR per fork.
 
 New commits published to the fork update an open MR's `head_commit`,
 `diff` and `mergeable` automatically.
+
+## Assistant Presets
+
+An assistant preset is a ready-made voice-assistant job. It is published,
+yanked, taken down and banned exactly like a skill (same signing, PoW,
+rate limit, content guard and git storage) but is listed and served
+apart, so an install that predates kinds never takes one for a skill.
+
+- **Publishing**: `POST /api/publish` with a document whose frontmatter has
+  `kind: assistant`. Its body is a preset: a frontmatter block (`title`,
+  `assistant_name`, `color` as `#rrggbb`) followed by the job text. The
+  hub runs `validate_preset` from `peckboard-skill-format` on it
+  (`invalid_preset` 400 with the reason). A preset can't have a fork name
+  (`name@handle`) or `groups` (`bad_request` 400). The content guard runs
+  over the whole document, the title and job included. The response `url`
+  is the `ASSISTANT.md` route below.
+- **Kind is fixed per name** at its first publish: publishing a skill under
+  a preset's name, or the reverse, is `kind_mismatch` 409.
+- `GET /assistants/index.json`: the `/index.json` shape (`schema`,
+  `generated_at`, `skills`, `groups` — always `[]`), listing only presets,
+  with yanked / taken-down versions left out as in the skill index. Each
+  entry adds, from the newest listed version:
+
+  ```json
+  {
+    "name": "project-manager",
+    "description": "…",
+    "tags": ["work"],
+    "groups": [],
+    "versions": ["1.0.0"],
+    "latest": "1.0.0",
+    "forks": 0,
+    "title": "Project Manager",
+    "assistant_name": "Pam",
+    "color": "#22c55e",
+    "author": "<publisher handle>"
+  }
+  ```
+
+- `GET /assistants/<name>/<version>/ASSISTANT.md`: the stored document,
+  cached like `SKILL.md`. 404 for a skill's name.
+- **Never in the skill catalog**: `/index.json` and `/groups/<slug>.json`
+  never list a preset, and `/skills/<name>/<version>/SKILL.md` answers 404
+  for one.
+- Forks and merge requests are skills-only for now: `POST /api/fork` of a
+  preset is `unsupported_kind` 400 (so no merge request can target one).
+  `GET /api/skills/<name>` and its history work for presets too.
 
 ## Teams (`team.peckboard.com`)
 

@@ -20,6 +20,7 @@ pub mod collab;
 pub mod format;
 pub mod guard;
 pub mod hub;
+pub mod presets;
 pub mod session;
 pub mod sources;
 
@@ -33,6 +34,7 @@ use crate::db::models::{
     SkillGroupMemberRow, SkillGroupRow, SkillRow, SkillSourceRow, SkillSubscriptionRow,
     SkillVersionRow,
 };
+pub use format::Kind;
 use format::SkillDoc;
 use guard::Finding;
 
@@ -159,6 +161,37 @@ fn bad(msg: impl Into<String>) -> SkillError {
 
 fn missing(msg: impl Into<String>) -> SkillError {
     SkillError::NotFound(msg.into())
+}
+
+/// What a kind is called in a message to the user.
+fn noun(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Skill => "skill",
+        Kind::Assistant => "assistant preset",
+    }
+}
+
+/// The kind stored on a row (anything unreadable is a skill, as every row
+/// was before kinds existed).
+pub(crate) fn row_kind(s: &SkillRow) -> Kind {
+    Kind::parse(&s.kind).unwrap_or_default()
+}
+
+/// The installed item `id`, only if it is a `kind`: a preset's id is "not
+/// found" on every skill path, and the reverse.
+async fn row_or_404(db: &Db, kind: Kind, id: &str) -> SkillResult<SkillRow> {
+    db.get_skill(id, kind)
+        .await?
+        .ok_or_else(|| missing(format!("{} not found: {id}", noun(kind))))
+}
+
+/// The rules a body must meet beyond the shared ones: an assistant preset's
+/// body is a [`format::PresetBody`].
+fn validate_kind_body(kind: Kind, body: &str) -> SkillResult<()> {
+    match kind {
+        Kind::Skill => Ok(()),
+        Kind::Assistant => format::validate_preset(&format::parse_preset_body(body)).map_err(bad),
+    }
 }
 
 // ── Who is acting ───────────────────────────────────────────────────────
@@ -440,6 +473,7 @@ fn matches_q(q: &str, name: &str, description: &str, tags: &[String]) -> bool {
 /// body of the version it is used at.
 pub async fn list(
     db: &Db,
+    kind: Kind,
     q: Option<&str>,
     scope: Option<&str>,
     group: Option<&str>,
@@ -447,7 +481,7 @@ pub async fn list(
     let cat = Catalog::load(db).await?;
     let q = q.unwrap_or("").trim();
     let mut out = Vec::new();
-    for s in db.list_skills().await? {
+    for s in db.list_skills(kind).await? {
         if scope.is_some_and(|sc| !sc.is_empty() && sc != s.scope) {
             continue;
         }
@@ -472,11 +506,8 @@ pub async fn list(
     Ok(out)
 }
 
-pub async fn get(db: &Db, id: &str) -> SkillResult<SkillView> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+pub async fn get(db: &Db, kind: Kind, id: &str) -> SkillResult<SkillView> {
+    let s = row_or_404(db, kind, id).await?;
     let cat = Catalog::load(db).await?;
     let ver = effective_version(&s, cat.subs.get(&s.id));
     let body = db.get_skill_version(&s.id, &ver).await?.map(|v| v.body);
@@ -485,11 +516,11 @@ pub async fn get(db: &Db, id: &str) -> SkillResult<SkillView> {
 
 /// Resolve an MCP-style reference: an id, else a name (local first).
 pub async fn find_ref(db: &Db, id_or_name: &str) -> SkillResult<SkillRow> {
-    if let Some(s) = db.get_skill(id_or_name).await? {
+    if let Some(s) = db.get_skill(id_or_name, Kind::Skill).await? {
         return Ok(s);
     }
     let mut named: Vec<SkillRow> = db
-        .list_skills()
+        .list_skills(Kind::Skill)
         .await?
         .into_iter()
         .filter(|s| s.name == id_or_name)
@@ -503,10 +534,7 @@ pub async fn find_ref(db: &Db, id_or_name: &str) -> SkillResult<SkillRow> {
 
 /// `GET /api/skills/{id}/versions/{version}`.
 pub async fn get_version(db: &Db, id: &str, version: &str) -> SkillResult<serde_json::Value> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+    let s = row_or_404(db, Kind::Skill, id).await?;
     let v = db
         .get_skill_version(id, version)
         .await?
@@ -565,7 +593,12 @@ async fn set_local_groups(db: &Db, name: &str, slugs: &[String]) -> SkillResult<
 }
 
 /// `POST /api/skills` — a new local skill (default version 1.0.0).
-pub async fn create(db: &Db, actor: &Actor, input: CreateSkill) -> SkillResult<SkillView> {
+pub async fn create(
+    db: &Db,
+    actor: &Actor,
+    kind: Kind,
+    input: CreateSkill,
+) -> SkillResult<SkillView> {
     let name = input.name.trim().to_string();
     if !format::valid_name(&name) {
         return Err(bad(format!(
@@ -583,9 +616,15 @@ pub async fn create(db: &Db, actor: &Actor, input: CreateSkill) -> SkillResult<S
     let description = input.description.trim().to_string();
     validate_meta(&description, &input.tags, Some(&input.body))?;
     validate_slugs(&input.groups)?;
-    if db.find_skill(None, &name).await?.is_some() {
+    validate_kind_body(kind, &input.body)?;
+    if kind != Kind::Skill && !input.groups.is_empty() {
+        return Err(bad("only skills can be put in skill groups"));
+    }
+    // One name per source across kinds (the table's unique index).
+    if let Some(taken) = db.find_skill(None, &name).await? {
         return Err(SkillError::Conflict(format!(
-            "a local skill named '{name}' already exists"
+            "a local {} named '{name}' already exists",
+            noun(row_kind(&taken))
         )));
     }
     let now = chrono::Utc::now().to_rfc3339();
@@ -600,12 +639,15 @@ pub async fn create(db: &Db, actor: &Actor, input: CreateSkill) -> SkillResult<S
         created_by: actor.user_id.clone(),
         created_at: now.clone(),
         updated_at: now,
+        kind: kind.as_str().into(),
     };
     let id = row.id.clone();
     db.insert_skill_with_version(row, version_row(&id, &version, &input.body))
         .await?;
-    set_local_groups(db, &name, &input.groups).await?;
-    get(db, &id).await
+    if kind == Kind::Skill {
+        set_local_groups(db, &name, &input.groups).await?;
+    }
+    get(db, kind, &id).await
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -631,13 +673,11 @@ pub struct UpdateSkill {
 pub async fn update(
     db: &Db,
     actor: &Actor,
+    kind: Kind,
     id: &str,
     input: UpdateSkill,
 ) -> SkillResult<SkillView> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+    let s = row_or_404(db, kind, id).await?;
     if s.scope != "local" {
         return Err(bad(format!(
             "'{}' comes from a {} source and is read-only here — change it at the source",
@@ -665,6 +705,7 @@ pub async fn update(
         let tags = input.tags.unwrap_or_else(|| parse_tags(&s.tags));
         let body = input.body.unwrap_or(head.body);
         validate_meta(&description, &tags, Some(&body))?;
+        validate_kind_body(kind, &body)?;
         let next = match input
             .version
             .as_deref()
@@ -703,16 +744,13 @@ pub async fn update(
     if let Some(groups) = &input.groups {
         set_local_groups(db, &s.name, groups).await?;
     }
-    get(db, id).await
+    get(db, kind, id).await
 }
 
 /// `DELETE /api/skills/{id}` — removes the skill, its versions and every
 /// session assignment of it.
-pub async fn delete(db: &Db, actor: &Actor, id: &str) -> SkillResult<()> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+pub async fn delete(db: &Db, actor: &Actor, kind: Kind, id: &str) -> SkillResult<()> {
+    let s = row_or_404(db, kind, id).await?;
     actor.require_editor(&s)?;
     db.delete_skill(id).await?;
     Ok(())
@@ -732,20 +770,20 @@ async fn remote_index(
     db: &Db,
     data_dir: &Path,
     source: &SkillSourceRow,
+    kind: Kind,
 ) -> SkillResult<sources::RepoIndex> {
     match source.kind.as_str() {
-        "public" => sources::fetch_public_index(source)
+        "public" => sources::fetch_public_index(source, kind)
             .await
             .map_err(|e| SkillError::Upstream(format!("{}: {e}", source.name))),
         _ => {
             let repo = sources::repo_dir(data_dir, &source.id);
-            if repo.join(".git").exists() {
-                Ok(sources::scan_repo(&repo))
-            } else {
+            if !repo.join(".git").exists() {
                 sources::sync_team(db, data_dir, source)
                     .await
-                    .map_err(|e| SkillError::Upstream(format!("{}: {e}", source.name)))
+                    .map_err(|e| SkillError::Upstream(format!("{}: {e}", source.name)))?;
             }
+            Ok(sources::scan_repo(&repo, kind))
         }
     }
 }
@@ -754,11 +792,12 @@ async fn fetch_remote(
     db: &Db,
     data_dir: &Path,
     source: &SkillSourceRow,
+    kind: Kind,
     name: &str,
     version: &str,
 ) -> SkillResult<SkillDoc> {
     let r = match source.kind.as_str() {
-        "public" => sources::fetch_public_skill(source, name, version).await,
+        "public" => sources::fetch_public_skill(source, kind, name, version).await,
         _ => {
             let repo = sources::repo_dir(data_dir, &source.id);
             if !repo.join(".git").exists() {
@@ -766,10 +805,15 @@ async fn fetch_remote(
                     .await
                     .map_err(|e| SkillError::Upstream(e.to_string()))?;
             }
-            sources::read_skill(&repo, name, version)
+            sources::read_skill(&repo, kind, name, version)
         }
     };
-    r.map_err(|e| SkillError::Upstream(format!("{name}@{version}: {e}")))
+    let doc = r.map_err(|e| SkillError::Upstream(format!("{name}@{version}: {e}")))?;
+    // What a stranger published is checked before it is stored, not when
+    // it is shown.
+    validate_kind_body(kind, &doc.body)
+        .map_err(|e| SkillError::Upstream(format!("{name}@{version}: {e}")))?;
+    Ok(doc)
 }
 
 /// Store a fetched version unless it is already cached.
@@ -838,7 +882,7 @@ async fn refresh_installed(
     if let Some(latest) = entry.latest_version()
         && latest != skill.version
     {
-        let doc = fetch_remote(db, data_dir, source, &skill.name, &latest).await?;
+        let doc = fetch_remote(db, data_dir, source, row_kind(skill), &skill.name, &latest).await?;
         if db.get_skill_version(&skill.id, &latest).await?.is_some() {
             db.update_skill_head(&skill.id, &latest, &doc.description, &tags_json(&doc.tags))
                 .await?;
@@ -858,7 +902,7 @@ async fn refresh_installed(
         .and_then(|s| s.pinned_version)
         && db.get_skill_version(&skill.id, &pin).await?.is_none()
     {
-        let doc = fetch_remote(db, data_dir, source, &skill.name, &pin).await?;
+        let doc = fetch_remote(db, data_dir, source, row_kind(skill), &skill.name, &pin).await?;
         cache_version(db, &skill.id, &doc).await?;
     }
     Ok(())
@@ -870,12 +914,13 @@ pub async fn subscribe(
     db: &Db,
     data_dir: &Path,
     actor: &Actor,
+    kind: Kind,
     source_id: &str,
     name: &str,
     version: Option<String>,
 ) -> SkillResult<SkillView> {
     let source = source_or_404(db, source_id).await?;
-    let index = remote_index(db, data_dir, &source).await?;
+    let index = remote_index(db, data_dir, &source, kind).await?;
     let entry = index
         .skills
         .iter()
@@ -895,12 +940,21 @@ pub async fn subscribe(
         )));
     }
     let skill_id = match db.find_skill(Some(&source.id), name).await? {
+        // A name is unique per source across kinds; the catalog said this
+        // one is a `kind`, the installed row says otherwise.
+        Some(existing) if row_kind(&existing) != kind => {
+            return Err(SkillError::Conflict(format!(
+                "'{name}' from {} is already installed as a {}",
+                source.name,
+                noun(row_kind(&existing))
+            )));
+        }
         Some(existing) => {
             refresh_installed(db, data_dir, &source, &existing, entry).await?;
             existing.id
         }
         None => {
-            let doc = fetch_remote(db, data_dir, &source, name, &latest).await?;
+            let doc = fetch_remote(db, data_dir, &source, kind, name, &latest).await?;
             let now = chrono::Utc::now().to_rfc3339();
             let row = SkillRow {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -913,6 +967,7 @@ pub async fn subscribe(
                 created_by: actor.user_id.clone(),
                 created_at: now.clone(),
                 updated_at: now,
+                kind: kind.as_str().into(),
             };
             let id = row.id.clone();
             db.insert_skill_with_version(row, version_row(&id, &latest, &doc.body))
@@ -923,12 +978,14 @@ pub async fn subscribe(
     if let Some(v) = &version
         && db.get_skill_version(&skill_id, v).await?.is_none()
     {
-        let doc = fetch_remote(db, data_dir, &source, name, v).await?;
+        let doc = fetch_remote(db, data_dir, &source, kind, name, v).await?;
         cache_version(db, &skill_id, &doc).await?;
     }
     db.upsert_skill_subscription(&skill_id, version).await?;
-    upsert_remote_groups(db, &source, &index).await?;
-    get(db, &skill_id).await
+    if kind == Kind::Skill {
+        upsert_remote_groups(db, &source, &index).await?;
+    }
+    get(db, kind, &skill_id).await
 }
 
 /// `PUT /api/skills/{id}/subscription` — re-pin (`None` = latest).
@@ -939,10 +996,7 @@ pub async fn set_subscription(
     id: &str,
     version: Option<String>,
 ) -> SkillResult<SkillView> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+    let s = row_or_404(db, Kind::Skill, id).await?;
     let Some(source_id) = s.source_id.clone() else {
         return Err(bad(
             "local skills are not subscriptions — edit them instead",
@@ -954,19 +1008,16 @@ pub async fn set_subscription(
         && db.get_skill_version(&s.id, v).await?.is_none()
     {
         let source = source_or_404(db, &source_id).await?;
-        let doc = fetch_remote(db, data_dir, &source, &s.name, v).await?;
+        let doc = fetch_remote(db, data_dir, &source, Kind::Skill, &s.name, v).await?;
         cache_version(db, &s.id, &doc).await?;
     }
     db.upsert_skill_subscription(&s.id, version).await?;
-    get(db, id).await
+    get(db, Kind::Skill, id).await
 }
 
 /// `DELETE /api/skills/{id}/subscription` — uninstall a remote skill.
-pub async fn unsubscribe(db: &Db, actor: &Actor, id: &str) -> SkillResult<()> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+pub async fn unsubscribe(db: &Db, actor: &Actor, kind: Kind, id: &str) -> SkillResult<()> {
+    let s = row_or_404(db, kind, id).await?;
     if s.source_id.is_none() {
         return Err(bad(
             "local skills are not subscriptions — delete them instead",
@@ -988,7 +1039,7 @@ pub async fn search(
 ) -> SkillResult<serde_json::Value> {
     let q = q.unwrap_or("").trim();
     let cat = Catalog::load(db).await?;
-    let installed = db.list_skills().await?;
+    let installed = db.list_skills(Kind::Skill).await?;
     let mut items: Vec<SkillView> = Vec::new();
     let mut groups: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
@@ -1007,7 +1058,7 @@ pub async fn search(
         if source_filter.is_some_and(|f| f != source.id) {
             continue;
         }
-        let index = match remote_index(db, data_dir, &source).await {
+        let index = match remote_index(db, data_dir, &source, Kind::Skill).await {
             Ok(i) => i,
             Err(e) => {
                 errors.push(serde_json::json!({ "source_id": source.id, "error": e.to_string() }));
@@ -1069,13 +1120,11 @@ pub async fn publish(
     db: &Db,
     data_dir: &Path,
     actor: &Actor,
+    kind: Kind,
     id: &str,
     target_source_id: &str,
 ) -> SkillResult<serde_json::Value> {
-    let s = db
-        .get_skill(id)
-        .await?
-        .ok_or_else(|| missing(format!("skill not found: {id}")))?;
+    let s = row_or_404(db, kind, id).await?;
     actor.require_editor(&s)?;
     let target = source_or_404(db, target_source_id).await?;
     let head = db
@@ -1088,7 +1137,13 @@ pub async fn publish(
         description: s.description.clone(),
         version: s.version.clone(),
         tags: parse_tags(&s.tags),
-        groups: cat.groups_of(&s),
+        // Groups bundle skills only.
+        groups: if kind == Kind::Skill {
+            cat.groups_of(&s)
+        } else {
+            Vec::new()
+        },
+        kind,
         body: head.body.clone(),
     };
     // Body lines are reported as the user wrote them; frontmatter fields
@@ -1104,7 +1159,13 @@ pub async fn publish(
     if !findings.is_empty() {
         return Err(SkillError::Proprietary(findings));
     }
-    let repo_path = format!("skills/{}/{}/SKILL.md", doc.name, doc.version);
+    let repo_path = format!(
+        "{}/{}/{}/{}",
+        kind.dir(),
+        doc.name,
+        doc.version,
+        kind.file()
+    );
     match target.kind.as_str() {
         "team" => {
             // The skill's local groups travel with it (merged into the repo's
@@ -1137,8 +1198,10 @@ pub async fn publish(
                     sources::write_group(repo, &ig)?;
                 }
                 Ok(Some(format!(
-                    "Publish skill {} {}",
-                    doc2.name, doc2.version
+                    "Publish {} {} {}",
+                    noun(doc2.kind),
+                    doc2.name,
+                    doc2.version
                 )))
             })
             .await
@@ -1411,8 +1474,10 @@ pub async fn sync_source(
     actor.require_admin("syncing a skill source")?;
     let source = source_or_404(db, id).await?;
     let index = match source.kind.as_str() {
-        "public" => sources::fetch_public_index(&source).await,
-        _ => sources::sync_team(db, data_dir, &source).await,
+        "public" => sources::fetch_public_index(&source, Kind::Skill).await,
+        _ => sources::sync_team(db, data_dir, &source)
+            .await
+            .map(|()| sources::scan_repo(&sources::repo_dir(data_dir, id), Kind::Skill)),
     };
     let index = match index {
         Ok(i) => i,
@@ -1427,17 +1492,32 @@ pub async fn sync_source(
     if let Err(e) = upsert_remote_groups(db, &source, &index).await {
         errors.push(e.to_string());
     }
-    let installed: Vec<SkillRow> = db
-        .list_skills()
-        .await?
-        .into_iter()
-        .filter(|s| s.source_id.as_deref() == Some(id))
-        .collect();
-    for s in installed {
-        if let Some(entry) = index.skills.iter().find(|e| e.name == s.name)
-            && let Err(e) = refresh_installed(db, data_dir, &source, &s, entry).await
-        {
-            errors.push(e.to_string());
+    // Subscribed assistant presets from this source move with it. Their
+    // catalog is read separately and is best effort: a source that has none
+    // still syncs.
+    for kind in [Kind::Skill, Kind::Assistant] {
+        let catalog = match kind {
+            Kind::Skill => index.clone(),
+            _ => match remote_index(db, data_dir, &source, kind).await {
+                Ok(i) => i,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    continue;
+                }
+            },
+        };
+        let installed: Vec<SkillRow> = db
+            .list_skills(kind)
+            .await?
+            .into_iter()
+            .filter(|s| s.source_id.as_deref() == Some(id))
+            .collect();
+        for s in installed {
+            if let Some(entry) = catalog.skills.iter().find(|e| e.name == s.name)
+                && let Err(e) = refresh_installed(db, data_dir, &source, &s, entry).await
+            {
+                errors.push(e.to_string());
+            }
         }
     }
     let err = (!errors.is_empty()).then(|| errors.join("; "));

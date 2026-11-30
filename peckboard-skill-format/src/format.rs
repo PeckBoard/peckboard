@@ -222,6 +222,55 @@ fn yaml_list(items: &[String]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
+/// What a document in the skills system is. Both kinds share the storage,
+/// the sources, versions, publishing and the content guard; they differ in
+/// where they are filed and in what the body means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Kind {
+    /// Instructions an agent session loads (`skills/<name>/<ver>/SKILL.md`).
+    #[default]
+    Skill,
+    /// A ready-made voice assistant: the body is a [`PresetBody`]
+    /// (`assistants/<name>/<ver>/ASSISTANT.md`).
+    Assistant,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Skill => "skill",
+            Kind::Assistant => "assistant",
+        }
+    }
+
+    /// A missing `kind` is a skill: every document written before kinds
+    /// existed. An unknown one is refused rather than read as a skill.
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "" | "skill" => Some(Kind::Skill),
+            "assistant" => Some(Kind::Assistant),
+            _ => None,
+        }
+    }
+
+    /// The top-level directory this kind is filed under, in a team repo and
+    /// in the hub's URLs. A separate directory per kind is what keeps a
+    /// preset out of the skill list of an install that predates kinds.
+    pub fn dir(self) -> &'static str {
+        match self {
+            Kind::Skill => "skills",
+            Kind::Assistant => "assistants",
+        }
+    }
+
+    pub fn file(self) -> &'static str {
+        match self {
+            Kind::Skill => "SKILL.md",
+            Kind::Assistant => "ASSISTANT.md",
+        }
+    }
+}
+
 /// A `SKILL.md` document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillDoc {
@@ -230,6 +279,7 @@ pub struct SkillDoc {
     pub version: String,
     pub tags: Vec<String>,
     pub groups: Vec<String>,
+    pub kind: Kind,
     pub body: String,
 }
 
@@ -245,12 +295,15 @@ pub fn parse_skill(text: &str) -> Result<SkillDoc, String> {
     if semver::Version::parse(&version).is_err() {
         return Err(format!("invalid or missing semver version '{version}'"));
     }
+    let kind =
+        Kind::parse(&get("kind")).ok_or_else(|| format!("unknown kind '{}'", get("kind")))?;
     Ok(SkillDoc {
         name,
         description: get("description"),
         version,
         tags: fm.get("tags").map(FmValue::as_list).unwrap_or_default(),
         groups: fm.get("groups").map(FmValue::as_list).unwrap_or_default(),
+        kind,
         body: body.trim_start_matches(['\n', '\r']).to_string(),
     })
 }
@@ -263,12 +316,108 @@ pub fn serialize_skill(doc: &SkillDoc) -> String {
     out.push_str(&format!("version: {}\n", doc.version));
     out.push_str(&format!("tags: {}\n", yaml_list(&doc.tags)));
     out.push_str(&format!("groups: {}\n", yaml_list(&doc.groups)));
+    if doc.kind != Kind::Skill {
+        out.push_str(&format!("kind: {}\n", doc.kind.as_str()));
+    }
     out.push_str("---\n");
     out.push_str(&doc.body);
     if !doc.body.ends_with('\n') {
         out.push('\n');
     }
     out
+}
+
+/// What an assistant preset carries besides the shared skill fields. It is
+/// the *body* of a [`Kind::Assistant`] document: a small frontmatter block
+/// (`title`, `assistant_name`, `color`) followed by the job text. Keeping it
+/// in the body means every layer that stores or moves a skill body (version
+/// rows, the hub, a team repo) carries a preset unchanged.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct PresetBody {
+    /// What the gallery calls it ("Project Manager").
+    pub title: String,
+    /// The spoken name a new assistant starts with; may be empty.
+    pub assistant_name: String,
+    /// Chip colour, `#rrggbb`.
+    pub color: String,
+    pub job: String,
+}
+
+pub const MAX_PRESET_TITLE_CHARS: usize = 60;
+pub const MAX_PRESET_NAME_CHARS: usize = 24;
+pub const MAX_PRESET_JOB_CHARS: usize = 4000;
+/// The colour a preset without a valid one is shown in.
+pub const DEFAULT_PRESET_COLOR: &str = "#3b82f6";
+
+/// Read a preset body. Never fails: text without the frontmatter block is
+/// all job. Call [`validate_preset`] before trusting the fields.
+pub fn parse_preset_body(body: &str) -> PresetBody {
+    let (fm, job) = split_frontmatter(body);
+    let get = |k: &str| fm.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    PresetBody {
+        title: get("title"),
+        assistant_name: get("assistant_name"),
+        color: get("color"),
+        job: job.trim_start_matches(['\n', '\r']).to_string(),
+    }
+}
+
+pub fn serialize_preset_body(p: &PresetBody) -> String {
+    let mut out = String::from("---\n");
+    out.push_str(&format!("title: {}\n", yaml_scalar(&p.title)));
+    out.push_str(&format!(
+        "assistant_name: {}\n",
+        yaml_scalar(&p.assistant_name)
+    ));
+    out.push_str(&format!("color: {}\n", yaml_scalar(&p.color)));
+    out.push_str("---\n");
+    out.push_str(&p.job);
+    if !p.job.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// `#rrggbb`.
+pub fn valid_color(c: &str) -> bool {
+    let b = c.as_bytes();
+    b.len() == 7 && b[0] == b'#' && b[1..].iter().all(|x| x.is_ascii_hexdigit())
+}
+
+/// The rules a preset must meet to be stored, shared or shown. The same
+/// check runs on the server that saves it and on the hub that accepts it.
+pub fn validate_preset(p: &PresetBody) -> Result<(), String> {
+    let title = p.title.trim();
+    if title.is_empty() {
+        return Err("give the preset a title".into());
+    }
+    if title.chars().count() > MAX_PRESET_TITLE_CHARS || title.contains(['\n', '\r']) {
+        return Err(format!(
+            "the title must be one line of at most {MAX_PRESET_TITLE_CHARS} characters"
+        ));
+    }
+    let name = p.assistant_name.trim();
+    if name.chars().count() > MAX_PRESET_NAME_CHARS
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '\'')
+    {
+        return Err(format!(
+            "the assistant name may use letters, digits, spaces, - and ', at most {MAX_PRESET_NAME_CHARS} characters"
+        ));
+    }
+    if !valid_color(&p.color) {
+        return Err("the colour must look like #3b82f6".into());
+    }
+    if p.job.trim().is_empty() {
+        return Err("the job must not be empty".into());
+    }
+    if p.job.chars().count() > MAX_PRESET_JOB_CHARS {
+        return Err(format!(
+            "the job must be at most {MAX_PRESET_JOB_CHARS} characters"
+        ));
+    }
+    Ok(())
 }
 
 /// A team-memory note (`memory/<slug>.md`, frontmatter `title`, `updated`).
@@ -451,6 +600,7 @@ mod tests {
             version: "1.2.0".into(),
             tags: vec!["review".into(), "git".into()],
             groups: vec!["pr-review".into()],
+            kind: Kind::Skill,
             body: "# Steps\n\n1. Read the diff.\n".into(),
         };
         let text = serialize_skill(&doc);
@@ -505,5 +655,60 @@ mod tests {
         assert_eq!(doc.name, "x@alice");
         let added = set_frontmatter_scalars("---\nname: a\n---\nb\n", &[("version", "2.0.0")]);
         assert_eq!(added, "---\nname: a\nversion: 2.0.0\n---\nb\n");
+    }
+
+    #[test]
+    fn an_assistant_preset_roundtrips_and_a_skill_stays_byte_identical() {
+        let body = PresetBody {
+            title: "Coder".into(),
+            assistant_name: "Dev".into(),
+            color: "#3b82f6".into(),
+            job: "You look after the code.\n\n---\nSecond part: keep it short.\n".into(),
+        };
+        validate_preset(&body).unwrap();
+        let doc = SkillDoc {
+            name: "coder".into(),
+            description: "Starts coding sessions".into(),
+            version: "1.0.0".into(),
+            tags: vec![],
+            groups: vec![],
+            kind: Kind::Assistant,
+            body: serialize_preset_body(&body),
+        };
+        let text = serialize_skill(&doc);
+        assert!(text.contains("\nkind: assistant\n"));
+        let back = parse_skill(&text).unwrap();
+        assert_eq!(back, doc);
+        assert_eq!(parse_preset_body(&back.body), body);
+
+        // A skill carries no kind line, so what the hub signs is unchanged.
+        let skill = SkillDoc {
+            kind: Kind::Skill,
+            body: "b\n".into(),
+            ..doc.clone()
+        };
+        assert!(!serialize_skill(&skill).contains("kind:"));
+        assert_eq!(
+            parse_skill(&serialize_skill(&skill)).unwrap().kind,
+            Kind::Skill
+        );
+        // An unknown kind is refused, not read as a skill.
+        assert!(parse_skill("---\nname: a\nversion: 1.0.0\nkind: robot\n---\nb\n").is_err());
+
+        // A body with no frontmatter is all job text.
+        assert_eq!(parse_preset_body("just a job\n").job, "just a job\n");
+        let bad = |f: fn(&mut PresetBody)| {
+            let mut b = body.clone();
+            f(&mut b);
+            validate_preset(&b).is_err()
+        };
+        assert!(bad(|b| b.title.clear()));
+        assert!(bad(|b| b.job = " ".into()));
+        assert!(bad(|b| b.job = "x".repeat(MAX_PRESET_JOB_CHARS + 1)));
+        assert!(bad(|b| b.color = "red; background:url(x)".into()));
+        assert!(bad(|b| b.assistant_name = "<b>".into()));
+        let mut unnamed = body.clone();
+        unnamed.assistant_name.clear();
+        validate_preset(&unnamed).unwrap();
     }
 }

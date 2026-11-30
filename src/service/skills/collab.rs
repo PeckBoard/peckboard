@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 use super::format::{self, FmValue, SkillDoc};
 use super::hub::{self, HUB_LABEL, HubClient};
 use super::{
-    Actor, SkillError, SkillResult, SkillView, bad, parse_tags, sources, tags_json, version_row,
+    Actor, Kind, SkillError, SkillResult, SkillView, bad, parse_tags, sources, tags_json,
+    version_row,
 };
 use crate::db::Db;
 use crate::db::models::{SkillRow, SkillSourceRow};
@@ -152,12 +153,13 @@ fn require_local_owner(
     }
 }
 
-/// The local (scope `local`) skill called `name`, if any.
+/// The local (scope `local`) skill called `name`, if any. Forks and merge
+/// requests are for skills only: an assistant preset of that name is not it.
 async fn local_skill(db: &Db, name: &str) -> SkillResult<Option<SkillRow>> {
     Ok(db
         .find_skill(None, name)
         .await?
-        .filter(|s| s.scope == "local"))
+        .filter(|s| s.scope == "local" && super::row_kind(s) == Kind::Skill))
 }
 
 /// Parse a hub `SKILL.md`, whose `name` may be a fork name.
@@ -176,6 +178,7 @@ fn parse_hub_skill(text: &str) -> SkillResult<SkillDoc> {
         version,
         tags: fm.get("tags").map(FmValue::as_list).unwrap_or_default(),
         groups: fm.get("groups").map(FmValue::as_list).unwrap_or_default(),
+        kind: Kind::Skill,
         body: body.trim_start_matches(['\n', '\r']).to_string(),
     })
 }
@@ -359,7 +362,7 @@ pub async fn fork(db: &Db, data_dir: &Path, actor: &Actor, name: &str) -> SkillR
     let skill = match local_skill(db, &fork_name).await? {
         Some(existing) => {
             require_local_owner(actor, Some(&existing), &fork_name, "edit it")?;
-            super::get(db, &existing.id).await?
+            super::get(db, Kind::Skill, &existing.id).await?
         }
         None => install_fork_copy(db, &hub, actor, &fork_name, name).await?,
     };
@@ -401,11 +404,12 @@ async fn install_fork_copy(
         created_by: actor.user_id.clone(),
         created_at: now.clone(),
         updated_at: now,
+        kind: Kind::Skill.as_str().into(),
     };
     let id = row.id.clone();
     db.insert_skill_with_version(row, version_row(&id, &doc.version, &doc.body))
         .await?;
-    super::get(db, &id).await
+    super::get(db, Kind::Skill, &id).await
 }
 
 /// True when the local copy has edits the fork doesn't have yet: its head
@@ -449,7 +453,7 @@ pub async fn sync_fork(
         local_updated = refresh_from_main(db, &hub, s, fork_name).await?;
     }
     let skill = match &local {
-        Some(s) => Some(super::get(db, &s.id).await?),
+        Some(s) => Some(super::get(db, Kind::Skill, &s.id).await?),
         None => None,
     };
     Ok(json!({ "status": status, "local_updated": local_updated, "skill": skill }))
@@ -495,7 +499,7 @@ pub async fn create_merge_request(
     if let Some(s) = &local
         && has_unpublished_edits(db, s, &hub.client.skill(fork_name).await?).await?
     {
-        let r = super::publish(db, data_dir, actor, &s.id, &hub.source.id).await?;
+        let r = super::publish(db, data_dir, actor, Kind::Skill, &s.id, &hub.source.id).await?;
         published = r.get("version").cloned().unwrap_or(Value::Null);
     }
     let identity = hub::identity(db, data_dir).await?;
@@ -743,7 +747,7 @@ pub async fn check_incoming(
 /// True when this install has an original local skill — the only kind
 /// anyone can open a merge request into.
 async fn has_local_original(db: &Db) -> bool {
-    db.list_skills()
+    db.list_skills(Kind::Skill)
         .await
         .map(|all| {
             all.iter()
@@ -974,6 +978,7 @@ mod tests {
         let mine = skills::create(
             &db,
             &admin,
+            super::Kind::Skill,
             CreateSkill {
                 name: "mine".into(),
                 description: "d".into(),
@@ -990,7 +995,11 @@ mod tests {
             .unwrap();
         assert_eq!(merged["merge_request"]["state"], "merged");
         assert_eq!(merged["local_updated"], true);
-        let head = db.get_skill(&mine.id.unwrap()).await.unwrap().unwrap();
+        let head = db
+            .get_skill(&mine.id.unwrap(), Kind::Skill)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(head.version, "1.1.0");
         let signed = hub.lock().unwrap().signed.clone();
         assert_eq!(signed[0].0, "POST /api/fork");
