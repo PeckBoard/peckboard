@@ -30,6 +30,9 @@ export interface CreateRepeatingTaskInput {
   timezone?: string | null
   /** Where each run happens; omitted = a fresh session. */
   target?: RepeatingTaskTarget
+  /** With `target: 'assistant'`: who performs it; null/omitted = the
+   *  default assistant. */
+  assistant_id?: string | null
 }
 
 export interface UpdateRepeatingTaskInput {
@@ -43,6 +46,9 @@ export interface UpdateRepeatingTaskInput {
   enabled?: boolean
   timezone?: string | null
   target?: RepeatingTaskTarget
+  /** Who performs an Assistant task; `null` = the default assistant.
+   *  Omitted = unchanged. */
+  assistant_id?: string | null
 }
 
 /** `queued` = handed to the Assistant (an Assistant-target task). */

@@ -77,6 +77,8 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_devices_table(conn)?;
     ensure_device_activity_table(conn)?;
     ensure_voice_relay_queue_table(conn)?;
+    ensure_voice_relay_queue_columns(conn)?;
+    ensure_voice_session_links_table(conn)?;
     ensure_chat_focus_queue_table(conn)?;
     ensure_tts_lexicon_tables(conn)?;
     ensure_voice_prompt_versions_table(conn)?;
@@ -222,6 +224,12 @@ pub(crate) const LOOKUP_INDEXES: &[(&str, &str, &[&str], &str)] = &[
         "events",
         &["id", "kind"],
         "(id) WHERE kind = 'agent-usage'",
+    ),
+    (
+        "idx_voice_session_links_voice",
+        "voice_session_links",
+        &["voice_session_id"],
+        "(voice_session_id)",
     ),
 ];
 
@@ -561,6 +569,43 @@ fn ensure_voice_relay_queue_table(conn: &mut SqliteConnection) -> anyhow::Result
     sql_query(
         "CREATE INDEX IF NOT EXISTS idx_voice_relay_queue_voice \
          ON voice_relay_queue (voice_session_id, created_at)",
+    )
+    .execute(conn)?;
+    Ok(())
+}
+
+/// Heal DBs that predate `1795989875_voice_session_links`, whose `ALTER
+/// TABLE … ADD COLUMN`s on `voice_relay_queue` can't be made idempotent.
+/// Same plain nullable columns as the migration.
+fn ensure_voice_relay_queue_columns(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(voice_relay_queue)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for column in ["delivered_at", "source_name", "run_id"] {
+        if !existing.iter().any(|c| c == column) {
+            tracing::info!("Repairing schema: adding voice_relay_queue.{column}");
+            sql_query(format!(
+                "ALTER TABLE voice_relay_queue ADD COLUMN {column} TEXT"
+            ))
+            .execute(conn)?;
+        }
+    }
+    Ok(())
+}
+
+/// Heal DBs that predate `1795989875_voice_session_links`. Idempotent CREATE
+/// TABLE IF NOT EXISTS; DDL mirrors the migration (its index is in
+/// [`LOOKUP_INDEXES`]).
+fn ensure_voice_session_links_table(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    log_if_healing_table(conn, "voice_session_links")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS voice_session_links (
+            target_session_id  TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            voice_session_id   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            created_at         TEXT NOT NULL
+        )",
     )
     .execute(conn)?;
     Ok(())

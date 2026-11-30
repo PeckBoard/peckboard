@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { RepeatingTask } from '../../types/api'
 import { useRepeatingTasksStore } from '../../store/repeatingTasks'
+import { useVoiceStore } from '../../store/voice'
 import { describeSchedule } from '../../utils/repeatingSchedule'
 import ConfirmDialog from '../ConfirmDialog'
 import type { MenuItem } from '../Dropdown'
 import List from '../List'
 import { openInApp } from './openInApp'
-import { upcomingAssistantTasks } from './upcoming'
+import { taskAssistantLabel, upcomingAssistantTasks } from './upcoming'
 import { useActiveTaskOwner } from './useActiveTaskOwner'
 
 /** Relative times re-render this often. */
@@ -65,6 +66,7 @@ export default function AssistantUpcoming({
   onClose: () => void
 }) {
   const tasks = useRepeatingTasksStore((s) => s.tasks)
+  const assistants = useVoiceStore((s) => s.assistants)
   const [now, setNow] = useState(() => Date.now())
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<RepeatingTask | null>(null)
@@ -201,23 +203,38 @@ export default function AssistantUpcoming({
               the build in an hour&rdquo;.
             </p>
           }
-          renderItem={(t) => (
-            <span className="assistant-upcoming-row" data-testid="assistant-upcoming-row">
-              <span className="assistant-upcoming-name">{t.name}</span>
-              <span className="assistant-upcoming-when">
-                {t.enabled && t.next_run_at ? (
-                  <>
-                    <strong>{relative(t.next_run_at, now)}</strong> · {absolute(t.next_run_at)}
-                  </>
-                ) : (
-                  <strong>Paused</strong>
+          renderItem={(t) => {
+            const owner = taskAssistantLabel(t, assistants)
+            return (
+              <span className="assistant-upcoming-row" data-testid="assistant-upcoming-row">
+                <span className="assistant-upcoming-name">{t.name}</span>
+                <span className="assistant-upcoming-when">
+                  {t.enabled && t.next_run_at ? (
+                    <>
+                      <strong>{relative(t.next_run_at, now)}</strong> · {absolute(t.next_run_at)}
+                    </>
+                  ) : (
+                    <strong>Paused</strong>
+                  )}
+                </span>
+                <span className="assistant-upcoming-schedule">
+                  {describeSchedule(t.schedule_kind, t.schedule_value, t.timezone)}
+                  {owner?.name && (
+                    <span data-testid="assistant-upcoming-owner"> · {owner.name}</span>
+                  )}
+                </span>
+                {owner?.missing && (
+                  <span
+                    className="assistant-upcoming-schedule"
+                    data-testid="assistant-upcoming-missing"
+                  >
+                    The assistant this task belonged to was deleted. It now runs with{' '}
+                    {owner.defaultName}.
+                  </span>
                 )}
               </span>
-              <span className="assistant-upcoming-schedule">
-                {describeSchedule(t.schedule_kind, t.schedule_value, t.timezone)}
-              </span>
-            </span>
-          )}
+            )
+          }}
         />
         {status && (
           <p

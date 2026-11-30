@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::*;
 use crate::db::models::{NewFolder, NewSession};
 use crate::plugin::host::{InvocationContext, prepare_exec};
+use crate::provider::manager::SendOutcome;
 
 /// Records every resume so a test can assert the session was woken.
 #[derive(Default)]
@@ -26,7 +27,7 @@ impl ExpertDispatcher for RecordingDispatcher {
         &'a self,
         _: &'a str,
         _: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SendOutcome>> + Send + 'a>> {
         Box::pin(async { panic!("background reports must use resume_session_appended") })
     }
 
@@ -34,12 +35,12 @@ impl ExpertDispatcher for RecordingDispatcher {
         &'a self,
         session_id: &'a str,
         text: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SendOutcome>> + Send + 'a>> {
         self.resumed
             .lock()
             .unwrap()
             .push((session_id.to_string(), text.to_string()));
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(SendOutcome::Started) })
     }
 }
 

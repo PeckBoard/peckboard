@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useFoldersStore } from '../store/folders'
 import { useRepeatingTasksStore } from '../store/repeatingTasks'
+import { useVoiceStore } from '../store/voice'
+import { taskAssistantLabel } from './assistant/upcoming'
 import type { RepeatingTask } from '../types/api'
 import ConfirmDialog from './ConfirmDialog'
 import List from './List'
@@ -36,6 +38,7 @@ function formatRelative(dateStr: string | null): string {
 
 const RUN_STATUS_LABEL: Record<string, string> = {
   spawned: 'Spawned',
+  queued: 'Queued',
   already_running: 'Already running',
   throttled: 'Throttled',
   failed: 'Failed',
@@ -57,6 +60,9 @@ export default function RepeatingTasksView({ activeTaskId, onNavigate, onOpenSes
   const fetchRunsForTask = useRepeatingTasksStore((s) => s.fetchRunsForTask)
   const folders = useFoldersStore((s) => s.folders)
   const fetchFolders = useFoldersStore((s) => s.fetchFolders)
+  // Whose an Assistant task is: named once there is more than one.
+  const assistants = useVoiceStore((s) => s.assistants)
+  const loadAssistants = useVoiceStore((s) => s.loadAssistants)
 
   const folderMap = useMemo(() => {
     const m = new Map<string, string>()
@@ -73,7 +79,8 @@ export default function RepeatingTasksView({ activeTaskId, onNavigate, onOpenSes
   useEffect(() => {
     fetchTasks().catch(() => {})
     fetchFolders()
-  }, [fetchTasks, fetchFolders])
+    void loadAssistants()
+  }, [fetchTasks, fetchFolders, loadAssistants])
 
   // Live update on WS task changes
   useEffect(() => {
@@ -174,6 +181,7 @@ export default function RepeatingTasksView({ activeTaskId, onNavigate, onOpenSes
       )
     }
     const taskSessions = sessionsByTask[task.id] ?? []
+    const taskAssistant = taskAssistantLabel(task, assistants)
     const taskRuns = runsByTask[task.id] ?? []
     return (
       <div className="list-view">
@@ -208,6 +216,15 @@ export default function RepeatingTasksView({ activeTaskId, onNavigate, onOpenSes
               <dd>{describeSchedule(task.schedule_kind, task.schedule_value, task.timezone)}</dd>
               <dt>Runs in</dt>
               <dd>{task.target === 'assistant' ? 'Assistant' : 'New session'}</dd>
+              {taskAssistant && (taskAssistant.name || taskAssistant.missing) && (
+                <>
+                  <dt>Assistant</dt>
+                  <dd data-testid="repeating-task-detail-assistant">
+                    {taskAssistant.name ?? taskAssistant.defaultName}
+                    {taskAssistant.missing && ' (the assistant this task belonged to was deleted)'}
+                  </dd>
+                </>
+              )}
               <dt>Timezone</dt>
               <dd>{task.timezone ?? 'UTC'}</dd>
               <dt>Model</dt>
@@ -246,7 +263,10 @@ export default function RepeatingTasksView({ activeTaskId, onNavigate, onOpenSes
                         <span className={`status-badge status-${r.status}`}>
                           {RUN_STATUS_LABEL[r.status] ?? r.status}
                         </span>
-                        <span className="list-view-name">{r.trigger}</span>
+                        <span className="list-view-name">
+                          {r.trigger}
+                          {r.detail ? ` — ${r.detail}` : ''}
+                        </span>
                         <span className="list-view-meta">
                           <span className="list-view-time">{formatRelative(r.started_at)}</span>
                         </span>
@@ -334,33 +354,50 @@ export default function RepeatingTasksView({ activeTaskId, onNavigate, onOpenSes
           getKey={(t) => t.id}
           onActivate={(t) => onNavigate(t.id)}
           getMenuItems={buildMenu}
-          renderItem={(t) => (
-            <>
-              {!t.enabled && <span className="status-badge status-paused">paused</span>}
-              {t.target === 'assistant' && (
-                <span
-                  className="status-badge status-assistant"
-                  data-testid="repeating-task-assistant-badge"
-                >
-                  Assistant
-                </span>
-              )}
-              <span className="list-view-name">{t.name}</span>
-              <span className="list-view-meta">
-                {folderMap.get(t.folder_id) && (
-                  <span className="list-view-tag">{folderMap.get(t.folder_id)}</span>
+          renderItem={(t) => {
+            const owner = taskAssistantLabel(t, assistants)
+            return (
+              <>
+                {!t.enabled && <span className="status-badge status-paused">paused</span>}
+                {t.target === 'assistant' && (
+                  <span
+                    className="status-badge status-assistant"
+                    data-testid="repeating-task-assistant-badge"
+                  >
+                    Assistant
+                  </span>
                 )}
-                <span className="list-view-tag">
-                  {describeSchedule(t.schedule_kind, t.schedule_value, t.timezone)}
+                {owner?.missing && (
+                  <span
+                    className="status-badge status-failed"
+                    data-testid="repeating-task-assistant-missing"
+                    title={`The assistant this task belonged to was deleted. It now runs with ${owner.defaultName}.`}
+                  >
+                    Assistant deleted
+                  </span>
+                )}
+                <span className="list-view-name">{t.name}</span>
+                <span className="list-view-meta">
+                  {owner?.name && (
+                    <span className="list-view-tag" data-testid="repeating-task-assistant-name">
+                      {owner.name}
+                    </span>
+                  )}
+                  {folderMap.get(t.folder_id) && (
+                    <span className="list-view-tag">{folderMap.get(t.folder_id)}</span>
+                  )}
+                  <span className="list-view-tag">
+                    {describeSchedule(t.schedule_kind, t.schedule_value, t.timezone)}
+                  </span>
+                  <span className="list-view-time">
+                    {t.enabled
+                      ? `next ${formatRelative(t.next_run_at)}`
+                      : `last ${formatRelative(t.last_run_at)}`}
+                  </span>
                 </span>
-                <span className="list-view-time">
-                  {t.enabled
-                    ? `next ${formatRelative(t.next_run_at)}`
-                    : `last ${formatRelative(t.last_run_at)}`}
-                </span>
-              </span>
-            </>
-          )}
+              </>
+            )
+          }}
           emptyState={
             <div className="list-view-empty">
               <p>No repeating tasks yet</p>

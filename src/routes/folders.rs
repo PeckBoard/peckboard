@@ -570,7 +570,7 @@ async fn cancel_sessions_and_revoke_tokens(state: &AppState, session_ids: &[Stri
         // the agent process after the DB row was rewritten to a new
         // folder. The move helpers also clear the queued_messages rows;
         // doing both is safe and inexpensive.
-        let _ = state.db.clear_queued_messages(sid).await;
+        crate::provider::manager::clear_queued_message(&state.db, &state.broadcaster, sid).await;
         state.mcp_tokens.revoke_by_session(sid).await;
     }
 }

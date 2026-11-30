@@ -399,6 +399,7 @@ pub async fn run_server(
                     data_dir: &sched_state.config.data_dir,
                     http_port: sched_state.config.port,
                     auditor: &sched_state.run_auditor,
+                    app: Some(&sched_state),
                 };
                 sched_state.repeating_task_manager.run_due_tasks(ctx).await;
                 // Give plugins their scheduler tick on the same cadence

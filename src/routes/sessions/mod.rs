@@ -952,6 +952,8 @@ pub async fn delete_session_core(state: &AppState, id: &str) -> anyhow::Result<b
     if !deleted {
         return Ok(false);
     }
+    // A deleted voice session is reported to no more.
+    crate::service::voice_relay::forget(id);
 
     // Tell every connected client the session is gone so other devices
     // (or other tabs on the same device) drop their tab strip entry,

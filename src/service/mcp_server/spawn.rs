@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::provider::manager::SendOutcome;
 use crate::provider::stream::SpawnConfig;
 use crate::service::mcp_server::context::ExpertDispatcher;
 use crate::state::AppState;
@@ -604,7 +605,7 @@ impl ExpertDispatcher for AppExpertDispatcher {
         &'a self,
         session_id: &'a str,
         text: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SendOutcome>> + Send + 'a>> {
         // No user event exists yet, so a queued delivery appends one.
         Box::pin(self.resume(session_id, text, false))
     }
@@ -613,7 +614,7 @@ impl ExpertDispatcher for AppExpertDispatcher {
         &'a self,
         session_id: &'a str,
         text: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SendOutcome>> + Send + 'a>> {
         // The caller already persisted the user event: a queued delivery
         // must not append a second one.
         Box::pin(self.resume(session_id, text, true))
@@ -634,7 +635,7 @@ impl AppExpertDispatcher {
         session_id: &str,
         text: &str,
         user_event_appended: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SendOutcome> {
         let state = &self.state;
         let config = self
             .spawn_config_for(session_id, serde_json::Value::Null)
@@ -659,8 +660,7 @@ impl AppExpertDispatcher {
                 crate::provider::manager::MidTurnPolicy::Queue,
                 true,
             )
-            .await?;
-        Ok(())
+            .await
     }
 }
 

@@ -6,7 +6,7 @@
 //! invariant lives in `crate::repeating::RepeatingTaskManager`.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     middleware,
@@ -16,7 +16,7 @@ use axum::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::auth::middleware::require_auth;
+use crate::auth::middleware::{AuthUser, require_auth};
 use crate::db::models::{NewRepeatingTask, UpdateRepeatingTask};
 use crate::repeating::{
     RunContext, Schedule, StartOutcome, TARGET_ASSISTANT, initial_next_run_at, server_timezone,
@@ -75,6 +75,36 @@ pub struct UpdateRepeatingTaskRequest {
     /// the Assistant performs it. Absent leaves it alone.
     #[serde(default, deserialize_with = "explicit_null")]
     pub target: Option<Option<String>>,
+    /// Which assistant performs an Assistant-target task: an id (must
+    /// exist), or `null` for the default assistant. Absent leaves it alone.
+    #[serde(default, deserialize_with = "explicit_null")]
+    pub assistant_id: Option<Option<String>>,
+}
+
+/// A task as the API returns it: the row plus `assistant_name` (the named
+/// assistant of an Assistant-target task, `null` for none / the default or a
+/// deleted one) and `assistant_missing` (it names an assistant that was
+/// deleted: it runs on the default one).
+fn task_json(
+    task: &crate::db::models::RepeatingTask,
+    roster: &[crate::db::models::Assistant],
+) -> serde_json::Value {
+    let named = task.assistant_id.as_deref();
+    let found = named.and_then(|id| roster.iter().find(|a| a.id == id));
+    let mut v = serde_json::to_value(task).unwrap_or_default();
+    v["assistant_name"] = if task.target.as_deref() == Some(TARGET_ASSISTANT) {
+        found.map(|a| a.name.clone()).into()
+    } else {
+        serde_json::Value::Null
+    };
+    v["assistant_missing"] = (named.is_some() && found.is_none()).into();
+    v
+}
+
+async fn roster(
+    state: &AppState,
+) -> Result<Vec<crate::db::models::Assistant>, (StatusCode, Json<serde_json::Value>)> {
+    state.db.list_assistants().await.map_err(internal_error)
 }
 
 #[derive(Deserialize)]
@@ -192,8 +222,26 @@ fn validate_target(
     }
 }
 
+/// A task the Assistant performs is admin-only, like the Assistant itself:
+/// it can act on every session.
+fn require_admin_for(
+    user: &AuthUser,
+    target: Option<&str>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if target == Some(TARGET_ASSISTANT) && !user.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Only an admin can set up or run a task for the Assistant."
+            })),
+        ));
+    }
+    Ok(())
+}
+
 async fn create_repeating_task(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Json(body): Json<CreateRepeatingTaskRequest>,
 ) -> impl IntoResponse {
     let name = validate_name(&body.name)?;
@@ -201,6 +249,7 @@ async fn create_repeating_task(
     let schedule_value = validate_schedule(&body.schedule_kind, &body.schedule_value)?;
     let timezone = validate_timezone(body.timezone.as_deref())?;
     let target = validate_target(body.target.as_deref())?;
+    require_admin_for(&user, target.as_deref())?;
     let assistant_id = match body
         .assistant_id
         .as_deref()
@@ -301,18 +350,16 @@ async fn create_repeating_task(
         task.assistant_id = assistant_id.clone();
     }
 
+    let task = task_json(&task, &roster(&state).await?);
     state
         .broadcaster
         .broadcast(crate::ws::broadcaster::WsEvent {
             event_type: "repeating-task-changed".into(),
-            session_id: task.id.clone(),
+            session_id: task["id"].as_str().unwrap_or_default().to_string(),
             data: serde_json::json!({ "action": "created", "task": &task }),
         });
 
-    Ok::<_, (StatusCode, Json<serde_json::Value>)>((
-        StatusCode::CREATED,
-        Json(serde_json::json!(task)),
-    ))
+    Ok::<_, (StatusCode, Json<serde_json::Value>)>((StatusCode::CREATED, Json(task)))
 }
 
 async fn list_repeating_tasks(
@@ -324,6 +371,8 @@ async fn list_repeating_tasks(
         None => state.db.list_repeating_tasks().await,
     }
     .map_err(internal_error)?;
+    let roster = roster(&state).await?;
+    let tasks: Vec<serde_json::Value> = tasks.iter().map(|t| task_json(t, &roster)).collect();
 
     Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(serde_json::json!(tasks)))
 }
@@ -338,13 +387,14 @@ async fn get_repeating_task(
         .await
         .map_err(internal_error)?
     {
-        Some(t) => Ok(Json(serde_json::json!(t))),
+        Some(t) => Ok(Json(task_json(&t, &roster(&state).await?))),
         None => Err(not_found()),
     }
 }
 
 async fn update_repeating_task(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
     Json(body): Json<UpdateRepeatingTaskRequest>,
 ) -> impl IntoResponse {
@@ -371,7 +421,40 @@ async fn update_repeating_task(
         Some(t) => Some(validate_target(t.as_deref())?),
         None => None,
     };
+    require_admin_for(
+        &user,
+        match &target {
+            Some(t) => t.as_deref(),
+            None => existing.target.as_deref(),
+        },
+    )?;
     crate::routes::settings::check_model_or_400(body.model.as_ref().and_then(|m| m.as_deref()))?;
+    // Moving the task to another assistant: an id that exists, or null for
+    // the default one. Only meaningful on an Assistant-target task.
+    let assistant_id: Option<Option<String>> = match &body.assistant_id {
+        None => None,
+        Some(a) => {
+            let a = a.as_deref().map(str::trim).filter(|a| !a.is_empty());
+            let final_target = match &target {
+                Some(t) => t.clone(),
+                None => existing.target.clone(),
+            };
+            if a.is_some() && final_target.as_deref() != Some(TARGET_ASSISTANT) {
+                return Err(bad_request("assistant_id needs target \"assistant\""));
+            }
+            if let Some(id) = a
+                && state
+                    .db
+                    .get_assistant(id)
+                    .await
+                    .map_err(internal_error)?
+                    .is_none()
+            {
+                return Err(bad_request("no such assistant"));
+            }
+            Some(a.map(str::to_string))
+        }
+    };
 
     // Schedule kind/value must be edited together so we can re-validate.
     // If only one is supplied, fall back to the existing other field.
@@ -464,22 +547,31 @@ async fn update_repeating_task(
         target,
     };
 
-    let updated = state
+    let mut updated = state
         .db
         .update_repeating_task(&id, update)
         .await
         .map_err(internal_error)?
         .ok_or_else(not_found)?;
+    if let Some(assistant_id) = assistant_id {
+        state
+            .db
+            .set_repeating_task_assistant(&id, assistant_id.as_deref())
+            .await
+            .map_err(internal_error)?;
+        updated.assistant_id = assistant_id;
+    }
+    let updated = task_json(&updated, &roster(&state).await?);
 
     state
         .broadcaster
         .broadcast(crate::ws::broadcaster::WsEvent {
             event_type: "repeating-task-changed".into(),
-            session_id: updated.id.clone(),
+            session_id: id.clone(),
             data: serde_json::json!({ "action": "updated", "task": &updated }),
         });
 
-    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(serde_json::json!(updated)))
+    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(updated))
 }
 
 async fn delete_repeating_task(
@@ -509,8 +601,17 @@ async fn delete_repeating_task(
 /// double-spawn.
 async fn run_repeating_task(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(task) = state
+        .db
+        .get_repeating_task(&id)
+        .await
+        .map_err(internal_error)?
+    {
+        require_admin_for(&user, task.target.as_deref())?;
+    }
     let outcome = state
         .repeating_task_manager
         .try_run_now(
@@ -523,6 +624,7 @@ async fn run_repeating_task(
                 data_dir: &state.config.data_dir,
                 http_port: state.config.port,
                 auditor: &state.run_auditor,
+                app: Some(&state),
             },
             false, // force-run ignores the `enabled` flag
         )
@@ -637,8 +739,10 @@ pub struct MorningBriefingRequest {
 /// as is (200) instead of being duplicated (201 when created).
 async fn create_morning_briefing(
     State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
     Json(body): Json<MorningBriefingRequest>,
 ) -> impl IntoResponse {
+    require_admin_for(&user, Some(TARGET_ASSISTANT))?;
     let hour = body.hour.unwrap_or(7);
     let minute = body.minute.unwrap_or(30);
     let schedule_value = validate_schedule(

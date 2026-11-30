@@ -59,6 +59,11 @@ pub struct RunContext<'a> {
     /// would violate the "never run quicker than the schedule, never
     /// more than once per minute" invariant. See [`RunAuditor`].
     pub auditor: &'a RunAuditor,
+    /// The app, for what a run on an assistant needs beyond the above
+    /// (making a never-opened assistant's conversation). `None` only where
+    /// there is no app (integration tests): such a run needs the assistant
+    /// to have its conversation already.
+    pub app: Option<&'a Arc<crate::state::AppState>>,
 }
 
 /// Newest run-history rows kept per task. A fast interval task (e.g.
@@ -78,7 +83,7 @@ async fn record_run(
     status: &str,
     trigger: RunTrigger,
     detail: Option<String>,
-) {
+) -> Option<String> {
     let new = crate::db::models::NewRepeatingTaskRun {
         id: uuid::Uuid::new_v4().to_string(),
         task_id: task_id.to_string(),
@@ -91,8 +96,12 @@ async fn record_run(
         },
         detail,
     };
-    if let Err(e) = db.create_repeating_task_run(new, RUN_HISTORY_KEEP).await {
-        tracing::warn!(task_id = %task_id, "Failed to record repeating-task run history: {e}");
+    match db.create_repeating_task_run(new, RUN_HISTORY_KEEP).await {
+        Ok(row) => Some(row.id),
+        Err(e) => {
+            tracing::warn!(task_id = %task_id, "Failed to record repeating-task run history: {e}");
+            None
+        }
     }
 }
 
@@ -714,9 +723,15 @@ impl RepeatingTaskManager {
 
     /// **Private.** The Assistant branch of [`Self::start_run_locked`]: no
     /// new session. The task prompt is queued into the voice relay gate as a
-    /// `scheduled` relay, so the Assistant performs it at the next quiet
+    /// `scheduled` relay, so the assistant performs it at the next quiet
     /// gap and never talks over the user. Takes the `&TaskLock` like its
     /// caller, so it is serialised against every other dispatch of the task.
+    ///
+    /// The run goes to the assistant the task names (its conversation is
+    /// made first if it was never opened); to the default one when it names
+    /// none, or one that was deleted — and the run history says so. It never
+    /// silently lands on another assistant: when the named one's
+    /// conversation can't be made, the run is recorded as failed.
     ///
     /// There is no "previous run still running" check: the voice session
     /// is shared, and its own queue serialises the turns.
@@ -731,22 +746,13 @@ impl RepeatingTaskManager {
         let db = ctx.db;
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
-        // The assistant the task belongs to; a task with none, or whose
-        // assistant was deleted since, is the default assistant's.
-        let mut voice = None;
-        if let Some(id) = task.assistant_id.as_deref() {
-            voice = crate::service::assistants::resolve(db, Some(id)).await?;
-        }
-        if voice.is_none() {
-            voice = crate::service::assistants::resolve(db, None).await?;
-        }
-        let voice = voice.map(|a| a.session().clone());
 
-        // Advance the schedule whether or not the Assistant exists, like a
-        // failed dispatch: otherwise a missing voice session would re-fire
-        // the task every tick.
+        // Advance the schedule first, whatever happens next, like a failed
+        // dispatch: otherwise a missing conversation would re-fire the task
+        // every tick. If even that fails, queue nothing — the task would be
+        // due again on the next tick and queue again, every tick.
         let (next, disable) = next_run_fields(task, now_dt);
-        let _ = db
+        if let Err(e) = db
             .update_repeating_task(
                 &task.id,
                 UpdateRepeatingTask {
@@ -757,39 +763,97 @@ impl RepeatingTaskManager {
                     ..Default::default()
                 },
             )
-            .await;
+            .await
+        {
+            tracing::error!(task_id = %task.id, "Assistant-target task: advancing its schedule failed, not queuing it: {e}");
+            return Err(e);
+        }
         if trigger == RunTrigger::Scheduler {
             ctx.auditor
                 .record_scheduler_dispatch(&task.id, now_dt)
                 .await;
         }
-
-        let Some(voice) = voice else {
-            tracing::warn!(task_id = %task.id, "Assistant-target task fired with no Assistant session");
-            record_run(
-                db,
-                &task.id,
-                None,
-                "failed",
-                trigger,
-                Some(NO_ASSISTANT_REASON.to_string()),
+        // Held until the relay is queued: an assistant being deleted
+        // (`routes::assistants::remove`, same lock) either still gets the
+        // relay moved to the default one, or is gone before it is looked up.
+        // Lock order: task lock, then this one; `remove` takes no task lock.
+        let lock = crate::routes::voice::lock_voice_sessions().await;
+        // Who performs it. A task naming a deleted assistant (or none) is
+        // the default's.
+        let found: anyhow::Result<_> = async {
+            let named = match task.assistant_id.as_deref() {
+                Some(id) => db.get_assistant(id).await?,
+                None => None,
+            };
+            let orphaned = task.assistant_id.is_some() && named.is_none();
+            let assistant = match named {
+                Some(a) => a,
+                None => db.default_assistant().await?,
+            };
+            Ok((assistant, orphaned))
+        }
+        .await;
+        let (assistant, orphaned) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                // The schedule already moved on: say why this run is missing.
+                let reason = format!("the assistant for this task could not be looked up: {e}");
+                record_run(db, &task.id, None, "failed", trigger, Some(reason)).await;
+                return Err(e);
+            }
+        };
+        let session: Result<_, String> = match ctx.app {
+            Some(app) => crate::routes::voice::ensure_assistant_session(&lock, app, &assistant)
+                .await
+                .map_err(|e| crate::routes::voice::error_text(&e)),
+            None => match crate::service::assistants::resolve(db, Some(&assistant.id)).await {
+                Ok(Some(found)) => Ok(found.session().clone()),
+                Ok(None) => Err("it was never opened".to_string()),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        let voice = match session {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = format!(
+                    "{} has no conversation and none could be started ({}). Open {} once on the Assistant page, then run it again.",
+                    assistant.name, e, assistant.name
+                );
+                tracing::warn!(task_id = %task.id, "Assistant-target task not queued: {reason}");
+                record_run(db, &task.id, None, "failed", trigger, Some(reason)).await;
+                return Ok(StartOutcome::NoAssistant);
+            }
+        };
+        let detail = if orphaned {
+            format!(
+                "run by {}: the assistant this task belonged to was deleted",
+                assistant.name
             )
-            .await;
-            return Ok(StartOutcome::NoAssistant);
+        } else {
+            format!("queued for {}", assistant.name)
         };
 
-        let text = format_scheduled(&task.name, &task.prompt);
-        let summary = format!("{}: {}", task.name, task.prompt);
-        crate::service::voice_gate::enqueue_scheduled(db, &voice.id, &text, &summary).await;
-        record_run(
+        let run_id = record_run(
             db,
             &task.id,
             Some(&voice.id),
             "spawned",
             trigger,
-            Some("queued for the Assistant".to_string()),
+            Some(detail),
         )
         .await;
+        let text = format_scheduled(&task.name, &task.prompt);
+        let summary = format!("{}: {}", task.name, task.prompt);
+        crate::service::voice_gate::enqueue_scheduled(
+            &lock,
+            db,
+            &voice.id,
+            &text,
+            &summary,
+            run_id.as_deref(),
+        )
+        .await;
+        drop(lock);
         ctx.broadcaster.broadcast(WsEvent {
             event_type: "repeating-task-run".into(),
             session_id: task.id.clone(),
@@ -798,6 +862,8 @@ impl RepeatingTaskManager {
                 "sessionId": voice.id,
                 "startedAt": now,
                 "target": TARGET_ASSISTANT,
+                "assistantId": assistant.id,
+                "assistantName": assistant.name,
             }),
         });
         Ok(StartOutcome::QueuedForAssistant)
@@ -807,11 +873,6 @@ impl RepeatingTaskManager {
 /// `repeating_tasks.target` of a task the Assistant performs (NULL = a
 /// fresh session per run).
 pub const TARGET_ASSISTANT: &str = "assistant";
-
-/// Run-history detail when an Assistant-target task fires before any
-/// Assistant (voice) session exists.
-pub const NO_ASSISTANT_REASON: &str =
-    "no Assistant session yet: open the Assistant page once, then run it again";
 
 /// The server's own IANA zone: `TZ`, else the `/etc/localtime` symlink,
 /// else `/etc/timezone`. `None` when none of them names a zone chrono-tz

@@ -233,4 +233,38 @@ impl Db {
         })
         .await
     }
+
+    /// Mark a run failed with `detail` (a relay that never started). Missing
+    /// ids (trimmed from history) are ignored.
+    pub async fn fail_repeating_task_run(&self, id: &str, detail: &str) -> anyhow::Result<()> {
+        let (id, detail) = (id.to_string(), detail.to_string());
+        self.with_conn(move |conn| {
+            diesel::update(repeating_task_runs::table.find(&id))
+                .set((
+                    repeating_task_runs::status.eq("failed"),
+                    repeating_task_runs::detail.eq(Some(detail)),
+                ))
+                .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Hand every task of assistant `assistant_id` to the default one
+    /// (`assistant_id = NULL`). → how many tasks moved.
+    pub async fn release_repeating_tasks_of_assistant(
+        &self,
+        assistant_id: &str,
+    ) -> anyhow::Result<usize> {
+        let assistant_id = assistant_id.to_string();
+        self.with_conn(move |conn| {
+            diesel::update(
+                repeating_tasks::table.filter(repeating_tasks::assistant_id.eq(&assistant_id)),
+            )
+            .set(repeating_tasks::assistant_id.eq(None::<String>))
+            .execute(conn)
+            .map_err(Into::into)
+        })
+        .await
+    }
 }

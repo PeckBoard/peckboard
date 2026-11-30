@@ -38,6 +38,7 @@ impl TestEnv {
             data_dir: self.data_dir.path(),
             http_port: 0,
             auditor: &self.auditor,
+            app: None,
         }
     }
     fn data_dir_path(&self) -> PathBuf {

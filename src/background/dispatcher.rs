@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
+use crate::provider::manager::SendOutcome;
 use crate::service::mcp_server::{AppExpertDispatcher, ExpertDispatcher};
 use crate::state::AppState;
 
@@ -25,7 +26,7 @@ impl WeakAppDispatcher {
     }
 }
 
-type BoxFut<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+type BoxFut<'a, T = ()> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
 impl ExpertDispatcher for WeakAppDispatcher {
     fn dispatch_capture<'a>(&'a self, expert_session_id: &'a str, prompt: &'a str) -> BoxFut<'a> {
@@ -36,11 +37,15 @@ impl ExpertDispatcher for WeakAppDispatcher {
         })
     }
 
-    fn resume_session<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFut<'a> {
+    fn resume_session<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFut<'a, SendOutcome> {
         Box::pin(async move { self.upgrade()?.resume_session(session_id, text).await })
     }
 
-    fn resume_session_appended<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFut<'a> {
+    fn resume_session_appended<'a>(
+        &'a self,
+        session_id: &'a str,
+        text: &'a str,
+    ) -> BoxFut<'a, SendOutcome> {
         Box::pin(async move {
             self.upgrade()?
                 .resume_session_appended(session_id, text)

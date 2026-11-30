@@ -1,7 +1,7 @@
 import type { Event } from '../../types/api'
 import { bareModelId } from '../../util/cost'
 import { STEPS } from '../kanban/utils'
-import { stripPronunciationHints } from '../../voice/text'
+import { RELAY_FAILED_KIND, relayFailedText, stripPronunciationHints } from '../../voice/text'
 
 // Stable empty array so subscribers don't see a new reference every render
 // when there are no events yet for a given session.
@@ -975,6 +975,19 @@ function foldEvent(st: FoldState, ev: Event): void {
         type: 'system',
         text: ev.data.trigger === 'manual' ? 'Retrying now.' : 'Limit reset — continuing.',
         testId: 'chat-limit-resumed',
+        key: ev.id,
+        ts: ev.ts,
+      })
+      break
+    }
+    case RELAY_FAILED_KIND: {
+      // A hand-off or scheduled task that could not be started for this
+      // assistant: one plain line, not the raw-payload fallback row.
+      flushAssistant(st)
+      items.push({
+        type: 'system',
+        text: relayFailedText(ev.data),
+        testId: 'chat-voice-relay-failed',
         key: ev.id,
         ts: ev.ts,
       })

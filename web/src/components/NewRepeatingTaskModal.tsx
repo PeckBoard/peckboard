@@ -17,6 +17,8 @@ import PickerLoadError from './PickerLoadError'
 import ModelGoneNotice from './ModelGoneNotice'
 import RepeatingTaskScheduleEditor from './RepeatingTaskScheduleEditor'
 import { scheduleProblem } from '../utils/repeatingSchedule'
+import { useVoiceStore } from '../store/voice'
+import FieldError from './FieldError'
 
 interface Props {
   initial?: RepeatingTask
@@ -38,6 +40,8 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
   const modelsLoadError = useResourcesStore((s) => s.resourceErrors.models)
   const defaultModel = useResourcesStore((s) => s.defaultModel)
   const fetchDefaultModel = useResourcesStore((s) => s.fetchDefaultModel)
+  const assistants = useVoiceStore((s) => s.assistants)
+  const loadAssistants = useVoiceStore((s) => s.loadAssistants)
 
   const editing = !!initial
 
@@ -64,6 +68,27 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
   const [target, setTarget] = useState<RepeatingTaskTarget>(
     initial?.target === 'assistant' ? 'assistant' : 'session',
   )
+  // Who performs an Assistant task: the default assistant first. `null`
+  // until the user picks one, so an untouched save leaves the owner alone.
+  const [chosenAssistant, setChosenAssistant] = useState<string | null>(null)
+  const roster = useMemo(
+    () => [...assistants].sort((a, b) => Number(b.is_default) - Number(a.is_default)),
+    [assistants],
+  )
+  const defaultAssistant = roster.find((a) => a.is_default) ?? null
+  // The task names an assistant that was deleted: the default one runs it.
+  const assistantMissing = initial?.target === 'assistant' && initial.assistant_missing === true
+  const storedAssistant =
+    !assistantMissing && roster.some((a) => a.id === initial?.assistant_id)
+      ? (initial?.assistant_id ?? null)
+      : null
+  const assistantId = chosenAssistant ?? storedAssistant ?? defaultAssistant?.id ?? ''
+  // `null` is how the server stores "the default assistant".
+  const assistantToSave = assistantId && assistantId !== defaultAssistant?.id ? assistantId : null
+  const assistantMissingNote =
+    assistantMissing && target === 'assistant'
+      ? `The assistant this task belonged to was deleted. It now runs with ${defaultAssistant?.name ?? 'the default assistant'}.`
+      : ''
   const [chosenModel, setChosenModel] = useState<string | null>(null)
   // The app-wide default model (Settings → Default Model) preselects — for
   // a new task and for a legacy task saved without one — unless it's gone
@@ -87,14 +112,18 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
     if (providers.length > 0 && effort && !opts.some((o) => o.value === effort)) setEffort('')
   }
   const [enabled, setEnabled] = useState<boolean>(initial?.enabled ?? true)
+  // Only what the server refused; a missing field is said under that field.
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [nameTouched, setNameTouched] = useState(false)
+  const [promptTouched, setPromptTouched] = useState(false)
 
   useEffect(() => {
     fetchFolders()
     fetchModels()
     fetchDefaultModel()
-  }, [fetchFolders, fetchModels, fetchDefaultModel])
+    void loadAssistants()
+  }, [fetchFolders, fetchModels, fetchDefaultModel, loadAssistants])
 
   // The requirement the form doesn't meet yet. Shown next to the disabled
   // primary action so a blocked Create never leaves the user guessing.
@@ -109,20 +138,9 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!name.trim()) {
-      setError('Name is required')
-      return
-    }
-    if (!folderId) {
-      setError('Folder is required')
-      return
-    }
-    if (!prompt.trim()) {
-      setError('Prompt is required')
-      return
-    }
-    if (scheduleIssue) {
-      setError(scheduleIssue)
+    if (disabledReason) {
+      setNameTouched(true)
+      setPromptTouched(true)
       return
     }
     setLoading(true)
@@ -145,6 +163,10 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
         // materialize the displayed default onto a legacy no-model task on
         // any save; an omitted key leaves the stored value untouched.
         if (chosenModel !== null) updates.model = chosenModel || null
+        // The owner is written when it was picked here, or when the stored
+        // one is gone (saving then stores the one shown).
+        if (target === 'assistant' && (chosenAssistant !== null || assistantMissing))
+          updates.assistant_id = assistantToSave
         const task = await updateTask(initial.id, updates)
         onSaved?.(task)
       } else {
@@ -160,6 +182,7 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
           enabled,
           timezone: timezone || null,
           target,
+          ...(target === 'assistant' ? { assistant_id: assistantToSave } : {}),
         })
         onSaved?.(task)
       }
@@ -183,11 +206,20 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
             id="repeating-task-name"
             className="form-input"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            // Touched once typed in, not on blur: an error appearing as the
+            // field loses focus would move the button being clicked.
+            onChange={(e) => {
+              setName(e.target.value)
+              setNameTouched(true)
+            }}
             placeholder="Daily project sweep"
             autoFocus
             required
             maxLength={200}
+          />
+          <FieldError
+            message={nameTouched && !name.trim() ? 'Enter a name' : ''}
+            testId="repeating-task-name-error"
           />
         </div>
 
@@ -259,10 +291,40 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
           </select>
           <p className="form-help">
             {target === 'assistant'
-              ? 'The Assistant performs the prompt at a quiet moment and speaks the result.'
+              ? `${
+                  roster.length > 1
+                    ? 'The assistant you choose'
+                    : (defaultAssistant?.name ?? 'The Assistant')
+                } performs the prompt at a quiet moment and speaks the result.`
               : 'Each run starts a fresh session in the folder.'}
           </p>
+          {roster.length <= 1 && (
+            <FieldError message={assistantMissingNote} testId="repeating-task-assistant-missing" />
+          )}
         </div>
+
+        {/* A small fixed set: a plain dropdown. One assistant needs no choice. */}
+        {target === 'assistant' && roster.length > 1 && (
+          <div className="form-field">
+            <label className="form-label" htmlFor="repeating-task-assistant">
+              Assistant
+            </label>
+            <select
+              id="repeating-task-assistant"
+              className="form-input"
+              value={assistantId}
+              onChange={(e) => setChosenAssistant(e.target.value)}
+              data-testid="repeating-task-assistant"
+            >
+              {roster.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.is_default ? `${a.name} (default)` : a.name}
+                </option>
+              ))}
+            </select>
+            <FieldError message={assistantMissingNote} testId="repeating-task-assistant-missing" />
+          </div>
+        )}
 
         <div className="form-field">
           <label className="form-label" htmlFor="repeating-task-prompt">
@@ -272,7 +334,10 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
             id="repeating-task-prompt"
             className="form-input"
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              setPrompt(e.target.value)
+              setPromptTouched(true)
+            }}
             placeholder={
               target === 'assistant'
                 ? 'What the Assistant should do, e.g. "Tell me whether last night\'s build passed."'
@@ -281,6 +346,10 @@ export default function NewRepeatingTaskModal({ initial, onClose, onSaved }: Pro
             rows={6}
             style={{ resize: 'vertical' }}
             required
+          />
+          <FieldError
+            message={promptTouched && !prompt.trim() ? 'Enter a prompt' : ''}
+            testId="repeating-task-prompt-error"
           />
         </div>
 

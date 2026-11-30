@@ -539,8 +539,120 @@ async fn voice_activity(
 /// Serialises get-or-create so two concurrent first calls can't both
 /// create the voice session. Deleting an assistant takes it too
 /// (`routes::assistants::remove`), so an open racing the delete can't give
-/// a session to a row that is going away.
-pub(crate) static GET_OR_CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// a session to a row that is going away. Taken through
+/// [`lock_voice_sessions`].
+static GET_OR_CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Proof token: the bearer holds [`GET_OR_CREATE`], so no other request can
+/// create (or delete) an assistant's voice session meanwhile. Only
+/// [`lock_voice_sessions`] makes one; [`create_assistant_session`] takes it.
+/// See `voice_session` for an example.
+pub(crate) struct VoiceSessionsLock {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) async fn lock_voice_sessions() -> VoiceSessionsLock {
+    VoiceSessionsLock {
+        _guard: GET_OR_CREATE.lock().await,
+    }
+}
+
+/// Create `assistant`'s voice session (it has none: the caller checked
+/// under `_lock`): its prompt, `model` or the default voice model, the
+/// folder `user_id` last worked in (else the first folder), owned by
+/// `user_id` or, without one, the first admin. The one place an
+/// assistant's conversation is made — opened from the Assistant page, a new
+/// assistant, a task for an assistant never opened, a delete that hands
+/// work to the default. `Err` carries a plain sentence (`error`), e.g. when
+/// there is no folder yet.
+pub(crate) async fn create_assistant_session(
+    _lock: &VoiceSessionsLock,
+    state: &Arc<AppState>,
+    assistant: &crate::db::models::Assistant,
+    user_id: Option<&str>,
+    model: Option<String>,
+) -> Result<Session, ApiError> {
+    let owner = match user_id {
+        Some(u) => u.to_string(),
+        None => state
+            .db
+            .list_users()
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .find(|u| u.role == "admin")
+            .map(|u| u.id)
+            .ok_or_else(|| err(StatusCode::CONFLICT, "there is no admin user yet"))?,
+    };
+    let folder_id = pick_folder(state, &owner).await?;
+    let roster = state.db.list_assistants().await.map_err(internal)?;
+    let prompt = crate::service::voice_prompt::assistant_prompt(&state.db, assistant, &roster)
+        .await
+        .map_err(internal)?;
+    let model = match model {
+        Some(m) => Some(m),
+        None => default_voice_model(state).await,
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let session = state
+        .db
+        .create_session(NewSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: assistant.name.clone(),
+            folder_id,
+            model,
+            created_at: now.clone(),
+            last_activity: now,
+            is_expert: true,
+            expert_kind: Some(VOICE_EXPERT_KIND.to_string()),
+            is_permanent: true,
+            system_prompt: Some(prompt),
+            user_id: Some(owner),
+            ..Default::default()
+        })
+        .await
+        .map_err(internal)?;
+    let owned = state
+        .db
+        .set_assistant_session(&assistant.id, Some(&session.id))
+        .await
+        .map_err(internal)?;
+    if !owned {
+        // The assistant went between the lookup and here: don't leave a
+        // voice session nobody owns.
+        if let Err(e) = crate::routes::sessions::delete_session_core(state, &session.id).await {
+            tracing::warn!("dropping orphaned voice session {}: {e}", session.id);
+        }
+        return Err(err(StatusCode::NOT_FOUND, "no such assistant"));
+    }
+    grant_cross_folder_control(state, &session.id).await?;
+    Ok(session)
+}
+
+/// `assistant`'s voice session, created first when it has none
+/// ([`create_assistant_session`], owned by the first admin).
+pub(crate) async fn ensure_assistant_session(
+    lock: &VoiceSessionsLock,
+    state: &Arc<AppState>,
+    assistant: &crate::db::models::Assistant,
+) -> Result<Session, ApiError> {
+    if let Some(existing) = crate::service::assistants::resolve(&state.db, Some(&assistant.id))
+        .await
+        .map_err(internal)?
+    {
+        return Ok(existing.session().clone());
+    }
+    create_assistant_session(lock, state, assistant, None, None).await
+}
+
+/// The plain sentence in an [`ApiError`] body.
+pub(crate) fn error_text(e: &ApiError) -> String {
+    e.1.0
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown error")
+        .to_string()
+}
 
 fn err(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": msg.into() })))
@@ -684,7 +796,7 @@ async fn voice_session(
     }
     crate::routes::settings::check_model_or_400(requested.as_deref())?;
 
-    let _guard = GET_OR_CREATE.lock().await;
+    let lock = lock_voice_sessions().await;
     let assistant = match body
         .assistant
         .as_deref()
@@ -727,51 +839,8 @@ async fn voice_session(
             }
         }
         None => {
-            let folder_id = pick_folder(&state, &user.user_id).await?;
-            let roster = state.db.list_assistants().await.map_err(internal)?;
-            let prompt =
-                crate::service::voice_prompt::assistant_prompt(&state.db, &assistant, &roster)
-                    .await
-                    .map_err(internal)?;
-            let model = match requested {
-                Some(m) => Some(m),
-                None => default_voice_model(&state).await,
-            };
-            let now = chrono::Utc::now().to_rfc3339();
-            let session = state
-                .db
-                .create_session(NewSession {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: assistant.name.clone(),
-                    folder_id,
-                    model,
-                    created_at: now.clone(),
-                    last_activity: now,
-                    is_expert: true,
-                    expert_kind: Some(VOICE_EXPERT_KIND.to_string()),
-                    is_permanent: true,
-                    system_prompt: Some(prompt),
-                    user_id: Some(user.user_id.clone()),
-                    ..Default::default()
-                })
-                .await
-                .map_err(internal)?;
-            let owned = state
-                .db
-                .set_assistant_session(&assistant.id, Some(&session.id))
-                .await
-                .map_err(internal)?;
-            if !owned {
-                // The assistant went between the lookup and here: don't
-                // leave a voice session nobody owns.
-                if let Err(e) =
-                    crate::routes::sessions::delete_session_core(&state, &session.id).await
-                {
-                    tracing::warn!("dropping orphaned voice session {}: {e}", session.id);
-                }
-                return Err(err(StatusCode::NOT_FOUND, "no such assistant"));
-            }
-            session
+            create_assistant_session(&lock, &state, &assistant, Some(&user.user_id), requested)
+                .await?
         }
     };
     grant_cross_folder_control(&state, &session.id).await?;
@@ -1318,7 +1387,7 @@ mod tests {
             })
             .await
             .unwrap();
-        crate::service::voice_relay::link(&src.id, &voice_id);
+        crate::service::voice_relay::link(&state.db, &src.id, &voice_id).await;
         let q = state
             .db
             .append_event(
@@ -1397,6 +1466,11 @@ mod tests {
             .into_iter()
             .any(|e| e.kind == "user" && e.data.contains("[relay] update from stashify: done"));
         assert!(relayed);
-        assert!(state.db.list_voice_relays().await.unwrap().is_empty());
+        // Kept (marked delivered) only until the turn that got it ends.
+        let rows = state.db.list_voice_relays().await.unwrap();
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.delivered_at.is_some()),
+            "{rows:?}"
+        );
     }
 }

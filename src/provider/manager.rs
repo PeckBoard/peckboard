@@ -807,7 +807,12 @@ impl SessionManager {
             plugins: self.plugins.clone(),
         };
 
+        // Before the send: a fast turn may end before it returns.
+        let relays = crate::service::voice_gate::note_dispatch(session_id, &replay.text);
         let result = provider.send_message(ctx).await;
+        if result.is_err() {
+            crate::service::voice_gate::note_dispatch_failed(session_id, &relays);
+        }
 
         // The turn is away: only now is it safe to drop the one-shot
         // injection columns. Every `?` above returns without clearing, so a
@@ -1657,6 +1662,9 @@ pub async fn clear_queued_message(db: &Db, broadcaster: &Arc<Broadcaster>, sessi
     match db.clear_queued_messages(session_id).await {
         Ok(0) => {}
         Ok(_) => {
+            // An assistant's relays that waited in this queue go back to
+            // its relay gate.
+            crate::service::voice_gate::note_queue_dropped(session_id);
             broadcaster.broadcast(WsEvent {
                 event_type: "queue".into(),
                 session_id: session_id.to_string(),

@@ -410,6 +410,7 @@ async fn clear_queued_messages(
             Json(serde_json::json!({ "error": "no queued message" })),
         ));
     }
+    crate::service::voice_gate::note_queue_removed(&session_id, None);
 
     state
         .broadcaster
@@ -429,6 +430,12 @@ async fn delete_queued_message(
     State(state): State<Arc<AppState>>,
     Path((session_id, msg_id)): Path<(String, i64)>,
 ) -> impl IntoResponse {
+    let removed = state
+        .db
+        .get_queued_message_by_id(&session_id, msg_id)
+        .await
+        .ok()
+        .flatten();
     let deleted = state
         .db
         .delete_queued_message_by_id(&session_id, msg_id)
@@ -447,6 +454,9 @@ async fn delete_queued_message(
         ));
     }
 
+    if let Some(m) = removed {
+        crate::service::voice_gate::note_queue_removed(&session_id, Some(&m.text));
+    }
     state
         .broadcaster
         .broadcast(crate::ws::broadcaster::WsEvent {

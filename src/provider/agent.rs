@@ -470,7 +470,7 @@ pub async fn emit_event(
             // is persisted and broadcast. No cancel semantics; plugin work
             // runs in a background task via `dispatch_notify`.
             match &event {
-                ProviderEvent::Completed { .. } => {
+                ProviderEvent::Completed { result_meta, .. } => {
                     crate::plugin::notify::fire_session_agent_ended(
                         db,
                         session_id,
@@ -478,9 +478,19 @@ pub async fn emit_event(
                         None,
                     )
                     .await;
+                    // A usage-limit notice is stamped as an errored result
+                    // (`stamp_limit_stop`): the relays that turn got wait
+                    // for the reset in the relay gate.
+                    if result_meta.get("errorKind").and_then(|k| k.as_str())
+                        == Some(crate::provider::stream::CrashKind::RateLimit.as_str())
+                    {
+                        crate::service::voice_gate::note_limit_stop(session_id);
+                    }
                     crate::service::voice_relay::note_turn_end(session_id, "completed", None);
                 }
-                ProviderEvent::Crashed { reason, .. } => {
+                ProviderEvent::Crashed {
+                    reason, error_kind, ..
+                } => {
                     crate::plugin::notify::fire_session_agent_ended(
                         db,
                         session_id,
@@ -488,6 +498,9 @@ pub async fn emit_event(
                         Some(reason.as_str()),
                     )
                     .await;
+                    if *error_kind == crate::provider::stream::CrashKind::RateLimit {
+                        crate::service::voice_gate::note_limit_stop(session_id);
+                    }
                     crate::service::voice_relay::note_turn_end(
                         session_id,
                         "crashed",

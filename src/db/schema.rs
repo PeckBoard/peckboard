@@ -586,6 +586,16 @@ diesel::table! {
         text -> Text,
         summary -> Text,
         created_at -> Text,
+        delivered_at -> Nullable<Text>,
+        source_name -> Nullable<Text>,
+        run_id -> Nullable<Text>,
+    }
+}
+diesel::table! {
+    voice_session_links (target_session_id) {
+        target_session_id -> Text,
+        voice_session_id -> Text,
+        created_at -> Text,
     }
 }
 diesel::table! {
@@ -1136,6 +1146,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     device_activity,
     session_views,
     voice_relay_queue,
+    voice_session_links,
     tts_lexicon,
     tts_lexicon_seeded,
     tts_unknown_words,

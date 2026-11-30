@@ -171,6 +171,8 @@ export interface AssistantInfo {
   /** Updates held for it: a scheduled task that came due, a hand-off,
    *  news from a session it started. */
   waiting: number
+  /** Scheduled tasks that belong to it (absent on an older server). */
+  scheduled_tasks?: number
   /** Its agent is running a turn right now. */
   working: boolean
 }
@@ -236,9 +238,12 @@ interface VoiceState {
    *  send on `false`. */
   switchAssistant: (id: string, opts?: { speakFromSeq?: number }) => Promise<boolean>
   /** Create (`id` null) or change an assistant. Resolves to what went
-   *  wrong, or `null`. */
+   *  wrong, or `null`. An assistant that was created but whose conversation
+   *  could not be opened yet resolves to `null` and says so in `error`. */
   saveAssistant: (id: string | null, draft: AssistantDraft) => Promise<AssistantSaveError | null>
-  /** Delete an assistant and its conversation. Error message, or `null`. */
+  /** Delete an assistant and its conversation. Error message, or `null`.
+   *  On success `error` says which scheduled tasks and waiting updates moved
+   *  to the default assistant, when any did. */
   deleteAssistant: (id: string) => Promise<string | null>
   /** Room mode: every assistant is in the conversation. Whoever starts to
    *  answer (a scheduled task, a hand-off) takes the floor once it is free,
@@ -452,6 +457,15 @@ function speakErrorMessage(code: string): string {
     )
   }
   return `Spoken replies failed (${code}).`
+}
+
+/** "2 scheduled tasks and 1 waiting update": what a deleted assistant hands
+ *  to the default one. Empty when there is nothing to move. */
+export function describeMoved(tasks: number, updates: number): string {
+  const parts: string[] = []
+  if (tasks > 0) parts.push(`${tasks} scheduled ${tasks === 1 ? 'task' : 'tasks'}`)
+  if (updates > 0) parts.push(`${updates} waiting ${updates === 1 ? 'update' : 'updates'}`)
+  return parts.join(' and ')
 }
 
 export const useVoiceStore = create<VoiceState>((set, get) => {
@@ -1814,10 +1828,16 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
             code: err?.code ?? null,
           }
         }
-        const saved = (await res.json()) as AssistantInfo
+        const saved = (await res.json()) as AssistantInfo & { warning?: string }
         await get().loadAssistants()
         // A new assistant is the one the user wants to talk to next.
         if (!id) await get().switchAssistant(saved.id)
+        // Created, but its conversation could not be opened yet: say so,
+        // ahead of what the failed switch itself reported.
+        if (typeof saved.warning === 'string' && saved.warning) {
+          const warning = saved.warning
+          set((s) => ({ error: s.error ? `${warning} ${s.error}` : warning }))
+        }
         return null
       } catch {
         return { message: "Couldn't reach the server to save the assistant.", code: null }
@@ -1826,6 +1846,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
     deleteAssistant: async (id) => {
       try {
+        const name = get().assistants.find((a) => a.id === id)?.name ?? 'The assistant'
         if (get().assistantId === id) {
           const fallback = get().assistants.find((a) => a.is_default && a.id !== id)
           // Never delete the assistant the page is still talking to.
@@ -1840,7 +1861,24 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           const err = (await res.json().catch(() => null)) as { error?: string } | null
           return err?.error ?? `Couldn't delete the assistant (${res.status}).`
         }
+        // Older servers answer 204 with no body.
+        const moved =
+          res.status === 204
+            ? null
+            : ((await res.json().catch(() => null)) as {
+                moved_tasks?: number
+                moved_updates?: number
+                moved_to?: string
+              } | null)
         await get().loadAssistants()
+        const what = describeMoved(moved?.moved_tasks ?? 0, moved?.moved_updates ?? 0)
+        if (what) {
+          const to =
+            moved?.moved_to ||
+            get().assistants.find((a) => a.is_default)?.name ||
+            'the default assistant'
+          set({ error: `${name} was deleted. Its ${what} moved to ${to}.` })
+        }
         return null
       } catch {
         return "Couldn't reach the server to delete the assistant."

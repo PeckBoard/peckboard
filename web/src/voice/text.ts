@@ -377,6 +377,17 @@ export type VoiceTranscriptItem =
  *  cleared after a topic ends (`assistant_memory::lifecycle`). */
 export const CONTEXT_CLEARED_KIND = 'assistant-context-cleared'
 
+/** Event kind for a hand-off or scheduled task that could not be started
+ *  for this assistant; data `{ text, reason }`. */
+export const RELAY_FAILED_KIND = 'voice-relay-failed'
+
+/** The one line a `voice-relay-failed` event is shown as (never spoken). */
+export function relayFailedText(data: Record<string, unknown>): string {
+  const text = typeof data.text === 'string' ? data.text.trim() : ''
+  const reason = typeof data.reason === 'string' ? data.reason.trim() : ''
+  const what = stripPronunciationHints(stripRelayPrefix(text)) || 'a queued task'
+  return reason ? `Couldn't start: ${what} — ${reason}` : `Couldn't start: ${what}`
+}
 /**
  * Fold the voice session's raw events into transcript lines: user
  * utterances, backend-relayed updates, assistant replies (one line per
@@ -430,6 +441,11 @@ export function foldVoiceTranscript(events: Event[]): VoiceTranscriptItem[] {
         }
         break
       }
+      case RELAY_FAILED_KIND:
+        // Shown, never spoken: the speech loop only reads `agent-text`.
+        close()
+        items.push({ kind: 'status', key: ev.id, text: relayFailedText(ev.data), ts: ev.ts })
+        break
       default:
         break
     }

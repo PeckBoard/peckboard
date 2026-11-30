@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.1.176",
+    "date": "2026-11-29",
+    "highlights": [
+      "A new assistant can be given work right away: it no longer has to be opened once before another assistant can hand it a task or a scheduled task can run with it.",
+      "Scheduled tasks for the Assistant now let you choose which assistant runs them, and you can move a task to another assistant later.",
+      "A task handed to an assistant is no longer lost when the server restarts, when the assistant can't start, or when a usage limit is hit. If it really can't be started, the assistant's conversation says so.",
+      "Deleting an assistant moves its scheduled tasks and waiting updates to your default assistant, and tells you so before and after.",
+      "When a usage limit resets, an assistant no longer starts talking on its own about tasks that were waiting."
+    ]
+  },
+  {
     "version": "0.1.175",
     "date": "2026-11-29",
     "highlights": [

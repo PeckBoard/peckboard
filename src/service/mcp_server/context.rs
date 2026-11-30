@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::Db;
+use crate::provider::manager::SendOutcome;
 
 /// Best-effort seam for dispatching a live capture run on an expert
 /// session. The MCP tool layer has no access to the `SessionManager` /
@@ -31,12 +32,13 @@ pub trait ExpertDispatcher: Send + Sync {
     /// already running. The caller is responsible for having already persisted
     /// the matching `user` event; this only drives the agent. A no-op seam in
     /// headless/test contexts (there is no dispatcher to call), which is why
-    /// persistence is kept separate.
+    /// persistence is kept separate. Reports whether a turn started or the
+    /// text was queued behind a running one.
     fn resume_session<'a>(
         &'a self,
         session_id: &'a str,
         text: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SendOutcome>> + Send + 'a>>;
 
     /// [`Self::resume_session`] for a caller that has ALREADY appended (and
     /// broadcast) the matching durable `user` event — e.g. a subagent result
@@ -49,7 +51,7 @@ pub trait ExpertDispatcher: Send + Sync {
         &'a self,
         session_id: &'a str,
         text: &'a str,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SendOutcome>> + Send + 'a>> {
         self.resume_session(session_id, text)
     }
 }

@@ -264,9 +264,13 @@ test('a switch that fails keeps the previous assistant, says so, and sends nothi
   await expect
     .poll(async () => userTexts(request, authHeader, defaultSession))
     .toContain('still for the first one')
-  // Nova never got a conversation, so nothing can have been posted to her.
+  // Nothing was posted to Nova's conversation (she has one from the start).
   const novaNow = (await listAssistants(request, authHeader)).find((a) => a.id === nova.id)!
-  expect(novaNow.session_id).toBeNull()
+  if (novaNow.session_id) {
+    expect(await userTexts(request, authHeader, novaNow.session_id)).not.toContain(
+      'still for the first one',
+    )
+  }
 
   await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
 })
@@ -341,4 +345,196 @@ test('a reserved name and a name that sounds like another are refused at the fie
   await expect(dialog).toBeHidden()
 
   await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
+})
+
+// ── Scheduled tasks and their assistant ──────────────────────────────────
+
+interface TaskRow {
+  id: string
+  name: string
+  target?: string | null
+  assistant_id?: string | null
+}
+
+async function newFolder(request: APIRequestContext, authHeader: Record<string, string>) {
+  const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-assistant-tasks-'))
+  const res = await request.post('/api/folders', {
+    headers: authHeader,
+    data: { name: `assistant-tasks-${path.basename(folderPath)}`, path: folderPath },
+  })
+  expect(res.ok(), `create folder failed: ${await res.text()}`).toBeTruthy()
+  return ((await res.json()) as { id: string }).id
+}
+
+async function taskByName(
+  request: APIRequestContext,
+  authHeader: Record<string, string>,
+  name: string,
+): Promise<TaskRow | undefined> {
+  const res = await request.get('/api/repeating-tasks', { headers: authHeader })
+  expect(res.ok()).toBeTruthy()
+  return ((await res.json()) as TaskRow[]).find((t) => t.name === name)
+}
+
+async function openRepeatingTasks(page: Page, token: string) {
+  await page.addInitScript((t) => {
+    localStorage.setItem('peckboard_token', t)
+  }, token)
+  await page.goto('/repeating-tasks')
+  await expect(page.getByRole('heading', { name: 'Repeating Tasks' })).toBeVisible()
+}
+
+test('a scheduled task is created for a chosen assistant, reopens on it, and can be moved to another', async ({
+  request,
+  page,
+}) => {
+  const { token, authHeader } = await authenticate(request)
+  const { def, nova } = await defaultAndNova(request, authHeader, 'mock:echo')
+  const folderId = await newFolder(request, authHeader)
+  const taskName = `nova digest ${Date.now()}`
+  let taskId: string | undefined
+
+  try {
+    await openRepeatingTasks(page, token)
+    await page.getByRole('button', { name: /new task/i }).click()
+    await expect(page.getByRole('heading', { name: /new repeating task/i })).toBeVisible()
+    await page.getByPlaceholder(/daily project sweep/i).fill(taskName)
+    await page.locator('#repeating-task-folder').selectOption({ value: folderId })
+    await page.getByTestId('repeating-task-target').selectOption('assistant')
+
+    // Two assistants: the form asks which one, the default first and marked.
+    const picker = page.getByTestId('repeating-task-assistant')
+    await expect(picker).toBeVisible()
+    await expect(picker.locator('option').first()).toHaveText(`${def.name} (default)`)
+    await expect(picker).toHaveValue(def.id)
+    await picker.selectOption(nova.id)
+    await page.locator('#repeating-task-prompt').fill('Read me the digest.')
+    await page.getByRole('button', { name: /create task/i }).click()
+    await expect(page.getByRole('heading', { name: /new repeating task/i })).toHaveCount(0)
+
+    await expect
+      .poll(async () => (await taskByName(request, authHeader, taskName))?.assistant_id ?? null)
+      .toBe(nova.id)
+    taskId = (await taskByName(request, authHeader, taskName))!.id
+
+    // Saving opens the task, which says whose it is; editing shows the same.
+    await expect(page.getByRole('heading', { name: taskName })).toBeVisible()
+    await expect(page.getByTestId('repeating-task-detail-assistant')).toHaveText('Nova')
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(page.getByRole('heading', { name: /edit repeating task/i })).toBeVisible()
+    await expect(picker).toHaveValue(nova.id)
+
+    // Move it to the other (the default) assistant.
+    await picker.selectOption(def.id)
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(page.getByRole('heading', { name: /edit repeating task/i })).toHaveCount(0)
+    // The default assistant is stored as "no assistant named".
+    await expect
+      .poll(async () => {
+        const owner = (await taskByName(request, authHeader, taskName))?.assistant_id ?? null
+        return owner === null || owner === def.id
+      })
+      .toBe(true)
+    await expect(page.getByTestId('repeating-task-detail-assistant')).toHaveText(def.name)
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(picker).toHaveValue(def.id)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+  } finally {
+    if (taskId) await request.delete(`/api/repeating-tasks/${taskId}`, { headers: authHeader })
+    await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
+  }
+})
+
+test('deleting an assistant says its scheduled task moves to the default one, and it does', async ({
+  request,
+  page,
+}) => {
+  const { token, authHeader } = await authenticate(request)
+  const { def, nova } = await defaultAndNova(request, authHeader, 'mock:echo')
+  const folderId = await newFolder(request, authHeader)
+  const taskName = `nova handover ${Date.now()}`
+  const created = await request.post('/api/repeating-tasks', {
+    headers: authHeader,
+    data: {
+      name: taskName,
+      folder_id: folderId,
+      prompt: 'Say the weather.',
+      schedule_kind: 'daily',
+      schedule_value: { hour: 9, minute: 0 },
+      target: 'assistant',
+      assistant_id: nova.id,
+    },
+  })
+  expect(created.ok(), `create task failed: ${await created.text()}`).toBeTruthy()
+  const task = (await created.json()) as TaskRow
+  expect(task.assistant_id).toBe(nova.id)
+
+  try {
+    await openAssistantPage(page, token)
+    const chipName = page.getByTestId('assistant-switcher-name')
+    await openMenu(page)
+    await page.getByTestId('assistant-switch-Nova').click()
+    await expect(chipName).toHaveText('Nova')
+
+    await openMenu(page)
+    await page.getByTestId('assistant-edit').click()
+    await page.getByTestId('assistant-dialog').getByTestId('assistant-delete').click()
+    const confirm = page.getByTestId('assistant-delete-confirm')
+    // What is lost, and what moves.
+    await expect(confirm).toContainText('conversation, topics and memory are deleted')
+    await expect(confirm).toContainText('Its 1 scheduled task')
+    await expect(confirm).toContainText(`to ${def.name}.`)
+    await confirm.getByTestId('confirm-dialog-confirm').click()
+    await expect(confirm).toBeHidden()
+    await expect(chipName).toHaveText(def.name)
+
+    // The task now belongs to the default assistant.
+    await expect
+      .poll(async () => {
+        const row = await taskByName(request, authHeader, taskName)
+        return row ? (row.assistant_id ?? null) : 'gone'
+      })
+      .toBeNull()
+    // And the page says what the server moved.
+    const drawer = await openTranscript(page)
+    await expect(drawer.getByTestId('voice-error')).toContainText(
+      `Nova was deleted. Its 1 scheduled task moved to ${def.name}.`,
+    )
+  } finally {
+    await request.delete(`/api/repeating-tasks/${task.id}`, { headers: authHeader })
+    await request.delete(`/api/assistants/${nova.id}`, { headers: authHeader })
+  }
+})
+
+test('with one assistant the scheduled-task form has no Assistant field', async ({
+  request,
+  page,
+}) => {
+  const { token, authHeader } = await authenticate(request)
+  const first = await request.post('/api/voice/session', {
+    headers: authHeader,
+    data: { model: 'mock:echo' },
+  })
+  expect(first.ok(), await first.text()).toBeTruthy()
+  for (const a of await listAssistants(request, authHeader)) {
+    if (!a.is_default) await request.delete(`/api/assistants/${a.id}`, { headers: authHeader })
+  }
+  const def = (await listAssistants(request, authHeader)).find((a) => a.is_default)!
+
+  await openRepeatingTasks(page, token)
+  // The form loads the roster when it opens; wait for it before judging.
+  const roster = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/assistants' && r.request().method() === 'GET',
+  )
+  await page.getByRole('button', { name: /new task/i }).click()
+  await expect(page.getByRole('heading', { name: /new repeating task/i })).toBeVisible()
+  await roster
+  await page.getByTestId('repeating-task-target').selectOption('assistant')
+
+  await expect(page.getByTestId('repeating-task-assistant')).toHaveCount(0)
+  // The help names the one assistant there is.
+  await expect(
+    page.getByText(`${def.name} performs the prompt at a quiet moment and speaks the result.`),
+  ).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel' }).click()
 })

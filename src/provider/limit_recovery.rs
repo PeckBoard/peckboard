@@ -62,6 +62,13 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
         .provider_registry
         .rate_limits
         .note(model.as_deref(), reason, Utc::now());
+    // The voice relay gate waits for exactly this hold: it can't look it up
+    // by `session.model`, which may name no model at all.
+    crate::service::voice_gate::note_limit_hold(
+        session_id,
+        model.as_deref(),
+        session.model.as_deref(),
+    );
 
     if session.is_worker || session.parent_session_id.is_some() {
         return;
@@ -80,8 +87,27 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
         session_id,
     )
     .await;
+    // A voice assistant's relay turn (a hand-off, a scheduled task, another
+    // session's news) went back into the relay gate when it stopped
+    // (`voice_gate::note_limit_stop`): the gate delivers it after the reset
+    // at a quiet moment. Parking it here too would replay it outside the
+    // gate — the assistant speaking up hours later, unprompted.
+    // Only a turn that was exactly the relay turn: one carrying anything
+    // else is parked whole.
+    let is_voice =
+        session.expert_kind.as_deref() == Some(crate::service::voice_relay::VOICE_EXPERT_KIND);
+    if is_voice && crate::service::voice_gate::take_limit_requeue(session_id, &replay.text) {
+        tracing::warn!(
+            session_id = %session_id,
+            until = %until,
+            "Voice relay turn hit a usage limit; the relay gate holds it until the reset"
+        );
+        return;
+    }
     if let Err(e) = park_turn(state, session_id, &replay, until, reason).await {
         tracing::error!(session_id = %session_id, "Failed to park a turn after a usage limit: {e}");
+        // Relays that would have waited in that turn go back to the gate.
+        crate::service::voice_gate::note_queue_dropped(session_id);
         return;
     }
     tracing::warn!(
@@ -184,6 +210,32 @@ async fn parked_model(db: &Db, session_id: &str) -> Option<String> {
     )
 }
 
+/// Whether turns of `session_id` cannot run now: its standing limit park
+/// still holds, or its model is held. Read-only (unlike [`is_holding`], it
+/// never lifts a park), so the voice relay gate can ask every few seconds.
+pub async fn holds_turns_of(state: &Arc<AppState>, session_id: &str) -> bool {
+    let now = Utc::now();
+    let limits = &state.provider_registry.rate_limits;
+    if let Some(model) = parked_model(&state.db, session_id).await {
+        let model = (!model.is_empty()).then_some(model);
+        if limits.is_limited(model.as_deref(), now) {
+            return true;
+        }
+    }
+    let model = match state.db.get_session(session_id).await {
+        Ok(Some(s)) => s.model,
+        _ => return false,
+    };
+    // A session that names no model runs the app-wide default (as
+    // `send_message_locked` resolves it); the hold is under that one.
+    let model = match model {
+        Some(m) if !crate::provider::is_auto_model(&m) => Some(m),
+        other => crate::routes::settings::default_model_setting(state)
+            .await
+            .or(other),
+    };
+    limits.is_limited(model.as_deref(), now)
+}
 /// Whether the queue drain must leave `session_id`'s turn alone: it is
 /// parked on a limit and the hold on its model still stands. A park whose
 /// hold has ended (reset passed, or dropped by a user) is lifted right

@@ -93,6 +93,12 @@ export interface RepeatingTask {
   /** With `target: 'assistant'`: which assistant performs it; `null` = the
    *  default one. */
   assistant_id?: string | null
+  /** The owning assistant's name; `null` for a session task, or when the
+   *  server does not say. */
+  assistant_name?: string | null
+  /** The assistant named by `assistant_id` was deleted: the default one
+   *  performs the task until another is chosen. */
+  assistant_missing?: boolean
 }
 
 /** Where a repeating task's runs happen (the `target` sent to the API). */

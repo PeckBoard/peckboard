@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 
 use crate::db::Db;
 use crate::db::models::{Event, Session};
+use crate::provider::manager::SendOutcome;
 use crate::service::mcp_server::ExpertDispatcher;
 use crate::state::AppState;
 use crate::ws::broadcaster::Broadcaster;
@@ -212,14 +213,40 @@ fn links() -> std::sync::MutexGuard<'static, Links> {
 }
 
 /// Relay `target_session_id`'s questions and turn ends to `voice_session_id`
-/// from now on (replacing any earlier voice link for that target).
-pub fn link(target_session_id: &str, voice_session_id: &str) {
+/// from now on (replacing any earlier voice link for that target). Written
+/// through to `voice_session_links`, so a restart keeps it ([`load_links`]).
+pub async fn link(db: &Db, target_session_id: &str, voice_session_id: &str) {
     if target_session_id.is_empty() || target_session_id == voice_session_id {
         return;
     }
     links()
         .voice_for_target
         .insert(target_session_id.to_string(), voice_session_id.to_string());
+    if let Err(e) = db
+        .upsert_voice_session_link(target_session_id.to_string(), voice_session_id.to_string())
+        .await
+    {
+        // Still linked in memory: only a restart would lose it.
+        tracing::warn!(voice_session = %voice_session_id, target = %target_session_id, "voice relay: persisting link failed: {e}");
+    }
+}
+
+/// Reload the persisted links (boot, next to the relay gate's reload).
+pub async fn load_links(db: &Db) {
+    match db.list_voice_session_links().await {
+        Ok(rows) => {
+            let n = rows.len();
+            let mut l = links();
+            for row in rows {
+                l.voice_for_target
+                    .insert(row.target_session_id, row.voice_session_id);
+            }
+            if n > 0 {
+                tracing::info!(links = n, "voice relay: reloaded session links");
+            }
+        }
+        Err(e) => tracing::warn!("voice relay: loading session links failed: {e}"),
+    }
 }
 
 /// The voice session `target_session_id` relays to, if linked.
@@ -238,10 +265,40 @@ pub fn linked_targets(voice_session_id: &str) -> Vec<String> {
         .collect()
 }
 
-fn unlink_voice(voice_session_id: &str) {
+async fn unlink_voice(db: &Db, voice_session_id: &str) {
     links()
         .voice_for_target
         .retain(|_, v| v != voice_session_id);
+    if let Err(e) = db
+        .delete_voice_session_links(voice_session_id.to_string())
+        .await
+    {
+        tracing::warn!(voice_session = %voice_session_id, "voice relay: deleting links failed: {e}");
+    }
+}
+
+/// `session_id` was deleted: drop its in-memory links, as the voice session
+/// and as a target (the rows go by foreign key).
+pub fn forget(session_id: &str) {
+    links()
+        .voice_for_target
+        .retain(|target, voice| target != session_id && voice != session_id);
+}
+
+/// Sessions that report to voice session `from` (an assistant being deleted)
+/// report to `to` from now on. → how many.
+pub async fn move_links(db: &Db, from: &str, to: &str) -> anyhow::Result<usize> {
+    let moved = db
+        .move_voice_session_links(from.to_string(), to.to_string())
+        .await?;
+    let mut l = links();
+    // `to` itself can't report to itself.
+    l.voice_for_target
+        .retain(|target, voice| !(target == to && voice == from));
+    for voice in l.voice_for_target.values_mut().filter(|v| *v == from) {
+        *voice = to.to_string();
+    }
+    Ok(moved)
 }
 
 /// True exactly once per question id.
@@ -436,30 +493,45 @@ async fn relay_question_event(db: &Db, voice_id: &str, target: &Session, event: 
     .await;
 }
 
+/// What became of a relay turn [`deliver`] tried to inject.
+#[derive(Debug)]
+pub(crate) enum Delivery {
+    /// In the chat and the turn started.
+    Started,
+    /// In the chat, but queued behind a running turn: its own comes after.
+    Queued,
+    /// The voice session is gone: the relays can be dropped.
+    Gone,
+    /// Nothing reached the session (lookup or append failed): keep the
+    /// relays and try again later.
+    NotAppended(String),
+    /// The `user` event is in the chat but the turn did not start: keep the
+    /// relays, and retry the start only ([`restart`]).
+    NotStarted(String),
+}
+
 /// Inject a (possibly batched) relay turn into the voice session. Called by
-/// the relay gate once the relay is due. `false` = the append failed and the
-/// caller must keep the relays; `true` = delivered, or the voice session is
-/// gone and they can be dropped.
+/// the relay gate once the relay is due.
 pub(crate) async fn deliver(
     db: &Db,
     broadcaster: &Broadcaster,
     dispatcher: Option<&dyn ExpertDispatcher>,
     voice_id: &str,
     text: &str,
-) -> bool {
+) -> Delivery {
     match db.get_session(voice_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             // The voice session was deleted: stop relaying into the void.
-            unlink_voice(voice_id);
-            return true;
+            unlink_voice(db, voice_id).await;
+            return Delivery::Gone;
         }
         Err(e) => {
             tracing::warn!(session_id = %voice_id, "voice relay: session lookup failed: {e}");
-            return false;
+            return Delivery::NotAppended(e.to_string());
         }
     }
-    match crate::service::session_notify::notify_session(
+    let out = crate::service::session_notify::notify_session_checked(
         db,
         broadcaster,
         dispatcher,
@@ -467,13 +539,31 @@ pub(crate) async fn deliver(
         text,
         serde_json::json!({ "source": "voice-relay" }),
     )
-    .await
-    {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(session_id = %voice_id, "voice relay append failed: {e}");
-            false
+    .await;
+    match (out.appended, out.started) {
+        (_, Ok(SendOutcome::Started)) => Delivery::Started,
+        (_, Ok(SendOutcome::Queued)) => Delivery::Queued,
+        (Ok(()), Err(e)) => {
+            tracing::warn!(session_id = %voice_id, "voice relay: the turn did not start: {e}");
+            Delivery::NotStarted(e.to_string())
         }
+        (Err(e), Err(start)) => {
+            tracing::warn!(session_id = %voice_id, "voice relay append failed: {e}; start: {start}");
+            Delivery::NotAppended(e.to_string())
+        }
+    }
+}
+
+/// Start the turn for a relay whose `user` event is already in the chat
+/// ([`Delivery::NotStarted`]). `Started` without a dispatcher (tests).
+pub(crate) async fn restart(
+    dispatcher: Option<&dyn ExpertDispatcher>,
+    voice_id: &str,
+    text: &str,
+) -> anyhow::Result<SendOutcome> {
+    match dispatcher {
+        Some(d) => d.resume_session_appended(voice_id, text).await,
+        None => Ok(SendOutcome::Started),
     }
 }
 
@@ -687,7 +777,7 @@ pub async fn link_from_tool_call(
         tracing::info!(voice_session = %voice.id, target = %target.id, "voice relay: not linking another user's session");
         return;
     }
-    link(&target.id, caller_session_id);
+    link(db, &target.id, caller_session_id).await;
 }
 
 enum FocusTarget {
@@ -943,5 +1033,15 @@ mod tests {
         assert!(linked_voice(&theirs).is_none());
         link_from_tool_call(&db, &voice, "send_message", Some(&mine), &ok).await;
         assert_eq!(linked_voice(&mine).as_deref(), Some(voice.as_str()));
+        // The link is persisted: a restart (memory dropped, links reloaded)
+        // keeps "report back to this voice session".
+        links().voice_for_target.remove(&mine);
+        assert!(linked_voice(&mine).is_none());
+        load_links(&db).await;
+        assert_eq!(linked_voice(&mine).as_deref(), Some(voice.as_str()));
+        // Deleting the voice session drops its rows (FK cascade).
+        db.delete_session(&voice).await.unwrap();
+        assert!(db.list_voice_session_links().await.unwrap().is_empty());
+        links().voice_for_target.remove(&mine);
     }
 }

@@ -428,6 +428,7 @@ async fn dispatch(state: &Arc<AppState>, session_id: &str, text: &str) -> anyhow
     crate::service::mcp_server::AppExpertDispatcher::new(state.clone())
         .resume_session_appended(session_id, text)
         .await
+        .map(|_| ())
 }
 
 /// A resume that could not even start: a subagent's parent is told (and

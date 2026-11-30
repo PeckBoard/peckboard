@@ -1429,8 +1429,11 @@ pub struct NewDeviceActivity {
 /// another session's question or turn-end update, or a due Assistant-target
 /// repeating task, waiting until the user is quiet and the topic fits.
 /// `kind` is `question`, `update` or `scheduled`; `question_event_id` is set
-/// for questions; `source_session_id` is `None` only for `scheduled`.
-/// Deleted on delivery.
+/// for questions; `source_session_id` is `None` only for `scheduled` (a due
+/// task, or a hand-off from another assistant, whose sender is then named
+/// in `source_name` so it outlives that assistant). `delivered_at` is set
+/// once the relay was handed to the assistant: the row is deleted when that
+/// turn ends. `run_id` is the repeating-task run of a scheduled task.
 #[derive(Queryable, Selectable, Insertable, Debug, Clone)]
 #[diesel(table_name = voice_relay_queue)]
 pub struct VoiceRelayItem {
@@ -1441,6 +1444,19 @@ pub struct VoiceRelayItem {
     pub question_event_id: Option<String>,
     pub text: String,
     pub summary: String,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+    pub source_name: Option<String>,
+    pub run_id: Option<String>,
+}
+
+/// "This voice session sent work to that session: report back when it
+/// finishes" (`service::voice_relay` links), persisted so a restart keeps it.
+#[derive(Queryable, Selectable, Insertable, Debug, Clone, PartialEq)]
+#[diesel(table_name = voice_session_links)]
+pub struct VoiceSessionLink {
+    pub target_session_id: String,
+    pub voice_session_id: String,
     pub created_at: String,
 }
 

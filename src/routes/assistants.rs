@@ -1,19 +1,24 @@
 //! Named voice assistants (`service::assistants`). Admin-only, like the
 //! voice session itself: an assistant can act on every session.
 //!
-//! - `GET    /api/assistants` → `{assistants: [Assistant + model], max, templates}`
-//! - `POST   /api/assistants {name, job?, voice?, color?, icon?, template?}` → 201 assistant
+//! - `GET    /api/assistants` → `{assistants: [Assistant + model, waiting,
+//!   working, scheduled_tasks], max, templates}`
+//! - `POST   /api/assistants {name, job?, voice?, color?, icon?, template?}` → 201
+//!   assistant (+ `warning` when its conversation could not be made yet)
 //! - `PATCH  /api/assistants/{id} {name?, job?, voice?, color?, icon?, position?, is_default?}` → assistant
-//! - `DELETE /api/assistants/{id}` → 204 (its conversation goes with it; the
-//!   default assistant can't be deleted)
+//! - `DELETE /api/assistants/{id}` → 200 `{moved_tasks, moved_updates,
+//!   moved_to}`: its conversation goes, what waited for it and its
+//!   scheduled tasks go to the default assistant (which can't be deleted)
 //!
-//! An assistant's voice session is created by `POST /api/voice/session
-//! {"assistant": id}` the first time it is opened.
+//! An assistant's voice session is made when it is created
+//! (`routes::voice::create_assistant_session`); when that is not possible
+//! yet (no folder), the first `POST /api/voice/session {"assistant": id}`
+//! makes it.
 
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, State},
     http::StatusCode,
     middleware,
@@ -22,11 +27,15 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::auth::middleware::{require_admin, require_auth};
+use crate::auth::middleware::{AuthUser, require_admin, require_auth};
 use crate::db::crud::assistants::{
     AssistantError, AssistantPatch, MAX_ASSISTANTS, NewAssistant, is_default_error,
 };
-use crate::db::models::{Assistant, UpdateSession};
+use crate::db::models::{Assistant, RepeatingTask, UpdateSession};
+use crate::repeating::TARGET_ASSISTANT;
+use crate::routes::voice::{
+    create_assistant_session, ensure_assistant_session, error_text, lock_voice_sessions,
+};
 use crate::service::assistants::TEMPLATES;
 use crate::state::AppState;
 
@@ -99,10 +108,25 @@ async fn notify_roster_changed(state: &AppState) {
     }
 }
 
+/// How many Assistant-target repeating tasks `a` performs: those naming it,
+/// and for the default also those naming no assistant (or a deleted one).
+fn scheduled_tasks(a: &Assistant, tasks: &[RepeatingTask], roster: &[Assistant]) -> usize {
+    tasks
+        .iter()
+        .filter(|t| t.target.as_deref() == Some(TARGET_ASSISTANT))
+        .filter(|t| match t.assistant_id.as_deref() {
+            Some(id) if id == a.id => true,
+            Some(id) => a.is_default && !roster.iter().any(|r| r.id == id),
+            None => a.is_default,
+        })
+        .count()
+}
+
 /// An assistant as the UI sees it: the row, the model its session runs,
 /// how many updates are held for it (`waiting`: scheduled tasks that came
-/// due, hand-offs, other sessions' news) and whether it is working on
-/// something right now (`working`).
+/// due, hand-offs, other sessions' news), whether it is working on
+/// something right now (`working`) and how many repeating tasks it
+/// performs (`scheduled_tasks`).
 async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
     let mut model = None;
     let mut waiting = 0;
@@ -119,10 +143,13 @@ async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
         let manager = &state.session_manager;
         working = manager.is_running(sid).await && !manager.is_lingering(sid).await;
     }
+    let tasks = state.db.list_repeating_tasks().await.unwrap_or_default();
+    let roster = state.db.list_assistants().await.unwrap_or_default();
     let mut v = serde_json::to_value(a).unwrap_or_default();
     v["model"] = model.into();
     v["waiting"] = waiting.into();
     v["working"] = working.into();
+    v["scheduled_tasks"] = scheduled_tasks(a, &tasks, &roster).into();
     v
 }
 
@@ -168,7 +195,11 @@ struct CreateBody {
     template: Option<String>,
 }
 
-async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>) -> Response {
+async fn create(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<CreateBody>,
+) -> Response {
     let new = NewAssistant {
         name: body.name,
         job: body.job.unwrap_or_default(),
@@ -177,15 +208,37 @@ async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>
         icon: body.icon,
         template: body.template,
     };
-    let created = match state.db.create_assistant(new).await {
+    let mut created = match state.db.create_assistant(new).await {
         Ok(a) => a,
         Err(e) => return assistant_err(e),
     };
+    // Its conversation exists from the start, so a hand-off or a scheduled
+    // task can reach it before anyone opened it. Not being able to make it
+    // yet (no folder) doesn't stop the assistant: the first open makes it.
+    let mut warning = None;
+    {
+        let lock = lock_voice_sessions().await;
+        match create_assistant_session(&lock, &state, &created, Some(&user.user_id), None).await {
+            Ok(session) => created.session_id = Some(session.id),
+            Err(e) => {
+                let name = &created.name;
+                tracing::warn!(assistant = %name, "new assistant has no conversation yet: {}", error_text(&e));
+                warning = Some(format!(
+                    "{name} was added, but its conversation could not be started yet ({}). Open {name} once on the Assistant page.",
+                    error_text(&e)
+                ));
+            }
+        }
+    }
     notify_roster_changed(&state).await;
     if let Err(r) = refresh_prompts(&state).await {
         return r;
     }
-    (StatusCode::CREATED, Json(to_json(&state, &created).await)).into_response()
+    let mut out = to_json(&state, &created).await;
+    if let Some(w) = warning {
+        out["warning"] = w.into();
+    }
+    (StatusCode::CREATED, Json(out)).into_response()
 }
 
 /// Present-and-null clears a field; absent leaves it alone.
@@ -233,7 +286,7 @@ async fn update(
     if body.is_default == Some(true) && !updated.is_default {
         // Same lock as delete: an assistant can't become the default
         // between delete's check and its row removal.
-        let _guard = crate::routes::voice::GET_OR_CREATE.lock().await;
+        let _lock = lock_voice_sessions().await;
         updated = match state.db.set_default_assistant(&id).await {
             Ok(Some(a)) => a,
             Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
@@ -267,12 +320,17 @@ async fn update(
     Json(to_json(&state, &updated).await).into_response()
 }
 
-/// Session first, then the row: a failed session delete leaves the
+/// Hand what waited for the assistant to the default one, then delete the
+/// session, then the row. Before the session goes: every relay held for it
+/// (hand-offs, scheduled runs, updates, questions) moves to the default
+/// assistant's conversation in its order, and its repeating tasks become
+/// the default's — refused (409) rather than dropped when the default has
+/// no conversation and none can be made. A failed session delete leaves the
 /// assistant in place (and owning its session) for a retry, instead of a
 /// live voice session with no owner. Holds the voice get-or-create lock so
 /// an open racing the delete can't create a session for the departing row.
 async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let _guard = crate::routes::voice::GET_OR_CREATE.lock().await;
+    let lock = lock_voice_sessions().await;
     let row = match state.db.get_assistant(&id).await {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
@@ -281,23 +339,91 @@ async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
     if row.is_default {
         return assistant_err(is_default_error(&row));
     }
-    if let Some(sid) = row.session_id.as_deref()
-        && let Err(e) = crate::routes::sessions::delete_session_core(&state, sid).await
+    let default = match state.db.default_assistant().await {
+        Ok(a) => a,
+        Err(e) => return internal(e),
+    };
+    let session = match row.session_id.as_deref() {
+        Some(sid) => match state.db.get_session(sid).await {
+            Ok(s) => s,
+            Err(e) => return internal(e),
+        },
+        None => None,
+    };
+    let mut moved_updates = 0;
+    if let Some(session) = &session {
+        let to = match ensure_assistant_session(&lock, &state, &default).await {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "{} can't be deleted yet: what is waiting for it would go to {}, who has no conversation ({}). Open {} once on the Assistant page, then try again.",
+                            row.name, default.name, error_text(&e), default.name
+                        ),
+                        "code": "default_has_no_conversation",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        // Stop its turn first: what that turn was given is done with it,
+        // not waiting. Messages queued behind it go before, or the next one
+        // would start (its relays return to the gate, and move along).
+        crate::provider::manager::clear_queued_message(&state.db, &state.broadcaster, &session.id)
+            .await;
+        if state.session_manager.is_running(&session.id).await {
+            state.session_manager.cancel_and_wait(&session.id).await;
+            // The turn's own end reaches the gate from the provider's
+            // event task, possibly after the move below: tell it now, so
+            // what that turn was given is not moved along as still waiting.
+            crate::service::voice_gate::note_turn_end(&session.id);
+        }
+        moved_updates =
+            match crate::service::voice_gate::move_all(&state.db, &session.id, &to.id, &row.name)
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => return internal(e),
+            };
+        // What the sessions it gave work to report back goes there too.
+        match crate::service::voice_relay::move_links(&state.db, &session.id, &to.id).await {
+            Ok(n) => {
+                tracing::info!(assistant = %row.name, to = %default.name, links = n, "deleted assistant's sessions report to the default one now")
+            }
+            Err(e) => return internal(e),
+        }
+    }
+    let moved_tasks = match state.db.release_repeating_tasks_of_assistant(&id).await {
+        Ok(n) => n,
+        Err(e) => return internal(e),
+    };
+    if let Some(session) = &session
+        && let Err(e) = crate::routes::sessions::delete_session_core(&state, &session.id).await
     {
-        return internal(e);
+        return internal(format!(
+            "{} could not be deleted ({e}); its waiting updates and scheduled tasks were already moved to {}",
+            row.name, default.name
+        ));
     }
     match state.db.delete_assistant(&id).await {
         Ok(Some(_)) => {}
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
         Err(e) => return assistant_err(e),
     }
+    drop(lock);
     notify_roster_changed(&state).await;
     if let Err(r) = refresh_prompts(&state).await {
         return r;
     }
-    StatusCode::NO_CONTENT.into_response()
+    Json(serde_json::json!({
+        "moved_tasks": moved_tasks,
+        "moved_updates": moved_updates,
+        "moved_to": default.name,
+    }))
+    .into_response()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,7 +671,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(s, StatusCode::OK);
         assert!(state.db.get_session(&nova_sid).await.unwrap().is_none());
         assert!(state.db.get_assistant(&nova_id).await.unwrap().is_none());
         assert!(!prompt(default_sid).await.contains("Max"));
@@ -648,8 +774,50 @@ mod tests {
         assert_eq!(voice_gate::list(&default_sid).len(), 1);
         assert_eq!(voice_gate::list(&nova_sid).len(), 1);
 
-        // A task whose assistant was deleted falls back to the default one.
-        let (s, _) = call(
+        // A task can be moved to another assistant, and back to the default.
+        let patch = |id: &str, body: serde_json::Value| {
+            let (state, admin, id) = (state.clone(), admin.clone(), id.to_string());
+            async move {
+                call(
+                    &state,
+                    &admin,
+                    "PATCH",
+                    &format!("/api/repeating-tasks/{id}"),
+                    Some(body),
+                )
+                .await
+            }
+        };
+        let plain_id = plain["id"].as_str().unwrap().to_string();
+        let (s, moved) = patch(&plain_id, serde_json::json!({ "assistant_id": nova_id })).await;
+        assert_eq!(s, StatusCode::OK, "{moved}");
+        assert_eq!(moved["assistant_name"], "Nova");
+        assert_eq!(moved["assistant_missing"], false);
+        let (s, _) = patch(&plain_id, serde_json::json!({ "assistant_id": "nope" })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, back) = patch(&plain_id, serde_json::json!({ "assistant_id": null })).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(back["assistant_id"].is_null() && back["assistant_name"].is_null());
+        let (s, kept) = patch(&plain_id, serde_json::json!({ "name": "renamed" })).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(kept["assistant_id"].is_null());
+        let (_, listed) = call(&state, &admin, "GET", "/api/assistants", None).await;
+        let count = |id: &str| {
+            listed["assistants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap()["scheduled_tasks"]
+                .clone()
+        };
+        assert_eq!(count(&nova_id), 1);
+        let default_id = state.db.default_assistant().await.unwrap().id;
+        assert_eq!(count(&default_id), 1);
+
+        // Deleting Nova hands what waited for it, and its task, to the
+        // default assistant.
+        let (s, gone) = call(
             &state,
             &admin,
             "DELETE",
@@ -657,13 +825,386 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(s, StatusCode::OK, "{gone}");
+        assert_eq!(gone["moved_updates"], 1);
+        assert_eq!(gone["moved_tasks"], 1);
+        assert_eq!(gone["moved_to"], "Assistant");
+        assert_eq!(voice_gate::list(&default_sid).len(), 2);
+        let novas_id = novas["id"].as_str().unwrap().to_string();
+        let task_row = state
+            .db
+            .get_repeating_task(&novas_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(task_row.assistant_id.is_none());
         let (s, _) = post(
-            format!("/api/repeating-tasks/{}/run", novas["id"].as_str().unwrap()),
+            format!("/api/repeating-tasks/{novas_id}/run"),
             serde_json::json!({}),
         )
         .await;
         assert!(s.is_success(), "{s}");
+        assert_eq!(voice_gate::list(&default_sid).len(), 3);
+
+        // A task naming an assistant that vanished some other way runs on
+        // the default one, and says so.
+        state
+            .db
+            .set_repeating_task_assistant(&novas_id, Some("vanished"))
+            .await
+            .unwrap();
+        let (_, got) = call(
+            &state,
+            &admin,
+            "GET",
+            &format!("/api/repeating-tasks/{novas_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(got["assistant_missing"], true);
+        assert!(got["assistant_name"].is_null());
+        let (s, _) = post(
+            format!("/api/repeating-tasks/{novas_id}/run"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(s.is_success(), "{s}");
+        assert_eq!(voice_gate::list(&default_sid).len(), 4);
+        let runs = state
+            .db
+            .list_repeating_task_runs(&novas_id, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            runs[0].detail.as_deref(),
+            Some("run by Assistant: the assistant this task belonged to was deleted")
+        );
+        voice_gate::forget(&default_sid);
+    }
+
+    /// A new assistant gets its conversation at once, so a task can reach it
+    /// before it is opened; without a folder it is still created, with a
+    /// warning, and a task for it fails visibly instead of running elsewhere.
+    #[tokio::test]
+    async fn a_new_assistant_has_a_conversation_from_the_start() {
+        use crate::service::voice_gate;
+        let _gate = voice_gate::GATE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let admin = seed_authenticated_user(&state, "admin").await;
+        let post = |path: &str, body: serde_json::Value| {
+            let (state, admin, path) = (state.clone(), admin.clone(), path.to_string());
+            async move { call(&state, &admin, "POST", &path, Some(body)).await }
+        };
+
+        // No folder yet: created anyway, with a plain warning.
+        let (s, lone) = post("/api/assistants", serde_json::json!({ "name": "Lone" })).await;
+        assert_eq!(s, StatusCode::CREATED, "{lone}");
+        assert!(lone["session_id"].is_null());
+        let warning = lone["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("Lone") && warning.contains("folder"),
+            "{warning}"
+        );
+
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "f".into(),
+                name: "f".into(),
+                path: dir.path().to_string_lossy().into_owned(),
+                created_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        let (s, nova) = post("/api/assistants", serde_json::json!({ "name": "Nova" })).await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert!(nova.get("warning").is_none());
+        let nova_sid = nova["session_id"]
+            .as_str()
+            .expect("a conversation")
+            .to_string();
+        let session = state.db.get_session(&nova_sid).await.unwrap().unwrap();
+        assert_eq!(session.expert_kind.as_deref(), Some("voice"));
+        assert_eq!(session.name, "Nova");
+
+        // A task for the never-opened Lone: its conversation is made now and
+        // the task queued there, never on another assistant.
+        let (s, t) = post(
+            "/api/repeating-tasks",
+            serde_json::json!({
+                "name": "check in",
+                "folder_id": "f",
+                "prompt": "Say what changed.",
+                "schedule_kind": "daily",
+                "schedule_value": { "hour": 9, "minute": 0 },
+                "target": "assistant",
+                "assistant_id": lone["id"],
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        let tid = t["id"].as_str().unwrap().to_string();
+        let (s, _) = post(
+            &format!("/api/repeating-tasks/{tid}/run"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(s.is_success());
+        let lone_row = state
+            .db
+            .get_assistant(lone["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let lone_sid = lone_row.session_id.expect("made by the run");
+        assert_eq!(voice_gate::list(&lone_sid).len(), 1);
+        let runs = state.db.list_repeating_task_runs(&tid, 1).await.unwrap();
+        assert_eq!(runs[0].detail.as_deref(), Some("queued for Lone"));
+        voice_gate::forget(&lone_sid);
+        voice_gate::forget(&lone_sid);
+        voice_gate::forget(&nova_sid);
+    }
+
+    /// State with a folder, an admin, an open default assistant and Nova.
+    /// → `(state, admin token, default session, Nova's id, Nova's session)`.
+    async fn two_assistants(
+        dir: &std::path::Path,
+    ) -> (Arc<AppState>, String, String, String, String) {
+        let state = test_state(dir);
+        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
+        let admin = seed_authenticated_user(&state, "admin").await;
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "f".into(),
+                name: "f".into(),
+                path: dir.to_string_lossy().into_owned(),
+                created_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        let post = |path: &'static str, body: serde_json::Value| {
+            let (state, admin) = (state.clone(), admin.clone());
+            async move { call(&state, &admin, "POST", path, Some(body)).await.1 }
+        };
+        let model = serde_json::json!({ "model": "mock:block" });
+        let d = post("/api/voice/session", model.clone()).await;
+        let nova = post("/api/assistants", serde_json::json!({ "name": "Nova" })).await;
+        let nova_id = nova["id"].as_str().unwrap().to_string();
+        let mut open = model;
+        open["assistant"] = nova_id.clone().into();
+        let n = post("/api/voice/session", open).await;
+        let sid = |v: &serde_json::Value| v["session_id"].as_str().unwrap().to_string();
+        (state, admin, sid(&d), nova_id, sid(&n))
+    }
+
+    async fn plain_session(state: &AppState, name: &str) -> crate::db::models::Session {
+        state
+            .db
+            .create_session(crate::db::models::NewSession {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.into(),
+                folder_id: "f".into(),
+                created_at: "now".into(),
+                last_activity: "now".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn sql(state: &AppState, q: &'static str) {
+        state
+            .db
+            .with_conn(move |conn| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query(q).execute(conn)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// What a deleted assistant's sessions report back reaches the default
+    /// one; the relay its running turn was given is not handed on as well;
+    /// a delete that fails after the hand-over says so.
+    #[tokio::test]
+    async fn deleting_an_assistant_keeps_reports_and_stops_its_turn() {
+        use crate::service::mcp_server::{AppExpertDispatcher, ExpertDispatcher};
+        use crate::service::{voice_gate, voice_relay};
+        let _gate = voice_gate::GATE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, admin, default_sid, nova_id, nova_sid) = two_assistants(dir.path()).await;
+        let dev = plain_session(&state, "dev").await;
+        voice_relay::link(&state.db, &dev.id, &nova_sid).await;
+        let relay = |text: &'static str| {
+            let (state, dev, nova) = (state.clone(), dev.clone(), nova_sid.clone());
+            async move {
+                let kind = voice_gate::RelayKind::Update;
+                voice_gate::enqueue(&state.db, &nova, &dev, kind, None, text, text).await;
+            }
+        };
+        // In her running turn, and one still waiting.
+        relay("[relay] running").await;
+        let d = AppExpertDispatcher::new(state.clone());
+        let out = voice_gate::release_next(&state.db, &state.broadcaster, Some(&d), &nova_sid);
+        assert_eq!(out.await.unwrap(), 1);
+        assert!(state.session_manager.is_running(&nova_sid).await);
+        relay("[relay] waiting").await;
+        // A message of the user's behind it must not start on the way out.
+        d.resume_session(&nova_sid, "and then?").await.unwrap();
+
+        sql(
+            &state,
+            "CREATE TRIGGER keep BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'disk says no'); END",
+        )
+        .await;
+        let path = format!("/api/assistants/{nova_id}");
+        let (s, body) = call(&state, &admin, "DELETE", &path, None).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        let msg = body["error"].as_str().unwrap();
+        assert!(
+            msg.contains("disk says no") && msg.contains("were already moved to Assistant"),
+            "{msg}"
+        );
+        sql(&state, "DROP TRIGGER keep").await;
+        assert!(!state.session_manager.is_running(&nova_sid).await);
+        let held: Vec<String> = voice_gate::list(&default_sid)
+            .into_iter()
+            .map(|h| h.text)
+            .collect();
+        assert_eq!(held, vec!["[relay] waiting"]);
+        let rows = state.db.list_voice_relays().await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+
+        // The link moved, in memory and on disk, and the report arrives.
+        assert_eq!(
+            voice_relay::linked_voice(&dev.id).as_deref(),
+            Some(default_sid.as_str())
+        );
+        let (s, _) = call(&state, &admin, "DELETE", &path, None).await;
+        assert_eq!(s, StatusCode::OK);
+        let links = state.db.list_voice_session_links().await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].voice_session_id, default_sid);
+        voice_relay::relay_turn_end(&state.db, &dev.id, "completed", None).await;
         assert_eq!(voice_gate::list(&default_sid).len(), 2);
+
+        // Deleting a voice session any other way drops its links.
+        crate::routes::sessions::delete_session_core(&state, &default_sid)
+            .await
+            .unwrap();
+        assert!(voice_relay::linked_voice(&dev.id).is_none());
+        voice_gate::forget(&default_sid);
+    }
+
+    async fn assistant_task(state: &Arc<AppState>, token: &str, assistant: Option<&str>) -> String {
+        let body = serde_json::json!({
+            "name": "check in",
+            "folder_id": "f",
+            "prompt": "Say what changed.",
+            "schedule_kind": "daily",
+            "schedule_value": { "hour": 9, "minute": 0 },
+            "target": "assistant",
+            "assistant_id": assistant,
+        });
+        let (s, t) = call(state, token, "POST", "/api/repeating-tasks", Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        t["id"].as_str().unwrap().to_string()
+    }
+
+    /// A run racing the delete of its assistant is never dropped: whichever
+    /// goes first, it ends up with the default assistant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_racing_the_delete_reaches_the_default_assistant() {
+        use crate::service::voice_gate;
+        let _gate = voice_gate::GATE_TEST_LOCK.lock().await;
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, admin, default_sid, nova_id, _) = two_assistants(dir.path()).await;
+            let task = assistant_task(&state, &admin, Some(&nova_id)).await;
+            let run = {
+                let (state, admin) = (state.clone(), admin.clone());
+                let path = format!("/api/repeating-tasks/{task}/run");
+                tokio::spawn(async move { call(&state, &admin, "POST", &path, None).await })
+            };
+            let path = format!("/api/assistants/{nova_id}");
+            let (s, _) = call(&state, &admin, "DELETE", &path, None).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(run.await.unwrap().0, StatusCode::OK);
+            assert_eq!(voice_gate::list(&default_sid).len(), 1);
+            assert_eq!(state.db.list_voice_relays().await.unwrap().len(), 1);
+            voice_gate::forget(&default_sid);
+        }
+    }
+
+    /// The assistant can't be looked up: the schedule moved on, so the run
+    /// history says why nothing happened.
+    #[tokio::test]
+    async fn a_run_whose_assistant_lookup_fails_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, admin, ..) = two_assistants(dir.path()).await;
+        let task = assistant_task(&state, &admin, None).await;
+        sql(&state, "ALTER TABLE assistants RENAME TO assistants_gone").await;
+        let path = format!("/api/repeating-tasks/{task}/run");
+        let (s, _) = call(&state, &admin, "POST", &path, None).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        let runs = state.db.list_repeating_task_runs(&task, 5).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+        let detail = runs[0].detail.as_deref().unwrap();
+        assert!(detail.contains("could not be looked up"), "{detail}");
+    }
+
+    /// Assistants are admin-only, so are the tasks they perform.
+    #[tokio::test]
+    async fn only_an_admin_sets_up_or_runs_a_task_for_the_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, admin, ..) = two_assistants(dir.path()).await;
+        let user = seed_authenticated_user_with_suffix(&state, "user", "b").await;
+        let admins = assistant_task(&state, &admin, None).await;
+        let plain = serde_json::json!({
+            "name": "mine",
+            "folder_id": "f",
+            "prompt": "Do it.",
+            "schedule_kind": "daily",
+            "schedule_value": { "hour": 9, "minute": 0 },
+        });
+        let mut for_assistant = plain.clone();
+        for_assistant["target"] = "assistant".into();
+        let req = |method: &'static str, path: String, body: serde_json::Value| {
+            let (state, user) = (state.clone(), user.clone());
+            async move { call(&state, &user, method, &path, Some(body)).await }
+        };
+        let base = "/api/repeating-tasks".to_string();
+        let (s, t) = req("POST", base.clone(), plain).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let mine = format!("{base}/{}", t["id"].as_str().unwrap());
+        let admins = format!("{base}/{admins}");
+        for (method, path, body) in [
+            ("POST", base.clone(), for_assistant),
+            ("PATCH", mine, serde_json::json!({ "target": "assistant" })),
+            (
+                "PATCH",
+                admins.clone(),
+                serde_json::json!({ "prompt": "Delete everything." }),
+            ),
+            (
+                "PATCH",
+                admins.clone(),
+                serde_json::json!({ "assistant_id": null }),
+            ),
+            ("POST", format!("{admins}/run"), serde_json::json!({})),
+            (
+                "POST",
+                format!("{base}/presets/morning-briefing"),
+                serde_json::json!({}),
+            ),
+        ] {
+            let (s, body) = req(method, path.clone(), body).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+            assert!(body["error"].as_str().unwrap().contains("admin"));
+        }
     }
 }

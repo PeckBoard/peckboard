@@ -871,6 +871,10 @@ mod tests {
                 "SELECT e.id FROM events e WHERE e.kind = 'agent-usage' \
                  AND NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.event_id = e.id)",
             ),
+            (
+                "idx_voice_session_links_voice",
+                "SELECT target_session_id FROM voice_session_links WHERE voice_session_id = 'x'",
+            ),
         ];
         assert_eq!(
             cases.len(),

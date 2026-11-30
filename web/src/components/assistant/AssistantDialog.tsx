@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import {
+  describeMoved,
   useVoiceStore,
   type AssistantDraft,
   type AssistantInfo,
@@ -155,10 +156,19 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   }
 
   if (confirmDelete && assistant) {
+    // What the default assistant inherits, from the roster's own counts.
+    const row = assistants.find((a) => a.id === assistant.id) ?? assistant
+    const tasks = row.scheduled_tasks ?? 0
+    const updates = row.waiting ?? 0
+    const moved = describeMoved(tasks, updates)
+    const defaultName = assistants.find((a) => a.is_default)?.name ?? 'the default assistant'
+    const moves = moved
+      ? ` Its ${moved} ${tasks + updates === 1 ? 'moves' : 'move'} to ${defaultName}.`
+      : ''
     return (
       <ConfirmDialog
         title={`Delete ${assistant.name}?`}
-        message={`${assistant.name}'s conversation, topics and memory are deleted with it. This can't be undone.`}
+        message={`${assistant.name}'s conversation, topics and memory are deleted with it.${moves} This can't be undone.`}
         confirmLabel="Delete"
         danger
         busy={busy}
