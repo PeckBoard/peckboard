@@ -9,6 +9,7 @@
 //! - [`admin`] — the server-side admin CLI (ban, takedown, import, list).
 //! - [`backup`] — nightly SQLite backups + repos tarballs.
 //! - [`tls`] — ACME (TLS-ALPN-01) TLS serving.
+//! - [`web`] — browser sign-in from a PeckBoard and the read-only pages.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ pub mod git;
 pub mod store;
 pub mod teams;
 pub mod tls;
+pub mod web;
 
 /// Default leading-zero bits a never-seen key must solve before its first
 /// signed request.
@@ -43,6 +45,13 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub new_key_pow_bits: u32,
     pub publishes_per_day: u32,
+    /// Host names the website answers on (lower case, no port). Empty: any
+    /// host (tests, local runs). The machine routes ignore it.
+    pub hosts: Vec<String>,
+    /// Explicit opt-in for local plain-HTTP runs and tests: cookies lose
+    /// `Secure` and the `__Host-` prefix. Never inferred from a request (the
+    /// production hub is plain HTTP behind a TLS load balancer).
+    pub insecure_cookies: bool,
 }
 
 impl Config {
@@ -53,7 +62,15 @@ impl Config {
             data_dir,
             new_key_pow_bits: DEFAULT_NEW_KEY_POW_BITS,
             publishes_per_day: DEFAULT_PUBLISHES_PER_DAY,
+            hosts: Vec::new(),
+            insecure_cookies: false,
         }
+    }
+
+    /// Whether the website answers on `host` (every host when no list is
+    /// set).
+    pub fn host_allowed(&self, host: &str) -> bool {
+        self.hosts.is_empty() || self.hosts.iter().any(|h| h == host)
     }
 }
 

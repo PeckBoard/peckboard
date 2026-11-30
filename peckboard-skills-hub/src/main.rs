@@ -52,6 +52,15 @@ struct Args {
     /// Successful publishes per key per UTC day.
     #[arg(long, env = "PECKBOARD_SKILLS_PUBLISHES_PER_DAY", default_value_t = peckboard_skills_hub::DEFAULT_PUBLISHES_PER_DAY)]
     publishes_per_day: u32,
+    /// Host names the website answers on, comma-separated (e.g.
+    /// `skills.peckboard.com,assistant.peckboard.com`). Pages and `/web/*` on
+    /// any other host get 421. Unset: every host (local runs).
+    #[arg(long, env = "PECKBOARD_HUB_HOSTS", value_delimiter = ',')]
+    hosts: Vec<String>,
+    /// Plain cookie names without `Secure` (local plain-HTTP testing only;
+    /// behind the TLS load balancer leave it off).
+    #[arg(long, env = "PECKBOARD_HUB_INSECURE_COOKIES")]
+    insecure_cookies: bool,
     /// Log filter (also RUST_LOG).
     #[arg(long, env = "RUST_LOG", default_value = "info")]
     log: String,
@@ -160,6 +169,13 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     cfg.new_key_pow_bits = args.new_key_pow_bits;
     cfg.publishes_per_day = args.publishes_per_day;
+    cfg.hosts = args
+        .hosts
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    cfg.insecure_cookies = args.insecure_cookies;
     let hub = Hub::open(cfg)?;
     hub.start_background();
     let app = api::router(hub.clone());

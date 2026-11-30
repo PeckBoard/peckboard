@@ -552,6 +552,90 @@ impl HubClient {
         )
         .await
     }
+
+    // ── Website sign-in (`web_login`) ─────────────────────────────────────
+    // `code` and `id` are checked by the caller to be URL-path safe.
+
+    /// `GET /api/web/login/<code>` → `{code, site, browser, started_at,
+    /// expires_at}`: who is asking to sign in as this install.
+    pub async fn web_login(&self, identity: &BoxIdentity, code: &str) -> SkillResult<Value> {
+        self.signed(
+            identity,
+            reqwest::Method::GET,
+            &format!("/api/web/login/{code}"),
+            None,
+            "check the sign-in code",
+        )
+        .await
+    }
+
+    /// `POST /api/web/login/<code>/approve` → `{expires_at}`.
+    pub async fn approve_web_login(
+        &self,
+        identity: &BoxIdentity,
+        code: &str,
+    ) -> SkillResult<Value> {
+        self.signed(
+            identity,
+            reqwest::Method::POST,
+            &format!("/api/web/login/{code}/approve"),
+            None,
+            "approve the sign-in",
+        )
+        .await
+    }
+
+    /// `GET /api/web/sessions` → `{sessions: [...]}` of this install.
+    pub async fn web_sessions(&self, identity: &BoxIdentity) -> SkillResult<Value> {
+        self.signed(
+            identity,
+            reqwest::Method::GET,
+            "/api/web/sessions",
+            None,
+            "list the website sessions",
+        )
+        .await
+    }
+
+    /// `DELETE /api/web/sessions/<id>` → 204.
+    pub async fn revoke_web_session(&self, identity: &BoxIdentity, id: &str) -> SkillResult<()> {
+        self.signed(
+            identity,
+            reqwest::Method::DELETE,
+            &format!("/api/web/sessions/{id}"),
+            None,
+            "end the website session",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `DELETE /api/web/sessions` → 204: ends every website session of
+    /// this install.
+    pub async fn revoke_all_web_sessions(&self, identity: &BoxIdentity) -> SkillResult<()> {
+        self.signed(
+            identity,
+            reqwest::Method::DELETE,
+            "/api/web/sessions",
+            None,
+            "end the website sessions",
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `POST /api/register` (idempotent) → `{key_id, handle, registered_at,
+    /// banned}`: this install introduces itself to the hub.
+    pub async fn register(&self, identity: &BoxIdentity) -> SkillResult<Value> {
+        self.signed(
+            identity,
+            reqwest::Method::POST,
+            "/api/register",
+            Some(&serde_json::json!({})),
+            "register this PeckBoard",
+        )
+        .await
+    }
 }
 
 /// A hub error response to any request but a publish, in plain words. `op`

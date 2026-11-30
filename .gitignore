@@ -29,3 +29,7 @@ peck-plugins/ssh-fleet/
 peck-plugins/ui-gauge/
 # Per-run e2e scratch (scripts/e2e-shards.sh); removed when a run ends.
 .e2e-tmp/
+# cargo-impact (impact.toml): the coverage map and its instrumented build,
+# and the graphify code graph it and the agents read. Rebuilt locally.
+.impact/
+graphify-out/

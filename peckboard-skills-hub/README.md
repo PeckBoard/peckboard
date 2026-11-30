@@ -36,6 +36,18 @@ served on their own routes and never in `/index.json`, `/groups/` or at a
 - `GET /assistants/<name>/<version>/ASSISTANT.md` — `text/markdown`,
   served like `SKILL.md`.
 
+The hub also serves read-only web pages, picked by the host name:
+`skills.peckboard.com` lists skills, `assistant.peckboard.com` assistant
+presets, `team.peckboard.com` a short teams page (any other host shows
+skills; `/?site=skills|assistant|team` picks one, for local runs). With
+`PECKBOARD_HUB_HOSTS` set, the pages answer only on those hosts (421
+elsewhere); the machine routes answer on any host. People sign in from
+their own PeckBoard (Settings → Websites) with a short code; no accounts.
+Cookies are host-only (`__Host-` names, never a `Domain`), so each site
+has its own session and a sign-in carries over through a one-click
+handoff. See "Registration", "Website Sign-In" and "Web Pages" in
+`API.md`.
+
 Signatures are Ed25519 over the UTF-8 bytes of:
 
 ```text
@@ -143,12 +155,15 @@ the first start, so Let's Encrypt can validate.
 | `PECKBOARD_SKILLS_NEW_KEY_POW_BITS`  | `20`                             | PoW bits for a never-seen key                                            |
 | `PECKBOARD_SKILLS_PUBLISHES_PER_DAY` | `20`                             | successful publishes per key per UTC day (merges that publish count too) |
 | `PECKBOARD_SKILLS_ADMIN_KEY`         | generated `<data-dir>/admin.key` | publisher key (base64) that `admin import` assigns                       |
+| `PECKBOARD_HUB_HOSTS`                | — (any host)                     | comma-separated host names the web pages answer on; others get 421       |
+| `PECKBOARD_HUB_INSECURE_COOKIES`     | `false`                          | plain cookie names without `Secure` (local plain-HTTP testing only)      |
 | `PECKBOARD_SKILLS_HUB_ARGS`          | —                                | extra flags                                                              |
 | `RUST_LOG`                           | `info`                           | log filter                                                               |
 
 Flags: `--domain`, `--data-dir` (default `/var/lib/peckboard-skills-hub`),
 `--acme-email`, `--acme-staging`, `--http-only`, `--listen`, `--public-url`,
-`--new-key-pow-bits`, `--publishes-per-day`.
+`--new-key-pow-bits`, `--publishes-per-day`, `--hosts`,
+`--insecure-cookies`.
 
 ### Behind a TLS Proxy (How skills.peckboard.com Runs)
 
@@ -160,13 +175,20 @@ PECKBOARD_SKILLS_DOMAIN=skills.peckboard.com
 PECKBOARD_SKILLS_HTTP_ONLY=true
 PECKBOARD_SKILLS_LISTEN=0.0.0.0:8080
 PECKBOARD_SKILLS_PUBLIC_URL=https://skills.peckboard.com
+PECKBOARD_HUB_HOSTS=skills.peckboard.com,assistant.peckboard.com,team.peckboard.com,memory.peckboard.com
 PECKBOARD_SKILLS_HUB_ARGS=
 ```
 
 The unit's `IPAddressDeny` (no private ranges, an SSRF guard) filters both
 directions, so the proxy's LAN address is allowed explicitly with
 `IPAddressAllow`. Change that line if the proxy moves. The hub does no
-per-IP logic (limits are per signing key), so proxy headers aren't needed.
+per-IP logic (limits are per signing key) and never reads
+`X-Forwarded-Proto` / `X-Forwarded-For` (the proxy passes client-supplied
+values on). **HSTS is the proxy's job**: the load balancer sends
+`Strict-Transport-Security`, so the hub never does (two headers cause
+trouble). Keep `PECKBOARD_HUB_INSECURE_COOKIES` off here: the hub is plain
+HTTP upstream but the browser sees HTTPS, and the cookies must stay
+`Secure` with their `__Host-` names.
 
 ### Data Dir
 

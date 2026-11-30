@@ -239,6 +239,43 @@ The main (parent) session runs `scripts/verify.sh` (`--changed` or full,
 per the release policy above) **once per release**, on the combined
 changes. When spawning a subagent, state this rule in its prompt.
 
+### Faster Rust Tests: cargo-impact
+
+`cargo impact` ([TRESTAP/cargo-impact](https://github.com/TRESTAP/cargo-impact),
+config in `impact.toml`) runs only the Rust tests a change can affect. It
+is what a **card, a subagent or an inner loop** runs instead of
+`cargo test --lib` (1500+ tests, minutes of linking):
+
+```bash
+cargo impact list   # the tests that would run, and the reason for each
+cargo impact run    # run them; when they pass, HEAD is recorded as tested
+```
+
+- It picks tests from three things: what git says is untested, a
+  **coverage map** (`.impact/map.json`: which lines each test executed) and
+  the **graphify code graph** (`graphify-out/graph.json`: which files
+  depend on a changed file). When it cannot tell, it runs the whole
+  package; a missing or old map never makes the selection smaller.
+- Neither the map nor the graph is committed (both are in `.gitignore`).
+  The map lives in the main checkout; a worktree reads it through
+  `CARGO_IMPACT_MAP=/home/infra/peckboard/.impact/map.json` (set as a
+  project variable for card workers). Bring it to HEAD after merges with
+  `cargo impact map update`; rebuild it from nothing now and then with
+  `cargo impact map build --jobs 8` on `main` with a clean tree (one
+  instrumented build in `.impact/target` and one process per test: slow,
+  and tens of GB, so check `df -h /` first).
+- The root crate is the only package it sees. `impact.toml` maps the path
+  crates (`peckboard-skill-format`, `peckboard-team-format`,
+  `peckboard-skills-hub`, the provider plugins, the relay) to the root
+  tests that exercise them. **The hub's own tests are not covered**: after
+  a change under `peckboard-skills-hub/` also run
+  `cargo test -j 8 --manifest-path peckboard-skills-hub/Cargo.toml`.
+- It knows nothing about the web app: web changes still need eslint,
+  `tsc -b` and the e2e specs (`scripts/e2e-impacted.sh`, or the one spec).
+- It is **not** the release gate. The session that cuts a release still
+  runs `scripts/verify.sh` (`--changed` or full) once on the combined
+  change.
+
 ## Ship It: Commit, Push, and Release When Done
 
 **When you finish a change and it passes verification, commit, push,
@@ -696,6 +733,39 @@ and is required to be idempotent.
     live link: a changed public preset must never rewrite the instructions
     of a running assistant.
   - The five built-ins stay in `service::assistants::TEMPLATES`.
+
+## Hub Websites
+
+- The hub (`peckboard-skills-hub`) serves web pages on skills.,
+  assistant. and team.peckboard.com (`src/web.rs`, `src/web/pages.rs`):
+  server-rendered, **no JavaScript**, strict CSP. Everything shown there is
+  attacker-controlled (names, descriptions, bodies, handles): every
+  interpolated value goes through `esc()`.
+- There are no accounts. **Sign-in is approved from the user's own
+  PeckBoard**: the site shows a code, an admin types it in Settings →
+  Websites (`web/src/components/WebsitesSection.tsx`,
+  `src/service/skills/web_login.rs`, routes `/api/hub-web/*`, admin only),
+  and the server tells the hub with a request signed by the install key.
+  A server registers with the hub (`POST /api/register`) **on first use
+  only**, never at boot or on a timer (owner decision, 2026-11-30).
+- Rules agreed with Infra; do not loosen them without asking:
+  - Cookies are host-only `__Host-` cookies (Secure, HttpOnly,
+    SameSite=Lax, Path=/). **Never a `Domain=.peckboard.com` cookie**:
+    other things live under that domain that the hub does not run.
+  - Never read `X-Forwarded-Proto` / `X-Forwarded-For` for a decision (the
+    proxy forwards client-supplied values).
+  - The hub does **not** send HSTS; the load balancer does.
+  - `PECKBOARD_HUB_HOSTS` is the allow-list of hostnames; pages on any
+    other host get 421. The machine routes answer on any host.
+  - Every state-changing browser request checks `Origin` against that
+    list (SameSite does not protect against sibling subdomains).
+  - Signing in on one site carries to another through the handoff
+    (`/web/handoff*`): the one-time code travels only in a POST body, is
+    bound to the target host and to a state cookie of the browser that
+    asked, and the Continue page sends `Referrer-Policy: strict-origin`.
+- A website session may only **ask** a server to do something; whatever it
+  asks for (installs, later) is confirmed inside PeckBoard before it
+  happens.
 
 ## Database Upkeep
 

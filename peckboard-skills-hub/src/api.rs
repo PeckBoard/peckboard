@@ -120,7 +120,6 @@ pub(crate) fn rate_limited(per_day: u32) -> ApiError {
 
 pub fn router(hub: Arc<Hub>) -> Router {
     let r = Router::new()
-        .route("/", get(root))
         .route("/index.json", get(index))
         .route("/skills/{name}/{version}/SKILL.md", get(skill_md))
         .route("/groups/{file}", get(group))
@@ -132,14 +131,11 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/challenge", get(challenge))
         .route("/api/publish", post(publish))
         .route("/api/yank", post(yank));
-    crate::teams::routes(crate::collab::routes(r))
+    let r = crate::teams::routes(crate::collab::routes(r));
+    crate::web::routes(r, &hub)
         // Bodies are read by hand so an oversized one gets a JSON error.
         .layer(DefaultBodyLimit::disable())
         .with_state(hub)
-}
-
-async fn root() -> &'static str {
-    "PeckBoard skills hub. Catalog: /index.json\n"
 }
 
 async fn index(State(hub): State<Arc<Hub>>) -> ApiResult<Response> {

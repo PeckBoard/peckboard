@@ -329,6 +329,8 @@ impl Store {
         conn.execute_batch(SCHEMA).context("create schema")?;
         conn.execute_batch(crate::teams::SCHEMA)
             .context("create team schema")?;
+        conn.execute_batch(crate::web::SCHEMA)
+            .context("create web schema")?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has: bool = conn.query_row(
                 &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),

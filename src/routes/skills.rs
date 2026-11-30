@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::auth::middleware::{AuthUser, require_auth, require_session_access};
-use crate::service::skills::{self, Actor, Kind, SkillError, collab};
+use crate::service::skills::{self, Actor, Kind, SkillError, collab, web_login};
 use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -91,6 +91,18 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/skills/hub/merge-requests/{id}/close",
             post(hub_close_mr),
+        )
+        .route("/api/hub-web/login/{code}", get(hub_web_lookup))
+        .route("/api/hub-web/login/{code}/approve", post(hub_web_approve))
+        .route(
+            "/api/hub-web/sessions",
+            get(hub_web_sessions).delete(hub_web_revoke_all),
+        )
+        .route("/api/hub-web/register", post(hub_web_register))
+        .route("/api/hub-web/identity", get(hub_web_identity))
+        .route(
+            "/api/hub-web/sessions/{id}",
+            axum::routing::delete(hub_web_revoke),
         )
         .route("/api/skills/{id}/publish", post(publish))
         .route("/api/skill-groups", get(list_groups).post(create_group))
@@ -300,6 +312,80 @@ async fn publish(
     .await
     .map(Json)
     .map_err(api_err)
+}
+
+// ── Website sign-in (admin only; enforced in `web_login`) ─────────────────
+
+async fn hub_web_lookup(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(code): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::lookup(&state.db, &state.config.data_dir, &actor(&user), &code)
+        .await
+        .map(Json)
+        .map_err(api_err)
+}
+
+async fn hub_web_approve(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(code): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::approve(&state.db, &state.config.data_dir, &actor(&user), &code)
+        .await
+        .map(Json)
+        .map_err(api_err)
+}
+
+async fn hub_web_sessions(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::sessions(&state.db, &state.config.data_dir, &actor(&user))
+        .await
+        .map(Json)
+        .map_err(api_err)
+}
+
+async fn hub_web_revoke(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::revoke(&state.db, &state.config.data_dir, &actor(&user), &id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(api_err)
+}
+async fn hub_web_revoke_all(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::revoke_all(&state.db, &state.config.data_dir, &actor(&user))
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(api_err)
+}
+
+async fn hub_web_register(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::register_by(&state.db, &state.config.data_dir, &actor(&user))
+        .await
+        .map(Json)
+        .map_err(api_err)
+}
+
+async fn hub_web_identity(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<impl IntoResponse, ApiError> {
+    web_login::identity(&state.db, &actor(&user))
+        .await
+        .map(Json)
+        .map_err(api_err)
 }
 
 // ── Public hub: handle, forks, merge requests, history ──────────────────

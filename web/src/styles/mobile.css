@@ -942,6 +942,27 @@
   font-size: var(--text-xs);
   color: var(--text3);
 }
+/* A list whose rows carry a long meta line (dates, several facts): the
+   name gets its own line and the meta wraps under it. Without this the
+   name, which may shrink, is squeezed to nothing by the meta. Wrap the
+   `List` in an element with this class. */
+.list-view-stacked .list-view-item {
+  flex-wrap: wrap;
+  min-width: 0;
+  row-gap: 2px;
+}
+.list-view-stacked .list-view-name {
+  flex: 1 1 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.list-view-stacked .list-view-meta {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  min-width: 0;
+}
 .list-view-tag {
   padding: 2px 6px;
   background: var(--bg);

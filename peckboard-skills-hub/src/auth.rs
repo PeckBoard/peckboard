@@ -59,6 +59,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+/// The short public identifier the hub shows a person for a key: the first
+/// 16 hex digits of sha256(public key bytes). Not a secret.
+pub fn key_id(key: &str) -> String {
+    sha256_hex(&decode_b64(key).unwrap_or_default())[..16].to_string()
+}
+
 pub fn publish_message(nonce: &str, skill_md: &str) -> String {
     format!(
         "{PUBLISH_CONTEXT}\n{nonce}\n{}",

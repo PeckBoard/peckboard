@@ -23,6 +23,7 @@ pub mod hub;
 pub mod presets;
 pub mod session;
 pub mod sources;
+pub mod web_login;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

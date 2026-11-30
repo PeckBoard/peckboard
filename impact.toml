@@ -1,0 +1,100 @@
+# cargo-impact (https://github.com/TRESTAP/cargo-impact): run only the Rust
+# tests a change can affect. `cargo impact run` on a branch or in a card's
+# worktree; the full suite (scripts/verify.sh) stays the check before a
+# release. See "Faster Rust Tests" in AGENTS.md.
+base = "main"
+
+# Nothing here is compiled into, or read by, a Rust test of the root
+# package: scratch files, docs, the web app (its checks are eslint, tsc and
+# the Playwright suite), the mobile app, scripts and CI.
+ignore = [
+  "graphify-out/**",
+  ".impact/**",
+  ".e2e-tmp/**",
+  "tmp-*",
+  "tmp-*/**",
+  ".tmp*",
+  ".tmp*/**",
+  "*.md",
+  "*.log",
+  "docs/**",
+  "web/**",
+  "apps/**",
+  "scripts/**",
+  ".github/**",
+  ".husky/**",
+  "impact.toml",
+  ".gitignore",
+  # Untracked scratch that piles up in the main checkout (a card's worktree
+  # has none of it). `*` stays inside one path segment, so these match the
+  # repository root only.
+  "*.json",
+  "*.txt",
+  "*.sh",
+  "*.mjs",
+  "*.py",
+  "*.pid",
+  "*.exit",
+  ".cursor/**",
+  ".grok/**",
+  ".vite/**",
+  ".graphify-venv/**",
+  ".probe-archive/**",
+  ".mcp.json",
+  "binaryen/**",
+  "orcaref/**",
+]
+
+[widen]
+package = ["**/build.rs", "**/Cargo.toml"]
+workspace = ["Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain*"]
+
+# The root crate is the only package cargo-impact sees: the crates below are
+# path dependencies, not workspace members, so a change in one would select
+# nothing. These rules name the root tests that exercise each.
+#
+# The hub's own tests are not part of this package: after a change under
+# peckboard-skills-hub/ also run
+#   cargo test -j 8 --manifest-path peckboard-skills-hub/Cargo.toml
+[[also]]
+paths = ["peckboard-skill-format/**", "peckboard-skills-hub/**"]
+tests = [
+  "peckboard/test/skills",
+  "peckboard/test/teams_hub",
+  "peckboard/lib::service::skills",
+  "peckboard/lib::routes::skills",
+  "peckboard/lib::routes::assistants",
+]
+
+[[also]]
+paths = ["peckboard-team-format/**"]
+tests = ["peckboard/test/teams_hub", "peckboard/lib::service::teams", "peckboard/lib::routes::teams"]
+
+# Provider plugins, the relay, the agent protocol and vendored code are
+# linked into the binary and reached from many tests: run the package.
+[[also]]
+paths = [
+  "peck-plugins/*/src/**",
+  "peckboard-relay/**",
+  "peckboard-agent-protocol/**",
+  "vendor/**",
+]
+tests = ["peckboard"]
+
+[graph]
+enabled = true
+command = ["graphify", "update", "."]
+path = "graphify-out/graph.json"
+depth = 2
+
+[map]
+path = ".impact/map.json"
+max_age_commits = 200
+target_dir = ".impact/target"
+test_timeout_secs = 600
+
+[run]
+# This box runs many builds at once: an unthrottled link step has taken the
+# live server down before.
+wrapper = ["env", "CARGO_BUILD_JOBS=8"]
+doc_tests = false

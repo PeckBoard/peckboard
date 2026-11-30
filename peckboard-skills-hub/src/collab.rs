@@ -39,6 +39,7 @@ const UPSTREAM: &str = "refs/upstream/main";
 
 pub fn routes(r: Router<Arc<Hub>>) -> Router<Arc<Hub>> {
     r.route("/api/handle", post(set_handle))
+        .route("/api/register", post(register))
         .route("/api/publishers/{key}", get(publisher))
         .route("/api/skills/{name}", get(skill_info))
         .route("/api/skills/{name}/history", get(history))
@@ -178,6 +179,29 @@ async fn publisher(State(hub): State<Arc<Hub>>, Path(key): Path<String>) -> ApiR
     let (_, key) = auth::parse_public_key(&key.replace(' ', "+")).ok_or_else(bad_key)?;
     let handle = hub.store().handle(&key)?;
     Ok(Json(serde_json::json!({ "public_key": key, "handle": handle })).into_response())
+}
+/// `POST /api/register` (signed): make the calling server known to the hub.
+/// Idempotent; [`verify_signed`] already refuses a banned key and records
+/// the key as seen.
+async fn register(
+    State(hub): State<Arc<Hub>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    let s = signed(&hub, &method, &uri, &headers, body).await?;
+    let store = hub.store();
+    let p = store
+        .publisher(&s.key)?
+        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publisher row missing")))?;
+    Ok(Json(serde_json::json!({
+        "key_id": auth::key_id(&s.key),
+        "handle": store.handle(&s.key)?,
+        "registered_at": p.first_seen,
+        "banned": p.banned,
+    }))
+    .into_response())
 }
 
 // ── reads ───────────────────────────────────────────────────────────────

@@ -71,6 +71,7 @@ import ProviderBasePrompt, { type ProviderPrompt } from './ProviderBasePrompt'
 import ProviderModelTiers from './ProviderModelTiers'
 import VoiceSettingsSection from './VoiceSettingsSection'
 import TeamsSection from './teams/TeamsSection'
+import WebsitesSection from './WebsitesSection'
 
 interface KeepAliveRun {
   provider: string
@@ -125,6 +126,7 @@ type SubPage =
   | 'ssh-keys'
   | 'remote-access'
   | 'teams'
+  | 'websites'
   | 'external-access'
   | 'plugins'
   | 'registry'
@@ -243,6 +245,12 @@ const GROUPS: { title: string | null; pages: PageDef[] }[] = [
         id: 'teams',
         title: 'Teams',
         blurb: "Link this server with your coworkers' servers",
+        adminOnly: true,
+      },
+      {
+        id: 'websites',
+        title: 'Websites',
+        blurb: 'Sign in to the PeckBoard websites with a code',
         adminOnly: true,
       },
     ],
@@ -526,6 +534,13 @@ const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords:
       'team of servers coworkers link invite join approve verification code members owner admin',
   },
   {
+    page: 'websites',
+    section: 'Websites',
+    anchor: 'websites',
+    keywords:
+      'sign in login website code approve browser skills assistant team peckboard.com hub session end',
+  },
+  {
     page: 'plugins',
     section: 'Installed Plugins',
     anchor: 'plugins',
@@ -676,6 +691,12 @@ const NAV_ICON_PATHS: Record<SubPage, ReactNode> = {
       <rect x="9.25" y="2.5" width="5" height="4" rx="1" />
       <rect x="5.5" y="10" width="5" height="4" rx="1" />
       <path d="M4.25 6.5v1.75h7.5V6.5M8 8.25V10" />
+    </>
+  ),
+  websites: (
+    <>
+      <rect x="2" y="3" width="12" height="10" rx="1.5" />
+      <path d="M2 6h12M6.5 9.5l1.25 1.25L10 8.5" />
     </>
   ),
   registry: (
@@ -1894,6 +1915,11 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
         {activeSubPage === 'teams' && (
           <div data-settings-anchor="teams">
             <TeamsSection />
+          </div>
+        )}
+        {activeSubPage === 'websites' && (
+          <div data-settings-anchor="websites">
+            <WebsitesSection />
           </div>
         )}
         {activeSubPage === 'variables' && (

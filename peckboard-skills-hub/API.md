@@ -290,3 +290,171 @@ Additional codes: `not_member` 403 (also the answer for a team that does
 not exist), `not_allowed` 403, `invite_invalid` 403, `already_member` 409,
 `log_conflict` 409 (another change landed first: reload and retry),
 `team_exists` 409, `invite_exists` 409, `bad_record` 422.
+
+## Registration
+
+`POST /api/register` (signed; body empty or `{}`, signed but not read) →
+200 `{key_id, handle, registered_at, banned}`. Makes the calling server
+known to the hub before it does anything else. Idempotent: it creates the
+publisher row when missing and never changes an existing one, so calling it
+again gives the same answer. A never-seen key pays the usual proof of work.
+A banned key gets `banned` 403 like every signed route.
+
+- `key_id`: the short public identifier the hub shows a person for a key —
+  the first 16 hex digits of `sha256(public key bytes)`. Not a secret.
+- `handle`: the current handle (`k-…` until the key picks one).
+- `registered_at`: when the hub first saw the key (RFC 3339 UTC).
+
+## Website Sign-In
+
+People sign in to the hub's websites from their own PeckBoard. There are no
+accounts: a browser session belongs to the install key that approved it.
+The website can't reach a PeckBoard on a home network, so it works like a
+TV device code:
+
+1. The browser posts the form `POST /web/login` (no auth, Origin checked,
+   see below). The hub creates a pending login — a code `XXXX-XXXX` (8
+   characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`: no 0/O, 1/I/L), the
+   site it started on (the request's `Host`), a browser label from the
+   User-Agent (`Firefox on Linux`, unknown → `a browser`), valid for 10
+   minutes — sets the login cookie (a random secret; only its SHA-256 is
+   stored) and redirects (303) to `GET /web/login`.
+2. `GET /web/login` shows the code and tells the user to open their
+   PeckBoard → Settings → Websites, type it and press Approve. It reloads
+   itself every 3 seconds (`<meta http-equiv="refresh">`, no JavaScript).
+   Once the login is approved, that load creates the session, sets the
+   session cookie, clears the login cookie and redirects (303) to `/`. An
+   expired login says so, with a "Start again" button.
+3. The user's PeckBoard approves with signed requests (the signed headers
+   above; signed `GET`s and `DELETE`s sign the empty body).
+
+The session is only ever issued to the browser holding the login's secret:
+an approved code can't be claimed from another browser, and starting a
+login can't plant a session in someone else's browser.
+
+### Routes (Signed)
+
+- `GET /api/web/login/<code>` → `{code, site, browser, started_at,
+expires_at}` (`code` as `XXXX-XXXX`, times RFC 3339 UTC). Code matching
+  ignores case and dashes. 404 `not_found` for an unknown, expired, already
+  approved or already used code.
+- `POST /api/web/login/<code>/approve` (body empty, or anything — it is
+  signed but not read) → `{expires_at, key_id, handle}`: when the session
+  will end (30 days from the approval) and who it signs in as. 404
+  `not_found` for an unknown, expired or already used (claimed) code; 409
+  `already_used` when it is already approved and waiting for the browser.
+  A banned key is refused (`banned` 403) as everywhere.
+- `GET /api/web/sessions` → `{sessions: [{id, site, browser, created_at,
+last_seen_at, expires_at}]}`: the signing key's live sessions, newest
+  first, one per site the user signed in on or carried the sign-in to
+  (`site` tells them apart). `id` is a public id, never the cookie.
+  `last_seen_at` is updated at most once a minute.
+- `DELETE /api/web/sessions/<id>` → 204: ends that one session (one site);
+  404 `not_found` when it is not one of this key's sessions.
+- `DELETE /api/web/sessions` → 204: ends every website session of this
+  install, on every site.
+
+### Cookies
+
+Every cookie is host-only (never a `Domain` attribute: other things live
+under peckboard.com that the hub does not run), `Path=/`, HttpOnly,
+SameSite=Lax and Secure, with the `__Host-` prefix so a sibling subdomain
+can neither plant nor shadow it:
+
+| Cookie              | Holds                                                | Lifetime   |
+| ------------------- | ---------------------------------------------------- | ---------- |
+| `__Host-pb_login`   | the pending login's secret                           | 10 minutes |
+| `__Host-pb_session` | 32 random bytes, base64url (only the SHA-256 stored) | 30 days    |
+| `__Host-pb_handoff` | the handoff state (see below)                        | 2 minutes  |
+
+With `PECKBOARD_HUB_INSECURE_COOKIES` (an explicit opt-in for local
+plain-HTTP runs and tests, off by default, never inferred from a request)
+the prefix can't be used: the names are `pb_login`, `pb_session` and
+`pb_handoff`, without Secure. The hub never reads `X-Forwarded-Proto` or
+`X-Forwarded-For`.
+
+### Origin Checks
+
+SameSite keeps other sites out, but not sibling subdomains of
+peckboard.com, so every state-changing browser request checks the `Origin`
+header. It must be `https://<a host in PECKBOARD_HUB_HOSTS>`; a missing or
+`null` Origin is refused (400, a plain page):
+
+- `POST /web/login`: any hub host.
+- `POST /web/logout`: this host only, plus the form's `csrf` token (403
+  when it is wrong).
+- `POST /web/handoff`: another hub host, never this one.
+
+With `PECKBOARD_HUB_HOSTS` unset (tests, local runs) the Origin's host must
+be the request's own host, over http or https.
+
+### Handoff Between Sites
+
+Each site has its own session, so signing in on one carries over to
+another without a second code. A is the site the user is signed in on, B
+the one they go to; both in `PECKBOARD_HUB_HOSTS`. The token never appears
+in a URL (the proxy logs query strings), and it is bound to the browser
+that asked and to B, so nobody can sign a visitor in as someone else.
+
+1. Signed in on A, the header's link to B is
+   `https://B/web/handoff/start?from=A` (signed out: `https://B/`).
+2. `GET B/web/handoff/start?from=A`: already signed in on B → 303 `/`.
+   `from` not another listed host → 400. Otherwise B sets
+   `__Host-pb_handoff` to a random state and answers 303
+   `https://A/web/handoff/authorize?to=B&state=<hex sha256 of the state>`
+   (only the hash travels; it is not a secret).
+3. `GET A/web/handoff/authorize?to=B&state=…`: `to` not another listed
+   host, or `state` not 64 hex digits → 400. Not signed in on A → 303
+   `https://B/`, nothing created. Signed in → A stores a one-time token (32
+   random bytes, only the hash stored, 60 seconds) bound to the key, to B
+   and to the state hash, and shows "Continue to B as <handle>": one button,
+   a form `method=post action="https://B/web/handoff"` with the token in a
+   hidden field `token`. No auto-submit. This page's CSP widens
+   `form-action` to `'self'` plus `https://<host>` for every listed host
+   (`frame-ancestors 'none'` stays), and it is sent with
+   `Referrer-Policy: strict-origin`, so the cross-origin POST carries the
+   real `Origin: https://A` (with `no-referrer` or `same-origin` it would
+   be `null`) and nothing but the origin as Referer.
+4. `POST B/web/handoff`: the token is burned first, whatever happens next.
+   B then checks the Origin (another hub host), that the token existed, has
+   not expired and names B, and that SHA-256 of the state cookie equals the
+   token's state hash. All good → B creates its own session (own row, same
+   key, `site` = B, ending when A's does), sets its session cookie, clears
+   the state cookie and redirects (303) to `/`. Anything else → 400 "That
+   link has expired. Sign in again." The state cookie is SameSite=Lax: the
+   hub hostnames share peckboard.com, so this POST is same-site and the
+   cookie is sent.
+5. Every `/web/handoff*` response carries `Referrer-Policy: no-referrer`,
+   except the Continue page (`strict-origin`, above).
+
+With `PECKBOARD_HUB_HOSTS` unset the same flow runs on one host: `from` and
+`to` must be the request's own host, and the URLs are relative.
+
+### Limits
+
+At most 10,000 pending logins (the oldest go first) and 20 sessions per key
+(the oldest go first); expired logins, sessions and handoff tokens are
+purged as new ones are made. The signed routes share the nonce and
+proof-of-work path of every signed request, which limits code guessing.
+
+## Web Pages
+
+Server-rendered, read-only, no JavaScript. `/` depends on the host's first
+label: `skills.` → the skills catalog (search with `?q=`), `assistant.` →
+the assistant presets, `team.` → a short teams page; any other host shows
+the skills catalog, and `?site=skills|assistant|team` overrides the host.
+`/s/<name>` shows a skill (description, versions, the `SKILL.md` body),
+`/a/<name>` a preset (its job). The header shows "Sign in with your
+PeckBoard" or "Signed in as <handle>" with the `key_id` in small text.
+
+When `PECKBOARD_HUB_HOSTS` is set, the pages and every `/web/*` route answer
+only on those hosts; any other `Host` gets 421 (Misdirected Request) with a
+one-line text body. The machine routes (`/index.json`, `/skills/…`,
+`/assistants/…`, `/groups/…`, `/api/…`) answer the same on every host.
+
+Every page is sent with a strict `Content-Security-Policy` (`default-src
+'none'`, stylesheet `/web/site.css` only, `form-action 'self'`,
+`frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: same-origin` (stricter on the handoff routes) and
+`Cache-Control: no-store`. The hub never sends `Strict-Transport-Security`:
+the load balancer does.
