@@ -623,7 +623,9 @@ export default function WebsiteAccount() {
       <div className="mk-head">
         <div className="mk-head-text">
           <h2>Website account</h2>
-          <p>How this server signs in to skills., assistant. and team.peckboard.com.</p>
+          <p>
+            How this server signs in to the PeckBoard websites (skills, assistant, team and memory).
+          </p>
         </div>
       </div>
       <ThisPeckBoard />

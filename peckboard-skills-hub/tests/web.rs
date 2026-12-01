@@ -738,6 +738,9 @@ async fn handoff_between_two_hosts() {
     );
     assert!(body.contains(&format!("Continue to assistant.test as {handle}")));
     assert!(body.contains(r#"action="https://assistant.test/web/handoff""#));
+    // Its CSP has no `script-src`, so the page carries no script at all.
+    assert!(!csp.contains("script-src"), "{csp}");
+    assert!(!body.contains("<script"), "{body}");
     let token = between(&body, r#"name="token" value=""#, "\"").to_string();
     assert_eq!(token.len(), 43);
 

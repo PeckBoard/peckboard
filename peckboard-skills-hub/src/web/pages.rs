@@ -126,6 +126,9 @@ pub struct Ctx {
     pub signed_in: Option<SignedIn>,
     /// Which header section is current (from the site; pages override).
     pub nav: Nav,
+    /// Whether pages carry the live script: not under `/web/handoff`, whose
+    /// pages hold a one-time token and keep a CSP with no `script-src`.
+    scripts: bool,
 }
 
 impl Ctx {
@@ -214,6 +217,7 @@ pub fn ctx(hub: &Hub, headers: &HeaderMap, uri: &Uri, forced: Option<Site>) -> A
         host,
         hosts: hub.cfg.hosts.clone(),
         signed_in,
+        scripts: !uri.path().starts_with("/web/handoff"),
     })
 }
 
@@ -320,7 +324,11 @@ fn layout(ctx: &Ctx, status: StatusCode, title: &str, main: &str, refresh: bool)
         site = ctx.site.name(),
         home = esc(&ctx.marketplace_link()),
         sites = sites.join(" · "),
-        scripts = page_scripts(ctx),
+        scripts = if ctx.scripts {
+            page_scripts(ctx)
+        } else {
+            String::new()
+        },
     );
     html_response(status, html)
 }

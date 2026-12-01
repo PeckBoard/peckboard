@@ -1301,9 +1301,11 @@ footer.site p {
     gap: 20px;
     padding-top: 20px;
   }
+  /* Wrapped, not scrolled: every section (and the current one) stays in
+     view on a phone. */
   .side nav {
     flex-direction: row;
-    overflow-x: auto;
+    flex-wrap: wrap;
     gap: 4px;
     padding-bottom: 4px;
   }
