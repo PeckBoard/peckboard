@@ -220,3 +220,59 @@
 .teams-empty-join {
   margin: 8px 0 0 8px;
 }
+
+/* The 16-character request code of a join asked for on the public page:
+   smaller than the six-digit code, and free to wrap between its groups so
+   it fits a phone screen. */
+.team-code-long {
+  font-size: 1.15rem;
+  white-space: normal;
+  word-spacing: 0.2em;
+}
+
+.team-code-large.team-code-long {
+  font-size: 1.6rem;
+}
+
+@media (max-width: 480px) {
+  .team-code-large.team-code-long {
+    font-size: 1.25rem;
+  }
+}
+
+/* A join request (or a pending join) that came from the public page, not
+   from an invite. */
+.team-public-tag {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+
+.team-request-public {
+  border-color: var(--warning);
+}
+
+.team-listing-what {
+  margin: 0 0 8px;
+}
+
+.team-listing-on {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.team-listing-status,
+.team-listing-link {
+  margin: 6px 0 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.team-listing-form .form-field {
+  margin-top: 8px;
+}
+
+.team-listing-count {
+  margin: 2px 0 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

@@ -23,8 +23,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use peckboard_team_format::{
-    Action, Invite, LogError, Record, Role, Team, clean_name, gate, join_proof, log_message,
-    replay, verification_code,
+    Action, Invite, Listing, LogError, MAX_LISTING_DESCRIPTION_CHARS, MAX_LISTING_NAME_CHARS,
+    Record, Role, Team, clean_name, gate, join_proof, log_message, public_request_code, replay,
+    verification_code,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,6 +34,7 @@ use crate::db::Db;
 use crate::db::models::{TeamInviteRow, TeamRow};
 use crate::service::remote_access::tunnel::BoxIdentity;
 use crate::service::skills::hub as skills_hub;
+use crate::service::skills::web_login as skills_web_login;
 
 /// The hosted team service.
 pub const DEFAULT_HUB_URL: &str = "https://team.peckboard.com";
@@ -138,8 +140,10 @@ fn fingerprint(key: &str) -> String {
         .unwrap_or_default()
 }
 
-/// This server's Ed25519 check for a log record: canonical key, canonical
-/// signature, strict verification — the same rule the team service applies.
+/// This server's Ed25519 check for a log record or a listing: canonical
+/// key, canonical signature, strict verification — the same rule the team
+/// service applies. The message's first line says which kind it is, and
+/// each kind is checked only under its own context.
 fn verify(key: &str, msg: &str, signature: &str) -> bool {
     let Some(key) = key_bytes(key) else {
         return false;
@@ -150,8 +154,14 @@ fn verify(key: &str, msg: &str, signature: &str) -> bool {
     let Ok(sig): Result<[u8; 64], _> = sig.try_into() else {
         return false;
     };
-    STANDARD.encode(sig) == signature
-        && peckboard_relay::identity::verify_team_record(&key, msg, &sig)
+    if STANDARD.encode(sig) != signature {
+        return false;
+    }
+    if msg.starts_with(peckboard_relay::identity::TEAM_LISTING_CONTEXT) {
+        peckboard_relay::identity::verify_team_listing(&key, msg, &sig)
+    } else {
+        peckboard_relay::identity::verify_team_record(&key, msg, &sig)
+    }
 }
 
 async fn identity(db: &Db, data_dir: &Path) -> TeamResult<BoxIdentity> {
@@ -261,7 +271,8 @@ impl Hub {
     }
 
     /// One signed request: challenge, proof of work when asked, `X-Peck-*`
-    /// headers over the method, the exact path and the body's digest.
+    /// headers over the method, the exact path (without any query) and the
+    /// body's digest.
     async fn signed(
         &self,
         identity: &BoxIdentity,
@@ -315,10 +326,11 @@ impl Hub {
             Some(b) => serde_json::to_vec(b).map_err(TeamError::internal)?,
             None => Vec::new(),
         };
+        // The signature covers the path without its query string.
         let headers = skills_hub::signed_headers(
             identity,
             method.as_str(),
-            path,
+            path.split('?').next().unwrap_or(path),
             &nonce,
             pow.as_deref(),
             &raw,
@@ -372,16 +384,21 @@ async fn team_row(db: &Db, id: &str) -> TeamResult<TeamRow> {
 
 /// The team as this server's verified copy of its log says it is.
 async fn local_team(db: &Db, id: &str) -> TeamResult<Option<Team>> {
-    let stored = db.team_log_records(id).await?;
-    if stored.is_empty() {
+    let records = local_records(db, id).await?;
+    if records.is_empty() {
         return Ok(None);
     }
-    let records: Vec<Record> = stored
+    Ok(Some(replay(&records, &verify)?))
+}
+
+/// This server's stored (verified) copy of a team's log.
+async fn local_records(db: &Db, id: &str) -> TeamResult<Vec<Record>> {
+    db.team_log_records(id)
+        .await?
         .iter()
         .map(|s| serde_json::from_str(s))
         .collect::<Result<_, _>>()
-        .map_err(TeamError::internal)?;
-    Ok(Some(replay(&records, &verify)?))
+        .map_err(TeamError::internal)
 }
 
 fn history_mismatch() -> TeamError {
@@ -478,6 +495,12 @@ pub struct MemberView {
     pub is_self: bool,
 }
 
+/// A pending join filed from the team's public page: it has a request but
+/// no invite.
+fn is_public_join(row: &TeamRow) -> bool {
+    row.state == "pending" && row.request_id.is_some() && row.invite_id.is_none()
+}
+
 #[derive(Serialize, Debug, Clone)]
 pub struct TeamView {
     pub id: String,
@@ -487,8 +510,11 @@ pub struct TeamView {
     pub role: Option<String>,
     pub members: Vec<MemberView>,
     /// While a join request is pending: the code to read out to the person
-    /// who sent the invite.
+    /// who sent the invite, or (asked on the public page) the request code
+    /// the owners see next to the request.
     pub pending_code: Option<String>,
+    /// A pending join asked for on the team's public page, without an invite.
+    pub from_public_page: bool,
     pub last_error: Option<String>,
     pub updated_at: String,
 }
@@ -510,8 +536,10 @@ async fn view(db: &Db, row: &TeamRow, my_key: &str) -> TeamResult<TeamView> {
                 .collect()
         })
         .unwrap_or_default();
+    let from_public_page = is_public_join(row);
     let pending_code = match (row.state.as_str(), &row.invite_secret) {
         ("pending", Some(secret)) => Some(verification_code(secret, &row.id, my_key)),
+        ("pending", None) if from_public_page => Some(public_request_code(&row.id, my_key)),
         _ => None,
     };
     Ok(TeamView {
@@ -521,6 +549,7 @@ async fn view(db: &Db, row: &TeamRow, my_key: &str) -> TeamResult<TeamView> {
         role: row.role.clone(),
         members,
         pending_code,
+        from_public_page,
         last_error: row.last_error.clone(),
         updated_at: row.updated_at.clone(),
     })
@@ -694,7 +723,15 @@ pub async fn refresh(db: &Db, data_dir: &Path, id: &str) -> TeamResult<TeamView>
 /// many changed. One team failing does not stop the others.
 pub async fn refresh_all(db: &Db, data_dir: &Path) -> TeamResult<usize> {
     let identity = identity(db, data_dir).await?;
-    let mut changed = 0;
+    // Requests filed on a public page first, so an approved one is followed
+    // up below in the same pass. Failing here does not stop the rest.
+    let mut changed = match take_in_public_requests(db, &identity).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::debug!("teams: could not read public join requests: {}", e.message);
+            0
+        }
+    };
     for row in db.list_teams().await? {
         if !matches!(row.state.as_str(), "member" | "pending") {
             continue;
@@ -1050,9 +1087,16 @@ pub async fn request_join(
 
 // ── Join requests (the inviting side) ───────────────────────────────────
 
+/// `source` of a join request filed from the team's public page.
+const SOURCE_PUBLIC: &str = "public";
+
 /// Open join requests for a team. A request made with an invite this
 /// server created comes with its verification code; one made with another
-/// server's invite can only be checked and approved there.
+/// server's invite can only be checked and approved there. A request from
+/// the team's public page (`source: "public"`) has no invite and no proof:
+/// it comes with the request code, computed here from the key (never taken
+/// from the team service), and is shown as coming from someone who was not
+/// invited.
 pub async fn list_requests(db: &Db, data_dir: &Path, id: &str) -> TeamResult<Value> {
     require_manager(db, id).await?;
     let identity = identity(db, data_dir).await?;
@@ -1060,7 +1104,7 @@ pub async fn list_requests(db: &Db, data_dir: &Path, id: &str) -> TeamResult<Val
         .signed(
             &identity,
             reqwest::Method::GET,
-            &format!("/api/teams/{id}/requests"),
+            &format!("/api/teams/{id}/requests?include=public"),
             None,
         )
         .await?;
@@ -1070,17 +1114,35 @@ pub async fn list_requests(db: &Db, data_dir: &Path, id: &str) -> TeamResult<Val
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(|r| {
+        .filter_map(|r| {
             let key = r["key"].as_str().unwrap_or_default();
+            if r["source"] == SOURCE_PUBLIC {
+                // Not a server key: nothing an owner could approve.
+                key_bytes(key)?;
+                return Some(json!({
+                    "request_id": r["request_id"],
+                    "invite_id": null,
+                    "source": SOURCE_PUBLIC,
+                    "label": r["label"],
+                    "key": key,
+                    "fingerprint": fingerprint(key),
+                    "created_at": r["created_at"],
+                    "can_approve": true,
+                    // Nobody vouches for it: there was no invite.
+                    "genuine": false,
+                    "code": public_request_code(id, key),
+                }));
+            }
             let secret = invites
                 .iter()
                 .find(|i| Some(i.invite_id.as_str()) == r["invite_id"].as_str())
                 .map(|i| i.secret.as_str());
             let genuine = secret
                 .is_some_and(|s| Some(join_proof(s, id, key).as_str()) == r["proof"].as_str());
-            json!({
+            Some(json!({
                 "request_id": r["request_id"],
                 "invite_id": r["invite_id"],
+                "source": "invite",
                 "label": r["label"],
                 "key": key,
                 "fingerprint": fingerprint(key),
@@ -1090,15 +1152,17 @@ pub async fn list_requests(db: &Db, data_dir: &Path, id: &str) -> TeamResult<Val
                 // The request really came from someone holding the link.
                 "genuine": genuine,
                 "code": secret.filter(|_| genuine).map(|s| verification_code(s, id, key)),
-            })
+            }))
         })
         .collect();
     Ok(json!({ "requests": requests }))
 }
-
-/// Approve a join request: append the signed `add` record. Refused unless
-/// this server created the invite and the request's proof checks out — the
-/// person approving must still compare the verification code first.
+/// Approve a join request: append the signed `add` record. An invited
+/// request is refused unless this server created the invite and the
+/// request's proof checks out — the person approving must still compare the
+/// verification code first. A request from the public page has no invite
+/// to check: the owner decides on what the page showed them (the request
+/// code, the name), and the server joins as a plain member.
 pub async fn approve_request(
     db: &Db,
     data_dir: &Path,
@@ -1111,28 +1175,30 @@ pub async fn approve_request(
         .and_then(|rs| rs.iter().find(|r| r["request_id"] == request_id))
         .cloned()
         .ok_or_else(|| TeamError::not_found("Join request"))?;
-    if request["can_approve"] != true {
+    let public = request["source"] == SOURCE_PUBLIC;
+    if !public && request["can_approve"] != true {
         return Err(TeamError::new(
             403,
             "not_allowed",
             "This request used an invite created on another server. Approve it there.",
         ));
     }
-    if request["genuine"] != true {
+    if !public && request["genuine"] != true {
         return Err(TeamError::new(
             403,
             "not_allowed",
             "This request did not come from someone holding the invite link. It was not approved.",
         ));
     }
+    let label = request["label"].as_str().unwrap_or_default();
     let action = Action::Add {
         key: request["key"].as_str().unwrap_or_default().to_string(),
         role: Role::Member,
-        label: request["label"].as_str().unwrap_or_default().to_string(),
+        label: clean_name(label, "The server name").unwrap_or_else(|_| "PeckBoard".into()),
     };
     let view = append(db, data_dir, id, action, Some(request_id)).await?;
-    // The invite is used up.
-    if let Some(invite_id) = request["invite_id"].as_str() {
+    // The invite is used up. A public request used none.
+    if !public && let Some(invite_id) = request["invite_id"].as_str() {
         db.delete_team_invite(invite_id).await?;
     }
     Ok(view)
@@ -1158,6 +1224,299 @@ pub async fn reject_request(
         )
         .await?;
     Ok(())
+}
+
+// ── Public listing ──────────────────────────────────────────────────────
+//
+// An owner may list a team on the team service's public pages: a public
+// name, a one-line description and the member count become public; who the
+// members are and what the team shares do not. The listing is a separately
+// signed document (`peckboard_team_format::Listing`), judged by the same
+// rules on both sides (`check_new`, `in_effect`).
+
+/// What Settings → Teams shows about a team's public listing.
+#[derive(Serialize, Debug, Clone)]
+pub struct ListingView {
+    pub team_id: String,
+    /// A stored listing counts under the team rules, checked here against
+    /// this server's own verified copy of the log.
+    pub listed: bool,
+    /// The team service shows it. It may hide a listed team (a banned
+    /// signer), so this can be false while `listed` is true.
+    pub shown: bool,
+    /// Public name and description of the listing in effect; empty when
+    /// the team is not listed.
+    pub name: String,
+    pub description: String,
+    pub listed_at: Option<String>,
+    /// Name of the owner server that listed it.
+    pub listed_by: Option<String>,
+    /// The team's public page while it is listed.
+    pub public_url: String,
+    /// This server is an owner, so it may list, change or unlist.
+    pub can_edit: bool,
+    pub max_name: usize,
+    pub max_description: usize,
+}
+
+fn not_member() -> TeamError {
+    TeamError::new(
+        403,
+        "not_member",
+        "This server is not a member of that team.",
+    )
+}
+
+/// The team's log, brought up to date and verified (it must continue the
+/// state this server pinned), then the team it describes. Members only.
+async fn verified_member(
+    db: &Db,
+    identity: &BoxIdentity,
+    id: &str,
+) -> TeamResult<(Vec<Record>, Team)> {
+    let row = team_row(db, id).await?;
+    if row.state != "member" {
+        return Err(not_member());
+    }
+    let row = refresh_row(db, identity, row).await?;
+    if row.state != "member" {
+        return Err(not_member());
+    }
+    let records = local_records(db, id).await?;
+    let team = replay(&records, &verify)?;
+    Ok((records, team))
+}
+
+/// The listing the team service holds for a team (what the next one must
+/// follow) and whether it says the team is public right now.
+async fn stored_listing(
+    hub: &Hub,
+    identity: &BoxIdentity,
+    id: &str,
+) -> TeamResult<(Option<Listing>, bool)> {
+    let v = hub
+        .signed(
+            identity,
+            reqwest::Method::GET,
+            &format!("/api/teams/{id}/listing"),
+            None,
+        )
+        .await?;
+    let listing: Option<Listing> = serde_json::from_value(v["listing"].clone()).map_err(|e| {
+        TeamError::new(
+            502,
+            "upstream",
+            format!("{HUB_LABEL} sent an unreadable listing: {e}"),
+        )
+    })?;
+    if listing.as_ref().is_some_and(|l| l.team_id != id) {
+        return Err(TeamError::new(
+            502,
+            "bad_listing",
+            format!("{HUB_LABEL} sent the listing of another team."),
+        ));
+    }
+    Ok((listing, v["public"] == true))
+}
+
+fn listing_view(
+    id: &str,
+    team: &Team,
+    records: &[Record],
+    listing: Option<&Listing>,
+    shown: bool,
+    my_key: &str,
+) -> ListingView {
+    // The team service's `public` alone never makes a team listed here.
+    let current = listing.filter(|l| l.in_effect(id, records, &verify).is_some());
+    ListingView {
+        team_id: id.to_string(),
+        listed: current.is_some(),
+        shown: current.is_some() && shown,
+        name: current.map(|l| l.name.clone()).unwrap_or_default(),
+        description: current.map(|l| l.description.clone()).unwrap_or_default(),
+        listed_at: current.map(|l| l.at.clone()),
+        listed_by: current.and_then(|l| team.members.get(&l.signer).map(|m| m.label.clone())),
+        public_url: format!("{}/t/{id}", hub_url()),
+        can_edit: team.role_of(my_key) == Some(Role::Owner),
+        max_name: MAX_LISTING_NAME_CHARS,
+        max_description: MAX_LISTING_DESCRIPTION_CHARS,
+    }
+}
+
+/// Whether a team is publicly listed, and with what text. Any member may
+/// read it.
+pub async fn get_listing(db: &Db, data_dir: &Path, id: &str) -> TeamResult<ListingView> {
+    let identity = identity(db, data_dir).await?;
+    let (records, team) = verified_member(db, &identity, id).await?;
+    let (listing, shown) = stored_listing(&Hub::new()?, &identity, id).await?;
+    Ok(listing_view(
+        id,
+        &team,
+        &records,
+        listing.as_ref(),
+        shown,
+        &key_text(&identity),
+    ))
+}
+
+/// List the team (`listed`, with its public name and description), change
+/// that text, or take it off the list. Owners only. The listing is signed
+/// here over the log as this server verified it and checked with the
+/// format crate's rule before it is sent; if the log or the stored listing
+/// moves on in between, it is made again once.
+pub async fn set_listing(
+    db: &Db,
+    data_dir: &Path,
+    id: &str,
+    listed: bool,
+    name: &str,
+    description: &str,
+) -> TeamResult<ListingView> {
+    let identity = identity(db, data_dir).await?;
+    let my_key = key_text(&identity);
+    let hub = Hub::new()?;
+    let (name, description) = if listed {
+        (name.trim(), description.trim())
+    } else {
+        ("", "")
+    };
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (_, team) = verified_member(db, &identity, id).await?;
+        if team.role_of(&my_key) != Some(Role::Owner) {
+            return Err(TeamError::new(
+                403,
+                "not_allowed",
+                "Only an owner of the team can list it publicly or take it off the list.",
+            ));
+        }
+        let (previous, _) = stored_listing(&hub, &identity, id).await?;
+        let mut listing = Listing::unsigned(
+            &team,
+            previous.as_ref(),
+            listed,
+            name,
+            description,
+            &now(),
+            &my_key,
+        );
+        let signature = identity
+            .sign_team_listing(&listing.message())
+            .ok_or_else(|| TeamError::internal("team listing without the listing context"))?;
+        listing.signature = STANDARD.encode(signature);
+        // The shared rule, here first: a clear refusal without a round trip.
+        listing.check_new(&team, previous.as_ref(), &verify)?;
+        let sent = hub
+            .signed(
+                &identity,
+                reqwest::Method::PUT,
+                &format!("/api/teams/{id}/listing"),
+                Some(&json!({ "listing": listing })),
+            )
+            .await;
+        match sent {
+            Ok(_) => break,
+            Err(e) if e.code == "log_conflict" && attempt < 2 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    get_listing(db, data_dir, id).await
+}
+
+// ── Join requests filed on a public page (the asking side) ───────────────
+
+/// `plugin_settings` namespace for this module's own state.
+const SETTINGS_ID: &str = "core.teams";
+/// Ids of public-page join requests already taken in as pending teams.
+const SEEN_PUBLIC_KEY: &str = "seen_public_requests";
+
+/// This install has used the PeckBoard websites (registered with them),
+/// so it may ask the team service about requests it filed there. No hub
+/// request.
+async fn registered(db: &Db) -> bool {
+    matches!(skills_web_login::local_identity(db).await, Ok(Some(_)))
+}
+
+/// Take in the join requests this server filed on teams' public pages
+/// (from a website session) that it has not seen yet: each becomes a
+/// pending team without an invite, so the ordinary check
+/// ([`refresh_row`]) follows it and, once approved, fetches and verifies
+/// the log like any other join. Asks nothing unless this install is
+/// registered with the websites. Returns how many were taken in.
+async fn take_in_public_requests(db: &Db, identity: &BoxIdentity) -> TeamResult<usize> {
+    if !registered(db).await {
+        return Ok(0);
+    }
+    let v = Hub::new()?
+        .signed(
+            identity,
+            reqwest::Method::GET,
+            "/api/teams/my-requests",
+            None,
+        )
+        .await?;
+    let before: Vec<String> = db
+        .list_plugin_settings(SETTINGS_ID)
+        .await?
+        .get(SEEN_PUBLIC_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    // Only ids the service still lists can come back, so only those are
+    // kept (the list holds at most its newest 100).
+    let mut seen = Vec::new();
+    let mut taken = 0;
+    for r in v["requests"].as_array().cloned().unwrap_or_default() {
+        let (Some(request_id), Some(team_id)) = (r["request_id"].as_str(), r["team_id"].as_str())
+        else {
+            continue;
+        };
+        if request_id.is_empty()
+            || !request_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            || check_team_id(team_id).is_err()
+        {
+            continue;
+        }
+        if before.iter().any(|s| s == request_id) {
+            seen.push(request_id.to_string());
+            continue;
+        }
+        if !matches!(r["state"].as_str(), Some("pending" | "approved")) {
+            continue;
+        }
+        seen.push(request_id.to_string());
+        if let Some(existing) = db.get_team(team_id).await?
+            && matches!(existing.state.as_str(), "member" | "pending")
+        {
+            continue;
+        }
+        let ts = now();
+        let row = TeamRow {
+            id: team_id.to_string(),
+            // The public name, shown until the log is verified.
+            name: clean_name(r["team_name"].as_str().unwrap_or_default(), "name")
+                .unwrap_or_else(|_| "Team".into()),
+            state: "pending".into(),
+            role: None,
+            log_len: 0,
+            log_head: String::new(),
+            request_id: Some(request_id.to_string()),
+            invite_id: None,
+            invite_secret: None,
+            last_error: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        // Replaces a row this server left or was removed from, with its log.
+        save(db, row, Some(&[])).await?;
+        taken += 1;
+    }
+    if seen != before {
+        db.set_plugin_setting(SETTINGS_ID, SEEN_PUBLIC_KEY, &json!(seen))
+            .await?;
+    }
+    Ok(taken)
 }
 
 /// One team as the page shows it (no network).
@@ -1186,7 +1545,9 @@ async fn waiting_requests(db: &Db, data_dir: &Path) -> usize {
 /// Refresh every team every 5 minutes and tell open pages when something
 /// changed or a join request is waiting (`team-update`: counts only). Does
 /// nothing — not even load the identity key — while this server is in no
-/// team. Boot skips this under `PECKBOARD_NO_RESUME`.
+/// team and has never used the PeckBoard websites (a registered install may
+/// have asked to join a team on its public page). Boot skips this under
+/// `PECKBOARD_NO_RESUME`.
 pub fn spawn_poller(
     db: Db,
     data_dir: std::path::PathBuf,
@@ -1202,7 +1563,7 @@ pub fn spawn_poller(
                 rows.iter()
                     .any(|r| matches!(r.state.as_str(), "member" | "pending"))
             });
-            if !active {
+            if !active && !registered(&db).await {
                 continue;
             }
             let changed = match refresh_all(&db, &data_dir).await {

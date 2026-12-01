@@ -159,6 +159,15 @@ impl BoxIdentity {
             .starts_with(TEAM_LOG_CONTEXT)
             .then(|| self.signing.sign(message.as_bytes()).to_bytes())
     }
+
+    /// Sign one public team listing. `message` must start with
+    /// [`TEAM_LISTING_CONTEXT`] — `None` otherwise, like
+    /// [`BoxIdentity::sign_team_record`].
+    pub fn sign_team_listing(&self, message: &str) -> Option<[u8; 64]> {
+        message
+            .starts_with(TEAM_LISTING_CONTEXT)
+            .then(|| self.signing.sign(message.as_bytes()).to_bytes())
+    }
 }
 
 const SKILLS_PUBLISH_CONTEXT: &str = "peckboard-skills-publish-v1\n";
@@ -236,6 +245,27 @@ pub const TEAM_LOG_CONTEXT: &str = "peckboard-team-log-v1\n";
 /// signature.
 pub fn verify_team_record(identity_key: &[u8; 32], message: &str, signature: &[u8; 64]) -> bool {
     if !message.starts_with(TEAM_LOG_CONTEXT) {
+        return false;
+    }
+    let Ok(vk) = VerifyingKey::from_bytes(identity_key) else {
+        return false;
+    };
+    if vk.is_weak() {
+        return false;
+    }
+    vk.verify_strict(message.as_bytes(), &Signature::from_bytes(signature))
+        .is_ok()
+}
+
+/// First line of every public team listing a box signs (the
+/// `peckboard-team-format` `Listing` document; not a log record).
+pub const TEAM_LISTING_CONTEXT: &str = "peckboard-team-listing-v1\n";
+
+/// Check a team listing's signature ([`BoxIdentity::sign_team_listing`]);
+/// false (never panics) on a message without the listing context, a
+/// malformed or weak key, or a non-canonical signature.
+pub fn verify_team_listing(identity_key: &[u8; 32], message: &str, signature: &[u8; 64]) -> bool {
+    if !message.starts_with(TEAM_LISTING_CONTEXT) {
         return false;
     }
     let Ok(vk) = VerifyingKey::from_bytes(identity_key) else {

@@ -33,6 +33,7 @@ import {
   type TeamsOverview,
 } from '../../store/teams'
 import { CreateTeamModal, InviteModal, JoinTeamModal } from './TeamDialogs'
+import PublicListing from './PublicListing'
 import '../../styles/teams.css'
 
 /** How often a pending join asks whether it was approved. */
@@ -193,7 +194,13 @@ export default function TeamsSection() {
         <PendingTeam key={t.id} team={t} onChanged={reload} />
       ))}
       {members.map((t) => (
-        <MemberTeam key={t.id} team={t} tick={tick} onChanged={reload} />
+        <MemberTeam
+          key={t.id}
+          team={t}
+          hubUrl={overview?.hub_url ?? ''}
+          tick={tick}
+          onChanged={reload}
+        />
       ))}
       {past.length > 0 && <PastTeams teams={past} onChanged={reload} />}
 
@@ -266,13 +273,25 @@ function PendingTeam({ team, onChanged }: { team: Team; onChanged: () => void })
           {team.name}
         </h4>
         <span className="list-view-tag">Waiting for approval</span>
+        {team.from_public_page && (
+          <span className="list-view-tag team-public-tag" data-testid="team-pending-public">
+            Asked on the public page
+          </span>
+        )}
       </div>
-      <p className="team-code-label">Your verification code</p>
-      <div className="team-code team-code-large" data-testid="team-pending-code">
+      <p className="team-code-label">
+        {team.from_public_page ? 'Your request code' : 'Your verification code'}
+      </p>
+      <div
+        className={`team-code team-code-large${team.from_public_page ? ' team-code-long' : ''}`}
+        data-testid="team-pending-code"
+      >
         {team.pending_code ?? '…'}
       </div>
       <p className="team-code-instruction">
-        Read this code to the person who invited you. They approve the request once it matches.
+        {team.from_public_page
+          ? 'You asked to join on the team’s public page. Its owners see this code next to your request; read it to them if they ask who is asking.'
+          : 'Read this code to the person who invited you. They approve the request once it matches.'}
       </p>
       {team.last_error && (
         <p className="team-warning" role="alert" data-testid="team-last-error">
@@ -308,13 +327,16 @@ function PendingTeam({ team, onChanged }: { team: Team; onChanged: () => void })
   )
 }
 
-/** A team this server is in: members, and for owners/admins invites and requests. */
+/** A team this server is in: members, its public listing, and for
+ *  owners/admins invites and requests. */
 function MemberTeam({
   team,
+  hubUrl,
   tick,
   onChanged,
 }: {
   team: Team
+  hubUrl: string
   tick: number
   onChanged: () => void
 }) {
@@ -465,18 +487,45 @@ function MemberTeam({
           {requests?.map((r) => (
             <div
               key={r.request_id}
-              className="team-request"
+              className={`team-request${r.source === 'public' ? ' team-request-public' : ''}`}
               data-testid="team-request"
               data-request-id={r.request_id}
+              data-source={r.source}
             >
               <div className="team-request-who">
                 <span className="team-request-label">{r.label}</span>
+                {r.source === 'public' && (
+                  <span
+                    className="list-view-tag team-public-tag"
+                    data-testid="team-request-public-tag"
+                  >
+                    From the public page
+                  </span>
+                )}
                 <code className="team-fingerprint" title={r.key}>
                   {r.fingerprint}
                 </code>
                 <span className="team-muted">asked {formatWhen(r.created_at)}</span>
               </div>
-              {r.can_approve && r.genuine && r.code && (
+              {r.source === 'public' && (
+                <>
+                  <p className="team-warning" data-testid="team-request-public-caution">
+                    You did not invite this PeckBoard. Approve only if you know who it is.
+                  </p>
+                  {r.code && (
+                    <div className="team-request-code-wrap">
+                      <span className="team-code-label">Request code</span>
+                      <span className="team-code team-code-long" data-testid="team-request-code">
+                        {r.code}
+                      </span>
+                      <span className="form-hint">
+                        Their PeckBoard shows the same code. Ask them to read it to you.
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+              {r.source !== 'public' && r.can_approve && r.genuine && r.code && (
                 <div className="team-request-code-wrap">
                   <span className="team-code-label">Verification code</span>
                   <span className="team-code" data-testid="team-request-code">
@@ -484,13 +533,13 @@ function MemberTeam({
                   </span>
                 </div>
               )}
-              {!r.can_approve && (
+              {r.source !== 'public' && !r.can_approve && (
                 <p className="form-hint" data-testid="team-request-elsewhere">
                   This request used an invite made on another server. Approve it on the server that
                   sent the invite.
                 </p>
               )}
-              {r.can_approve && !r.genuine && (
+              {r.source !== 'public' && r.can_approve && !r.genuine && (
                 <p className="team-warning" role="alert" data-testid="team-request-not-genuine">
                   This request did not come from someone holding your invite link. Do not approve
                   it. Decline it and send your coworker a new invite.
@@ -506,7 +555,7 @@ function MemberTeam({
                 >
                   {declining === r.request_id ? 'Declining…' : 'Decline'}
                 </button>
-                {r.can_approve && r.genuine && (
+                {(r.source === 'public' || (r.can_approve && r.genuine)) && (
                   <button
                     type="button"
                     className="btn-primary btn-sm"
@@ -610,6 +659,8 @@ function MemberTeam({
         </div>
       )}
 
+      <PublicListing team={team} hubUrl={hubUrl} tick={tick} />
+
       {inviting && (
         <InviteModal
           teamId={team.id}
@@ -630,7 +681,11 @@ function MemberTeam({
       {approving && (
         <ConfirmDialog
           title="Approve this server?"
-          message={`Approve only if the person you invited read you this code: ${approving.code}.`}
+          message={
+            approving.source === 'public'
+              ? `You did not invite this PeckBoard: it asked on the public page. Approve only if you know who it is and they confirm this request code: ${approving.code}. It joins as a member.`
+              : `Approve only if the person you invited read you this code: ${approving.code}.`
+          }
           confirmLabel="Approve"
           busy={busy}
           busyLabel="Approving…"

@@ -34,8 +34,11 @@ export interface Team {
   state: TeamState
   role: TeamRole | null
   members: TeamMember[]
-  /** While a join request is pending: the code to read to the inviter. */
+  /** While a join request is pending: the code to read to the inviter, or
+   *  the request code of a request made on the public page. */
   pending_code: string | null
+  /** A pending join asked for on the team's public page, without an invite. */
+  from_public_page: boolean
   /** Why the last check with the team service failed, if it did. */
   last_error: string | null
   updated_at: string
@@ -62,12 +65,34 @@ export interface JoinRequest {
   key: string
   fingerprint: string
   created_at: string
+  /** `public`: asked on the team's public page, with no invite. */
+  source: 'invite' | 'public'
   /** False: the request used an invite another server made. */
   can_approve: boolean
   /** False (with can_approve): not from someone holding the link. */
   genuine: boolean
-  /** The verification code, e.g. "123 456". */
+  /** The verification code ("123 456"), or for a public request the
+   *  request code ("abcd ef01 2345 6789"). */
   code: string | null
+}
+
+/** A team's public listing on the team service, as this server checked it. */
+export interface TeamListing {
+  team_id: string
+  /** Listed under the team rules (checked against the verified history). */
+  listed: boolean
+  /** The team service shows it; it may hide a listed team. */
+  shown: boolean
+  name: string
+  description: string
+  listed_at: string | null
+  /** Name of the owner server that listed it. */
+  listed_by: string | null
+  public_url: string
+  /** This server is an owner: it may list, change or unlist. */
+  can_edit: boolean
+  max_name: number
+  max_description: number
 }
 
 export interface InvitePreview {
@@ -141,6 +166,11 @@ export const approveRequest = (id: string, requestId: string) =>
   send<Team>(`${team(id)}/requests/${encodeURIComponent(requestId)}/approve`, 'POST')
 export const rejectRequest = (id: string, requestId: string) =>
   send<void>(`${team(id)}/requests/${encodeURIComponent(requestId)}/reject`, 'POST')
+export const getListing = (id: string) => send<TeamListing>(`${team(id)}/listing`, 'GET')
+export const setListing = (
+  id: string,
+  body: { listed: boolean; name?: string; description?: string },
+) => send<TeamListing>(`${team(id)}/listing`, 'PUT', body)
 
 /** Who may do what, per the team's role rules. */
 export const canManage = (role: TeamRole | null) => role === 'owner' || role === 'admin'
@@ -166,6 +196,43 @@ export function nameError(value: string, what: string): string {
   if (!v) return `Enter ${what}`
   if ([...v].length > 64) return `Keep ${what} to 64 characters or fewer`
   return ''
+}
+
+/** A character that would break, or visually reorder, a line of public
+ *  text: control characters, line/paragraph separators, direction
+ *  overrides and isolates. */
+const breaksLine = (c: number) =>
+  c < 0x20 ||
+  (c >= 0x7f && c <= 0x9f) ||
+  c === 0x2028 ||
+  c === 0x2029 ||
+  (c >= 0x202a && c <= 0x202e) ||
+  (c >= 0x2066 && c <= 0x2069)
+/** The text rule for a public name or description (same as the team
+ *  service's): one line, no line breaks or direction overrides, within the
+ *  limit, not empty when required. Leading/trailing spaces are trimmed
+ *  before saving, so they are not an error here. */
+export function listingTextError(
+  value: string,
+  what: string,
+  max: number,
+  required: boolean,
+): string {
+  const v = value.trim()
+  if (required && !v) return `Enter ${what}`
+  if ([...v].length > max) return `Keep ${what} to ${max} characters or fewer`
+  if ([...v].some((ch) => breaksLine(ch.codePointAt(0) ?? 0)))
+    return `Keep ${what} to one line of plain text`
+  return ''
+}
+
+/** Host name of the team service, for labels ("team.peckboard.com"). */
+export function hubHost(hubUrl: string): string {
+  try {
+    return new URL(hubUrl).host || hubUrl
+  } catch {
+    return hubUrl
+  }
 }
 
 /** A server timestamp in the viewer's locale (falls back to the raw text). */

@@ -60,6 +60,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/teams/{id}/invites/{invite}", delete(revoke_invite))
         .route("/api/teams/{id}/requests", get(list_requests))
+        .route("/api/teams/{id}/listing", get(get_listing).put(set_listing))
         .route("/api/teams/{id}/requests/{request}/approve", post(approve))
         .route("/api/teams/{id}/requests/{request}/reject", post(reject))
         // Layers run outer-to-inner on the request: `require_auth` (added
@@ -270,6 +271,48 @@ async fn revoke_invite(
         .await
         .map_err(api_err)?;
     Ok::<_, ApiError>(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ListingBody {
+    listed: bool,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// GET /api/teams/:id/listing → whether the team is publicly listed, and
+/// with what text (any member; checked against the verified log).
+async fn get_listing(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    teams::get_listing(&state.db, &state.config.data_dir, &id)
+        .await
+        .map(Json)
+        .map_err(api_err)
+}
+
+/// PUT /api/teams/:id/listing `{listed, name, description}` → the listing
+/// after the change. Owners only; anyone else gets 403 `not_allowed`.
+async fn set_listing(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ListingBody>,
+) -> impl IntoResponse {
+    let out = teams::set_listing(
+        &state.db,
+        &state.config.data_dir,
+        &id,
+        body.listed,
+        &body.name,
+        &body.description,
+    )
+    .await
+    .map_err(api_err)?;
+    changed(&state);
+    Ok::<_, ApiError>(Json(out))
 }
 
 /// GET /api/teams/:id/requests → `{requests: [{request_id, label, key,

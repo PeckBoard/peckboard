@@ -27,6 +27,11 @@ import { fileURLToPath } from 'node:url'
  *  - UI joins: the spec's team and invite, the UI shows the code, the spec
  *    approves on the hub, "Check again" turns the UI into a member.
  *  - A leaked link: two requests, two different codes, only one matches.
+ *  - Public listing: the UI owner lists the team (the hub's public JSON has
+ *    it), the spec asks to join from a website session, the request shows
+ *    as coming from the public page with the request code, approving adds
+ *    it, unlisting takes the team off. A plain member sees the listing
+ *    read-only.
  *
  * Screenshots (light/dark, desktop and 380 px) go to `.tmp-teams-shots/`
  * at the repo root, an untracked scratch dir.
@@ -85,7 +90,7 @@ function solvePow(nonce: string, bits: number): string {
 /** One signed hub request: challenge, proof of work, `X-Peck-*` headers. */
 async function hub(
   p: Peer,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PUT',
   urlPath: string,
   body?: unknown,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -145,6 +150,40 @@ async function hubCreateTeam(owner: Peer, name: string): Promise<string> {
   const res = await hub(owner, 'POST', '/api/teams', { record: r })
   expect(res.status, JSON.stringify(res.json)).toBe(201)
   return res.json.team_id as string
+}
+
+/** The spec, as an owner, lists the team on the hub with a signed listing
+ *  (the first one: seq 0) over the log's current end. */
+async function listOnHub(owner: Peer, teamId: string, name: string, description: string) {
+  const log = await readLog(owner, teamId)
+  const l = {
+    team_id: teamId,
+    seq: 0,
+    prev: '',
+    log_len: log.length,
+    log_head: recordHash(log[log.length - 1]),
+    listed: true,
+    name,
+    description,
+    at: new Date().toISOString(),
+    signer: owner.key,
+    signature: '',
+  }
+  const msg = [
+    'peckboard-team-listing-v1',
+    l.team_id,
+    l.seq,
+    l.prev,
+    l.log_len,
+    l.log_head,
+    l.listed,
+    l.at,
+    sha256hex(name),
+    sha256hex(description),
+  ].join('\n')
+  l.signature = signB64(owner, msg)
+  const res = await hub(owner, 'PUT', `/api/teams/${teamId}/listing`, { listing: l })
+  expect(res.status, JSON.stringify(res.json)).toBe(200)
 }
 
 // ── invites ──────────────────────────────────────────────────────────────
@@ -407,6 +446,17 @@ test.describe('teams of servers', () => {
     await expect(
       c.getByTestId('team-members').getByRole('button', { name: 'Row menu' }),
     ).toHaveCount(0)
+
+    // The owner lists the team; a plain member sees that, read-only.
+    await listOnHub(owner, teamId, 'Spec anvils', 'Listed by the owner')
+    await page.getByTestId('teams-refresh').click()
+    const block = c.getByTestId('team-listing')
+    await expect(block.getByTestId('team-listing-state')).toHaveText('Listed')
+    await expect(block.getByTestId('team-listing-status')).toContainText(
+      'as Spec anvils by Spec owner server. Only an owner can change it.',
+    )
+    await expect(block.getByTestId('team-listing-toggle')).toHaveCount(0)
+    await shots(page, 'listing-member', block)
   })
 
   test('a leaked link: two requests with different codes, only one matches', async ({
@@ -445,4 +495,140 @@ test.describe('teams of servers', () => {
     expect(codes).toContain(verificationCode(inv, thief.key))
     await shots(page, 'owner-with-requests', reqs.first())
   })
+
+  test('an owner lists the team; a request from the public page is marked; unlisting hides it', async ({
+    page,
+    request,
+  }) => {
+    const auth = await authenticate(request)
+    await openTeams(page, auth.token)
+    const name = `Listed ${Date.now()}`
+    await createInUi(page, name)
+    const team = (await uiTeams(request, auth)).find((t) => t.name === name)!
+    const c = card(page, team.id)
+    const block = c.getByTestId('team-listing')
+    await expect(block.getByTestId('team-listing-state')).toHaveText('Not listed')
+    await expect(block).toContainText('Who the members are and anything the team')
+
+    // Turn it on: the public name starts as the team's name.
+    await block.getByTestId('team-listing-toggle').check()
+    await expect(block.getByTestId('team-listing-name')).toHaveValue(name)
+    await block.getByTestId('team-listing-name').fill('')
+    await expect(block.getByTestId('team-listing-name-error')).toHaveText('Enter a public name')
+    await expect(block.getByTestId('team-listing-save')).toBeDisabled()
+    await block.getByTestId('team-listing-name').fill(name)
+    await block.getByTestId('team-listing-description').fill('We make anvils.')
+    await block.getByTestId('team-listing-save').click()
+    await expect(block.getByTestId('team-listing-state')).toHaveText('Listed')
+    await expect(block.getByTestId('team-listing-link')).toHaveAttribute(
+      'href',
+      `${HUB}/t/${team.id}`,
+    )
+    await expect(block.getByTestId('team-listing-reason')).toHaveText('No changes to save.')
+    await shots(page, 'listing-owner', block)
+
+    // The team site lists it: public name, description, member count.
+    const listedTeams = async () =>
+      (
+        (await (await fetch(`${HUB}/api/teams/public`)).json()) as {
+          teams: { team_id: string; name: string; description: string; members: number }[]
+        }
+      ).teams
+    const shown = (await listedTeams()).find((t) => t.team_id === team.id)
+    expect(shown).toMatchObject({ name, description: 'We make anvils.', members: 1 })
+
+    // A PeckBoard nobody invited asks to join on the public page.
+    const stranger = newPeer()
+    await askOnPublicPage(stranger, team.id, 'Stranger laptop')
+    await page.getByTestId('teams-refresh').click()
+    const req = c.locator('[data-testid="team-request"][data-source="public"]')
+    await expect(req).toHaveCount(1)
+    await expect(req).toContainText('Stranger laptop')
+    await expect(req.getByTestId('team-request-public-tag')).toHaveText('From the public page')
+    await expect(req.getByTestId('team-request-public-caution')).toHaveText(
+      'You did not invite this PeckBoard. Approve only if you know who it is.',
+    )
+    await expect(req.getByTestId('team-request-code')).toHaveText(
+      publicRequestCode(team.id, stranger.key),
+    )
+    await shots(page, 'public-request', req)
+    await req.getByTestId('team-request-approve').click()
+    const confirm = page.getByTestId('team-approve-confirm')
+    await expect(confirm).toContainText('You did not invite this PeckBoard')
+    await confirm.getByTestId('team-approve-confirm-button').click()
+    await expect(confirm).toBeHidden()
+    await expect(memberRows(c)).toHaveCount(2)
+    const log = await readLog(stranger, team.id)
+    expect(JSON.parse(log[log.length - 1].body)).toMatchObject({
+      type: 'add',
+      key: stranger.key,
+      role: 'member',
+    })
+
+    // Turn it off: unlisted at once.
+    await block.getByTestId('team-listing-toggle').uncheck()
+    await block.getByTestId('team-listing-unlist').click()
+    await expect(block.getByTestId('team-listing-state')).toHaveText('Not listed')
+    await expect(block.getByTestId('team-listing-link')).toHaveCount(0)
+    expect((await listedTeams()).find((t) => t.team_id === team.id)).toBeUndefined()
+  })
 })
+
+// ── the team site, as a browser signed in with the spec's key ────────────
+
+function publicRequestCode(teamId: string, key: string): string {
+  const hex = sha256hex(`peckboard-team-public-request-v1\n${teamId}\n${key}`)
+  return [0, 4, 8, 12].map((i) => hex.slice(i, i + 4)).join(' ')
+}
+
+/** One browser request to the team site: cookies in, `Set-Cookie` out. */
+async function site(
+  urlPath: string,
+  cookie?: string,
+  form?: string,
+): Promise<{ status: number; cookies: string[]; body: string }> {
+  const headers: Record<string, string> = {}
+  if (cookie) headers.Cookie = cookie
+  if (form !== undefined) {
+    headers.Origin = HUB
+    headers['Content-Type'] = 'application/x-www-form-urlencoded'
+  }
+  const res = await fetch(`${HUB}${urlPath}`, {
+    method: form === undefined ? 'GET' : 'POST',
+    headers,
+    body: form,
+    redirect: 'manual',
+  })
+  const cookies = res.headers.getSetCookie().map((c) => c.split(';')[0])
+  return { status: res.status, cookies, body: await res.text() }
+}
+
+const between = (s: string, start: string, end: string) => {
+  const i = s.indexOf(start)
+  expect(i, `${start} in ${s}`).toBeGreaterThanOrEqual(0)
+  const from = i + start.length
+  return s.slice(from, s.indexOf(end, from))
+}
+
+/** Sign in on the team site as `p` (approving the code with a signed
+ *  request, as its PeckBoard would) and press Request to join. */
+async function askOnPublicPage(p: Peer, teamId: string, label: string) {
+  const started = await site('/web/login', undefined, '')
+  const login = started.cookies.find((c) => c.startsWith('__Host-pb_login='))!
+  expect(login, JSON.stringify(started)).toBeTruthy()
+  const page = await site('/web/login', login)
+  const code = between(page.body, 'aria-label="Your sign-in code">', '</p>')
+  const ok = await hub(p, 'POST', `/api/web/login/${code}/approve`)
+  expect(ok.status, JSON.stringify(ok.json)).toBe(200)
+  const done = await site('/web/login', login)
+  const session = done.cookies.find((c) => c.startsWith('__Host-pb_session='))!
+  expect(session, JSON.stringify(done)).toBeTruthy()
+  const teamPage = await site(`/t/${teamId}`, session)
+  const csrf = between(teamPage.body, 'name="csrf" value="', '"')
+  const asked = await site(
+    `/web/teams/${teamId}/join`,
+    session,
+    `csrf=${encodeURIComponent(csrf)}&label=${encodeURIComponent(label)}`,
+  )
+  expect(asked.status, asked.body).toBe(303)
+}

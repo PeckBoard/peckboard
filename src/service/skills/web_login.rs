@@ -237,7 +237,7 @@ pub async fn register_by(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult
 /// The record of this install's last successful registration, if any. No
 /// hub request: what decides whether this install may contact the hub for
 /// anything it did not ask for.
-pub(super) async fn local_identity(db: &Db) -> SkillResult<Option<Value>> {
+pub(crate) async fn local_identity(db: &Db) -> SkillResult<Option<Value>> {
     Ok(db
         .list_plugin_settings(collab::SETTINGS_ID)
         .await?

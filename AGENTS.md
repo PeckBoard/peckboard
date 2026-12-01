@@ -681,11 +681,26 @@ and is required to be idempotent.
 - The server never trusts the hub about membership: every fetched log is
   replayed and must continue the pinned `teams.log_len` / `log_head`. Keep
   that check on any new read path.
+- **Public listing** (Settings → Teams, `PublicListing.tsx`; `get_listing` /
+  `set_listing` in `service::teams`, `GET`/`PUT /api/teams/{id}/listing`):
+  only an owner lists a team, changes its public name and description, or
+  unlists it. The listing is a separately signed `Listing` document, never a
+  log record; the server signs it with `sign_team_listing` (its own context)
+  and judges it only with `Listing::check_new` / `in_effect` over its own
+  verified log, never by the hub's `public` flag alone. Join requests from
+  the public page (`?include=public`, `source: "public"`) have no invite or
+  proof: the UI marks them, shows the locally computed
+  `public_request_code`, and approval adds a plain member. The asking side
+  learns of them through `GET /api/teams/my-requests`, only when the
+  install is registered with the websites (`web_login::local_identity`),
+  and turns each one into a pending team without an invite, so the normal
+  approve → fetch log → verify path joins it.
 - The hub serves `skills.peckboard.com`, `team.peckboard.com` and
   `memory.peckboard.com` from one program on skills-01. Deploy the hub
   **before** releasing a core version that calls a new hub endpoint.
-- Tests: `tests/teams_hub.rs` runs two servers against the real hub
-  in-process (the hub is a dev-dependency); `web/e2e/tests/teams.spec.ts`
+- Tests: `tests/teams_hub.rs` runs three servers against the real hub
+  in-process (the hub is a dev-dependency; the public-page request goes
+  through the same hub's web routes); `web/e2e/tests/teams.spec.ts`
   runs against a real hub binary that `scripts/build-local-release.sh`
   builds and `web/e2e/playwright.config.ts` starts
   (`PECKBOARD_TEAM_HUB_URL`), with the spec playing the other server.
