@@ -763,7 +763,7 @@ and is required to be idempotent.
   interpolated value goes through `esc()`.
 - There are no accounts. **Sign-in is approved from the user's own
   PeckBoard**: the site shows a code, an admin types it in Settings →
-  Websites (`web/src/components/WebsitesSection.tsx`,
+  Marketplace → Requests (`web/src/components/marketplace/MarketplaceRequests.tsx`,
   `src/service/skills/web_login.rs`, routes `/api/hub-web/*`, admin only),
   and the server tells the hub with a request signed by the install key.
   A server registers with the hub (`POST /api/register`) **on first use
@@ -788,11 +788,11 @@ and is required to be idempotent.
 - **Install requests** (Install on a hub site → the hub queues it):
   `src/service/skills/install_requests.rs`, routes
   `/api/hub-web/install-requests*` (admin only), shown in Settings →
-  Websites (`web/src/components/WebsiteInstallRequests.tsx`). A request
+  Marketplace → Requests (`web/src/components/marketplace/MarketplaceRequests.tsx`). A request
   decides only kind + name (validated); the text and version come from this
   server's own public source, never from the request. Only a registered
   server (`web_login::local_identity`) asks: the collab poller and the
-  Websites page check; the last pending list sits in `core.skills-hub` →
+  Requests page check; the last pending list sits in `core.skills-hub` →
   `install_requests` ("seen before" for the push + the
   `hub-web-install-requests` WS event, and the Settings badge via
   `?cached=true`). Nothing installs without an admin pressing Install.
