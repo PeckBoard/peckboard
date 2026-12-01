@@ -68,7 +68,7 @@ const COPY: Record<
     label: 'Share with',
     publicOption: 'everyone',
     noTarget:
-      'No team repository to share with. Add one under Settings → Skills → Sources, then come back.',
+      'No team repository to share with. Add one under Settings → Marketplace → Installed → Sources, then come back.',
     refused:
       'Not shared: this looks like private or internal content. Edit the preset to remove these and try again.',
     failed: 'Failed to share',

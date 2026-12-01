@@ -86,7 +86,7 @@ export default function SessionSkillsModal({ sessionId, onClose }: Props) {
               testId="session-skills-picker"
               ariaLabel="Choose skills and groups"
               placeholder="Search skills and groups…"
-              emptyLabel="No skills installed yet — add some in Settings → Skills"
+              emptyLabel="No skills installed yet — add some in Settings → Marketplace → Browse"
               options={options}
               selected={selected}
               onChange={setSelected}

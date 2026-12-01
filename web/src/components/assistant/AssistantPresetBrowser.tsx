@@ -202,7 +202,7 @@ export default function AssistantPresetBrowser({ onUse, onClose }: Props) {
   ) : listError || (all.length === 0 && sourceErrors.length > 0) ? null : noTeamSource ? ( // a catalog that could not be read is not an empty one
     <EmptyState
       title="No team presets yet"
-      body="Team presets come from a team repository added under Settings → Skills → Sources."
+      body="Team presets come from a team repository added under Settings → Marketplace → Installed → Sources."
       testId="assistant-preset-no-team"
     />
   ) : all.length === 0 && !q ? (

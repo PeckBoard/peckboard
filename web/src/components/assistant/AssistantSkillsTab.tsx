@@ -88,7 +88,7 @@ export default function AssistantSkillsTab({
         <span aria-hidden="true">▾</span>
       </MenuButton>
       <p className="form-hint">
-        Only installed skills can be added. Find more under Settings → Skills → Browse.
+        Only installed skills can be added. Find more under Settings → Marketplace → Browse.
       </p>
       {error && (
         <p className="form-error" role="alert" data-testid="assistant-skills-error">

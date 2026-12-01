@@ -380,7 +380,7 @@ export default function NewSessionModal({ onClose, onCreated }: Props) {
                 testId="new-session-skills"
                 ariaLabel="Choose skills and groups"
                 placeholder="Search skills and groups…"
-                emptyLabel="No skills installed yet — add some in Settings → Skills"
+                emptyLabel="No skills installed yet — add some in Settings → Marketplace → Browse"
                 options={skillOptions}
                 selected={skillSel}
                 onChange={setSkillSel}
