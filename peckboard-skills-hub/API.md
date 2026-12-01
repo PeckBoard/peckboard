@@ -630,16 +630,75 @@ proof-of-work path of every signed request, which limits code guessing.
 
 ## Web Pages
 
-Server-rendered, read-only, no JavaScript. `/` depends on the host's first
-label: `skills.` → the skills catalog (search with `?q=`), `assistant.` →
-the assistant presets, `team.` → the publicly listed teams (search with
-`?q=`); any other host shows the skills catalog, and
-`?site=skills|assistant|team` overrides the host. `/s/<name>` shows a skill
-(description, versions, the `SKILL.md` body), `/a/<name>` a preset (its
-job), `/t/<team id or slug>` a listed team (see [Public
-Listing](#public-listing)). The header shows "Sign in with your PeckBoard"
-or "Signed in as <handle>" with the `key_id` in small text.
-PeckBoard" or "Signed in as <handle>" with the `key_id` in small text.
+Server-rendered; every page is complete and usable without JavaScript
+(the live script only updates elements marked `data-live-*`, see Page
+Security and Live Updates). The look is the A1 theme in
+`src/web/site.css`; no inline styles.
+
+**Shell.** Every page on the `skills.`, `assistant.` and `team.` hosts has
+the logo, the sections **Marketplace** (this host's `/` on `skills.` and
+`assistant.`, else the skills site), **Teams** (the team site) and, when
+signed in, **My PeckBoard** (`/web/me`), then either "Sign in with your
+PeckBoard" or the signed-in server pill (`Signed in as <handle>` with the
+`key_id` in small text, linking to `/web/me`), "Your requests" and Sign
+out. The footer links the three sites by host name. Cross-site links go
+through the handoff when signed in.
+
+**Marketplace** (`/` on `skills.` and `assistant.`; any other site host
+without `?site=` shows it too): skills and assistant presets in one
+catalog. Filters are query parameters, applied on the server (so a
+filtered view is a link), all optional and repeatable where noted:
+
+| Parameter | Values                                                                         |
+| --------- | ------------------------------------------------------------------------------ |
+| `q`       | search text (name, title, description, tags, publisher)                        |
+| `type`    | `all`, `skill`, `assistant` (default: `assistant` on `assistant.`, else `all`) |
+| `cat`     | a `format::Category` id; repeatable (any of them)                              |
+| `works`   | a `works_with` id; repeatable (any of them)                                    |
+| `missing` | `1`: "Not on my PeckBoard" (signed in only)                                    |
+| `recent`  | `1`: newest listed version at most 30 days old                                 |
+| `by`      | a publisher handle                                                             |
+| `sort`    | `installs` (default), `newest`, `name`                                         |
+| `page`    | 1-based; 24 items a page                                                       |
+
+Malformed values are dropped (never echoed into a link). The filter rail's
+options are links that toggle one parameter, with counts that leave that
+facet out; the publisher is a GET form. Active filters show as chips whose
+× removes one, plus Clear all, the result count, sort links, an empty
+state and paging.
+
+**Item pages**: `/s/<name>` (skill: description, works with, tags, the
+`SKILL.md` body) and `/a/<name>` (preset: suggested name, its job), with
+the publisher, newest version, install count, last update, a version list
+with dates and the install panel (Install Requests). Its status line is
+`<div class="st" role="status" data-live-topic="install_request"
+data-live-kind="skill|assistant" data-live-name="<name>"
+data-live-request="<pending id or empty>">` with a `<span data-live-text>`.
+
+**Teams**: `/` on `team.` lists the publicly listed teams (search with
+`?q=`), each card opening `/t/<team id or slug>` (see [Public
+Listing](#public-listing)), where Request to join is. A pending request's
+state line carries `data-live-topic="join_request" data-live-team="<id>"`.
+
+**My PeckBoard** (signed in; a sign-in prompt otherwise): `/web/me`
+(overview: status, counts, recent activity) and `/web/me/skills`,
+`/assistants`, `/teams` (with join requests), `/published`, `/activity`.
+They show the key's own server only: from its newest dashboard snapshot
+(Server Live Channel) when there is one, else from what the hub knows
+(its teams in the hub's log copy, its published items, its install
+requests). The pane is `<section data-live-topic="dashboard"
+data-live-part="<part>">`; the server card carries `data-live-server` and
+`data-live-online`.
+
+**Action forms.** Every change offered on My PeckBoard is a form
+`POST /web/me/act` with `data-live-action="<kind>"` (a Website Actions
+kind), `data-live-class="direct|confirm"` (display only, from
+`actions::CLASSIFICATION`), a hidden `csrf`, and the action's `params` as
+fields named exactly as in the Kinds table (booleans `true`/`false`,
+numbers in decimal), plus a `<span data-live-action-status>`. The live
+script reads those fields, builds and signs the `ActionPayload` and sends
+it to `POST /web/actions`; a form posted without script gets 501 "Not
+available yet" (no browser key, nothing is sent).
 
 When `PECKBOARD_HUB_HOSTS` is set, the pages and every `/web/*` route answer
 only on those hosts; any other `Host` gets 421 (Misdirected Request) with a
@@ -650,12 +709,11 @@ page linking the three sites, 200 on `/` and 404 elsewhere, with no sign-in.
 The machine routes (`/index.json`, `/skills/…`, `/assistants/…`,
 `/groups/…`, `/api/…`) answer the same on every host.
 
-Every page is sent with a strict `Content-Security-Policy` (`default-src
-'none'`, stylesheet `/web/site.css` only, `form-action 'self'`,
-`frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: same-origin` (stricter on the handoff routes) and
-`Cache-Control: no-store`. The hub never sends `Strict-Transport-Security`:
-the load balancer does.
+Every page is sent with a strict `Content-Security-Policy` (see Page
+Security), `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+same-origin` (stricter on the handoff routes) and `Cache-Control:
+no-store`. The hub never sends `Strict-Transport-Security`: the load
+balancer does.
 
 ## Install Requests
 
@@ -694,13 +752,14 @@ All server-rendered, no JavaScript, the same layout and headers as the
 other pages. State-changing forms check `Origin` (this host only) and the
 form's `csrf` token (the same token as the sign-out form).
 
-- On `/s/<name>`, `/a/<name>` and each catalog row, for a listed item only
-  and only of the kind that page is about: signed in → an **Install to my
-  PeckBoard** button, a form `POST /web/install` with hidden fields `csrf`,
-  `kind` (`skill` | `assistant`) and `name`; when a request for that item
-  is already pending, "Waiting for you to confirm in your PeckBoard"
-  instead. Signed out → "Sign in with your PeckBoard to install this." with
-  the sign-in button (once above a catalog list, not on every row).
+- On `/s/<name>` and `/a/<name>`, for a listed item only and only of the
+  kind that page is about: signed in → a **Send to <server>** button, a
+  form `POST /web/install` with hidden fields `csrf`, `kind` (`skill` |
+  `assistant`) and `name`; when a request for that item is already
+  pending, "Waiting for you to confirm in your PeckBoard" instead; when the
+  server already has it, "On <server>". Signed out → "Sign in with your
+  PeckBoard to install this." with the sign-in button. Marketplace cards
+  link to these pages and carry no form.
 - `POST /web/install`: wrong or missing Origin → 400; not signed in → 403
   "Sign in first"; wrong or missing `csrf` → 403; unknown `kind` → 400; an
   item that is not listed as that kind (unknown, yanked, removed, or the
@@ -772,7 +831,20 @@ works_with: [claude, codex] # inline or block list
   renders byte-identically (the publish signature covers its SHA-256).
 - Index entries (`/index.json`, `/assistants/index.json`) and
   `GET /api/skills/<name>` gain `category` and `works_with` from the newest
-  listed version (always present, defaults filled in).
+  listed version (always present, defaults filled in). Index entries also
+  gain `published_at` (RFC 3339 UTC): when that newest listed version was
+  published ("Updated this month" and "Newest" on the marketplace).
+
+### Install Counter
+
+The marketplace shows how many PeckBoards installed an item. A row
+`(name, install key)` is added (once; `item_installs`) when that key itself
+reports the item installed: `POST /api/web/install-requests/<id>/result`
+with `installed`, or (live layer) an `install` / `update` action whose
+result is `done` (`Store::record_install`). Nothing a browser or the hub
+says on its own counts. The same rows are what "Not on my PeckBoard"
+leaves out until the server's dashboard snapshot (which lists everything
+installed) is there.
 
 ## Page Security (Pages With Script)
 

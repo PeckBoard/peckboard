@@ -1,6 +1,8 @@
-//! Server-rendered, read-only pages: the skills catalog, the assistant
-//! presets gallery and the teams page, picked by the Host's first label
-//! (`?site=` overrides it). No JavaScript anywhere.
+//! The hub websites' shell (A1 theme): the layout every page shares, the
+//! sign-in and error pages, and helpers the page modules use. The
+//! marketplace lives in [`super::market`], the dashboard in
+//! [`super::dashboard`], the Teams pages in [`super::teams`]. The site is
+//! picked by the Host's first label (`?site=` overrides it).
 //!
 //! Everything shown is attacker-controlled (names, descriptions, bodies,
 //! handles, tags, preset fields), so every interpolated value goes through
@@ -8,14 +10,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use peckboard_skill_format::format;
-use serde::Deserialize;
 
 use super::current_session;
-use super::install::{self, ItemKind};
 use crate::Hub;
 use crate::api::ApiResult;
 
@@ -107,6 +107,16 @@ pub struct SignedIn {
     pub public_key: String,
 }
 
+/// The header's sections; the one a page belongs to is marked current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Marketplace,
+    Teams,
+    Mine,
+    /// Sign-in, requests, errors: nothing marked.
+    None,
+}
+
 /// What every page needs: which site it is and who is signed in.
 pub struct Ctx {
     pub site: Site,
@@ -114,6 +124,8 @@ pub struct Ctx {
     /// `PECKBOARD_HUB_HOSTS` (empty: single-host links with `?site=`).
     hosts: Vec<String>,
     pub signed_in: Option<SignedIn>,
+    /// Which header section is current (from the site; pages override).
+    pub nav: Nav,
 }
 
 impl Ctx {
@@ -131,12 +143,15 @@ impl Ctx {
                 format!("https://{h}/web/handoff/start?from={}", self.host)
             }
             Some(h) => format!("https://{h}/"),
+            // No allow-list: this host already shows `site` when its first
+            // label says so, else `?site=` picks it.
+            None if site_of_host(&self.host) == Some(site) => "/".to_string(),
             None => format!("/?site={}", site.as_str()),
         }
     }
 
     /// The hidden field that keeps `?site=` across the search form.
-    fn site_field(&self) -> String {
+    pub(super) fn site_field(&self) -> String {
         if self.link(self.site).starts_with("/?") {
             format!(
                 r#"<input type="hidden" name="site" value="{}">"#,
@@ -145,6 +160,31 @@ impl Ctx {
         } else {
             String::new()
         }
+    }
+
+    /// The `site=` pair to keep in a same-host link (`None` when the host
+    /// already says which site it is).
+    pub(super) fn site_param(&self) -> Option<(&'static str, String)> {
+        self.link(self.site)
+            .starts_with("/?")
+            .then(|| ("site", self.site.as_str().to_string()))
+    }
+
+    /// The marketplace front page: this host's own when it is the skills
+    /// or assistant site, else the skills site.
+    pub(super) fn marketplace_link(&self) -> String {
+        match self.site {
+            Site::Skills | Site::Assistant => self.link(self.site),
+            Site::Team => self.link(Site::Skills),
+        }
+    }
+
+    /// The name the header and buttons use for the signed-in PeckBoard.
+    pub(super) fn server_name(&self) -> &str {
+        self.signed_in
+            .as_ref()
+            .map(|s| s.handle.as_str())
+            .unwrap_or("your PeckBoard")
     }
 }
 
@@ -165,6 +205,11 @@ pub fn ctx(hub: &Hub, headers: &HeaderMap, uri: &Uri, forced: Option<Site>) -> A
         None => None,
     };
     Ok(Ctx {
+        nav: if site == Site::Team {
+            Nav::Teams
+        } else {
+            Nav::Marketplace
+        },
         site,
         host,
         hosts: hub.cfg.hosts.clone(),
@@ -177,50 +222,100 @@ pub(crate) fn site_of_host(host: &str) -> Option<Site> {
     host.split('.').next().and_then(Site::parse)
 }
 
+/// A plain page: `body` in the narrow reading column. Sign-in, requests,
+/// errors and the team page use it.
+pub fn render(ctx: &Ctx, status: StatusCode, title: &str, body: &str, refresh: bool) -> Response {
+    layout(
+        ctx,
+        status,
+        title,
+        &format!(r#"<div class="w page"><div class="narrow">{body}</div></div>"#),
+        refresh,
+    )
+}
+
+/// A page that lays out its own width (`.w` containers): the marketplace,
+/// item pages, team lists and the dashboard.
+pub fn render_wide(ctx: &Ctx, status: StatusCode, title: &str, main: &str) -> Response {
+    layout(ctx, status, title, main, false)
+}
+
+/// Where card B's live script tag goes (before `</body>`). Pages stay
+/// complete without it; it only updates elements carrying `data-live-*`
+/// attributes. Empty until the live layer is in.
+pub fn page_scripts(_ctx: &Ctx) -> String {
+    String::new()
+}
+
+const LOGO: &str = r#"<span class="lg-mark" aria-hidden="true"></span>PeckBoard"#;
+
 /// The one layout, with the security headers every HTML response carries.
 /// No `Strict-Transport-Security`: the load balancer sends it.
-pub fn render(ctx: &Ctx, status: StatusCode, title: &str, body: &str, refresh: bool) -> Response {
-    let nav: String = [Site::Skills, Site::Assistant, Site::Team]
-        .iter()
-        .map(|s| {
-            let current = if *s == ctx.site {
-                r#" aria-current="page""#
-            } else {
-                ""
-            };
-            format!(
-                r#"<a href="{}"{current}>{}</a>"#,
-                esc(&ctx.link(*s)),
-                s.name()
-            )
-        })
-        .collect();
+fn layout(ctx: &Ctx, status: StatusCode, title: &str, main: &str, refresh: bool) -> Response {
+    let current = |n: Nav| {
+        if ctx.nav == n {
+            r#" aria-current="page""#
+        } else {
+            ""
+        }
+    };
+    let mine = if ctx.signed_in.is_some() {
+        format!(
+            r#"<a href="/web/me"{}>My PeckBoard</a>"#,
+            current(Nav::Mine)
+        )
+    } else {
+        String::new()
+    };
+    let nav = format!(
+        r#"<a href="{}"{}>Marketplace</a><a href="{}"{}>Teams</a>{mine}"#,
+        esc(&ctx.marketplace_link()),
+        current(Nav::Marketplace),
+        esc(&ctx.link(Site::Team)),
+        current(Nav::Teams),
+    );
     let who = match &ctx.signed_in {
         Some(s) => format!(
-            r#"<a href="/web/requests">Your requests</a><span>Signed in as <strong>{}</strong> <small class="keyid">{}</small></span><form method="post" action="/web/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Sign out</button></form>"#,
+            r#"<a class="plain" href="/web/requests">Your requests</a><a class="srv" href="/web/me" data-live-server data-live-online="unknown" title="Your PeckBoard"><span class="dot" aria-hidden="true"></span><span class="txt">Signed in as</span> <strong>{}</strong> <small class="keyid">{}</small></a><form method="post" action="/web/logout"><input type="hidden" name="csrf" value="{}"><button type="submit" class="sm">Sign out</button></form>"#,
             esc(&s.handle),
             esc(&s.key_id),
             esc(&s.csrf)
         ),
-        None => r#"<form method="post" action="/web/login"><button type="submit">Sign in with your PeckBoard</button></form>"#.to_string(),
+        None => r#"<form method="post" action="/web/login"><button type="submit" class="pri">Sign in with your PeckBoard</button></form>"#.to_string(),
     };
     let refresh = if refresh {
         r#"<meta http-equiv="refresh" content="3">"#
     } else {
         ""
     };
+    // The three sites by name, as in the mockup's footer (through the
+    // handoff when signed in, like every cross-site link).
+    let sites: Vec<String> = [Site::Skills, Site::Assistant, Site::Team]
+        .into_iter()
+        .map(|s| {
+            let label = ctx
+                .hosts
+                .iter()
+                .find(|h| site_of_host(h) == Some(s))
+                .cloned()
+                .unwrap_or_else(|| format!("PeckBoard {}", s.name()));
+            format!(r#"<a href="{}">{}</a>"#, esc(&ctx.link(s)), esc(&label))
+        })
+        .collect();
     let html = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{refresh}
 <title>{title} · PeckBoard {site}</title><link rel="stylesheet" href="/web/site.css"></head>
-<body><header class="top"><a class="brand" href="{home}">PeckBoard {site}</a><nav aria-label="PeckBoard sites">{nav}</nav><div class="who">{who}</div></header>
-<main>{body}</main>
-<footer><p>PeckBoard sites hold what people share from their own PeckBoard. There are no accounts: you sign in from your PeckBoard.</p></footer>
-</body></html>
+<body><header class="site"><div class="w"><a class="lg" href="{home}">{LOGO}</a><nav class="sites" aria-label="PeckBoard sites">{nav}</nav><div class="who">{who}</div></div></header>
+<main>{main}</main>
+<footer class="site"><div class="w"><p class="foot-sites">{sites}</p><p>Everything here is written by people who use PeckBoard. Read it before you install it. There are no accounts: you sign in from your own PeckBoard.</p></div></footer>
+{scripts}</body></html>
 "#,
         title = esc(title),
         site = ctx.site.name(),
-        home = esc(&ctx.link(ctx.site)),
+        home = esc(&ctx.marketplace_link()),
+        sites = sites.join(" · "),
+        scripts = page_scripts(ctx),
     );
     html_response(status, html)
 }
@@ -244,8 +339,8 @@ pub(crate) fn no_site(hosts: &[String], front: bool) -> Response {
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nothing to see here · PeckBoard</title><link rel="stylesheet" href="/web/site.css"></head>
-<body><header class="top"><span class="brand">PeckBoard</span></header>
-<main><h1>Nothing to see here</h1><p>This address has no pages. Try one of the PeckBoard sites:</p><ul class="sites">{links}</ul></main>
+<body><header class="site"><div class="w"><span class="lg">{LOGO}</span></div></header>
+<main><div class="w page"><div class="narrow"><h1>Nothing to see here</h1><p class="lead">This address has no pages. Try one of the PeckBoard sites:</p><ul class="site-list">{links}</ul></div></div></main>
 </body></html>
 "#
     );
@@ -431,263 +526,159 @@ pub fn handoff_continue(
     resp
 }
 
-// ── catalog pages ───────────────────────────────────────────────────────
+// ── front page and shared helpers ──────────────────────────────────────────
 
-#[derive(Deserialize)]
-pub struct HomeQuery {
-    site: Option<String>,
-    q: Option<String>,
-}
-
+/// `/`: the marketplace on the skills and assistant sites, the listed
+/// teams on the team site. `?site=` picks the site on a host that doesn't.
 pub async fn home(
     State(hub): State<Arc<Hub>>,
     headers: HeaderMap,
     uri: Uri,
-    Query(q): Query<HomeQuery>,
 ) -> ApiResult<Response> {
-    let forced = q.site.as_deref().and_then(Site::parse);
-    let ctx = ctx(&hub, &headers, &uri, forced)?;
-    let search = q.q.as_deref().unwrap_or("").trim().to_string();
-    match ctx.site {
-        Site::Skills => skills_list(&hub, &ctx, &search),
-        Site::Assistant => presets_list(&hub, &ctx, &search),
-        Site::Team => super::teams::team_list(&hub, &ctx, &search),
-    }
-}
-
-fn matches(search: &str, fields: &[&str]) -> bool {
-    let s = search.to_lowercase();
-    s.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(&s))
-}
-
-pub(super) fn search_form(ctx: &Ctx, label: &str, search: &str) -> String {
-    format!(
-        r#"<form method="get" action="/" class="search" role="search"><label for="q">{label}</label><input id="q" name="q" type="search" value="{}">{}<button type="submit">Search</button></form>"#,
-        esc(search),
-        ctx.site_field()
-    )
-}
-
-fn empty_note(search: &str, what: &str) -> String {
-    if search.is_empty() {
-        format!(r#"<p class="muted">No {what} have been shared yet.</p>"#)
-    } else {
-        format!(r#"<p class="muted">No {what} match “{}”.</p>"#, esc(search))
-    }
-}
-
-fn skills_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
-    let idx = hub.index()?;
-    let pending = install::pending_names(hub, ctx, ItemKind::Skill)?;
-    let mut items = String::new();
-    {
-        let store = hub.store();
-        for s in &idx.skills {
-            let mut fields = vec![s.name.as_str(), s.description.as_str()];
-            fields.extend(s.tags.iter().map(String::as_str));
-            if !matches(search, &fields) {
-                continue;
-            }
-            let author = match store.skill_owner(&s.name)? {
-                Some(k) => store.handle(&k)?,
-                None => String::new(),
-            };
-            let tags: String = s
-                .tags
-                .iter()
-                .map(|t| format!("<li>{}</li>", esc(t)))
-                .collect();
-            items.push_str(&format!(
-                r#"<li class="card"><h2><a href="/s/{name}">{name}</a></h2><p>{desc}</p><p class="meta">Version {ver} · shared by {author}</p>{tags}{install}</li>"#,
-                name = esc(&s.name),
-                desc = esc(&s.description),
-                ver = esc(s.latest.as_deref().unwrap_or("")),
-                author = esc(&author),
-                tags = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<ul class="tags" aria-label="Tags">{tags}</ul>"#)
-                },
-                install = install::install_block(
-                    ctx,
-                    ItemKind::Skill,
-                    &s.name,
-                    pending.contains(&s.name),
-                    true,
-                ),
-            ));
-        }
-    }
-    let list = if items.is_empty() {
-        empty_note(search, "skills")
-    } else {
-        format!(r#"<ul class="cards">{items}</ul>"#)
-    };
-    let body = format!(
-        r#"<h1>Skills</h1><p class="lead">Skills are written instructions that teach a PeckBoard agent how to do a job. People share them here; you add one from your PeckBoard.</p>{}{}{list}"#,
-        search_form(ctx, "Search skills", search),
-        install::signed_out_note(ctx),
-    );
-    Ok(render(ctx, StatusCode::OK, "Skills", &body, false))
-}
-
-fn presets_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
-    let idx = hub.assistants_index()?;
-    let pending = install::pending_names(hub, ctx, ItemKind::Assistant)?;
-    let mut items = String::new();
-    for a in &idx.skills {
-        if !matches(
-            search,
-            &[
-                a.title.as_str(),
-                &a.skill.description,
-                &a.assistant_name,
-                &a.skill.name,
-            ],
-        ) {
-            continue;
-        }
-        let suggested = if a.assistant_name.trim().is_empty() {
-            String::new()
-        } else {
-            format!(
-                r#"<p class="meta">Suggested name: {}</p>"#,
-                esc(&a.assistant_name)
-            )
-        };
-        items.push_str(&format!(
-            r#"<li class="card"><h2>{dot}<a href="/a/{name}">{title}</a></h2><p>{desc}</p>{suggested}<p class="meta">Shared by {author}</p>{install}</li>"#,
-            dot = color_dot(&a.color),
-            name = esc(&a.skill.name),
-            title = esc(&a.title),
-            desc = esc(&a.skill.description),
-            author = esc(&a.author),
-            install = install::install_block(
-                ctx,
-                ItemKind::Assistant,
-                &a.skill.name,
-                pending.contains(&a.skill.name),
-                true,
-            ),
-        ));
-    }
-    let list = if items.is_empty() {
-        empty_note(search, "assistants")
-    } else {
-        format!(r#"<ul class="cards">{items}</ul>"#)
-    };
-    let body = format!(
-        r#"<h1>Assistants</h1><p class="lead">Ready-made voice assistants: each one has a job written out, so a new assistant knows what to do from the start.</p>{}{}{list}"#,
-        search_form(ctx, "Search assistants", search),
-        install::signed_out_note(ctx),
-    );
-    Ok(render(ctx, StatusCode::OK, "Assistants", &body, false))
-}
-
-/// The newest listed version's parsed document, or `None` when `name` is
-/// not a listed name of `kind`.
-fn latest_doc(
-    hub: &Hub,
-    kind: format::Kind,
-    name: &str,
-    latest: &str,
-) -> ApiResult<Option<format::SkillDoc>> {
-    let store = hub.store();
-    if store.skill(name)?.is_none_or(|r| r.kind != kind) {
-        return Ok(None);
-    }
-    Ok(store
-        .served_skill(&hub.repos, name, latest)?
-        .and_then(|t| format::parse_skill(&t).ok()))
-}
-
-fn author_of(hub: &Hub, name: &str) -> ApiResult<String> {
-    let store = hub.store();
-    Ok(match store.skill_owner(name)? {
-        Some(k) => store.handle(&k)?,
-        None => String::new(),
-    })
-}
-
-pub async fn skill_page(
-    State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
-    uri: Uri,
-    Path(name): Path<String>,
-) -> ApiResult<Response> {
-    let ctx = ctx(&hub, &headers, &uri, Some(Site::Skills))?;
-    let idx = hub.index()?;
-    let Some(entry) = idx.skills.iter().find(|s| s.name == name) else {
-        return Ok(not_found(&ctx, "skill"));
-    };
-    let latest = entry.latest.clone().unwrap_or_default();
-    let Some(doc) = latest_doc(&hub, format::Kind::Skill, &name, &latest)? else {
-        return Ok(not_found(&ctx, "skill"));
-    };
-    let versions: String = entry
-        .versions
+    let params = query_pairs(&uri);
+    let forced = params
         .iter()
-        .map(|v| format!("<li>{}</li>", esc(v)))
-        .collect();
-    let body = format!(
-        r#"<h1>{name}</h1><p class="lead">{desc}</p><p class="meta">Shared by {author}</p>{install}<h2>Versions</h2><ul class="versions">{versions}</ul><h2>Instructions (version {ver})</h2><pre class="body">{text}</pre>"#,
-        name = esc(&entry.name),
-        desc = esc(&entry.description),
-        author = esc(&author_of(&hub, &name)?),
-        ver = esc(&latest),
-        text = esc(&doc.body),
-        install = install::install_block(
-            &ctx,
-            ItemKind::Skill,
-            &entry.name,
-            install::pending_names(&hub, &ctx, ItemKind::Skill)?.contains(&entry.name),
-            false,
-        ),
-    );
-    Ok(render(&ctx, StatusCode::OK, &entry.name, &body, false))
+        .find(|(k, _)| k == "site")
+        .and_then(|(_, v)| Site::parse(v));
+    let ctx = ctx(&hub, &headers, &uri, forced)?;
+    match ctx.site {
+        Site::Skills | Site::Assistant => super::market::browse(&hub, &ctx, &params),
+        Site::Team => {
+            let q = params
+                .iter()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default();
+            super::teams::team_list(&hub, &ctx, &q)
+        }
+    }
 }
 
-pub async fn preset_page(
-    State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
-    uri: Uri,
-    Path(name): Path<String>,
-) -> ApiResult<Response> {
-    let ctx = ctx(&hub, &headers, &uri, Some(Site::Assistant))?;
-    let idx = hub.assistants_index()?;
-    let Some(entry) = idx.skills.iter().find(|a| a.skill.name == name) else {
-        return Ok(not_found(&ctx, "assistant"));
+/// Percent-decode a query or form component (`+` is a space). Invalid
+/// escapes stay as they are; invalid UTF-8 is replaced.
+pub fn decode_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| (b as char).to_digit(16);
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode a query component (everything but unreserved bytes).
+pub fn encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The request's query as decoded pairs, in order (keys may repeat). At
+/// most 64 pairs and 2 KiB are read: filters are short.
+pub fn query_pairs(uri: &Uri) -> Vec<(String, String)> {
+    let q = uri.query().unwrap_or("");
+    let q = &q[..q.len().min(2048)];
+    q.split('&')
+        .filter(|kv| !kv.is_empty())
+        .take(64)
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (decode_component(k), decode_component(v))
+        })
+        .collect()
+}
+
+/// `/` (or `path`) with these pairs as the query string.
+pub fn href(path: &str, pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return path.to_string();
+    }
+    let q: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode_component(k), encode_component(v)))
+        .collect();
+    format!("{path}?{}", q.join("&"))
+}
+
+/// Two letters for an item's tile: the first letters of its first two
+/// words (`board-design` → `BD`), or its first two letters.
+pub fn initials(title: &str) -> String {
+    let words: Vec<&str> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let s: String = match words.as_slice() {
+        [] => "?".to_string(),
+        [one] => one.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
     };
-    let latest = entry.skill.latest.clone().unwrap_or_default();
-    let Some(doc) = latest_doc(&hub, format::Kind::Assistant, &name, &latest)? else {
-        return Ok(not_found(&ctx, "assistant"));
+    s.to_uppercase()
+}
+
+/// RFC 3339 → Unix seconds (0 when unreadable).
+pub fn unix_of(rfc3339: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .map(|d| d.timestamp())
+        .unwrap_or(0)
+}
+
+/// "today", "3 days ago", "2 weeks ago", "5 months ago", "2 years ago".
+pub fn ago(secs: i64, now: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let days = (now - secs).max(0) / 86_400;
+    let (n, unit) = match days {
+        0 => return "today".to_string(),
+        1 => return "yesterday".to_string(),
+        2..=13 => (days, "day"),
+        14..=59 => (days / 7, "week"),
+        60..=729 => (days / 30, "month"),
+        _ => (days / 365, "year"),
     };
-    let preset = format::parse_preset_body(&doc.body);
-    let suggested = if entry.assistant_name.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<p class=\"meta\">Suggested name: {}</p>",
-            esc(&entry.assistant_name)
-        )
-    };
-    let body = format!(
-        r#"<h1>{dot}{title}</h1><p class="lead">{desc}</p>{suggested}<p class="meta">Shared by {author} · version {ver}</p>{install}<h2>Its job</h2><pre class="body">{job}</pre>"#,
-        dot = color_dot(&entry.color),
-        title = esc(&entry.title),
-        desc = esc(&entry.skill.description),
-        author = esc(&entry.author),
-        ver = esc(&latest),
-        job = esc(&preset.job),
-        install = install::install_block(
-            &ctx,
-            ItemKind::Assistant,
-            &entry.skill.name,
-            install::pending_names(&hub, &ctx, ItemKind::Assistant)?.contains(&entry.skill.name),
-            false,
-        ),
-    );
-    Ok(render(&ctx, StatusCode::OK, &entry.title, &body, false))
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// `1234` → `1,234`.
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A colour dot (see [`color_dot`]), for the item modules.
+pub(super) fn dot(color: &str) -> String {
+    color_dot(color)
+}
+
+pub(super) fn not_found_page(ctx: &Ctx, what: &str) -> Response {
+    not_found(ctx, what)
 }
 
 pub async fn css() -> Response {
@@ -702,83 +693,24 @@ pub async fn css() -> Response {
         .into_response()
 }
 
-const SITE_CSS: &str = r#":root {
-  color-scheme: light dark;
-  --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0;
-  --card: #f6f8fa; --accent: #0b5cd5; --warn: #9a3412; --focus: #0b5cd5;
+const SITE_CSS: &str = include_str!("site.css");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(initials("board-design"), "BD");
+        assert_eq!(initials("Docker Doctor"), "DD");
+        assert_eq!(initials("x"), "X");
+        assert_eq!(initials("<>"), "?");
+        assert_eq!(thousands(1234567), "1,234,567");
+        assert_eq!(thousands(12), "12");
+        assert_eq!(decode_component("a%20b+c%zz%4"), "a b c%zz%4");
+        let pairs = vec![("cat".to_string(), "dev ops&".to_string())];
+        assert_eq!(href("/", &pairs), "/?cat=dev%20ops%26");
+        assert_eq!(ago(100, 100 + 3 * 86_400), "3 days ago");
+        assert_eq!(ago(100, 100 + 20 * 86_400), "2 weeks ago");
+    }
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #3d444d;
-    --card: #151b23; --accent: #6cb6ff; --warn: #fdba74; --focus: #6cb6ff;
-  }
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0; background: var(--bg); color: var(--fg); line-height: 1.5;
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-}
-a { color: var(--accent); }
-a:focus-visible, button:focus-visible, input:focus-visible {
-  outline: 3px solid var(--focus); outline-offset: 2px;
-}
-.top {
-  display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center;
-  padding: .75rem 1rem; border-bottom: 1px solid var(--line);
-}
-.brand { font-weight: 700; color: var(--fg); text-decoration: none; margin-right: auto; }
-.top nav { display: flex; gap: .75rem; }
-.top nav a[aria-current="page"] { font-weight: 700; color: var(--fg); }
-.who { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
-.who form, form { margin: 0; }
-button {
-  font: inherit; padding: .4rem .8rem; border-radius: 6px; cursor: pointer;
-  border: 1px solid var(--line); background: var(--card); color: var(--fg);
-}
-main { max-width: 52rem; margin: 0 auto; padding: 1rem; }
-footer { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: var(--muted); font-size: .9rem; }
-.lead { font-size: 1.1rem; }
-.muted, .meta { color: var(--muted); }
-.meta { font-size: .9rem; margin: .25rem 0; }
-.warn { color: var(--warn); font-weight: 600; }
-.search { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 1rem 0; }
-.search label { width: 100%; font-weight: 600; }
-.search input {
-  flex: 1 1 12rem; min-width: 0; font: inherit; padding: .4rem .6rem; border-radius: 6px;
-  border: 1px solid var(--line); background: var(--bg); color: var(--fg);
-}
-.cards { list-style: none; padding: 0; display: grid; gap: .75rem; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .75rem 1rem; }
-.card h2 { font-size: 1.1rem; margin: 0 0 .25rem; overflow-wrap: anywhere; }
-.card p { margin: .25rem 0; overflow-wrap: anywhere; }
-.tags { list-style: none; padding: 0; margin: .5rem 0 0; display: flex; flex-wrap: wrap; gap: .35rem; }
-.tags li { font-size: .8rem; border: 1px solid var(--line); border-radius: 999px; padding: 0 .5rem; }
-.dot { vertical-align: -1px; margin-right: .4rem; }
-.code {
-  font: 700 2.2rem/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  letter-spacing: .1em; margin: 1rem 0;
-}
-pre.body {
-  white-space: pre-wrap; overflow-wrap: anywhere; background: var(--card);
-  border: 1px solid var(--line); border-radius: 8px; padding: .75rem 1rem;
-  font: .9rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-h1 { font-size: 1.6rem; overflow-wrap: anywhere; }
-.keyid { color: var(--muted); font: .8rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.install { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .75rem 0; }
-.install p { margin: 0; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
-.state { font-weight: 600; }
-.state-pending { color: var(--warn); }
-.notice {
-  background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent);
-  border-radius: 8px; padding: .25rem 1rem; margin: 1rem 0;
-}
-.notice p { overflow-wrap: anywhere; }
-.install label { width: 100%; font-weight: 600; }
-.install input[type="text"] {
-  flex: 1 1 12rem; min-width: 0; max-width: 24rem; font: inherit; padding: .4rem .6rem;
-  border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg);
-}
-.request-code { font-size: 1.35rem; letter-spacing: .02em; }
-"#;

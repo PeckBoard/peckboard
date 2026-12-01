@@ -281,13 +281,14 @@ async fn install_round_trip_across_sites() {
     let skills = t.sign_in(&sk, HOST).await;
     let assistants = t.sign_in(&sk, OTHER).await;
 
-    // Signed in: an Install form on the item pages and the catalog rows,
-    // only of the kind the page is about.
+    // Signed in: an Install form on the item pages, only of the kind the
+    // page is about. The catalog's cards link to those pages.
     let (_, page) = t.page("/s/good-skill", HOST, &[&skills]).await;
     assert!(page.contains(FORM) && page.contains(r#"name="kind" value="skill""#));
     assert!(page.contains(r#"href="/web/requests">Your requests</a>"#));
     let (_, page) = t.page("/", HOST, &[&skills]).await;
-    assert_eq!(page.matches(FORM).count(), 2, "{page}");
+    assert_eq!(page.matches(FORM).count(), 0, "{page}");
+    assert!(page.contains(r#"class="it" href="/s/good-skill""#));
     let (_, page) = t.page("/a/good-preset", OTHER, &[&assistants]).await;
     assert!(page.contains(r#"name="kind" value="assistant""#));
     assert!(!page.contains(r#"value="skill""#));
@@ -350,6 +351,25 @@ async fn install_round_trip_across_sites() {
     );
     let (s, _) = t.report(&sk, &skill_id, "installed").await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+    // Counted once per install key; the page now says it is on this server.
+    let (_, page) = t.page("/s/good-skill", HOST, &[&skills]).await;
+    assert!(page.contains("· 1 install ·"), "{page}");
+    assert!(page.contains(r#"class="st ok""#) && !page.contains(FORM));
+    t.hub
+        .store()
+        .record_install(
+            peckboard_skill_format::format::Kind::Skill,
+            "good-skill",
+            &pk(&sk),
+        )
+        .unwrap();
+    assert_eq!(t.hub.store().install_counts().unwrap()["good-skill"], 1);
+    let (_, page) = t.page("/?missing=1", HOST, &[&skills]).await;
+    assert!(
+        !page.contains(r#"href="/s/good-skill""#),
+        "not on my PeckBoard"
+    );
+    assert!(page.contains(r#"href="/s/other-skill""#));
     let (s, _) = t.report(&sk, &preset_id, "declined").await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     // Only once.
@@ -402,6 +422,8 @@ async fn signed_out_and_refused_presses() {
         .unwrap();
 
     // Signed out: no form, a sentence with the sign-in button instead.
+    // Signed out: no form; item pages carry a sentence with the sign-in
+    // button (the catalog has the header's).
     for (uri, host) in [
         ("/", HOST),
         ("/s/good-skill", HOST),
@@ -410,10 +432,13 @@ async fn signed_out_and_refused_presses() {
     ] {
         let (_, page) = t.page(uri, host, &[]).await;
         assert!(!page.contains(FORM), "{uri}");
-        assert!(
-            page.contains("Sign in with your PeckBoard to install"),
-            "{uri}: {page}"
-        );
+        assert!(page.contains("Sign in with your PeckBoard"), "{uri}");
+        if uri != "/" {
+            assert!(
+                page.contains("Sign in with your PeckBoard to install"),
+                "{uri}: {page}"
+            );
+        }
     }
     let (resp, page) = t.page("/web/requests", HOST, &[]).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -671,7 +696,7 @@ async fn install_pages_escape_everything() {
     let (_, skill) = t.page("/s/evil-skill", HOST, &[&skills]).await;
     let (_, preset) = t.page("/a/evil-preset", OTHER, &[&assistants]).await;
     for body in [&sent, &list, &catalog, &presets, &skill, &preset] {
-        assert!(!body.contains("<script"), "{body}");
+        assert!(!body.contains("<script>"), "{body}");
         assert!(!body.contains("<b>"), "{body}");
         assert!(!body.contains("style="), "{body}");
     }

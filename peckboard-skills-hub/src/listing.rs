@@ -54,7 +54,7 @@ pub fn routes(r: Router<Arc<Hub>>) -> Router<Arc<Hub>> {
 // ── storage ─────────────────────────────────────────────────────────────
 
 /// The newest listing stored for a team, in effect or not.
-fn stored(conn: &Connection, team_id: &str) -> anyhow::Result<Option<Listing>> {
+pub(crate) fn stored(conn: &Connection, team_id: &str) -> anyhow::Result<Option<Listing>> {
     let doc: Option<String> = conn
         .query_row(
             "SELECT doc FROM team_listings WHERE team_id = ?1",

@@ -218,6 +218,8 @@ struct SkillInfo {
     description: String,
     tags: Vec<String>,
     groups: Vec<String>,
+    category: format::Category,
+    works_with: Vec<String>,
 }
 
 async fn skill_info(State(hub): State<Arc<Hub>>, Path(name): Path<String>) -> ApiResult<Response> {
@@ -254,6 +256,11 @@ async fn skill_info(State(hub): State<Arc<Hub>>, Path(name): Path<String>) -> Ap
         groups: groups
             .or_else(|| doc.as_ref().map(|d| d.groups.clone()))
             .unwrap_or_default(),
+        category: doc.as_ref().map(|d| d.category).unwrap_or_default(),
+        works_with: doc
+            .as_ref()
+            .map(|d| d.works_with.clone())
+            .unwrap_or_else(format::works_with_any),
         name: row.name,
     };
     Ok(Json(info).into_response())

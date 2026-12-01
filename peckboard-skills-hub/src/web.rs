@@ -44,7 +44,9 @@ use sha2::{Digest, Sha256};
 use crate::api::{ApiError, ApiResult, read_body, verify_signed};
 use crate::{Config, Hub, auth, rfc3339_at};
 
+pub mod dashboard;
 pub mod install;
+pub mod market;
 pub mod pages;
 pub mod teams;
 
@@ -110,8 +112,11 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
     // keep answering on any host.
     let site = Router::new()
         .route("/", get(pages::home))
-        .route("/s/{name}", get(pages::skill_page))
-        .route("/a/{name}", get(pages::preset_page))
+        .route("/s/{name}", get(market::skill_page))
+        .route("/a/{name}", get(market::preset_page))
+        .route("/web/me", get(dashboard::overview))
+        .route("/web/me/act", post(dashboard::act_without_script))
+        .route("/web/me/{part}", get(dashboard::part))
         .route("/t/{team}", get(teams::team_page))
         .route("/web/teams/{id}/join", post(teams::join))
         .route("/web/site.css", get(pages::css))

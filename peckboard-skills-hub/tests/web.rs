@@ -351,7 +351,7 @@ async fn sign_in_round_trip_list_and_revoke() {
     let (_, body) = t.page("/", HOST, &[&session]).await;
     assert!(
         body.contains(&format!(
-            r#"Signed in as <strong>{handle}</strong> <small class="keyid">{key_id}</small>"#
+            r#"<span class="txt">Signed in as</span> <strong>{handle}</strong> <small class="keyid">{key_id}</small>"#
         )),
         "{body}"
     );
@@ -759,7 +759,7 @@ async fn handoff_between_two_hosts() {
     assert!(!loc.contains(&token), "the token is never in a URL");
 
     let (_, body) = t.page("/", OTHER, &[&other_session]).await;
-    assert!(body.contains(&format!("Signed in as <strong>{handle}</strong>")));
+    assert!(body.contains(&format!("Signed in as</span> <strong>{handle}</strong>")));
     // Already signed in on B: start just goes home.
     let (resp, _) = t
         .page(
@@ -1063,7 +1063,7 @@ async fn pages_escape_everything_they_show() {
     ] {
         let (resp, body) = t.page(uri, host, &[]).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-        assert!(!body.contains("<script"), "{uri}: {body}");
+        assert!(!body.contains("<script>"), "{uri}: {body}");
         assert!(!body.contains("<b>"), "{uri}: {body}");
         assert!(!body.contains("<img src=x"), "{uri}: {body}");
         assert!(!body.contains("style="), "{uri}: no inline styles");
@@ -1113,16 +1113,24 @@ async fn host_picks_the_page_and_machine_routes_are_unchanged() {
     );
     assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
     assert_eq!(h.get(header::REFERRER_POLICY).unwrap(), "same-origin");
-    assert!(body.contains("<h1>Assistants</h1>"), "{body}");
+    assert!(
+        body.contains(r#"aria-current="true">Assistants</a>"#),
+        "{body}"
+    );
     assert!(body.contains(r#"href="/a/evil-preset""#));
     assert!(!body.contains("evil-skill"));
     // No allow-list: relative site links.
     assert!(body.contains(r#"href="/?site=team""#));
 
+    // The skills site shows both kinds; the assistant site starts on presets.
     let (_, body) = t.page("/", "skills.example", &[]).await;
-    assert!(body.contains("<h1>Skills</h1>") && body.contains(r#"href="/s/evil-skill""#));
+    assert!(
+        body.contains(r#"aria-current="true">All</a>"#)
+            && body.contains(r#"href="/s/evil-skill""#)
+            && body.contains(r#"href="/a/evil-preset""#)
+    );
     let (_, body) = t.page("/", "10.0.0.1:8080", &[]).await;
-    assert!(body.contains("<h1>Skills</h1>"));
+    assert!(body.contains("Instructions your agents can install."));
     let (_, body) = t.page("/?site=team", "skills.example", &[]).await;
     assert!(
         body.contains("<h1>Teams</h1>") && body.contains("private unless an owner lists them"),
@@ -1138,7 +1146,7 @@ async fn host_picks_the_page_and_machine_routes_are_unchanged() {
             .unwrap()
             .starts_with("text/css")
     );
-    assert!(css.contains("prefers-color-scheme"));
+    assert!(css.contains("--acc: #d4ff3a"), "the A1 theme");
 
     // JSON and documents are the same on every host.
     for host in ["assistant.example", "team.peckboard.com", HOST] {
@@ -1152,4 +1160,168 @@ async fn host_picks_the_page_and_machine_routes_are_unchanged() {
         let (resp, _) = t.page("/skills/evil-skill/1.0.0/SKILL.md", host, &[]).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
+}
+
+const DEVOPS_SKILL: &str = "---\nname: docker-doctor\ndescription: Finds out why a container will not start\nversion: 1.2.0\ntags: [docker]\ngroups: []\ncategory: devops\nworks_with: [claude, codex]\n---\nRead the logs first.\n";
+const PLAIN_SKILL: &str = "---\nname: plain-words\ndescription: Rewrites docs for people\nversion: 0.3.0\ntags: []\ngroups: []\n---\nShort sentences.\n";
+const HOME_PRESET: &str = "---\nname: home-concierge\ndescription: Runs the lights\nversion: 1.0.0\ntags: []\ngroups: []\nkind: assistant\ncategory: home\n---\n---\ntitle: Home Concierge\nassistant_name: Hearth\ncolor: \"#22aa55\"\n---\nTurn the lights on and off when asked.\n";
+
+/// Where `needle` first appears in `body` (for order checks).
+fn at(body: &str, needle: &str) -> usize {
+    body.find(needle)
+        .unwrap_or_else(|| panic!("{needle} not in {body}"))
+}
+
+#[tokio::test]
+async fn marketplace_filters_detail_and_dashboard() {
+    let t = setup();
+    let author = new_key();
+    t.publish(&author, DEVOPS_SKILL).await;
+    t.publish(&author, PLAIN_SKILL).await;
+    t.publish(&author, HOME_PRESET).await;
+    let handle = store::default_handle(&pk(&author));
+    let (doctor, plain, home) = (
+        r#"href="/s/docker-doctor""#,
+        r#"href="/s/plain-words""#,
+        r#"href="/a/home-concierge""#,
+    );
+
+    // The index carries the item metadata (defaults filled in).
+    let (_, body) = t.page("/index.json", HOST, &[]).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let entry = |name: &str| {
+        v["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(entry("docker-doctor")["category"], "devops");
+    assert_eq!(
+        entry("docker-doctor")["works_with"],
+        serde_json::json!(["claude", "codex"])
+    );
+    assert_eq!(entry("plain-words")["category"], "other");
+    assert_eq!(
+        entry("plain-words")["works_with"],
+        serde_json::json!(["any"])
+    );
+    assert!(
+        entry("plain-words")["published_at"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+
+    // One marketplace for both kinds; filters are query parameters.
+    let (_, body) = t.page("/", HOST, &[]).await;
+    assert!(body.contains(doctor) && body.contains(plain) && body.contains(home));
+    assert!(body.contains("3 results"));
+    let (_, body) = t.page("/?cat=devops", HOST, &[]).await;
+    assert!(body.contains(doctor) && !body.contains(plain) && !body.contains(home));
+    assert!(
+        body.contains(r#"<span class="fchip">DevOps<a href="/" "#),
+        "{body}"
+    );
+    assert!(body.contains(r#"<a class="clear" href="/">Clear all</a>"#));
+    assert!(
+        body.contains(
+            r#"aria-checked="true" href="/"><i aria-hidden="true"></i>DevOps<small>1</small>"#
+        ),
+        "{body}"
+    );
+    let (_, body) = t.page("/?works=codex", HOST, &[]).await;
+    assert!(body.contains(doctor) && !body.contains(plain));
+    let (_, body) = t.page("/?type=assistant", HOST, &[]).await;
+    assert!(body.contains(home) && !body.contains(doctor));
+    let (_, body) = t.page("/?cat=home&cat=devops", HOST, &[]).await;
+    assert!(body.contains(doctor) && body.contains(home) && !body.contains(plain));
+    let (_, body) = t
+        .page(&format!("/?by={handle}&q=rewrites"), HOST, &[])
+        .await;
+    assert!(body.contains(plain) && !body.contains(doctor), "{body}");
+    let (_, body) = t.page("/?by=nobody", HOST, &[]).await;
+    assert!(body.contains("Nothing matches.") && body.contains("Clear the filters"));
+    // Malformed values are dropped, never echoed into a link.
+    let (_, body) = t
+        .page("/?cat=bogus&works=Bad!&sort=evil&page=x", HOST, &[])
+        .await;
+    assert!(body.contains("3 results") && !body.contains("fchip"));
+    assert!(!body.contains("bogus") && !body.contains("Bad!"));
+    // Sorting.
+    let (_, body) = t.page("/?sort=name", HOST, &[]).await;
+    assert!(at(&body, doctor) < at(&body, home) && at(&body, home) < at(&body, plain));
+    // The assistant site starts on presets; `type=all` widens it.
+    let (_, body) = t.page("/", "assistant.example", &[]).await;
+    assert!(body.contains(home) && !body.contains(doctor));
+    let (_, body) = t.page("/?type=all", "assistant.example", &[]).await;
+    assert!(body.contains(home) && body.contains(doctor));
+
+    // The item page: metadata, versions, the install panel.
+    let (_, body) = t.page("/s/docker-doctor", HOST, &[]).await;
+    assert!(
+        body.contains("skill · @") && body.contains("· v1.2.0 · 0 installs ·"),
+        "{body}"
+    );
+    assert!(body.contains("<p>Claude, Codex.</p>"));
+    assert!(body.contains(r#"<ul class="vers"><li><span>1.2.0</span>"#));
+    assert!(body.contains(r#"href="/?cat=devops">DevOps</a>"#), "{body}");
+    assert!(body.contains("Sign in with your PeckBoard to install this."));
+
+    // Signed in: Send to <server>, a live status hook, My PeckBoard.
+    let sk = new_key();
+    let me = store::default_handle(&pk(&sk));
+    let session = t.sign_in(&sk, HOST).await;
+    let (_, body) = t.page("/s/docker-doctor", HOST, &[&session]).await;
+    assert!(body.contains(&format!(">Send to {me}</button>")), "{body}");
+    assert!(body.contains(
+        r#"data-live-topic="install_request" data-live-kind="skill" data-live-name="docker-doctor""#
+    ));
+    assert!(body.contains(r#"<a href="/web/me">My PeckBoard</a>"#));
+
+    // The dashboard: signed out a prompt, signed in a shell for its own key.
+    let (resp, body) = t.page("/web/me", HOST, &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body.contains("Sign in with your PeckBoard to see"));
+    let author_session = t.sign_in(&author, HOST).await;
+    for part in [
+        "",
+        "/skills",
+        "/assistants",
+        "/teams",
+        "/published",
+        "/activity",
+    ] {
+        let (resp, body) = t
+            .page(&format!("/web/me{part}"), HOST, &[&author_session])
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{part}");
+        assert!(body.contains(r#"data-live-topic="dashboard""#), "{part}");
+        assert!(
+            body.contains(r#"aria-current="page">My PeckBoard</a>"#),
+            "{part}"
+        );
+    }
+    let (_, body) = t.page("/web/me/published", HOST, &[&author_session]).await;
+    assert!(body.contains(doctor) && body.contains(home), "{body}");
+    assert!(body.contains(r#"data-live-action="unpublish" data-live-class="confirm""#));
+    assert!(body.contains(r#"<input type="hidden" name="item_kind" value="skill"><input type="hidden" name="name" value="docker-doctor">"#));
+    let (_, body) = t.page("/web/me/published", HOST, &[&session]).await;
+    assert!(body.contains("Nothing published yet.") && !body.contains(doctor));
+    let (resp, _) = t.page("/web/me/nope", HOST, &[&session]).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // Without script a form post is refused in words; nothing is sent.
+    let (resp, body) = t
+        .post(
+            "/web/me/act",
+            HOST,
+            Some("https://skills.test"),
+            &[&session],
+            "csrf=x",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert!(body.contains("Nothing was sent."));
 }

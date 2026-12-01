@@ -50,7 +50,7 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    fn parse(s: &str) -> Option<ItemKind> {
+    pub(super) fn parse(s: &str) -> Option<ItemKind> {
         match s {
             "skill" => Some(ItemKind::Skill),
             "assistant" => Some(ItemKind::Assistant),
@@ -65,7 +65,7 @@ impl ItemKind {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             ItemKind::Skill => "Skill",
             ItemKind::Assistant => "Assistant",
@@ -73,7 +73,7 @@ impl ItemKind {
     }
 
     /// The item's page (both routes answer on every hub host).
-    fn page(self, name: &str) -> String {
+    pub(super) fn page(self, name: &str) -> String {
         match self {
             ItemKind::Skill => format!("/s/{name}"),
             ItemKind::Assistant => format!("/a/{name}"),
@@ -149,6 +149,26 @@ pub(super) fn pending_names(hub: &Hub, ctx: &Ctx, kind: ItemKind) -> ApiResult<H
     Ok(names)
 }
 
+/// The id of `key`'s live pending request for one item, if any.
+pub(super) fn pending_id(
+    hub: &Hub,
+    key: &str,
+    kind: ItemKind,
+    name: &str,
+) -> ApiResult<Option<String>> {
+    Ok(hub
+        .store()
+        .conn()
+        .query_row(
+            "SELECT id FROM install_requests
+             WHERE public_key = ?1 AND kind = ?2 AND name = ?3 AND state = 'pending'
+               AND created_at > ?4
+             ORDER BY created_at DESC LIMIT 1",
+            params![key, kind.as_str(), name, now() - PENDING_TTL],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
 struct Row {
     id: String,
     kind: ItemKind,
@@ -209,39 +229,6 @@ pub(super) fn form_param(body: &str, name: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The Install control for one item. Signed in: a form posting to
-/// `/web/install` (or a note when a request is already waiting). Signed
-/// out: on an item page a sentence and the sign-in button; in a catalog
-/// row nothing (the list carries one [`signed_out_note`]).
-pub(super) fn install_block(
-    ctx: &Ctx,
-    kind: ItemKind,
-    name: &str,
-    pending: bool,
-    row: bool,
-) -> String {
-    match &ctx.signed_in {
-        Some(_) if pending => r#"<p class="install state-pending">Waiting for you to confirm in your PeckBoard. <a href="/web/requests">Your requests</a></p>"#.to_string(),
-        Some(s) => format!(
-            r#"<form class="install" method="post" action="/web/install"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="kind" value="{kind}"><input type="hidden" name="name" value="{name}"><button type="submit" class="primary" aria-label="Install {name} to my PeckBoard">Install to my PeckBoard</button></form>"#,
-            csrf = esc(&s.csrf),
-            kind = kind.as_str(),
-            name = esc(name),
-        ),
-        None if row => String::new(),
-        None => signed_out_block("Sign in with your PeckBoard to install this."),
-    }
-}
-
-/// Above a catalog list when signed out.
-pub(super) fn signed_out_note(ctx: &Ctx) -> String {
-    if ctx.signed_in.is_some() {
-        String::new()
-    } else {
-        signed_out_block("Sign in with your PeckBoard to install them.")
-    }
 }
 
 pub(super) fn signed_out_block(sentence: &str) -> String {
@@ -673,6 +660,18 @@ pub async fn report_result(
     )?;
     if n == 0 {
         return Err(ApiError::not_found("Install request"));
+    }
+    if req.result == "installed" {
+        let (kind, name): (String, String) = store.conn().query_row(
+            "SELECT kind, name FROM install_requests WHERE id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let kind = match ItemKind::parse(&kind) {
+            Some(ItemKind::Assistant) => peckboard_skill_format::format::Kind::Assistant,
+            _ => peckboard_skill_format::format::Kind::Skill,
+        };
+        store.record_install(kind, &name, &key)?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

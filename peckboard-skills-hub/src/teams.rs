@@ -370,6 +370,38 @@ async fn create(
 }
 
 /// `GET /api/teams` (signed): the teams the calling server is a member of.
+/// A team a key belongs to, as the hub's copy of the log says.
+pub struct MyTeam {
+    pub team_id: String,
+    pub name: String,
+    pub role: &'static str,
+    pub members: usize,
+}
+
+/// The teams `key` is a member of, by team id.
+pub fn teams_of(conn: &Connection, key: &str) -> anyhow::Result<Vec<MyTeam>> {
+    let ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT team_id FROM team_members WHERE public_key = ?1 ORDER BY team_id")?;
+        stmt.query_map([key], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut teams = Vec::new();
+    for id in ids {
+        if let Some((team, _)) = load_team(conn, &id)?
+            && let Some(role) = team.role_of(key)
+        {
+            teams.push(MyTeam {
+                role: role.as_str(),
+                members: team.members.len(),
+                team_id: team.id,
+                name: team.name,
+            });
+        }
+    }
+    Ok(teams)
+}
+
 async fn mine(
     State(hub): State<Arc<Hub>>,
     method: Method,
@@ -377,25 +409,15 @@ async fn mine(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let key = verify_signed(&hub, &method, &uri, &headers, b"")?;
-    let store = hub.store();
-    let ids: Vec<String> = {
-        let mut stmt = store
-            .conn()
-            .prepare("SELECT team_id FROM team_members WHERE public_key = ?1 ORDER BY team_id")?;
-        stmt.query_map([&key], |r| r.get(0))?
-            .collect::<Result<_, _>>()?
-    };
-    let mut teams = Vec::new();
-    for id in ids {
-        if let Some((team, _)) = load_team(store.conn(), &id)?
-            && let Some(role) = team.role_of(&key)
-        {
-            teams.push(serde_json::json!({
-                "team_id": team.id, "name": team.name, "role": role.as_str(),
-                "members": team.members.len(),
-            }));
-        }
-    }
+    let teams: Vec<serde_json::Value> = teams_of(hub.store().conn(), &key)?
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "team_id": t.team_id, "name": t.name, "role": t.role,
+                "members": t.members,
+            })
+        })
+        .collect();
     Ok(Json(serde_json::json!({ "teams": teams })).into_response())
 }
 

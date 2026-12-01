@@ -12,7 +12,7 @@ use peckboard_team_format::{clean_name, public_request_code};
 use serde::Deserialize;
 
 use super::install::{form_param, signed_out_block};
-use super::pages::{self, Ctx, Site, esc, render, search_form};
+use super::pages::{self, Ctx, Site, esc, render, render_wide};
 use super::{MAX_FORM_BODY, OriginRule, current_session, origin_ok, see_other};
 use crate::Hub;
 use crate::api::{ApiResult, read_body};
@@ -28,34 +28,53 @@ fn members(n: usize) -> String {
 /// `/` on the Teams site.
 pub fn team_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
     let teams = listing::public_teams(&hub.store())?;
+    let total = teams.len();
+    let action = if ctx.signed_in.is_some() {
+        "Request to join →"
+    } else {
+        "Open →"
+    };
     let items: String = teams
         .iter()
         .filter(|t| listing::search_matches(t, search))
         .map(|t| {
             format!(
-                r#"<li class="card"><h2><a href="/t/{slug}">{name}</a></h2>{desc}<p class="meta">{members}</p></li>"#,
+                r#"<li><a class="it" href="/t/{slug}"><span class="it-top"><span class="mo" aria-hidden="true">{ini}</span><span class="k">team</span></span><h3>{name}</h3><p>{desc}</p><span class="m"><span>{members}</span><span class="x">{action}</span></span></a></li>"#,
                 slug = esc(&t.slug),
+                ini = esc(&pages::initials(&t.name)),
                 name = esc(&t.name),
-                desc = description(t, ""),
+                desc = esc(&t.description),
                 members = members(t.members),
             )
         })
         .collect();
     let list = if !items.is_empty() {
-        format!(r#"<ul class="cards">{items}</ul>"#)
+        format!(r#"<ul class="grid teams-grid" aria-label="Listed teams">{items}</ul>"#)
     } else if search.is_empty() {
-        r#"<p class="muted">No team is listed yet. An owner can list a team from their PeckBoard.</p>"#
+        r#"<div class="empty">No team is listed yet. An owner can list a team from their PeckBoard.</div>"#
             .to_string()
     } else {
-        format!(r#"<p class="muted">No teams match “{}”.</p>"#, esc(search))
+        format!(
+            r#"<div class="empty">No teams match “{}”. <a href="{}">See them all</a></div>"#,
+            esc(search),
+            esc(&ctx.link(Site::Team))
+        )
     };
     let body = format!(
-        r#"<h1>Teams</h1><p class="lead">{LEAD}</p><p class="muted">{INVITED}</p>{}{list}"#,
-        search_form(ctx, "Search teams", search),
+        r#"<div class="w"><section class="hero"><p class="eb">Teams · {total} listed</p><h1>Teams</h1><p class="lede">{LEAD}</p><p class="lede">{INVITED}</p>{search}</section>{list}</div>"#,
+        search = search_form(ctx, "Search teams", search),
     );
-    Ok(render(ctx, StatusCode::OK, "Teams", &body, false))
+    Ok(render_wide(ctx, StatusCode::OK, "Teams", &body))
 }
 
+fn search_form(ctx: &Ctx, label: &str, search: &str) -> String {
+    format!(
+        r#"<form class="bar" method="get" action="/" role="search">{site}<label class="sr" for="q">{label}</label><input id="q" name="q" type="search" value="{v}" placeholder="{label}"><button type="submit" class="sm">Search</button></form>"#,
+        site = ctx.site_field(),
+        label = esc(label),
+        v = esc(search),
+    )
+}
 fn description(team: &PublicTeam, class: &str) -> String {
     if team.description.is_empty() {
         return String::new();
@@ -129,8 +148,9 @@ pub async fn team_page(
             r#"<p class="state">Your PeckBoard is already in this team.</p>"#.to_string()
         }
         (Standing::Waiting { code }, _) => format!(
-            r#"<p class="state state-pending">Waiting for an owner to answer.</p><p>The owners see your request in their PeckBoard. If you know one of them, read them this code so they can tell it is you:</p><p class="code request-code" aria-label="Your request code">{}</p>"#,
-            esc(code)
+            r#"<p class="state state-pending" role="status" data-live-topic="join_request" data-live-team="{team}"><span data-live-text>Waiting for an owner to answer.</span></p><p>The owners see your request in their PeckBoard. If you know one of them, read them this code so they can tell it is you:</p><p class="code request-code" aria-label="Your request code">{code}</p>"#,
+            team = esc(&public.team_id),
+            code = esc(code)
         ),
         (Standing::CanAsk, Some(s)) => format!(
             r#"<form class="install" method="post" action="/web/teams/{id}/join"><input type="hidden" name="csrf" value="{csrf}"><label for="label">Name for your PeckBoard in this team</label><input id="label" name="label" type="text" value="{label}" maxlength="64" required><button type="submit" class="primary">Request to join</button></form><p class="muted">The owners see this name and decide. Nothing is shared until one of them accepts.</p>"#,
@@ -152,8 +172,9 @@ pub async fn team_page(
         _ => "",
     };
     let body = format!(
-        r#"<h1>{name}</h1>{notice}{desc}<p class="meta">{members}</p><p class="muted">The member list and everything the team shares are visible to members only.</p>{join}<p><a href="{all}">All listed teams</a></p>"#,
+        r#"<nav class="crumb" aria-label="Breadcrumb"><a href="{all}">Teams</a> / {name}</nav><div class="dh"><span class="mo" aria-hidden="true">{ini}</span><div><h1>{name}</h1><div class="pub">team · {members}</div></div></div>{notice}{desc}<p class="muted">The member list and everything the team shares are visible to members only.</p>{join}<p><a href="{all}">All listed teams</a></p>"#,
         name = esc(&public.name),
+        ini = esc(&pages::initials(&public.name)),
         desc = description(&public, "lead"),
         members = members(public.members),
         all = esc(&ctx.link(Site::Team)),

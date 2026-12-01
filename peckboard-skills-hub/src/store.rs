@@ -110,6 +110,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS install_requests_one_pending
     ON install_requests(public_key, kind, name) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS install_requests_state ON install_requests(state, created_at);
 CREATE INDEX IF NOT EXISTS install_requests_resolved ON install_requests(resolved_at);
+-- One row per install key that reported an item installed (an install
+-- request resolved `installed`, or a website `install` action done): the
+-- marketplace's install counter, counted once per PeckBoard.
+CREATE TABLE IF NOT EXISTS item_installs (
+    name TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    first_at INTEGER NOT NULL,
+    PRIMARY KEY (name, public_key)
+);
 "#;
 
 /// Columns added after the first release (ALTER TABLE can't be
@@ -148,6 +158,15 @@ pub struct IndexSkill {
     /// How many forks the skill has.
     #[serde(default)]
     pub forks: u32,
+    /// Marketplace category of the newest listed version.
+    #[serde(default)]
+    pub category: format::Category,
+    /// Agents the newest listed version is written for (`[any]` default).
+    #[serde(default = "format::works_with_any")]
+    pub works_with: Vec<String>,
+    /// When the newest listed version was published (RFC 3339 UTC).
+    #[serde(default)]
+    pub published_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -937,6 +956,38 @@ impl Store {
         }
     }
 
+    // ── install counter ─────────────────────────────────────────────────
+
+    /// Count `name` as installed by `key` (once per key, however often it
+    /// is reported). Only call with a report the key itself signed.
+    pub fn record_install(&self, kind: Kind, name: &str, key: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO item_installs (name, public_key, kind, first_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![name, key, kind.as_str(), chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// How many install keys reported each name installed.
+    pub fn install_counts(&self) -> anyhow::Result<HashMap<String, u64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name, COUNT(*) FROM item_installs GROUP BY name")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Names `key` reported installed (the marketplace's "on my PeckBoard"
+    /// until the server's own snapshot says better).
+    pub fn installed_by(&self, key: &str) -> anyhow::Result<HashSet<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name FROM item_installs WHERE public_key = ?1")?;
+        let rows = st.query_map([key], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ── content (git) ───────────────────────────────────────────────────
 
     /// The `SKILL.md` text of a served version (`None` if unknown or taken
@@ -1025,6 +1076,10 @@ impl Store {
                 Some(d) => (d.description.clone(), d.tags.clone()),
                 None => (head.description.clone(), head.tags.clone()),
             };
+            let (category, works_with) = match &doc {
+                Some(d) => (d.category, d.works_with.clone()),
+                None => (format::Category::Other, format::works_with_any()),
+            };
             let entry = IndexSkill {
                 forks: forks.get(&name).copied().unwrap_or(0),
                 name,
@@ -1033,6 +1088,9 @@ impl Store {
                 groups: head.groups.clone(),
                 versions: labels,
                 latest: Some(latest),
+                category,
+                works_with,
+                published_at: head.published_at.clone(),
             };
             out.push((entry, doc));
         }
