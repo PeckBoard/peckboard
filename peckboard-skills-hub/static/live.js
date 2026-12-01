@@ -187,7 +187,14 @@
     var key = "pb-reload:" + window.location.pathname;
     try {
       last = Number(window.sessionStorage.getItem(key)) || 0;
-      if (Date.now() - last < RELOAD_GAP_MS) return;
+      var wait = RELOAD_GAP_MS - (Date.now() - last);
+      if (wait > 0) {
+        // Reloaded just now: try again once the gap has passed, so a
+        // change that arrived meanwhile is not lost.
+        clearTimeout(retry);
+        retry = setTimeout(refresh, wait);
+        return;
+      }
       window.sessionStorage.setItem(key, String(Date.now()));
     } catch (error) {
       return;
