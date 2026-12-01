@@ -1357,9 +1357,12 @@ dependencies = [
 name = "peckboard-skill-format"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "regex",
  "semver",
  "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

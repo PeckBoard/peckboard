@@ -225,7 +225,10 @@ fn yaml_list(items: &[String]) -> String {
 /// What a document in the skills system is. Both kinds share the storage,
 /// the sources, versions, publishing and the content guard; they differ in
 /// where they are filed and in what the body means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Instructions an agent session loads (`skills/<name>/<ver>/SKILL.md`).
     #[default]
@@ -271,6 +274,141 @@ impl Kind {
     }
 }
 
+/// What a marketplace item is about: the filter chips on the hub's
+/// catalogs. A fixed list — adding one is a change to this crate, made on
+/// both sides at once.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Coding,
+    Design,
+    Devops,
+    Writing,
+    Research,
+    Home,
+    /// Every document written before categories existed.
+    #[default]
+    Other,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [
+        Category::Coding,
+        Category::Design,
+        Category::Devops,
+        Category::Writing,
+        Category::Research,
+        Category::Home,
+        Category::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Coding => "coding",
+            Category::Design => "design",
+            Category::Devops => "devops",
+            Category::Writing => "writing",
+            Category::Research => "research",
+            Category::Home => "home",
+            Category::Other => "other",
+        }
+    }
+
+    /// What a person reads on a filter chip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Coding => "Coding",
+            Category::Design => "Design",
+            Category::Devops => "DevOps",
+            Category::Writing => "Writing",
+            Category::Research => "Research",
+            Category::Home => "Home",
+            Category::Other => "Other",
+        }
+    }
+
+    /// A missing `category` is [`Category::Other`]; an unknown one is
+    /// refused (as for `kind`), never guessed.
+    pub fn parse(s: &str) -> Option<Category> {
+        if s.is_empty() {
+            return Some(Category::Other);
+        }
+        Category::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// `works_with` entry meaning "any agent". Alone or not at all.
+pub const WORKS_WITH_ANY: &str = "any";
+/// Most entries a `works_with` list may hold.
+pub const MAX_WORKS_WITH: usize = 8;
+/// Longest `works_with` entry, in bytes.
+pub const MAX_WORKS_WITH_ID_LEN: usize = 24;
+/// The provider ids the websites have a label for. Any other well-formed id
+/// is accepted (a third-party provider, or one added after this build), so
+/// an older install never refuses a document that names a newer provider;
+/// it is shown as the id itself.
+pub const KNOWN_WORKS_WITH: &[(&str, &str)] = &[
+    ("any", "Any agent"),
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("grok", "Grok"),
+    ("cursor", "Cursor"),
+    ("kimi", "Kimi"),
+    ("ollama", "Ollama"),
+];
+
+/// `[a-z][a-z0-9-]{0,23}` — the provider-id prefix of a model id
+/// (`claude:…`), or [`WORKS_WITH_ANY`].
+pub fn valid_works_with_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_WORKS_WITH_ID_LEN
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Check and normalise a `works_with` list: an empty list is `[any]`,
+/// duplicates are dropped (first one kept), `any` may not be combined with
+/// a provider, at most [`MAX_WORKS_WITH`] entries.
+pub fn normalize_works_with(items: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in items {
+        let id = raw.trim();
+        if !valid_works_with_id(id) {
+            return Err(format!(
+                "works_with entries are provider ids like claude or codex (got '{id}')"
+            ));
+        }
+        if !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Ok(vec![WORKS_WITH_ANY.to_string()]);
+    }
+    if out.len() > 1 && out.iter().any(|o| o == WORKS_WITH_ANY) {
+        return Err("works_with: 'any' can't be combined with a provider".into());
+    }
+    if out.len() > MAX_WORKS_WITH {
+        return Err(format!(
+            "works_with may name at most {MAX_WORKS_WITH} providers"
+        ));
+    }
+    Ok(out)
+}
+
+/// The default `works_with`: `[any]`.
+pub fn works_with_any() -> Vec<String> {
+    vec![WORKS_WITH_ANY.to_string()]
+}
+
+fn is_works_with_any(v: &[String]) -> bool {
+    v.len() == 1 && v[0] == WORKS_WITH_ANY
+}
+
 /// A `SKILL.md` document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillDoc {
@@ -280,10 +418,33 @@ pub struct SkillDoc {
     pub tags: Vec<String>,
     pub groups: Vec<String>,
     pub kind: Kind,
+    /// Marketplace category; [`Category::Other`] when the document has none.
+    pub category: Category,
+    /// Agents it is written for, normalised by [`normalize_works_with`];
+    /// `[any]` when the document has none.
+    pub works_with: Vec<String>,
     pub body: String,
 }
 
-/// Parse a `SKILL.md`. `name` and `version` are required.
+impl Default for SkillDoc {
+    fn default() -> Self {
+        SkillDoc {
+            name: String::new(),
+            description: String::new(),
+            version: String::new(),
+            tags: Vec::new(),
+            groups: Vec::new(),
+            kind: Kind::Skill,
+            category: Category::Other,
+            works_with: works_with_any(),
+            body: String::new(),
+        }
+    }
+}
+
+/// Parse a `SKILL.md`. `name` and `version` are required; `category` and
+/// `works_with` are optional but refused when malformed. This is the one
+/// check both the hub (on publish) and PeckBoard (on read) run.
 pub fn parse_skill(text: &str) -> Result<SkillDoc, String> {
     let (fm, body) = split_frontmatter(text);
     let get = |k: &str| fm.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -297,6 +458,21 @@ pub fn parse_skill(text: &str) -> Result<SkillDoc, String> {
     }
     let kind =
         Kind::parse(&get("kind")).ok_or_else(|| format!("unknown kind '{}'", get("kind")))?;
+    let category = match fm.get("category") {
+        None => Category::Other,
+        Some(FmValue::Scalar(s)) => Category::parse(s.trim()).ok_or_else(|| {
+            format!(
+                "unknown category '{s}' (use one of: {})",
+                Category::ALL.map(Category::as_str).join(", ")
+            )
+        })?,
+        Some(FmValue::List(_)) => return Err("category must be a single value".into()),
+    };
+    let works_with = normalize_works_with(
+        &fm.get("works_with")
+            .map(FmValue::as_list)
+            .unwrap_or_default(),
+    )?;
     Ok(SkillDoc {
         name,
         description: get("description"),
@@ -304,11 +480,16 @@ pub fn parse_skill(text: &str) -> Result<SkillDoc, String> {
         tags: fm.get("tags").map(FmValue::as_list).unwrap_or_default(),
         groups: fm.get("groups").map(FmValue::as_list).unwrap_or_default(),
         kind,
+        category,
+        works_with,
         body: body.trim_start_matches(['\n', '\r']).to_string(),
     })
 }
 
-/// Render a `SKILL.md` (the exact shape the contract specifies).
+/// Render a `SKILL.md` (the exact shape the contract specifies). `kind`,
+/// `category` and `works_with` are written only when they differ from the
+/// default, so a document that uses none of them renders byte-identically
+/// to before they existed (the hub signs its SHA-256).
 pub fn serialize_skill(doc: &SkillDoc) -> String {
     let mut out = String::from("---\n");
     out.push_str(&format!("name: {}\n", doc.name));
@@ -318,6 +499,12 @@ pub fn serialize_skill(doc: &SkillDoc) -> String {
     out.push_str(&format!("groups: {}\n", yaml_list(&doc.groups)));
     if doc.kind != Kind::Skill {
         out.push_str(&format!("kind: {}\n", doc.kind.as_str()));
+    }
+    if doc.category != Category::Other {
+        out.push_str(&format!("category: {}\n", doc.category.as_str()));
+    }
+    if !doc.works_with.is_empty() && !is_works_with_any(&doc.works_with) {
+        out.push_str(&format!("works_with: {}\n", yaml_list(&doc.works_with)));
     }
     out.push_str("---\n");
     out.push_str(&doc.body);
@@ -602,6 +789,7 @@ mod tests {
             groups: vec!["pr-review".into()],
             kind: Kind::Skill,
             body: "# Steps\n\n1. Read the diff.\n".into(),
+            ..Default::default()
         };
         let text = serialize_skill(&doc);
         assert!(text.starts_with("---\nname: pr-review-checklist\n"));
@@ -674,6 +862,7 @@ mod tests {
             groups: vec![],
             kind: Kind::Assistant,
             body: serialize_preset_body(&body),
+            ..Default::default()
         };
         let text = serialize_skill(&doc);
         assert!(text.contains("\nkind: assistant\n"));
@@ -710,5 +899,51 @@ mod tests {
         let mut unnamed = body.clone();
         unnamed.assistant_name.clear();
         validate_preset(&unnamed).unwrap();
+    }
+
+    #[test]
+    fn item_metadata_defaults_validates_and_roundtrips() {
+        // An old document: defaults, and it renders without the new keys.
+        let old = "---\nname: a\ndescription: d\nversion: 1.0.0\ntags: []\ngroups: []\n---\nb\n";
+        let doc = parse_skill(old).unwrap();
+        assert_eq!(doc.category, Category::Other);
+        assert_eq!(doc.works_with, vec!["any"]);
+        assert_eq!(serialize_skill(&doc), old);
+
+        let doc = SkillDoc {
+            name: "deploy".into(),
+            version: "1.0.0".into(),
+            category: Category::Devops,
+            works_with: vec!["claude".into(), "codex".into()],
+            body: "b\n".into(),
+            ..Default::default()
+        };
+        let text = serialize_skill(&doc);
+        assert!(text.contains("\ncategory: devops\nworks_with: [claude, codex]\n"));
+        assert_eq!(parse_skill(&text).unwrap(), doc);
+
+        let with =
+            |extra: &str| parse_skill(&format!("---\nname: a\nversion: 1.0.0\n{extra}\n---\nb\n"));
+        assert_eq!(with("category: home").unwrap().category, Category::Home);
+        assert!(with("category: gaming").is_err());
+        assert!(with("category: [home, coding]").is_err());
+        // Block list, duplicates dropped, a not-yet-known provider accepted.
+        assert_eq!(
+            with("works_with:\n  - grok\n  - grok\n  - newbot")
+                .unwrap()
+                .works_with,
+            vec!["grok", "newbot"]
+        );
+        assert_eq!(with("works_with: []").unwrap().works_with, vec!["any"]);
+        assert!(with("works_with: [any, claude]").is_err());
+        assert!(with("works_with: [Claude]").is_err());
+        assert!(with("works_with: [\"<script>\"]").is_err());
+        let nine: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+        assert!(normalize_works_with(&nine).is_err());
+        assert!(normalize_works_with(&nine[..8]).is_ok());
+        assert!(!valid_works_with_id(&"a".repeat(MAX_WORKS_WITH_ID_LEN + 1)));
+        for c in Category::ALL {
+            assert_eq!(Category::parse(c.as_str()), Some(c));
+        }
     }
 }

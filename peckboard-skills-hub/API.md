@@ -684,3 +684,450 @@ The signed headers above; the `GET` signs the empty body.
   website, or expired).
 
 Errors use the usual `{error, code}` body; a banned key gets `banned` 403.
+
+## Item Metadata
+
+Two optional frontmatter keys on a `SKILL.md` / `ASSISTANT.md`, for the
+marketplace filters. The rules live in `peckboard-skill-format`
+(`format::Category`, `format::normalize_works_with`, checked by
+`parse_skill`), so the hub (on publish) and PeckBoard (on read) judge a
+document the same way.
+
+```yaml
+category: devops # one value
+works_with: [claude, codex] # inline or block list
+```
+
+- `category`: one of `coding`, `design`, `devops`, `writing`, `research`,
+  `home`, `other`. A fixed list: a new value is a change to the format crate,
+  deployed to the hub before any core release uses it. Missing → `other`.
+  Unknown, or a list → the document is refused (`bad_request` 400 on
+  publish).
+- `works_with`: provider ids — `any`, or the provider prefix of a model id
+  (`claude`, `codex`, `grok`, `cursor`, `kimi`, `ollama`, …). Each
+  `[a-z][a-z0-9-]{0,23}`; at most 8; duplicates dropped; `any` only alone.
+  Missing or empty → `[any]`. A well-formed id the build has no label for
+  (`format::KNOWN_WORKS_WITH`) is accepted and shown as the id, so an older
+  install never refuses a document naming a newer provider.
+- Old documents stay valid and unchanged: `serialize_skill` writes the two
+  keys only when they differ from the defaults, so a document without them
+  renders byte-identically (the publish signature covers its SHA-256).
+- Index entries (`/index.json`, `/assistants/index.json`) and
+  `GET /api/skills/<name>` gain `category` and `works_with` from the newest
+  listed version (always present, defaults filled in).
+
+## Page Security (Pages With Script)
+
+Pages stay server-rendered and work without JavaScript. Pages that use live
+updates or website actions load one first-party script; with it, every page
+response carries:
+
+```
+Content-Security-Policy: default-src 'none';
+  script-src 'sha256-<base64 hash of the script file>';
+  style-src 'self';
+  img-src 'self';
+  connect-src 'self' wss://<this host>;
+  form-action 'self';
+  base-uri 'none';
+  object-src 'none';
+  frame-ancestors 'none';
+  require-trusted-types-for 'script';
+  trusted-types 'none'
+```
+
+- The script is a static file at a content-hashed path
+  (`/web/app.<hash>.js`), loaded with `<script src=… integrity="sha256-…">`;
+  the CSP hash pins exactly that file. No inline script, no `eval`, no
+  `'unsafe-*'`.
+- Trusted Types with no policy (`trusted-types 'none'`): the script never
+  turns a string into HTML. It changes text (`textContent`), attributes and
+  classes of elements the server rendered, or navigates. Every value shown
+  from a frame is text.
+- `connect-src` names `wss://<host>` explicitly (older WebKit does not treat
+  `'self'` as covering WebSockets).
+- The handshake pages keep their own `form-action` rules (Handoff Between
+  Sites).
+- **Every response that carries user-supplied text** (pages, JSON, plain
+  text, errors, frames' HTTP fallbacks) has `X-Content-Type-Options:
+nosniff` and a non-script `Content-Type` (`text/html; charset=utf-8`,
+  `application/json`, `text/plain; charset=utf-8`), so none of it can be
+  loaded as a script. Only the hashed script file is `text/javascript`.
+
+## Live Updates (Browser)
+
+`GET /web/live` upgrades to a WebSocket that **only pushes** state changes
+from the hub to a page. The page sends nothing: any data frame from it
+closes the socket (4400). Every action stays on an Origin-checked `POST`.
+Frame types: `live::HubToBrowser`, `live::BrowserEvent` in
+`peckboard-skill-format`.
+
+### Auth
+
+- `Origin` must be this host (`https://<host in PECKBOARD_HUB_HOSTS>`, or
+  the request's own host when unset); otherwise 403 before the upgrade.
+- Authorised by cookies only. **No token, code or id in the URL or query
+  string** (`/web/live`, nothing after it).
+- A web session (`__Host-pb_session`) gets events about its own key's
+  things. A socket holding only a login cookie (`__Host-pb_login`) gets the
+  `login` event of that login and nothing else. Neither cookie → 403.
+- When the session ends (sign out, `DELETE /api/web/sessions…`, expiry)
+  the hub closes its sockets with 4401.
+
+### What It Pushes
+
+No subscriptions: right after `hello` the hub sends the current state of
+everything the socket gets, then each change.
+
+```json
+{"type": "hello", "server_time": 1700000000, "ping_secs": 25, "signed_in": true}
+{"type": "event", "event": {"topic": "login", "state": "pending|approved|expired"}}
+{"type": "event", "event": {"topic": "install_request", "id": "…", "state": "pending|installed|declined|cancelled|expired"}}
+{"type": "event", "event": {"topic": "join_request", "team_id": "…", "request_id": "…", "state": "pending|approved|rejected"}}
+{"type": "event", "event": {"topic": "dashboard", "server": {"online": true, "last_seen": "…"}, "snapshot": { … }}}
+{"type": "event", "event": {"topic": "action", "result": {"id": "…", "status": "done"}}}
+```
+
+- `install_request` / `join_request`: the session key's own requests (the
+  newest 50 pending, plus changes to them).
+- `login` → `approved`: the page loads `GET /web/login`, which claims the
+  session (a WebSocket cannot set the cookie).
+- `dashboard`: the session's own server (see Server Live Channel).
+- `action`: results of actions this session sent.
+- `server_time` lets the page correct the time it signs into actions.
+
+### Heartbeat, Caps, Lifetime
+
+- The hub sends a WebSocket ping every 25 s and closes the socket (4408)
+  after **2 missed pongs**. Browsers answer pings themselves.
+- Caps: 4 sockets per web session, 2 per pending login, 64 per peer
+  address, 5,000 in total. Past any of them the upgrade is refused (4429)
+  and the page polls. The peer address is the TCP peer the hub sees, never
+  `X-Forwarded-For`; behind a proxy that hides client addresses this cap
+  counts per proxy address, so it is set high and the per-session and
+  global caps do the real limiting.
+- A socket lives at most 1 hour (4000: reconnect at once).
+- Close codes: 4000 reconnect now, 4400 a data frame from the page, 4401
+  signed out (reload, don't reconnect), 4408 pongs missing, 4429 too many.
+  The page reconnects with backoff (1 s doubling to 60 s) and polls after
+  three failed attempts.
+
+### Polling Fallback
+
+`GET /web/live/state` (same cookies and rules as the socket; a GET, no
+query string) → 200 `{"server_time": …, "events": [<event>, …]}`: the
+current state of everything the socket would push. Poll every 3 s on the
+sign-in page and every 10 s elsewhere. Pages without script keep their meta
+refresh.
+
+## Server Live Channel
+
+`GET /api/live` upgrades to a WebSocket between a PeckBoard server and the
+hub, so install requests, join requests, sign-ins and website actions reach
+the server at once instead of on its next poll. Frame types:
+`live::HubToServer`, `live::ServerToHub`.
+
+### Handshake
+
+Headers on the upgrade request (nothing in the URL or query string):
+
+| Header              | Value                                        |
+| ------------------- | -------------------------------------------- |
+| `X-Peck-Key`        | `public_key`                                 |
+| `X-Peck-Live-Time`  | Unix time in seconds                         |
+| `X-Peck-Live-Nonce` | 32 lowercase hex chars, random per attempt   |
+| `X-Peck-Signature`  | base64 Ed25519 signature over the text below |
+
+Signed text (`live::handshake_message`): `"peckboard-live-v1\n" + host +
+"\n" + path + "\n" + time + "\n" + nonce + "\n" + public_key`, `host` being
+the hub hostname as in the `Host` header, lowercase (a port only when the
+URL has one), and `path` the request path, `/api/live`.
+
+The hub, before upgrading:
+
+1. checks the time is within 60 s of its clock and the nonce is well formed
+   (`live::check_handshake_fields`) → else 401 `stale_handshake` with
+   `server_time`;
+2. checks the signed host is the request's `Host` (and in
+   `PECKBOARD_HUB_HOSTS` when set) and the signed path is the request path
+   → else 401 `bad_signature`;
+3. refuses a nonce in its replay cache for this key (kept 120 s) → 401
+   `nonce_invalid`; a verified nonce is added to the cache;
+4. verifies the signature → 401 `bad_signature`;
+5. requires a registered key (`POST /api/register` first) → 403
+   `not_registered`; a banned key → 403 `banned`.
+
+No proof of work: registration already paid it. A replayed upgrade fails at
+3 within the time window and at 1 after it; a signature for one hub host or
+path is useless on another.
+
+### One Socket per Identity
+
+The hub holds at most one socket per install key. A newly authenticated
+socket replaces the old one, which is closed with 4409 (`replaced`). A
+server that gets 4409 waits at least 60 s before reconnecting and logs that
+another server may be using the same key.
+
+### Frames
+
+Hub → server (at most 64 KiB each):
+
+```json
+{"type": "hello", "connection_id": "…", "server_time": "…", "ping_secs": 25, "max_frame_bytes": 262144}
+{"type": "install_request", "request": {"id", "kind", "name", "version", "site", "browser", "created_at"}}
+{"type": "install_request_closed", "id": "…", "state": "cancelled|expired"}
+{"type": "join_request", "team_id": "…", "request_id": "…", "source": "invite|public"}
+{"type": "login_pending", "site": "…", "browser": "…", "expires_at": "…"}
+{"type": "action", "request": <ActionRequest>}
+{"type": "want_dashboard"}
+```
+
+- Pushes are hints. The server still reads requests, logs and listings
+  through its signed routes and never treats a push as an approval.
+- `install_request` has the shape of an entry of
+  `GET /api/web/install-requests`; the result is still reported with
+  `POST …/result`.
+- `join_request` goes to every connected owner/admin server of the team.
+- `login_pending` is sent when `POST /web/login` named this server (the
+  optional form field `handle`, see below). It carries **no code**: the user
+  still types the code their own browser shows, so a stranger's sign-in
+  can't be approved with one click. At most 3 per key per 10 minutes.
+- `want_dashboard`: a browser of this key is connected and the hub holds no
+  snapshot.
+
+Server → hub (at most 256 KiB each, checked by `ServerToHub::parse`):
+
+```json
+{"type": "action_result", "result": <ActionResult>}
+{"type": "status", "version": "0.1.180", "actions_enabled": true, "allowed": ["rename_assistant", …]}
+{"type": "dashboard", "snapshot": <DashboardSnapshot>}
+```
+
+- `status` after `hello` and on change; display only (the websites grey out
+  what is off). The server still decides every action.
+- `dashboard` after `hello`, on `want_dashboard`, and on change (at most
+  every 2 s): `{generated_at, server_label, version, items: [{kind, name,
+version, enabled, update_available?}], assistants: [{id, name, job,
+color, is_default}], teams: [{team_id, name, role, members, listed,
+requests: [{request_id, label, source, code, created_at}]}],
+pending_confirmations}`. Bounded (`live::DashboardSnapshot::validate`):
+  1,000 items, 16 assistants, 20 teams, 50 requests per team. `code` is the
+  comparison code the server computed (invite verification code or public
+  request code). The hub keeps only the newest snapshot per key, **in memory
+  only** (never written to disk or logged), drops it when the socket
+  closes, and sends it only to that key's own web sessions. A server with
+  website actions turned off sends none.
+
+### Heartbeat, Reconnect, Fallback
+
+- The hub sends a WebSocket ping every 25 s and closes the socket (4408)
+  after 2 missed pongs. The server drops the socket when it has heard
+  nothing (not even a ping) for 75 s.
+- Reconnect: wait 1 s, doubling to at most 300 s, ±20 % jitter; the wait
+  resets once a socket has stayed up 60 s. After 4409, at least 60 s. After
+  `banned`, not until the server restarts.
+- While the socket is down the server keeps polling the signed GET routes
+  (install requests, join requests) every 60 s, so nothing depends on the
+  socket being up.
+
+## Browser Keys
+
+A website action is signed **in the browser** by a key the hub never holds,
+so the hub can relay an action but never make one. Types: `actions::
+BrowserKey`, `actions::ActionPayload`, `actions::SignedAction`.
+
+### The Key
+
+- Made by the page's script with WebCrypto, **non-extractable**
+  (`extractable: false`, usage `sign`), kept in IndexedDB for this origin
+  (one key per hub host; a `CryptoKey` survives there without its private
+  half ever being readable).
+- Algorithm (`alg`): `ed25519` where
+  `crypto.subtle.generateKey({name: "Ed25519"}, false, ["sign"])`
+  succeeds, else `es256` (ECDSA P-256, signing with SHA-256). `es256` works
+  in every current browser and is the **required fallback, notably for
+  WebKit** (Safari, every iOS browser), where Ed25519 in WebCrypto is
+  missing or unreliable on older versions. A PeckBoard server verifies
+  both.
+- Public key on the wire: base64url without padding of
+  `exportKey("raw", publicKey)` — 65 bytes (`0x04 || x || y`) for `es256`,
+  32 bytes for `ed25519`.
+- Fingerprint (`BrowserKey::fingerprint`): the first 16 hex chars of
+  `sha256("peckboard-browser-key-v1\n" + alg + "\n" + public_key)`, shown
+  as `abcd ef01 2345 6789`.
+
+### Binding at Sign-In
+
+1. The sign-in page's script makes the key (or reuses this host's stored
+   one) and adds `browser_key_alg` and `browser_key` to the
+   `POST /web/login` form. Without script there is no key: that session can
+   browse and file install requests, but has no website actions.
+2. The code page shows the code **and the key's fingerprint**.
+3. `GET /api/web/login/<code>` (signed) adds `browser_key: {alg,
+public_key} | null` and `browser_key_fingerprint`. PeckBoard shows the
+   fingerprint next to the browser label and asks the user to check it
+   matches the one on the sign-in page.
+4. `POST /api/web/login/<code>/approve` takes the body
+   `{"browser_key_fingerprint": "…" | null}`: what PeckBoard showed. The hub
+   refuses (409 `key_mismatch`) when it differs from the pending login's
+   key. The answer adds `approval_id` (24 hex).
+5. PeckBoard stores the approval: `approval_id`, the browser key, the hub
+   host the login started on, when it was approved, when it was last used.
+   This record, not anything the hub says later, is what actions are
+   checked against.
+
+The approval belongs to the one session claimed from that login, on that
+host. A session carried to another site by the handoff has no browser key
+(IndexedDB is per origin, and PeckBoard never approved one for it): it can
+browse but not act, and says "Sign in on this site to act here".
+
+### What the Browser Signs
+
+`SignedAction`: `{payload, signature}`.
+
+- `payload` is JSON text of `ActionPayload`:
+  `{"v": 1, "server": "<key_id>", "host": "<hub host>", "ts": <unix s>,
+"nonce": "<32 hex>", "action": {"kind": "…", "params": {…}}}`.
+  `server` is the target server's `key_id` (16 hex, from Registration);
+  `host` the page's own host, lowercase; `ts` the page clock corrected by
+  the hub's `server_time`; `nonce` from `crypto.getRandomValues`.
+- `signature`: base64url without padding of the 64-byte signature **over the
+  exact UTF-8 bytes of `payload`** (no canonical form to re-create): `r ||
+s` as WebCrypto's ECDSA returns it (IEEE P1363, not DER) for `es256`, the
+  plain signature for `ed25519`.
+
+## Website Actions
+
+A signed-in website session may act on its own PeckBoard (the key that
+approved it; one server per sign-in). A few kinds run **directly** inside a
+trusted window; the rest always wait for a confirmation inside PeckBoard.
+Kinds, classes and parameter checks: `actions::WebAction`,
+`actions::ActionKind` and **the one table `actions::CLASSIFICATION`** in
+`peckboard-skill-format` (change it there only).
+
+### Kinds
+
+JSON `{"kind": "<kind>", "params": {…}}`; unknown kinds or parameter fields
+are refused.
+
+| Kind                 | Class   | Params                                                                   |
+| -------------------- | ------- | ------------------------------------------------------------------------ |
+| `rename_assistant`   | direct  | `assistant_id`, `name` (1–24 chars; the name only)                       |
+| `approve_join`       | direct  | `team_id`, `request_id`, `role` (`member`/`admin`)                       |
+| `decline_join`       | direct  | `team_id`, `request_id`                                                  |
+| `invite`             | direct  | `team_id`, `expires_in_hours` (1–168)                                    |
+| `edit_listing`       | direct  | `team_id`, `listed`, `name`, `description`                               |
+| `install`            | confirm | `item_kind` (`skill`/`assistant`), `name`                                |
+| `update`             | confirm | `item_kind`, `name`                                                      |
+| `set_enabled`        | confirm | `name` (a skill), `enabled` (on and off)                                 |
+| `edit_assistant_job` | confirm | `assistant_id`, `job` (1–4000 chars)                                     |
+| `remove_skill`       | confirm | `item_kind`, `name`                                                      |
+| `delete_assistant`   | confirm | `assistant_id`                                                           |
+| `remove_member`      | confirm | `team_id`, `member_key`                                                  |
+| `leave_team`         | confirm | `team_id`                                                                |
+| `publish`            | confirm | `item_kind`, `name`                                                      |
+| `unpublish`          | confirm | `item_kind`, `name`, `version?` (none = all)                             |
+| `transfer`           | confirm | `team_id`, `member_key` (becomes owner; this server steps down to admin) |
+
+Why: a skill and an assistant's job are instructions an agent follows, so
+installing, updating, enabling one or changing a job is confirmed in
+PeckBoard like any change of what agents are told.
+
+- `install` / `update` never carry a version or text: they come from the
+  server's own public source, as for install requests.
+- `invite`: the link holds the invite secret, which never goes to the hub
+  (see Invites). The result says the invite was made; the link is shown only
+  inside PeckBoard.
+- `edit_listing`: the server signs the listing and runs `Listing::check_new`
+  (`peckboard-team-format`); the action only bounds the text size.
+- `approve_join` never grants `owner`. It runs directly only for a request
+  with `source: invite` whose `proof` the server checks against its own
+  invite secret (an invite this server made). A public-page request has no
+  proof, so the hub's word would be all that names the key: the server
+  always holds it for a confirmation in PeckBoard.
+
+### Flow
+
+1. The page builds the `ActionPayload`, signs it with its browser key and
+   sends `POST /web/actions` (JSON `{csrf, signed: {payload, signature}}`,
+   `Origin` this host, a web session) → 202 `{id}`. Refusals: 400
+   `bad_request` (malformed; the hub parses the payload and runs
+   `validate()` for quick feedback); 403 signed out, bad `csrf`, or
+   `no_browser_key` (a session without an approved key); 409
+   `server_offline` when the key has no live socket (actions are never
+   queued, so none runs long after it was asked); 429 after 30 actions per
+   10 minutes per session.
+2. The hub sends `action` with an `ActionRequest`: `{id (24 hex),
+approval_id, site, browser, signed}`. It cannot change `signed`.
+3. The server answers `action_result` (`ActionResult`: `{id, status, code?,
+message?}`). `status`: `waiting_confirm` (held for PeckBoard; a final
+   result follows with the same id), `done`, `declined` (the user said no in
+   PeckBoard), `refused`, `failed`. `code` for `refused`/`failed`:
+   `not_allowed`, `invalid`, `bad_signature`, `expired`, `replayed`,
+   `not_found`, `conflict`, `limit`, `internal`. `message`: one plain line,
+   at most 300 chars, escaped by the hub.
+4. The hub forwards the result to the session's sockets (`action` event) and
+   keeps it for an hour for `GET /web/actions/<id>` → `{id, status, code,
+message}` (`status` `sent` until the first result). Another session's or
+   an unknown id → 404.
+
+### The Server Is the Enforcement Point
+
+The hub relays; it is never trusted to classify, authorise or vouch. For
+every `action` the server:
+
+1. runs `ActionRequest::validate()` and looks up `approval_id` in **its
+   own** approvals → unknown or revoked: `refused` `not_allowed`;
+2. verifies `signed.signature` over the exact `payload` bytes with that
+   approval's browser key and algorithm → else `refused` `bad_signature`;
+3. only then opens the payload (`SignedAction::open`) and runs
+   `ActionPayload::check`: `server` is its own `key_id`, `host` is the host
+   the key was approved on, `ts` within 120 s of its clock → else `refused`
+   (`invalid` / `expired`);
+4. refuses a `nonce` already seen for this approval in the last 240 s →
+   `refused` `replayed`;
+5. takes the class from `CLASSIFICATION` itself; nothing in a frame can
+   change it;
+6. runs a **direct** action at once only if website actions are on, the
+   kind is on its allow-list (Settings → Websites; all direct kinds by
+   default), it passes the kind's own rule (e.g. `approve_join` needs a
+   checked invite proof), and the approval is inside its **trusted
+   window**: until `trusted_until(approved_at, last_used)` = 8 hours after
+   the last verified action (sliding), never more than 12 hours after the
+   approval, for that browser session on that host. Otherwise it holds the
+   action as `waiting_confirm`, like a confirm action;
+7. holds every **confirm** action for a confirmation inside PeckBoard,
+   saying what it will do in plain words, the site and the browser;
+8. applies its usual checks (the item, assistant and team exist, its role in
+   the team allows it, its own public source has the item);
+9. writes every action to its audit log (time, kind, parameters, site,
+   browser, approval, signature result, outcome), shown in Settings →
+   Websites.
+
+A verified action moves the approval's `last_used`. "Stop trusting
+websites" in Settings → Websites revokes every approval (and ends the
+website sessions with `DELETE /api/web/sessions`).
+
+**What this protects against, and what not.** A hub that is broken into,
+or anyone who can inject frames, cannot make an action: it has no browser
+key, and a captured one is bound to one server, one host, a time and a
+nonce. It can drop or delay actions, and show wrong things on its pages.
+The limit is the page script itself: the hub serves it, so a hub that
+serves a malicious script to a user signing in could make a key of its own
+and show its fingerprint. The CSP pins the script by hash and the
+fingerprint check makes a swap between browser and PeckBoard visible, but
+the sign-in page is as trustworthy as the hub that serves it. Even then the
+direct kinds delete nothing and change no agent instructions, everything
+is in the audit log, and the confirm kinds always need a click inside
+PeckBoard.
+
+### Additions to Website Sign-In
+
+- `POST /web/login` takes optional form fields: `handle` (when it names a
+  registered, connected key, the hub pushes `login_pending` to it) and
+  `browser_key_alg` + `browser_key` (see Browser Keys). The rest of the flow
+  is unchanged.
+- `GET /api/web/login/<code>` adds `browser_key` and
+  `browser_key_fingerprint`; `POST /api/web/login/<code>/approve` takes
+  `{browser_key_fingerprint}` and returns `approval_id` (Binding at
+  Sign-In).

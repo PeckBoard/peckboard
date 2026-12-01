@@ -179,6 +179,15 @@ fn parse_hub_skill(text: &str) -> SkillResult<SkillDoc> {
         tags: fm.get("tags").map(FmValue::as_list).unwrap_or_default(),
         groups: fm.get("groups").map(FmValue::as_list).unwrap_or_default(),
         kind: Kind::Skill,
+        // Lenient like the rest of this parser: a malformed value falls back
+        // to the default instead of refusing the hub's document.
+        category: format::Category::parse(get("category").trim()).unwrap_or_default(),
+        works_with: format::normalize_works_with(
+            &fm.get("works_with")
+                .map(FmValue::as_list)
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|_| format::works_with_any()),
         body: body.trim_start_matches(['\n', '\r']).to_string(),
     })
 }

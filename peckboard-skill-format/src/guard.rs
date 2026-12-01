@@ -429,6 +429,7 @@ mod tests {
             groups: vec![],
             kind: Default::default(),
             body: "How we deploy:\nssh into pg01.prod.internal first\nthen export AWS_KEY=AKIAABCDEFGHIJKLMNOP\n".into(),
+            ..Default::default()
         };
         let f = check_skill(&doc, &NoSecrets);
         let lines: Vec<(usize, &str)> = f.iter().map(|x| (x.line, x.kind.as_str())).collect();

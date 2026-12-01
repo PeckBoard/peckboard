@@ -1147,6 +1147,9 @@ pub async fn publish(
         },
         kind,
         body: head.body.clone(),
+        // Rows don't store marketplace metadata yet: published as the
+        // defaults (category other, works with any agent).
+        ..Default::default()
     };
     // Body lines are reported as the user wrote them; frontmatter fields
     // (name, description, tags, groups) are line 0.

@@ -753,6 +753,7 @@ mod tests {
             groups: vec!["g".into()],
             kind: Kind::Skill,
             body: body.into(),
+            ..Default::default()
         };
         write_skill(tmp.path(), &doc("1.0.0", "a")).unwrap();
         write_skill(tmp.path(), &doc("1.1.0", "b")).unwrap();
@@ -791,6 +792,7 @@ mod tests {
                 color: "#3b82f6".into(),
                 job: "Look after the code.".into(),
             }),
+            ..Default::default()
         };
         let path = write_skill(tmp.path(), &preset).unwrap();
         assert!(path.ends_with("assistants/coder/1.0.0/ASSISTANT.md"));
