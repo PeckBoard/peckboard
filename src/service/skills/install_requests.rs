@@ -168,10 +168,12 @@ pub async fn check(
         .iter()
         .filter(|r| !seen.iter().any(|s| s.id == r.id))
         .collect();
+    // Tell open tabs only when the list changed: the poller runs every few
+    // minutes and an unchanged list needs no re-read.
     if list != seen {
         store(db, &list).await?;
+        announce(broadcaster, list.len(), new.len());
     }
-    announce(broadcaster, list.len(), new.len());
     if !new.is_empty()
         && let Some(push) = push
         && !crate::service::push::delivery_suppressed()
