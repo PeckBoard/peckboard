@@ -15,6 +15,8 @@
   var pending = {}; // action id -> form, until a final result
   var baseline = null; // the dashboard this page was shown with
   var stale = false; // a reload is wanted
+  var answeredAt = 0; // when an action last got its final answer
+  var RESULT_HOLD_MS = 2000;
 
   function all(selector, root) {
     return Array.prototype.slice.call(
@@ -183,6 +185,13 @@
       retry = setTimeout(refresh, 5000);
       return;
     }
+    // An action's answer just came in: let it be read before the page goes.
+    var hold = answeredAt + RESULT_HOLD_MS - Date.now();
+    if (hold > 0) {
+      clearTimeout(retry);
+      retry = setTimeout(refresh, hold);
+      return;
+    }
     var last = 0;
     var key = "pb-reload:" + window.location.pathname;
     try {
@@ -327,7 +336,8 @@
     busy(form, false);
     // The field the answer was for must not hold back the refresh.
     if (form.contains(document.activeElement)) document.activeElement.blur();
-    if (stale) setTimeout(refresh, 2000);
+    answeredAt = Date.now();
+    if (stale) refresh();
   }
 
   function handle(event) {

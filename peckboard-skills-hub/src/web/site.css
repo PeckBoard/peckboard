@@ -815,7 +815,8 @@ pre.doc {
 .tbl {
   border: 1px solid var(--line);
   border-radius: 12px;
-  overflow: hidden;
+  /* no overflow:hidden: it clipped the folded forms (details.more) that
+     open below a row; the first and last rows round their own corners */
   margin: 0 0 22px;
   padding: 0;
   list-style: none;
@@ -833,6 +834,13 @@ pre.doc {
 }
 .tr:first-child {
   border-top: 0;
+  border-radius: 11px 11px 0 0;
+}
+.tr:last-child {
+  border-radius: 0 0 11px 11px;
+}
+.tr:only-child {
+  border-radius: 11px;
 }
 .tr.h {
   font: 11px var(--mono);
@@ -974,6 +982,9 @@ pre.doc {
 .status-line {
   font: 12px var(--mono);
   color: var(--warn);
+}
+form[data-live-state="done"] .status-line {
+  color: var(--acc);
 }
 
 /* ── plain pages (sign-in, requests, errors, teams) ──────────────── */
