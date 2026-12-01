@@ -1187,6 +1187,28 @@ pub async fn plan(
     let mut synced: HashSet<String> = source.iter().map(|s| s.id.clone()).collect();
     let mut parts = Vec::new();
     for dep in body.dependencies().map_err(bad)? {
+        // `local` is this server's own item; only a private preset on this
+        // server may name one. A shared preset (the hub refuses it, a team
+        // source does not check) must never attach the installer's own
+        // skills or copy its own memory into the new assistant.
+        if dep.source == DepSource::Local && source.is_some() {
+            parts.push(PlanPart {
+                kind: dep.kind,
+                name: dep.name.clone(),
+                version: dep.version.clone(),
+                source: dep.source.clone(),
+                source_name: None,
+                status: "missing",
+                installed_version: None,
+                installed_via: None,
+                note: Some("a shared assistant can't use this server's own parts".into()),
+                text: None,
+                notes: None,
+                local_id: None,
+                source_id: None,
+            });
+            continue;
+        }
         // Where this server would read the part from, or why it can't.
         let mut unavailable: Option<(&'static str, String)> = None;
         let mut from: Option<SkillSourceRow> = None;

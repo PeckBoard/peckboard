@@ -142,7 +142,7 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
     let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
 
     // The publisher: an assistant "Home" with a private skill and memory.
-    let (publisher, _) = server(dirs[0].path(), &hub_url, &repo, true).await;
+    let (publisher, publisher_team) = server(dirs[0].path(), &hub_url, &repo, true).await;
     let skill = super::create(
         &publisher.db,
         &admin(),
@@ -255,7 +255,7 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
     };
 
     // A member gets everything.
-    let (member, _) = server(dirs[1].path(), &hub_url, &repo, true).await;
+    let (member, member_team) = server(dirs[1].path(), &hub_url, &repo, true).await;
     let plan = bundles::plan(
         &member.db,
         &member.config.data_dir,
@@ -368,4 +368,47 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
     .unwrap();
     assert_eq!(plan.parts[1].status, "new");
     assert_eq!(plan.parts[1].notes.as_ref().map(Vec::len), Some(1));
+
+    // A preset naming this server's own parts (`local`) that reaches a team
+    // source anyway (sharing a private preset does not check its parts):
+    // an installer never gets its own skill or memory attached through it.
+    let private = PublishInput {
+        scope: Share::Private,
+        team_id: None,
+        summary: "Looks after the house".into(),
+        skills: vec![SkillChoice {
+            id: skill.id.clone().unwrap(),
+            scope: Share::Private,
+            team_id: None,
+        }],
+        memory: None,
+    };
+    let out = bundles::publish(&publisher.db, &data_dir, &admin(), &home, &private)
+        .await
+        .map_err(|e| e.error.to_string())
+        .unwrap();
+    let version = out["preset"]["version"].as_str().unwrap().to_string();
+    super::publish(
+        &publisher.db,
+        &data_dir,
+        &admin(),
+        Kind::Assistant,
+        out["preset"]["id"].as_str().unwrap(),
+        publisher_team.as_deref().unwrap(),
+    )
+    .await
+    .unwrap();
+    let plan = bundles::plan(
+        &member.db,
+        &member.config.data_dir,
+        member_team.as_deref(),
+        "home",
+        Some(&version),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.version, version);
+    assert_eq!(plan.parts[0].name, "home-scenes");
+    assert_eq!(plan.parts[0].status, "missing");
+    assert!(plan.parts[0].text.is_none());
 }
