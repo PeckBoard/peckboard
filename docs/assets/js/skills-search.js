@@ -71,7 +71,7 @@
     if (base) {
       a.href = subscribeHref(base, name);
       a.removeAttribute("data-needs-instance");
-      a.title = "Opens Settings → Skills on your instance";
+      a.title = "Opens Settings → Marketplace on your instance";
     } else {
       a.href = "#skills-instance-url";
       a.setAttribute("data-needs-instance", "true");

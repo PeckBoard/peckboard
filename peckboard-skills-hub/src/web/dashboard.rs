@@ -1054,7 +1054,7 @@ fn activity_pane(mine: &Mine, server: &str) -> String {
     let head = ph(
         "Activity",
         &format!(
-            "What this website asked {} to do. PeckBoard keeps the full log, with every website action, under Settings → Websites; end every website session there too.",
+            "What this website asked {} to do. PeckBoard keeps the full log, with every website action, under Settings → Marketplace → Website account; end every website session there too.",
             esc(server)
         ),
         "",

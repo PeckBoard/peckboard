@@ -420,7 +420,7 @@ pub fn login_pending(ctx: &Ctx, code: &str, secs_left: i64) -> Response {
     let body = format!(
         r#"<h1>Sign in with your PeckBoard</h1>
 <p class="code" aria-label="Your sign-in code">{code}</p>
-<ol class="steps"><li>Open your PeckBoard.</li><li>Go to <strong>Settings → Websites</strong>.</li><li>Type this code and press <strong>Approve</strong>.</li></ol>
+<ol class="steps"><li>Open your PeckBoard.</li><li>Go to <strong>Settings → Marketplace → Website account</strong>.</li><li>Type this code and press <strong>Approve</strong>.</li></ol>
 <p class="warn">Only approve a code that you see in your own browser.</p>
 <p class="muted">This page checks again every few seconds. The code works for {minutes} more minute{s}.</p>"#,
         code = esc(code),

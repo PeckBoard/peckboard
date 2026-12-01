@@ -553,7 +553,8 @@ TV device code:
    minutes — sets the login cookie (a random secret; only its SHA-256 is
    stored) and redirects (303) to `GET /web/login`.
 2. `GET /web/login` shows the code and tells the user to open their
-   PeckBoard → Settings → Websites, type it and press Approve. It reloads
+   PeckBoard → Settings → Marketplace → Website account, type it and press
+   Approve. It reloads
    itself every 3 seconds (`<meta http-equiv="refresh">`, no JavaScript).
    Once the login is approved, that load creates the session, sets the
    session cookie, clears the login cookie and redirects (303) to `/`. An
@@ -816,7 +817,8 @@ form's `csrf` token (the same token as the sign-out form).
     no new request is made. A newer listed version, or an item whose last
     request was declined, cancelled or expired, gets a new request.
 - `GET /web/requests/<id>`: one of the signed-in key's requests, with the
-  next step in plain words ("Open your PeckBoard → Settings → Websites. It
+  next step in plain words ("Open your PeckBoard → Settings → Marketplace →
+  Requests. It
   will ask you to confirm before anything is installed.") and Cancel while
   pending. Another key's or an unknown id → 404.
 - `GET /web/requests` ("Your requests", linked from the header when signed
@@ -1282,7 +1284,8 @@ every `action` the server:
 5. takes the class from `CLASSIFICATION` itself; nothing in a frame can
    change it;
 6. runs a **direct** action at once only if website actions are on, the
-   kind is on its allow-list (Settings → Websites; all direct kinds by
+   kind is on its allow-list (Settings → Marketplace → Website account; all
+   direct kinds by
    default), it passes the kind's own rule (e.g. `approve_join` needs a
    checked invite proof), and the approval is inside its **trusted
    window**: until `trusted_until(approved_at, last_used)` = 8 hours after
@@ -1295,11 +1298,13 @@ every `action` the server:
    the team allows it, its own public source has the item);
 9. writes every action to its audit log (time, kind, parameters, site,
    browser, approval, signature result, outcome), shown in Settings →
-   Websites, **and** shows a visible notification for every website action
+   Marketplace → Website account, **and** shows a visible notification for
+   every website action
    (done, held or refused), not only the log entry.
 
 A verified action moves the approval's `last_used`. "End all website
-sessions" in Settings → Websites takes effect immediately: it revokes every
+sessions" in Settings → Marketplace → Website account takes effect
+immediately: it revokes every
 approval in the server's own records first (so the next action is refused
 at step 1 whatever the hub does), then ends the website sessions with
 `DELETE /api/web/sessions`.

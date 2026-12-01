@@ -45,7 +45,8 @@ picks one, for local runs). With it set, the pages answer only on those hosts
 (`memory.peckboard.com`) shows a neutral "Nothing to see here" page with links
 to the three sites and no sign-in; the machine routes answer on any host.
 People sign in from
-their own PeckBoard (Settings → Websites) with a short code; no accounts.
+their own PeckBoard (Settings → Marketplace → Website account) with a short
+code; no accounts.
 Cookies are host-only (`__Host-` names, never a `Domain`), so each site
 has its own session and a sign-in carries over through a one-click
 handoff. A signed-in visitor can press Install on a skill or a preset:

@@ -272,7 +272,10 @@ async fn sign_in_round_trip_list_and_revoke() {
     assert_eq!(code.len(), 9, "{code}");
     assert_eq!(&code[4..5], "-");
     let (_, body) = t.page("/web/login", HOST, &[&login]).await;
-    assert!(body.contains("Settings → Websites"), "{body}");
+    assert!(
+        body.contains("Settings → Marketplace → Website account"),
+        "{body}"
+    );
     assert!(body.contains("Only approve a code that you see in your own browser."));
     assert!(body.contains(r#"<meta http-equiv="refresh" content="3">"#));
     assert!(!body.contains("<script"));

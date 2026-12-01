@@ -37,15 +37,15 @@ The `name` is kebab-case (lowercase letters, digits, and dashes, up to 64 charac
 
 ## Local, Team, and Public Skills
 
-**Local** skills live in your instance's database. Create one under Settings → Skills → Installed with **+ New skill**, or ask an agent to make one for you. They never leave your machine unless you [publish](#publishing-a-skill) them.
+**Local** skills live in your instance's database. Create one under Settings → Marketplace → Installed with **+ New skill**, or ask an agent to make one for you. They never leave your machine unless you [publish](#publishing-a-skill) them.
 
-**Team** skills come from a private git repository an admin adds under Settings → Skills → Sources with **+ Team repository**. PeckBoard clones it with the server's own git access (through the API a source can instead use a saved SSH key or a token from an environment variable), syncs it when you choose **Sync now**, and can publish a local skill into it as a commit — so everyone on the team works from the same reviewed set.
+**Team** skills come from a private git repository an admin adds under Settings → Marketplace → Installed → Sources with **+ Team repository**. PeckBoard clones it with the server's own git access (through the API a source can instead use a saved SSH key or a token from an environment variable), syncs it when you choose **Sync now**, and can publish a local skill into it as a commit — so everyone on the team works from the same reviewed set.
 
-**Public** skills come from the [PeckBoard/skills](https://github.com/PeckBoard/skills) repository. Every instance has it as a source out of the box; browse it under Settings → Skills → Browse, or [search it here](skills.html).
+**Public** skills come from the [PeckBoard/skills](https://github.com/PeckBoard/skills) repository. Every instance has it as a source out of the box; browse it under Settings → Marketplace → Browse, or [search it here](skills.html).
 
 ## Groups
 
-A _group_ bundles skills that are used together — "PR review skills" holds the review checklist, the security pass, and the commit-message guide. Give a session a group and it gets every skill in it, including skills added to the group later. Manage groups under Settings → Skills → Groups; team and public repos define their own groups in `groups/<slug>.json`.
+A _group_ bundles skills that are used together — "PR review skills" holds the review checklist, the security pass, and the commit-message guide. Give a session a group and it gets every skill in it, including skills added to the group later. Manage groups under Settings → Marketplace → Installed → Groups; team and public repos define their own groups in `groups/<slug>.json`.
 
 ## Versions
 
@@ -55,7 +55,7 @@ When you subscribe to a skill you choose either **Latest**, which moves to the n
 
 ## Subscribing
 
-Subscribing copies a team or public skill onto your instance so sessions can use it. On Settings → Skills → Browse, search the catalog, open a skill, and click **Subscribe**. From the [catalog page](skills.html), save your instance's address once and use the **Subscribe in PeckBoard** link on any skill — it opens the Skills settings on your instance with that skill ready to subscribe. Unsubscribing removes the copy; sessions that used it lose it the next time their agent starts.
+Subscribing copies a team or public skill onto your instance so sessions can use it. On Settings → Marketplace → Browse, search the catalog, open a skill, and click **Subscribe**. From the [catalog page](skills.html), save your instance's address once and use the **Subscribe in PeckBoard** link on any skill — it opens the Marketplace settings on your instance with that skill ready to subscribe. Unsubscribing removes the copy; sessions that used it lose it the next time their agent starts.
 
 ## Publishing a Skill
 
@@ -72,11 +72,11 @@ Published versions never change, on Peckboard Public or in a team repository. To
 
 You can't publish to a public skill someone else owns, but you can **fork** it: make your own copy, change it, and ask its author to take your changes.
 
-1. **Fork and edit.** On Settings → Skills → Browse, open a public skill and click **Fork and edit**. PeckBoard makes the fork on Peckboard Public and opens it in the skill editor. A fork is named `<skill>@<handle>` — for example `pr-review-checklist@alice` — and shows up on the Installed tab like any local skill. Publishing it publishes to the fork, never to the original.
+1. **Fork and edit.** On Settings → Marketplace → Browse, open a public skill and click **Fork and edit**. PeckBoard makes the fork on Peckboard Public and opens it in the skill editor. A fork is named `<skill>@<handle>` — for example `pr-review-checklist@alice` — and shows up on the Installed tab like any local skill. Publishing it publishes to the fork, never to the original.
 2. **Sync from original.** When the original gets new versions, open your fork and click **Sync from original** to bring them in. Publish your own edits to the fork first. If the original's changes clash with yours, nothing changes and PeckBoard tells you so.
 3. **Ask the author to merge.** Open your fork and click **Ask the author to merge…**, give it a title and a short description, and send it. Edits not yet on the fork are published to it first.
 
-Your **handle** is the name your forks carry. Set it under Settings → Skills → Merge requests (2 to 32 lowercase letters, digits, or dashes); until you do, Peckboard Public gives your install one like `k-1a2b3c4d`.
+Your **handle** is the name your forks carry. Set it under Settings → Marketplace → Installed → Merge requests (2 to 32 lowercase letters, digits, or dashes); until you do, Peckboard Public gives your install one like `k-1a2b3c4d`.
 
 The **Merge requests** tab lists **Incoming** requests (into skills you published) and **Outgoing** ones (from your forks), filtered by state: open, merged, closed, or all. A number on the tab shows how many incoming requests are open; PeckBoard checks every five minutes and sends a notification when a new one arrives. Open a request to read its changes as a diff, comment on it, and — for an incoming one — **Merge** it. Leave **Publish a new version** on to publish the merged text straight away as a patch, minor, or major version; turn it off to merge now and publish later. A request that says **Needs an update from the fork** no longer merges cleanly: its author has to sync the fork from the original and publish again. **Close request** turns it down without merging.
 
@@ -114,7 +114,7 @@ memory/<slug>.md                   shared team notes (frontmatter: title, update
 index.json                         generated list of skills, versions, and groups
 ```
 
-`memory/` holds short shared notes the whole team's agents can read and update — conventions, decisions, where things live — managed under Settings → Skills → Team memory or with the `team_memory_*` tools. Publishing a skill writes a new version folder and pushes a commit; notes are committed the same way, so the repository's history is the audit log.
+`memory/` holds short shared notes the whole team's agents can read and update — conventions, decisions, where things live — managed under Settings → Marketplace → Installed → Team memory or with the `team_memory_*` tools. Publishing a skill writes a new version folder and pushes a commit; notes are committed the same way, so the repository's history is the audit log.
 
 ## No Proprietary Content
 

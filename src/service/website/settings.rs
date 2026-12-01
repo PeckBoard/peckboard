@@ -1,4 +1,4 @@
-//! "Let the websites make changes directly" (Settings → Websites), and the
+//! "Let the websites make changes directly" (Settings → Marketplace → Website account), and the
 //! allow-list of direct action kinds.
 
 use peckboard_skill_format::actions::{ActionClass, ActionKind, CLASSIFICATION};

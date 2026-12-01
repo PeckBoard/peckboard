@@ -463,7 +463,7 @@ pub async fn run_server(
     // install is registered with the websites, for install requests from
     // them (push + `hub-web-install-requests`). Skipped with
     // PECKBOARD_NO_RESUME=1 like the other schedulers; the Merge requests
-    // tab and Settings → Websites still check on demand.
+    // tab and Settings → Marketplace → Requests still check on demand.
     if !no_resume {
         crate::service::skills::collab::spawn_poller(
             state.db.clone(),

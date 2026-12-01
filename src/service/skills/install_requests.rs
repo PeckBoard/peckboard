@@ -1,7 +1,7 @@
 //! "Install to my PeckBoard" on the hosted sites (skills / assistant
 //! `.peckboard.com`). The site cannot reach this server, so the hub queues a
 //! request for this install's key; this server fetches its pending requests
-//! with signed calls ([`HubClient`]), shows them under Settings → Websites,
+//! with signed calls ([`HubClient`]), shows them under Settings → Marketplace → Requests,
 //! and an admin installs or declines each one **here**. The outcome is
 //! reported back with another signed call. Contract in
 //! `peckboard-skills-hub/API.md` → "Install Requests".

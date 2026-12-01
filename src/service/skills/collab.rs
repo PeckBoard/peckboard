@@ -282,7 +282,7 @@ pub async fn set_handle(
     let handle = Some(str_field(&out, "handle"))
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| handle.to_string());
-    // "This PeckBoard" in Settings → Websites shows the saved record.
+    // "This PeckBoard" in Settings → Marketplace → Website account shows the saved record.
     super::web_login::refresh_local_identity(db, None, Some(&handle)).await?;
     Ok(json!({ "public_key": key_of(&identity), "handle": handle }))
 }

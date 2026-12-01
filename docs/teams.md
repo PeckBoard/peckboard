@@ -11,7 +11,7 @@ identified by a key that server created for itself and never shares.
 
 Teams live under **Settings → Teams** and can be managed by admins.
 
-> In Settings → Skills, a "team source" is a shared git repository of
+> In Settings → Marketplace, a "team source" is a shared git repository of
 > skills. That is a separate feature; a team of servers does not need one.
 
 ## Create a Team

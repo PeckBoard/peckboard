@@ -238,7 +238,7 @@ pub(super) fn signed_out_block(sentence: &str) -> String {
     )
 }
 
-const NEXT_STEP: &str = "<p>Open your PeckBoard → <strong>Settings → Websites</strong>. It will ask you to confirm before anything is installed.</p>";
+const NEXT_STEP: &str = "<p>Open your PeckBoard → <strong>Settings → Marketplace → Requests</strong>. It will ask you to confirm before anything is installed.</p>";
 
 fn date(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0)
@@ -520,7 +520,7 @@ pub async fn requests_page(
         st.query_map(params![s.public_key, LIST_LIMIT], row_from)?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let lead = "<p class=\"lead\">What you asked to install from the PeckBoard sites. Your PeckBoard asks you to confirm each one under <strong>Settings → Websites</strong>; nothing is installed before that.</p>";
+    let lead = "<p class=\"lead\">What you asked to install from the PeckBoard sites. Your PeckBoard asks you to confirm each one under <strong>Settings → Marketplace → Requests</strong>; nothing is installed before that.</p>";
     let list = if rows.is_empty() {
         r#"<p class="muted">You have not asked to install anything yet. Open a skill or an assistant and press <strong>Install to my PeckBoard</strong>.</p>"#.to_string()
     } else {

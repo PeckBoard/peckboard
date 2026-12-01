@@ -299,7 +299,7 @@ async fn install_round_trip_across_sites() {
         page.contains("Request sent") && page.contains(NEXT),
         "{page}"
     );
-    assert!(page.contains("Settings → Websites"));
+    assert!(page.contains("Settings → Marketplace → Requests"));
     let (preset_id, r, _) = t
         .install(OTHER, &assistants, "assistant", "good-preset")
         .await;
