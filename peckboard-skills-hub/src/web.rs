@@ -52,6 +52,7 @@ pub mod live;
 pub mod market;
 pub mod pages;
 pub mod teams;
+pub mod versions;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS web_logins (
@@ -117,6 +118,8 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/", get(pages::home))
         .route("/s/{name}", get(market::skill_page))
         .route("/a/{name}", get(market::preset_page))
+        .route("/m/{name}", get(market::memory_page))
+        .route("/assistants/{name}/versions", get(versions::versions_page))
         .route("/web/me", get(dashboard::overview))
         .route("/web/me/act", post(dashboard::act_without_script))
         .route("/web/me/{part}", get(dashboard::part))

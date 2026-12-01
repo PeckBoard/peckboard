@@ -13,13 +13,14 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
-use peckboard_skill_format::format::{self, Category};
+use peckboard_skill_format::format::{self, Category, DepKind, DepSource, PresetDependency};
 
 use super::dashboard;
 use super::install::{self, ItemKind};
 use super::pages::{self, Ctx, Nav, Site, esc, href, render_wide, thousands};
 use crate::Hub;
 use crate::api::ApiResult;
+use crate::store::IndexSkill;
 
 /// Items per page.
 pub const PAGE_SIZE: usize = 24;
@@ -28,7 +29,7 @@ const RECENT_SECS: i64 = 30 * 86_400;
 /// Most `cat` / `works` values read from a query.
 const MAX_MULTI: usize = 8;
 
-/// One marketplace entry, from the two indexes plus the install counter.
+/// One marketplace entry, from the three indexes plus the install counter.
 pub struct Item {
     pub kind: ItemKind,
     pub name: String,
@@ -49,65 +50,66 @@ pub struct Item {
     /// Presets only.
     pub color: Option<String>,
     pub assistant_name: String,
+    /// Memory items only: notes in the newest listed version.
+    pub notes: u32,
+    /// Presets only: the parts the newest listed version brings.
+    pub requires: Vec<PresetDependency>,
 }
 
 impl Item {
-    fn href(&self) -> String {
+    pub(super) fn href(&self) -> String {
         self.kind.page(&self.name)
     }
 }
 
-/// Every listed skill and preset.
+/// Every listed skill, preset and memory item.
 pub fn items(hub: &Hub) -> ApiResult<Vec<Item>> {
     let skills = hub.index()?;
     let presets = hub.assistants_index()?;
+    let memories = hub.memory_index()?;
     let store = hub.store();
     let counts = store.install_counts()?;
-    let mut out = Vec::with_capacity(skills.skills.len() + presets.skills.len());
+    let mut out =
+        Vec::with_capacity(skills.skills.len() + presets.skills.len() + memories.skills.len());
+    let build = |kind: ItemKind, s: IndexSkill, author: String| Item {
+        kind,
+        installs: counts.get(&s.name).copied().unwrap_or(0),
+        title: s.name.clone(),
+        name: s.name,
+        description: s.description,
+        author,
+        latest: s.latest.unwrap_or_default(),
+        versions: s.versions,
+        category: s.category,
+        works_with: s.works_with,
+        updated: pages::unix_of(&s.published_at),
+        tags: s.tags,
+        color: None,
+        assistant_name: String::new(),
+        notes: 0,
+        requires: Vec::new(),
+    };
     for s in skills.skills {
         let author = match store.skill_owner(&s.name)? {
             Some(k) => store.handle(&k)?,
             None => String::new(),
         };
-        out.push(Item {
-            kind: ItemKind::Skill,
-            installs: counts.get(&s.name).copied().unwrap_or(0),
-            title: s.name.clone(),
-            name: s.name,
-            description: s.description,
-            author,
-            latest: s.latest.unwrap_or_default(),
-            versions: s.versions,
-            category: s.category,
-            works_with: s.works_with,
-            updated: pages::unix_of(&s.published_at),
-            tags: s.tags,
-            color: None,
-            assistant_name: String::new(),
-        });
+        out.push(build(ItemKind::Skill, s, author));
     }
     for a in presets.skills {
-        let s = a.skill;
-        out.push(Item {
-            kind: ItemKind::Assistant,
-            installs: counts.get(&s.name).copied().unwrap_or(0),
-            title: if a.title.trim().is_empty() {
-                s.name.clone()
-            } else {
-                a.title
-            },
-            name: s.name,
-            description: s.description,
-            author: a.author,
-            latest: s.latest.unwrap_or_default(),
-            versions: s.versions,
-            category: s.category,
-            works_with: s.works_with,
-            updated: pages::unix_of(&s.published_at),
-            tags: s.tags,
-            color: Some(a.color),
-            assistant_name: a.assistant_name,
-        });
+        let mut item = build(ItemKind::Assistant, a.skill, a.author);
+        if !a.title.trim().is_empty() {
+            item.title = a.title;
+        }
+        item.color = Some(a.color);
+        item.assistant_name = a.assistant_name;
+        item.requires = a.requires;
+        out.push(item);
+    }
+    for m in memories.skills {
+        let mut item = build(ItemKind::Memory, m.skill, m.author);
+        item.notes = m.notes;
+        out.push(item);
     }
     Ok(out)
 }
@@ -125,6 +127,7 @@ fn kind_word(k: ItemKind) -> &'static str {
     match k {
         ItemKind::Skill => "skill",
         ItemKind::Assistant => "assistant",
+        ItemKind::Memory => "memory",
     }
 }
 
@@ -402,6 +405,7 @@ pub fn browse(hub: &Hub, ctx: &Ctx, params: &[(String, String)]) -> ApiResult<Re
     let on_server = dashboard::on_server(hub, ctx)?;
     let mut pending: HashSet<String> = install::pending_names(hub, ctx, ItemKind::Skill)?;
     pending.extend(install::pending_names(hub, ctx, ItemKind::Assistant)?);
+    pending.extend(install::pending_names(hub, ctx, ItemKind::Memory)?);
     let now = chrono::Utc::now().timestamp();
     let count_where = |skip: Facet, pred: &dyn Fn(&Item) -> bool| {
         all.iter()
@@ -414,6 +418,7 @@ pub fn browse(hub: &Hub, ctx: &Ctx, params: &[(String, String)]) -> ApiResult<Re
         (None, "All"),
         (Some(ItemKind::Skill), "Skills"),
         (Some(ItemKind::Assistant), "Assistants"),
+        (Some(ItemKind::Memory), "Memory"),
     ]
     .into_iter()
     .map(|(k, label)| {
@@ -558,9 +563,10 @@ pub fn browse(hub: &Hub, ctx: &Ctx, params: &[(String, String)]) -> ApiResult<Re
     let mut chips: Vec<(String, String)> = Vec::new();
     if f.kind != f.default_kind {
         let label = match f.kind {
-            None => "Skills and assistants",
+            None => "Everything",
             Some(ItemKind::Skill) => "Skills",
             Some(ItemKind::Assistant) => "Assistants",
+            Some(ItemKind::Memory) => "Memory",
         };
         chips.push((label.into(), f.with(|c| c.kind = c.default_kind)));
     }
@@ -640,7 +646,12 @@ pub fn browse(hub: &Hub, ctx: &Ctx, params: &[(String, String)]) -> ApiResult<Re
                 };
                 let dot = it.color.as_deref().map(pages::dot).unwrap_or_default();
                 format!(
-                    r#"<li><a class="it" href="{href}"><span class="it-top"><span class="mo" aria-hidden="true">{ini}</span><span class="k">{kind}</span></span><h3>{dot}{title}</h3><p>{desc}</p><span class="m"><span>@{author}</span><span>v{ver}</span>{right}</span></a></li>"#,
+                    r#"<li><a class="it" href="{href}"><span class="it-top"><span class="mo" aria-hidden="true">{ini}</span><span class="k">{kind}</span></span><h3>{dot}{title}</h3><p>{desc}</p><span class="m"><span>@{author}</span><span>v{ver}</span>{notes}{right}</span></a></li>"#,
+                    notes = if it.kind == ItemKind::Memory {
+                        format!("<span>{} note{}</span>", it.notes, plural(it.notes as u64))
+                    } else {
+                        String::new()
+                    },
                     href = esc(&it.href()),
                     ini = esc(&pages::initials(&it.title)),
                     kind = kind_word(it.kind),
@@ -686,7 +697,7 @@ pub fn browse(hub: &Hub, ctx: &Ctx, params: &[(String, String)]) -> ApiResult<Re
         _ => "Search skills and assistants",
     };
     let body = format!(
-        r#"<div class="w"><section class="hero"><p class="eb">Marketplace · {published} published</p><h1>Instructions your agents can install. <span>Shared by people who use them.</span></h1><p class="lede">Find a skill or an assistant, send it to your PeckBoard, and confirm it there.</p><form class="bar" method="get" action="/" role="search">{hidden}<label class="sr" for="q">{what}</label><input id="q" name="q" type="search" value="{q}" placeholder="{what}"><button type="submit" class="sm">Search</button></form></section><div class="layout">{rail}<div><div class="tools"><span class="count" role="status">{total} result{s}</span>{chips_html}<nav class="sort" aria-label="Sort">Sort: {sort}</nav></div>{grid}{pager}</div></div></div>"#,
+        r#"<div class="w"><section class="hero"><p class="eb">Marketplace · {published} published</p><h1>Instructions your agents can install. <span>Shared by people who use them.</span></h1><p class="lede">Find a skill, an assistant or a memory, send it to your PeckBoard, and confirm it there.</p><form class="bar" method="get" action="/" role="search">{hidden}<label class="sr" for="q">{what}</label><input id="q" name="q" type="search" value="{q}" placeholder="{what}"><button type="submit" class="sm">Search</button></form></section><div class="layout">{rail}<div><div class="tools"><span class="count" role="status">{total} result{s}</span>{chips_html}<nav class="sort" aria-label="Sort">Sort: {sort}</nav></div>{grid}{pager}</div></div></div>"#,
         published = thousands(all.len() as u64),
         hidden = hidden_fields(&pairs, &["q"]),
         q = esc(&f.q),
@@ -732,6 +743,15 @@ pub async fn preset_page(
     item_page(&hub, &headers, &uri, ItemKind::Assistant, &name)
 }
 
+pub async fn memory_page(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    item_page(&hub, &headers, &uri, ItemKind::Memory, &name)
+}
+
 /// The status line under the install button. Card B's script updates it
 /// from `install_request` events (`data-live-*`); without script the page
 /// is right when it is loaded.
@@ -741,6 +761,131 @@ fn status_line(class: &str, kind: ItemKind, name: &str, request: &str, text: &st
         kind = kind.as_str(),
         name = esc(name),
         request = esc(request),
+    )
+}
+
+/// A preset's "Comes with" list: every part, by what the hub may show of it.
+/// A part from the hub is described and says when the signed-in server has
+/// it already; a team part is a name and "<team> members only" and nothing
+/// else (the hub never has its content).
+fn comes_with(
+    hub: &Hub,
+    ctx: &Ctx,
+    all: &[Item],
+    requires: &[PresetDependency],
+    on_server: &HashSet<String>,
+) -> ApiResult<String> {
+    if requires.is_empty() {
+        return Ok(String::new());
+    }
+    let server = ctx.server_name().to_string();
+    let mut rows = String::new();
+    for d in requires {
+        let part_kind = match d.kind {
+            DepKind::Skill => ItemKind::Skill,
+            DepKind::Memory => ItemKind::Memory,
+        };
+        let found = (d.source == DepSource::Hub)
+            .then(|| all.iter().find(|i| i.kind == part_kind && i.name == d.name))
+            .flatten();
+        let word = d.kind.as_str();
+        let (tile, title, small, right, class) = match (&d.source, found) {
+            (DepSource::Hub, Some(it)) => {
+                let title = match d.kind {
+                    DepKind::Memory => {
+                        format!("Memory · {} note{}", it.notes, plural(it.notes as u64))
+                    }
+                    DepKind::Skill => it.title.clone(),
+                };
+                let have = ctx.signed_in.is_some() && on_server.contains(&d.name);
+                let (right, class) = if have {
+                    (format!("✓ on {server}"), "v have")
+                } else {
+                    (format!("{word} · v{}", d.version), "v")
+                };
+                (
+                    pages::initials(&it.title),
+                    format!(r#"<a href="{}">{}</a>"#, esc(&it.href()), esc(&title)),
+                    it.description.clone(),
+                    right,
+                    class,
+                )
+            }
+            (DepSource::Team(id), _) => {
+                let team = {
+                    let store = hub.store();
+                    crate::listing::find_public(&store, id)?.map(|(t, _)| t.name)
+                };
+                (
+                    pages::initials(&d.name),
+                    esc(&d.name),
+                    format!("A {word} kept in a team's own source."),
+                    format::members_only_label(team.as_deref()),
+                    "v",
+                )
+            }
+            _ => (
+                pages::initials(&d.name),
+                esc(&d.name),
+                "No longer listed. It is left out when installing.".to_string(),
+                format!("{word} · v{}", d.version),
+                "v",
+            ),
+        };
+        rows.push_str(&format!(
+            r#"<li><span class="mo" aria-hidden="true">{tile}</span><div><strong>{title}</strong><small>{small}</small></div><span class="{class}">{right}</span></li>"#,
+            tile = esc(&tile),
+            small = esc(&small),
+            right = esc(&right),
+        ));
+    }
+    Ok(format!(r#"<h2>Comes with</h2><ul class="inc">{rows}</ul>"#))
+}
+
+fn plural(n: u64) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// The preset panel's counts: what an install brings.
+fn bundle_counts(
+    all: &[Item],
+    requires: &[PresetDependency],
+    on_server: &HashSet<String>,
+    signed_in: bool,
+) -> String {
+    let skills: Vec<&PresetDependency> = requires
+        .iter()
+        .filter(|d| d.kind == DepKind::Skill)
+        .collect();
+    let new = skills
+        .iter()
+        .filter(|d| d.source == DepSource::Hub && !on_server.contains(&d.name))
+        .count();
+    let skills_text = if signed_in && !skills.is_empty() {
+        format!("{} ({new} new)", skills.len())
+    } else {
+        skills.len().to_string()
+    };
+    let mut notes = 0u64;
+    let mut team_memory = false;
+    for d in requires.iter().filter(|d| d.kind == DepKind::Memory) {
+        match d.source {
+            DepSource::Hub => {
+                notes += all
+                    .iter()
+                    .find(|i| i.kind == ItemKind::Memory && i.name == d.name)
+                    .map_or(0, |i| i.notes as u64)
+            }
+            _ => team_memory = true,
+        }
+    }
+    let notes_text = match (notes, team_memory) {
+        (0, true) => "team members only".to_string(),
+        (n, true) => format!("{n} + team only"),
+        (n, false) => n.to_string(),
+    };
+    format!(
+        r#"<div class="ln"><span>Assistant</span><strong>1</strong></div><div class="ln"><span>Skills</span><strong>{skills_text}</strong></div><div class="ln"><span>Memory notes</span><strong>{notes_text}</strong></div>"#
     )
 }
 
@@ -758,11 +903,7 @@ fn item_page(
     let Some(it) = all.iter().find(|i| i.kind == kind && i.name == name) else {
         return Ok(pages::not_found_page(&ctx, what));
     };
-    let fkind = match kind {
-        ItemKind::Skill => format::Kind::Skill,
-        ItemKind::Assistant => format::Kind::Assistant,
-    };
-    let Some(doc) = latest_doc(hub, fkind, name, &it.latest)? else {
+    let Some(doc) = latest_doc(hub, kind.format_kind(), name, &it.latest)? else {
         return Ok(pages::not_found_page(&ctx, what));
     };
     let dates: HashMap<String, String> = hub
@@ -773,12 +914,22 @@ fn item_page(
         .collect();
     let now = chrono::Utc::now().timestamp();
     let server = ctx.server_name().to_string();
+    let on_server = dashboard::on_server(hub, &ctx)?;
+    let notes = match kind {
+        ItemKind::Memory => format::parse_memory_notes(&doc.body).unwrap_or_default(),
+        _ => Vec::new(),
+    };
 
     // The install panel.
+    let hint = match kind {
+        ItemKind::Memory => " You pick which assistant gets it when you confirm.",
+        ItemKind::Assistant if !it.requires.is_empty() => " You confirm everything at once.",
+        _ => "",
+    };
     let control = match &ctx.signed_in {
         None => install::signed_out_block("Sign in with your PeckBoard to install this."),
         Some(s) => {
-            let on = dashboard::on_server(hub, &ctx)?.contains(name);
+            let on = on_server.contains(name);
             let pending = install::pending_id(hub, &s.public_key, kind, name)?;
             match (on, pending) {
                 (true, _) => status_line(" ok", kind, name, "", &format!("On {}.", esc(&server))),
@@ -805,7 +956,7 @@ fn item_page(
                         name,
                         "",
                         &format!(
-                            "Not on {} yet. You confirm it inside PeckBoard before anything is installed.",
+                            "Not on {} yet. You confirm it inside PeckBoard before anything is installed.{hint}",
                             esc(&server)
                         )
                     ),
@@ -829,8 +980,31 @@ fn item_page(
             )
         })
         .collect();
+    let counts = match kind {
+        ItemKind::Assistant => {
+            bundle_counts(&all, &it.requires, &on_server, ctx.signed_in.is_some())
+        }
+        ItemKind::Memory => format!(
+            r#"<div class="ln"><span>Notes</span><strong>{}</strong></div><div class="ln"><span>Install into</span><strong>an assistant</strong></div>"#,
+            notes.len()
+        ),
+        ItemKind::Skill => String::new(),
+    };
+    let all_versions = if kind == ItemKind::Assistant {
+        format!(
+            r#"<p class="note"><a href="/assistants/{}/versions">What changed in each version</a></p>"#,
+            esc(name)
+        )
+    } else {
+        String::new()
+    };
+    let warning = if kind == ItemKind::Skill {
+        ""
+    } else {
+        r#"<p class="note">Everything here was written by users. Read it before you install it.</p>"#
+    };
     let panel = format!(
-        r#"<aside class="panel" aria-label="Install"><p class="lbl">Installs version {ver} (the newest)</p>{control}<h2 class="rh">Versions</h2><ul class="vers">{versions}</ul></aside>"#,
+        r#"<aside class="panel" aria-label="Install">{counts}<p class="lbl">Installs version {ver} (the newest)</p>{control}{warning}<h2 class="rh">Versions</h2><ul class="vers">{versions}</ul>{all_versions}</aside>"#,
         ver = esc(&it.latest),
     );
 
@@ -847,6 +1021,11 @@ fn item_page(
                 .join(", ")
         )
     };
+    let works = if kind == ItemKind::Memory {
+        String::new()
+    } else {
+        format!("<h2>Works with</h2><p>{works}</p>")
+    };
     let tags = if it.tags.is_empty() {
         String::new()
     } else {
@@ -857,23 +1036,58 @@ fn item_page(
             .collect();
         format!(r#"<h2>Tags</h2><ul class="tags">{li}</ul>"#)
     };
-    let (extra, text_heading, text) = match kind {
+    let pre = |heading: &str, text: &str| {
+        format!(r#"<h2>{heading}</h2><pre class="doc">{}</pre>"#, esc(text))
+    };
+    let (before, text) = match kind {
         ItemKind::Skill => (
             String::new(),
-            format!("Instructions (version {})", esc(&it.latest)),
-            doc.body.clone(),
+            pre(
+                &format!("Instructions (version {})", esc(&it.latest)),
+                &doc.body,
+            ),
         ),
         ItemKind::Assistant => {
             let preset = format::parse_preset_body(&doc.body);
-            let suggested = if it.assistant_name.trim().is_empty() {
-                String::new()
-            } else {
-                format!("<h2>Suggested name</h2><p>{}</p>", esc(&it.assistant_name))
-            };
-            (suggested, "Its job".to_string(), preset.job)
+            let mut before = comes_with(hub, &ctx, &all, &it.requires, &on_server)?;
+            if !it.assistant_name.trim().is_empty() {
+                before.push_str(&format!(
+                    "<h2>Suggested name</h2><p>{}</p>",
+                    esc(&it.assistant_name)
+                ));
+            }
+            (before, pre("Its job", &preset.job))
+        }
+        ItemKind::Memory => {
+            let rows: String = notes
+                .iter()
+                .map(|n| {
+                    format!(
+                        r#"<li><span>{}</span><p>{}</p></li>"#,
+                        esc(&n.category),
+                        esc(&n.text)
+                    )
+                })
+                .collect();
+            (
+                String::new(),
+                format!(
+                    r#"<h2>All {} note{}</h2><ul class="memrows">{rows}</ul>"#,
+                    notes.len(),
+                    plural(notes.len() as u64)
+                ),
+            )
         }
     };
-    let category = if ctx.site == Site::Team {
+    let crumb = if kind == ItemKind::Memory {
+        let mut pairs: Vec<(String, String)> = ctx
+            .site_param()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        pairs.push(("type".into(), "memory".into()));
+        format!(r#"<a href="{}">Memory</a>"#, esc(&href("/", &pairs)))
+    } else if ctx.site == Site::Team {
         esc(it.category.label())
     } else {
         let mut pairs: Vec<(String, String)> = ctx
@@ -891,9 +1105,27 @@ fn item_page(
             esc(it.category.label())
         )
     };
+    let used_by = if kind == ItemKind::Memory {
+        let n = all
+            .iter()
+            .filter(|a| {
+                a.requires.iter().any(|d| {
+                    d.kind == DepKind::Memory && d.source == DepSource::Hub && d.name == name
+                })
+            })
+            .count();
+        format!(
+            " · {} note{} · used by {n} assistant{}",
+            notes.len(),
+            plural(notes.len() as u64),
+            plural(n as u64)
+        )
+    } else {
+        String::new()
+    };
     let dot = it.color.as_deref().map(pages::dot).unwrap_or_default();
     let body = format!(
-        r#"<div class="w"><nav class="crumb" aria-label="Breadcrumb"><a href="{market}">Marketplace</a> / {category} / {name}</nav><div class="dh"><span class="mo" aria-hidden="true">{ini}</span><div><h1>{dot}{title}</h1><div class="pub">{what} · @{author} · v{ver} · {installs} install{s} · updated {updated}</div></div></div><div class="dgrid"><div class="prose"><p class="lead">{desc}</p>{extra}<h2>Works with</h2><p>{works}</p>{tags}<h2>{text_heading}</h2><pre class="doc">{text}</pre></div>{panel}</div></div>"#,
+        r#"<div class="w"><nav class="crumb" aria-label="Breadcrumb"><a href="{market}">Marketplace</a> / {crumb} / {name}</nav><div class="dh"><span class="mo" aria-hidden="true">{ini}</span><div><h1>{dot}{title}</h1><div class="pub">{what} · @{author} · v{ver}{used_by} · {installs} install{s} · updated {updated}</div></div></div><div class="dgrid"><div class="prose"><p class="lead">{desc}</p>{before}{works}{tags}{text}</div>{panel}</div></div>"#,
         market = esc(&ctx.marketplace_link()),
         name = esc(name),
         ini = esc(&pages::initials(&it.title)),
@@ -901,10 +1133,9 @@ fn item_page(
         author = esc(&it.author),
         ver = esc(&it.latest),
         installs = thousands(it.installs),
-        s = if it.installs == 1 { "" } else { "s" },
+        s = plural(it.installs),
         updated = esc(&pages::ago(it.updated, now)),
         desc = esc(&it.description),
-        text = esc(&text),
     );
     Ok(render_wide(&ctx, StatusCode::OK, &it.title, &body))
 }

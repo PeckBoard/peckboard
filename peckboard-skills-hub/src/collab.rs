@@ -102,7 +102,7 @@ fn unsupported_kind() -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
         "unsupported_kind",
-        "Assistant presets can't be forked or merged into. Publish your own preset instead.",
+        "Only skills can be forked or merged into. Publish your own instead.",
     )
 }
 
@@ -973,7 +973,8 @@ async fn merge(
                     "Merged SKILL.md: invalid group slug '{g}'."
                 )));
             }
-            let findings = guard::check_skill(&doc, &NoSecrets);
+            let mut findings = guard::check_skill(&doc, &NoSecrets);
+            findings.extend(crate::api::changelog_findings(&text)?);
             if !findings.is_empty() {
                 return Err(content_findings(findings));
             }

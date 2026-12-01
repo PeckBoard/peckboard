@@ -225,11 +225,24 @@ requires: # in the preset body's frontmatter; written only when non-empty
   hub, whatever the preset's scope. Publishing order: parts to their own
   sources first, then the preset.
 - **What the hub resolves**: only `hub` parts. On publish each must name a
-  listed (not yanked or taken down) version of that kind, else
-  `unresolved_dependency` 400 with the line. The hub has no memory store
-  yet, so a `memory … hub` part is always `unresolved_dependency`. A
-  `team:` part is never resolved, fetched or stored by the hub, and never
-  makes it refuse a public preset.
+  listed (not yanked or taken down) version of that kind (a skill or a
+  memory item), else `unresolved_dependency` 400 with the line. A `local`
+  part is `invalid_preset`. A `team:` part is never resolved, fetched or
+  stored by the hub, and never makes it refuse a public preset.
+- **Changelog**: any published document may carry the optional frontmatter
+  list `changes:` (`format::changelog`: at most 12 lines of 1–200
+  characters, no control characters, else `bad_request`). It is screened
+  like the body, shown on the versions page, and not part of `SkillDoc`.
+- **Versions page** (`/assistants/<name>/versions`): listed versions, newest
+  first (at most 30), each with its `changes` plus what the document shows
+  changed from the version before (parts added, dropped, moved; new job
+  text). The owner has an Unpublish button per version (`unpublish` with
+  `version`).
+- **Unpublishing a version** (the website's `unpublish` action with
+  `version`; on the hub a yank) hides it from the indexes, the versions
+  page, new installs and new presets' hub parts. A server that pinned it can
+  still fetch `ASSISTANT.md` / `SKILL.md` / `MEMORY.md` for that version.
+  Publishing a new version is the ordinary publish with a higher version.
 - **Listing**: `/assistants/index.json` entries gain `requires` (always an
   array, `[]` when none) and the preset page lists every part, each as
   `{kind, name, version, source}`. The document says them, so a part's name
@@ -278,12 +291,21 @@ storage, versions, sources and content guard as a skill.
   `guard::scan_note` (= `scan` + `scan_personal`: phone numbers, a password
   or PIN written in words, street addresses). A server exporting an
   assistant's memory unticks every flagged note; the user may tick it back
-  for a private item. Publishing to a team or the hub still runs the
-  content guard over the whole document.
-- **Hub**: not stored yet. `POST /api/publish` of a `kind: memory` document
-  is `unsupported_kind` 400 until the hub has a memory store; a
-  `memory … hub` preset part is `unresolved_dependency` (above). Team
-  sources carry memory items today.
+- **Hub** (stores them since this section): `POST /api/publish` of a
+  `kind: memory` document needs a `valid_name`, no fork name, no `groups`,
+  and notes that pass `parse_memory_notes` (`invalid_memory` 400). The
+  content check is `guard::check_memory_item` (the skill check plus
+  `scan_personal` over the notes), so a phone number, password or street
+  address refuses the item (`content_findings`).
+  - `GET /memory/index.json`: the `/index.json` shape (`groups` always
+    `[]`); each entry adds `notes` (count in the newest listed version) and
+    `author`.
+  - `GET /memory/<name>/<version>/MEMORY.md`: the stored document, cached
+    like `SKILL.md`; 404 for another kind's name. Memory items are never in
+    `/index.json` or `/assistants/index.json`.
+  - Yank, takedown and ban work as for a skill. `POST /api/fork` is
+    `unsupported_kind`.
+    sources carry memory items today.
 - **Installing** a memory item into an assistant (PeckBoard, not the hub)
   adds each note to that assistant's own notes, never expiring, marked with
   where it came from (`memory:<name>@<version>`) and keeping its category, so
@@ -694,17 +716,17 @@ without `?site=` shows it too): skills and assistant presets in one
 catalog. Filters are query parameters, applied on the server (so a
 filtered view is a link), all optional and repeatable where noted:
 
-| Parameter | Values                                                                         |
-| --------- | ------------------------------------------------------------------------------ |
-| `q`       | search text (name, title, description, tags, publisher)                        |
-| `type`    | `all`, `skill`, `assistant` (default: `assistant` on `assistant.`, else `all`) |
-| `cat`     | a `format::Category` id; repeatable (any of them)                              |
-| `works`   | a `works_with` id; repeatable (any of them)                                    |
-| `missing` | `1`: "Not on my PeckBoard" (signed in only)                                    |
-| `recent`  | `1`: newest listed version at most 30 days old                                 |
-| `by`      | a publisher handle                                                             |
-| `sort`    | `installs` (default), `newest`, `name`                                         |
-| `page`    | 1-based; 24 items a page                                                       |
+| Parameter | Values                                                                                   |
+| --------- | ---------------------------------------------------------------------------------------- |
+| `q`       | search text (name, title, description, tags, publisher)                                  |
+| `type`    | `all`, `skill`, `assistant`, `memory` (default: `assistant` on `assistant.`, else `all`) |
+| `cat`     | a `format::Category` id; repeatable (any of them)                                        |
+| `works`   | a `works_with` id; repeatable (any of them)                                              |
+| `missing` | `1`: "Not on my PeckBoard" (signed in only)                                              |
+| `recent`  | `1`: newest listed version at most 30 days old                                           |
+| `by`      | a publisher handle                                                                       |
+| `sort`    | `installs` (default), `newest`, `name`                                                   |
+| `page`    | 1-based; 24 items a page                                                                 |
 
 Malformed values are dropped (never echoed into a link). The filter rail's
 options are links that toggle one parameter, with counts that leave that
@@ -713,11 +735,14 @@ facet out; the publisher is a GET form. Active filters show as chips whose
 state and paging.
 
 **Item pages**: `/s/<name>` (skill: description, works with, tags, the
-`SKILL.md` body) and `/a/<name>` (preset: suggested name, its job), with
+`SKILL.md` body), `/a/<name>` (preset: "Comes with" list of its parts,
+suggested name, its job; the panel counts what an install brings; team
+parts show name and "<team> members only" and nothing else) and
+`/m/<name>` (memory item: every note with its category), with
 the publisher, newest version, install count, last update, a version list
 with dates and the install panel (Install Requests). Its status line is
 `<div class="st" role="status" data-live-topic="install_request"
-data-live-kind="skill|assistant" data-live-name="<name>"
+data-live-kind="skill|assistant|memory" data-live-name="<name>"
 data-live-request="<pending id or empty>">` with a `<span data-live-text>`.
 
 **Teams**: `/` on `team.` lists the publicly listed teams (search with
@@ -727,7 +752,13 @@ state line carries `data-live-topic="join_request" data-live-team="<id>"`.
 
 **My PeckBoard** (signed in; a sign-in prompt otherwise): `/web/me`
 (overview: status, counts, recent activity) and `/web/me/skills`,
-`/assistants`, `/teams` (with join requests), `/published`, `/activity`.
+`/assistants`, `/memory`, `/teams` (with join requests), `/published`,
+`/activity`. **Assistants** shows where each came from, its installed
+version, an update pill, Update / Rename / Versions / Edit job / Delete
+(all but Rename confirmed in PeckBoard) and the assistants this server
+published. **Memory** lists installed memory items (Update, Remove).
+**Published** lists versions and installs, links the versions page, says a
+new version is finished in PeckBoard, and Unpublish.
 They show the key's own server only: from its newest dashboard snapshot
 (Server Live Channel) when there is one, else from what the hub knows
 (its teams in the hub's log copy, its published items, its install
@@ -797,10 +828,10 @@ All server-rendered, no JavaScript, the same layout and headers as the
 other pages. State-changing forms check `Origin` (this host only) and the
 form's `csrf` token (the same token as the sign-out form).
 
-- On `/s/<name>` and `/a/<name>`, for a listed item only and only of the
-  kind that page is about: signed in → a **Send to <server>** button, a
-  form `POST /web/install` with hidden fields `csrf`, `kind` (`skill` |
-  `assistant`) and `name`; when a request for that item is already
+- On `/s/<name>`, `/a/<name>` and `/m/<name>`, for a listed item only and
+  only of the kind that page is about: signed in → a **Send to <server>**
+  button, a form `POST /web/install` with hidden fields `csrf`, `kind`
+  (`skill` | `assistant` | `memory`) and `name`; when a request for that item is already
   pending, "Waiting for you to confirm in your PeckBoard" instead; when the
   server already has it, "On <server>". Signed out → "Sign in with your
   PeckBoard to install this." with the sign-in button. Marketplace cards
@@ -836,7 +867,7 @@ The signed headers above; the `GET` signs the empty body.
 - `GET /api/web/install-requests` → 200
   `{requests: [{id, kind, name, version, site, browser, created_at}]}`:
   this key's `pending` requests, oldest first. `id` is 24 hex digits;
-  `kind` is `skill` or `assistant`; `version` is the version that was
+  `kind` is `skill`, `assistant` or `memory`; `version` is the version that was
   listed when the visitor pressed Install; `site` is the hub host it was
   pressed on (e.g. `skills.peckboard.com`); `browser` a label like
   `Firefox on Linux`; `created_at` RFC 3339 UTC. Cheap enough to poll.
@@ -1140,9 +1171,14 @@ Server → hub (at most 256 KiB each, checked by `ServerToHub::parse`):
 - `dashboard` after `hello`, on `want_dashboard`, and on change (at most
   every 2 s): `{generated_at, server_label, version, items: [{kind, name,
 version, enabled, update_available?}], assistants: [{id, name, job,
-color, is_default}], teams: [{team_id, name, role, members, listed,
+color, is_default, origin?, origin_version?, edited?, update_available?,
+skills?, notes?}], teams: [{team_id, name, role, members, listed,
 requests: [{request_id, label, source, code, created_at}]}],
-pending_confirmations}`. Bounded (`live::DashboardSnapshot::validate`):
+pending_confirmations}`. An assistant's optional fields say which preset
+  (`origin`, its name) and `origin_version` it was installed from, whether
+  it was `edited` here, the `update_available` version, and how many
+  `skills` and memory `notes` it has; a server that doesn't know them leaves
+  them out. Bounded (`live::DashboardSnapshot::validate`):
   1,000 items, 16 assistants, 20 teams, 50 requests per team. `code` is the
   comparison code the server computed (invite verification code or public
   request code). The hub keeps only the newest snapshot per key, **in memory

@@ -409,7 +409,7 @@ pub struct DashItem {
     pub update_available: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DashAssistant {
     pub id: String,
@@ -418,6 +418,24 @@ pub struct DashAssistant {
     /// `#rrggbb`, or empty.
     pub color: String,
     pub is_default: bool,
+    /// The preset it was installed from (its name), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The preset version installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_version: Option<String>,
+    /// The job or notes were changed here since it was installed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+    /// The newest listed preset version when newer than `origin_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+    /// How many skills are attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<u32>,
+    /// How many memory notes it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -474,6 +492,12 @@ impl DashboardSnapshot {
                 !valid_ref_id(&a.id)
                     || !short_text(&a.name, crate::actions::MAX_ASSISTANT_NAME_CHARS)
                     || a.job.chars().count() > crate::actions::MAX_ASSISTANT_JOB_CHARS
+                    || a.origin
+                        .as_deref()
+                        .is_some_and(|o| !crate::format::valid_skill_name(o))
+                    || [&a.origin_version, &a.update_available]
+                        .into_iter()
+                        .any(|v| v.as_deref().is_some_and(|v| !short_text(v, 64)))
                     || !(a.color.is_empty() || crate::format::valid_color(&a.color))
             })
         {
@@ -526,6 +550,10 @@ mod tests {
                 job: "Keep the board tidy.".into(),
                 color: "#22c55e".into(),
                 is_default: true,
+                origin: Some("project-manager".into()),
+                origin_version: Some("1.0.0".into()),
+                edited: true,
+                ..Default::default()
             }],
             teams: vec![DashTeam {
                 team_id: TEAM.into(),

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use peckboard_skill_format::format::{self, Kind, SkillDoc};
+use peckboard_skill_format::format::{self, Kind, PresetDependency, SkillDoc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +202,9 @@ pub struct IndexAssistant {
     pub color: String,
     /// The publisher's handle.
     pub author: String,
+    /// The skills and memory the newest listed version brings.
+    #[serde(default)]
+    pub requires: Vec<PresetDependency>,
 }
 
 /// `/assistants/index.json`: the [`RepoIndex`] shape, so a client reads it
@@ -211,6 +214,27 @@ pub struct AssistantIndex {
     pub schema: u32,
     pub generated_at: Option<String>,
     pub skills: Vec<IndexAssistant>,
+    pub groups: Vec<IndexGroup>,
+}
+
+/// One `/memory/index.json` entry: a skill-index entry plus what a card
+/// shows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IndexMemory {
+    #[serde(flatten)]
+    pub skill: IndexSkill,
+    /// How many notes the newest listed version holds.
+    pub notes: u32,
+    /// The publisher's handle.
+    pub author: String,
+}
+
+/// `/memory/index.json`: the [`RepoIndex`] shape; `groups` is always empty.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MemoryIndex {
+    pub schema: u32,
+    pub generated_at: Option<String>,
+    pub skills: Vec<IndexMemory>,
     pub groups: Vec<IndexGroup>,
 }
 
@@ -1153,6 +1177,7 @@ impl Store {
             entry.groups.clear();
             skills.push(IndexAssistant {
                 skill: entry,
+                requires: preset.dependencies().unwrap_or_default(),
                 title: preset.title,
                 assistant_name: preset.assistant_name,
                 color: preset.color,
@@ -1160,6 +1185,32 @@ impl Store {
             });
         }
         Ok(AssistantIndex {
+            schema: 1,
+            generated_at: Some(crate::now_rfc3339()),
+            skills,
+            groups: Vec::new(),
+        })
+    }
+
+    /// `/memory/index.json`: the listed memory items.
+    pub fn memory_index(&self, repos: &Repos) -> anyhow::Result<MemoryIndex> {
+        let mut skills = Vec::new();
+        for (mut entry, doc) in self.listed(repos, Kind::Memory)? {
+            let notes = doc
+                .and_then(|d| format::parse_memory_notes(&d.body).ok())
+                .map_or(0, |n| n.len() as u32);
+            let author = match self.skill_owner(&entry.name)? {
+                Some(k) => self.handle(&k)?,
+                None => String::new(),
+            };
+            entry.groups.clear();
+            skills.push(IndexMemory {
+                skill: entry,
+                notes,
+                author,
+            });
+        }
+        Ok(MemoryIndex {
             schema: 1,
             generated_at: Some(crate::now_rfc3339()),
             skills,

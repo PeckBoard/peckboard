@@ -892,6 +892,42 @@ pub fn check_part_scopes(p: &PresetBody, preset: &Scope) -> Result<(), String> {
     Ok(())
 }
 
+/// Most changelog lines one version carries.
+pub const MAX_CHANGES: usize = 12;
+/// Longest changelog line, in chars.
+pub const MAX_CHANGE_CHARS: usize = 200;
+
+/// A version's changelog: the optional frontmatter list `changes:`. It is
+/// not part of [`SkillDoc`] (a document without it renders byte-identically
+/// as before); the hub reads it from the stored text. Empty when absent.
+pub fn changelog(text: &str) -> Result<Vec<String>, String> {
+    let (fm, _) = split_frontmatter(text);
+    let items = match fm.get("changes") {
+        None => return Ok(Vec::new()),
+        Some(FmValue::Scalar(s)) if s.trim().is_empty() => return Ok(Vec::new()),
+        Some(FmValue::Scalar(_)) => return Err("changes must be a list".into()),
+        Some(FmValue::List(items)) => items,
+    };
+    if items.len() > MAX_CHANGES {
+        return Err(format!("changes can have at most {MAX_CHANGES} lines"));
+    }
+    items
+        .iter()
+        .map(|line| {
+            let line = line.trim();
+            if line.is_empty()
+                || line.chars().count() > MAX_CHANGE_CHARS
+                || line.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "each change must be one line of 1 to {MAX_CHANGE_CHARS} characters"
+                ));
+            }
+            Ok(line.to_string())
+        })
+        .collect()
+}
+
 /// A team-memory note (`memory/<slug>.md`, frontmatter `title`, `updated`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MemoryDoc {
@@ -1452,5 +1488,23 @@ mod tests {
         assert!(parse_memory_notes(&long).is_err());
         let many = "- fact: x\n".repeat(MAX_MEMORY_NOTES + 1);
         assert!(parse_memory_notes(&many).is_err());
+    }
+
+    #[test]
+    fn a_changelog_is_a_bounded_list_read_from_the_frontmatter() {
+        let doc = |extra: &str| format!("---\nname: a\nversion: 1.0.0\n{extra}---\nbody\n");
+        assert_eq!(changelog(&doc("")).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            changelog(&doc(
+                "changes:\n  - Reminders twice a day\n  - \"Quiet: at night\"\n"
+            ))
+            .unwrap(),
+            ["Reminders twice a day", "Quiet: at night"]
+        );
+        assert!(changelog(&doc("changes: yes\n")).is_err());
+        let many = "changes:\n".to_string() + &"  - x\n".repeat(MAX_CHANGES + 1);
+        assert!(changelog(&doc(&many)).is_err());
+        let long = format!("changes:\n  - {}\n", "x".repeat(MAX_CHANGE_CHARS + 1));
+        assert!(changelog(&doc(&long)).is_err());
     }
 }

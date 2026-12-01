@@ -1342,3 +1342,148 @@ footer.site p {
     height: 44px;
   }
 }
+
+/* memory items, preset bundles and versions */
+.panel .ln {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--mut);
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+}
+.panel .ln:first-child {
+  border-top: 0;
+}
+.panel .ln strong {
+  color: var(--fg);
+  font-weight: 500;
+  text-align: right;
+}
+p.note,
+details.more > p.note {
+  color: var(--dim);
+  font: 12.5px var(--mono);
+  margin: 12px 0 0;
+}
+details.more > p.note {
+  max-width: 280px;
+}
+.inc {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.inc li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 14px;
+  border-top: 1px solid var(--line);
+}
+.inc li:first-child {
+  border-top: 0;
+}
+.inc .mo {
+  width: 30px;
+  height: 30px;
+  font-size: 11px;
+}
+.inc strong {
+  display: block;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.inc small {
+  display: block;
+  color: var(--mut);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.inc .v {
+  font: 12px var(--mono);
+  color: var(--dim);
+  text-align: right;
+}
+.inc .v.have {
+  color: var(--acc);
+}
+.memrows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.memrows li {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr);
+  gap: 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.memrows span {
+  font: 11px var(--mono);
+  color: var(--dim);
+  text-transform: uppercase;
+  padding-top: 3px;
+}
+.memrows p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.chg {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px;
+  margin: 0 0 10px;
+}
+.chg > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.chg > div strong {
+  font: 600 13px var(--mono);
+}
+.chg > div small {
+  color: var(--dim);
+  font: 12px var(--mono);
+}
+.chg > div form {
+  margin-left: auto;
+}
+.chg ul {
+  margin: 8px 0 0 18px;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 420px) {
+  .inc li {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .inc .v {
+    grid-column: 2;
+    text-align: left;
+  }
+  .memrows li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}
+
+/* stacked rows: a version pill sits under the name, not in the tile column */
+@media (max-width: 860px) {
+  .tr > span:not(.mo):not(.mono) {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+@media (max-width: 860px) {
+  .tr > span:empty {
+    display: none;
+  }
+}

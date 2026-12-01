@@ -68,16 +68,18 @@ enum Part {
     Overview,
     Skills,
     Assistants,
+    Memory,
     Teams,
     Published,
     Activity,
 }
 
 impl Part {
-    const ALL: [Part; 6] = [
+    const ALL: [Part; 7] = [
         Part::Overview,
         Part::Skills,
         Part::Assistants,
+        Part::Memory,
         Part::Teams,
         Part::Published,
         Part::Activity,
@@ -88,6 +90,7 @@ impl Part {
             Part::Overview => "overview",
             Part::Skills => "skills",
             Part::Assistants => "assistants",
+            Part::Memory => "memory",
             Part::Teams => "teams",
             Part::Published => "published",
             Part::Activity => "activity",
@@ -99,6 +102,7 @@ impl Part {
             Part::Overview => "Overview",
             Part::Skills => "Skills",
             Part::Assistants => "Assistants",
+            Part::Memory => "Memory",
             Part::Teams => "Teams",
             Part::Published => "Published",
             Part::Activity => "Activity",
@@ -346,7 +350,13 @@ fn hub_teams(hub: &Hub, key: &str) -> ApiResult<Vec<TeamView>> {
 /// contract (booleans `true`/`false`, numbers in decimal); the script reads
 /// them, signs the action and sends it. The class shown comes from the one
 /// classification table.
-fn act(ctx: &Ctx, kind: ActionKind, fields: &[(&str, &str)], button: &str, class: &str) -> String {
+pub(super) fn act(
+    ctx: &Ctx,
+    kind: ActionKind,
+    fields: &[(&str, &str)],
+    button: &str,
+    class: &str,
+) -> String {
     let csrf = ctx
         .signed_in
         .as_ref()
@@ -436,14 +446,16 @@ fn act_with_text(
 fn kind_str(k: Kind) -> &'static str {
     match k {
         Kind::Assistant => "assistant",
-        _ => "skill",
+        Kind::Memory => "memory",
+        Kind::Skill => "skill",
     }
 }
 
 fn item_page(kind: Kind, name: &str) -> String {
     match kind {
         Kind::Assistant => format!("/a/{name}"),
-        _ => format!("/s/{name}"),
+        Kind::Memory => format!("/m/{name}"),
+        Kind::Skill => format!("/s/{name}"),
     }
 }
 
@@ -530,6 +542,10 @@ fn page(hub: &Hub, headers: &HeaderMap, uri: &Uri, part: Part) -> ApiResult<Resp
             Part::Assistants => assistants_n
                 .map(|n| format!("<span>{n}</span>"))
                 .unwrap_or_default(),
+            Part::Memory => format!(
+                "<span>{}</span>",
+                mine.items.iter().filter(|i| i.kind == Kind::Memory).count()
+            ),
             Part::Teams if requests_n > 0 => {
                 format!(r#"<span class="bd" aria-label="{requests_n} waiting">{requests_n}</span>"#)
             }
@@ -573,6 +589,7 @@ fn page(hub: &Hub, headers: &HeaderMap, uri: &Uri, part: Part) -> ApiResult<Resp
         Part::Overview => overview_pane(&mine, &server, online, skills_n, assistants_n),
         Part::Skills => skills_pane(&ctx, &mine, &server),
         Part::Assistants => assistants_pane(&ctx, &mine, &server),
+        Part::Memory => memory_pane(&ctx, &mine, &server),
         Part::Teams => teams_pane(&ctx, &mine),
         Part::Published => published_pane(&ctx, &mine, &server),
         Part::Activity => activity_pane(&mine, &server),
@@ -787,7 +804,7 @@ fn skill_row(ctx: &Ctx, i: &ItemView) -> String {
 
 fn assistants_pane(ctx: &Ctx, mine: &Mine, server: &str) -> String {
     let lead = format!(
-        "The voice assistants on {}. A new name applies at once; a changed job and deleting are confirmed inside PeckBoard.",
+        "The voice assistants on {}. A new name applies at once; updates, a changed job and deleting are confirmed inside PeckBoard.",
         esc(server)
     );
     let head = ph(
@@ -805,72 +822,133 @@ fn assistants_pane(ctx: &Ctx, mine: &Mine, server: &str) -> String {
             ))
         ),
     );
+    let published: String = mine
+        .published
+        .iter()
+        .filter(|i| i.kind == ItemKind::Assistant)
+        .map(|i| published_row(ctx, i, server))
+        .collect();
+    let published = if published.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<h2 class="rh">Published by {}</h2><ul class="tbl">{published}</ul>"#,
+            esc(server)
+        )
+    };
     let Some(snap) = &mine.snap else {
-        return format!("{head}{}", note_no_snapshot(server, "assistants"));
+        return format!(
+            "{head}{}{published}",
+            note_no_snapshot(server, "assistants")
+        );
     };
     if snap.assistants.is_empty() {
         return format!(
-            r#"{head}<ul class="tbl"><li class="tr note">No assistants yet.</li></ul>"#
+            r#"{head}<ul class="tbl"><li class="tr note">No assistants yet.</li></ul>{published}"#
         );
     }
     let rows: String = snap
         .assistants
         .iter()
-        .map(|a| {
-            let dot = if a.color.is_empty() {
-                String::new()
-            } else {
-                pages::dot(&a.color)
-            };
-            let rename = act_with_text(
-                ctx,
-                ActionKind::RenameAssistant,
-                "Rename",
-                &[("assistant_id", &a.id)],
-                "name",
-                &format!("New name for {}", a.name),
-                &a.name,
-                peckboard_skill_format::actions::MAX_ASSISTANT_NAME_CHARS,
-                false,
-                "Rename",
-            );
-            let job = act_with_text(
-                ctx,
-                ActionKind::EditAssistantJob,
-                "Edit job",
-                &[("assistant_id", &a.id)],
-                "job",
-                &format!("Job of {}", a.name),
-                &a.job,
-                peckboard_skill_format::actions::MAX_ASSISTANT_JOB_CHARS,
-                true,
-                &format!("Send to {server}"),
-            );
-            let delete = if a.is_default {
-                String::new()
-            } else {
-                act(
-                    ctx,
-                    ActionKind::DeleteAssistant,
-                    &[("assistant_id", &a.id)],
-                    "Delete",
-                    "sm danger",
-                )
-            };
-            let job_short: String = a.job.chars().take(90).collect();
-            format!(
-                r#"<li class="tr" data-live-assistant="{id}">{tile}<div class="nm"><b>{dot}{name}</b><small>{from}</small></div><span class="mono">{job}</span><span class="mono">{from}</span><div class="acts">{rename}{jobform}{delete}</div></li>"#,
-                id = esc(&a.id),
-                tile = tile(&a.name),
-                name = esc(&a.name),
-                from = if a.is_default { "default" } else { "assistant" },
-                job = esc(&job_short),
-                jobform = job,
-            )
-        })
+        .map(|a| assistant_row(ctx, a, server))
         .collect();
     format!(
-        r#"{head}<ul class="tbl"><li class="tr h" aria-hidden="true"><span></span><span>Name</span><span>Job</span><span>Kind</span><span></span></li>{rows}</ul>"#
+        r#"{head}<ul class="tbl"><li class="tr h" aria-hidden="true"><span></span><span>Assistant</span><span>From</span><span>Version</span><span></span></li>{rows}</ul>{published}"#
+    )
+}
+
+fn assistant_row(ctx: &Ctx, a: &live::DashAssistant, server: &str) -> String {
+    let dot = if a.color.is_empty() {
+        String::new()
+    } else {
+        pages::dot(&a.color)
+    };
+    let mut about = vec![if a.is_default {
+        "default".to_string()
+    } else {
+        format!("answers to “{}”", a.name)
+    }];
+    if let Some(n) = a.skills {
+        about.push(format!("{n} skill{}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(n) = a.notes {
+        about.push(format!("{n} note{}", if n == 1 { "" } else { "s" }));
+    }
+    let from = match &a.origin {
+        Some(o) => format!(r#"<a href="/a/{}">{}</a>"#, esc(o), esc(o)),
+        None => "made here".to_string(),
+    };
+    let edited = if a.edited { " (edited)" } else { "" };
+    let version = match (&a.origin_version, &a.update_available) {
+        (Some(v), Some(new)) => format!(
+            r#"<span class="tg up">{} → {}{edited}</span>"#,
+            esc(v),
+            esc(new)
+        ),
+        (Some(v), None) => format!(r#"<span class="tg">{}{edited}</span>"#, esc(v)),
+        (None, _) => String::new(),
+    };
+    let update = match (&a.origin, &a.update_available) {
+        (Some(o), Some(_)) => act(
+            ctx,
+            ActionKind::Update,
+            &[("item_kind", "assistant"), ("name", o)],
+            "Update",
+            "sm pri",
+        ),
+        _ => String::new(),
+    };
+    let versions = a
+        .origin
+        .as_deref()
+        .map(|o| {
+            format!(
+                r#"<a class="btn sm" href="/assistants/{}/versions">Versions</a>"#,
+                esc(o)
+            )
+        })
+        .unwrap_or_default();
+    let rename = act_with_text(
+        ctx,
+        ActionKind::RenameAssistant,
+        "Rename",
+        &[("assistant_id", &a.id)],
+        "name",
+        &format!("New name for {}", a.name),
+        &a.name,
+        peckboard_skill_format::actions::MAX_ASSISTANT_NAME_CHARS,
+        false,
+        "Rename",
+    );
+    let job = act_with_text(
+        ctx,
+        ActionKind::EditAssistantJob,
+        "Edit job",
+        &[("assistant_id", &a.id)],
+        "job",
+        &format!("Job of {}", a.name),
+        &a.job,
+        peckboard_skill_format::actions::MAX_ASSISTANT_JOB_CHARS,
+        true,
+        &format!("Send to {server}"),
+    );
+    let delete = if a.is_default {
+        String::new()
+    } else {
+        act(
+            ctx,
+            ActionKind::DeleteAssistant,
+            &[("assistant_id", &a.id)],
+            "Delete",
+            "sm danger",
+        )
+    };
+    format!(
+        r#"<li class="tr" data-live-assistant="{id}">{tile}<div class="nm"><b>{dot}{name}</b><small>{about}</small></div><span class="mono">{from}</span><span>{version}</span><div class="acts">{update}{rename}{versions}{job}{delete}</div></li>"#,
+        id = esc(&a.id),
+        tile = tile(&a.name),
+        name = esc(&a.name),
+        about = esc(&about.join(" · ")),
     )
 }
 
@@ -1017,44 +1095,88 @@ fn teams_pane(ctx: &Ctx, mine: &Mine) -> String {
     )
 }
 
+/// One row of what the server published: installs, versions, and what can
+/// be done from here. A new version is written in PeckBoard, never here.
+fn published_row(ctx: &Ctx, i: &Item, server: &str) -> String {
+    let kind = i.kind.as_str();
+    let versions = if i.kind == ItemKind::Assistant {
+        format!("/assistants/{}/versions", i.name)
+    } else {
+        i.kind.page(&i.name)
+    };
+    format!(
+        r#"<li class="tr">{tile}<div class="nm"><b><a href="{href}">{title}</a></b><small>{kind} · public</small></div><span class="mono">{n} install{s} · {vn} version{vs}</span><span class="tg">v{ver}</span><div class="acts"><a class="btn sm" href="{versions}">Versions</a><details class="more"><summary class="btn sm">New version</summary><p class="note">Finish this in PeckBoard on {server}: open it there and publish a new version. This site can't write one.</p></details>{unpublish}</div></li>"#,
+        tile = tile(&i.title),
+        href = esc(&i.kind.page(&i.name)),
+        title = esc(&i.title),
+        n = thousands(i.installs),
+        s = if i.installs == 1 { "" } else { "s" },
+        vn = i.versions.len(),
+        vs = if i.versions.len() == 1 { "" } else { "s" },
+        ver = esc(&i.latest),
+        versions = esc(&versions),
+        server = esc(server),
+        unpublish = act(
+            ctx,
+            ActionKind::Unpublish,
+            &[("item_kind", kind), ("name", &i.name)],
+            "Unpublish",
+            "sm danger",
+        ),
+    )
+}
+
 fn published_pane(ctx: &Ctx, mine: &Mine, server: &str) -> String {
     let head = ph(
         "Published",
         &format!(
-            "What {} has shared on the marketplace. Unpublishing is confirmed inside PeckBoard.",
+            "What {} has shared on the marketplace. Unpublishing is confirmed inside PeckBoard; a server that pinned a version can still fetch it.",
             esc(server)
         ),
         "",
     );
     if mine.published.is_empty() {
         return format!(
-            r#"{head}<ul class="tbl"><li class="tr note">Nothing published yet. Publish a skill or an assistant from PeckBoard.</li></ul>"#
+            r#"{head}<ul class="tbl"><li class="tr note">Nothing published yet. Publish a skill, an assistant or a memory from PeckBoard.</li></ul>"#
         );
     }
     let rows: String = mine
         .published
         .iter()
-        .map(|i| {
-            let kind = i.kind.as_str();
-            format!(
-                r#"<li class="tr">{tile}<div class="nm"><b><a href="{href}">{title}</a></b><small>{kind} · public</small></div><span class="mono">{n} install{s}</span><span class="tg">v{ver}</span><div class="acts">{unpublish}</div></li>"#,
-                tile = tile(&i.title),
-                href = esc(&i.kind.page(&i.name)),
-                title = esc(&i.title),
-                n = thousands(i.installs),
-                s = if i.installs == 1 { "" } else { "s" },
-                ver = esc(&i.latest),
-                unpublish = act(
-                    ctx,
-                    ActionKind::Unpublish,
-                    &[("item_kind", kind), ("name", &i.name)],
-                    "Unpublish",
-                    "sm danger",
-                ),
-            )
-        })
+        .map(|i| published_row(ctx, i, server))
         .collect();
     format!("{head}<ul class=\"tbl\">{rows}</ul>")
+}
+
+fn memory_pane(ctx: &Ctx, mine: &Mine, server: &str) -> String {
+    let head = ph(
+        "Memory",
+        &format!(
+            "Memory items installed on {} from the marketplace. Updating and removing are confirmed inside PeckBoard.",
+            esc(server)
+        ),
+        "",
+    );
+    let note = if mine.snap.is_none() {
+        note_no_snapshot(server, "list of memory items")
+    } else {
+        String::new()
+    };
+    let rows: String = mine
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Memory)
+        .map(|i| skill_row(ctx, i))
+        .collect();
+    let table = if rows.is_empty() {
+        r#"<ul class="tbl"><li class="tr note">No memory installed from the marketplace yet.</li></ul>"#
+            .to_string()
+    } else {
+        format!(
+            r#"<ul class="tbl"><li class="tr h" aria-hidden="true"><span></span><span>Name</span><span>State</span><span>Version</span><span></span></li>{rows}</ul>"#
+        )
+    };
+    format!("{head}{note}{table}")
 }
 
 fn activity_pane(mine: &Mine, server: &str) -> String {

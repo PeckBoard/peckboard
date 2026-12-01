@@ -130,6 +130,7 @@ async fn assistants(state: &AppState) -> anyhow::Result<Vec<DashAssistant>> {
             job: a.job.chars().take(MAX_ASSISTANT_JOB_CHARS).collect(),
             color: a.color.filter(|c| valid_color(c)).unwrap_or_default(),
             is_default: a.is_default,
+            ..Default::default()
         })
         .collect())
 }

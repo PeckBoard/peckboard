@@ -49,6 +49,7 @@ const LIST_LIMIT: i64 = 100;
 pub enum ItemKind {
     Skill,
     Assistant,
+    Memory,
 }
 
 impl ItemKind {
@@ -56,6 +57,7 @@ impl ItemKind {
         match s {
             "skill" => Some(ItemKind::Skill),
             "assistant" => Some(ItemKind::Assistant),
+            "memory" => Some(ItemKind::Memory),
             _ => None,
         }
     }
@@ -64,6 +66,7 @@ impl ItemKind {
         match self {
             ItemKind::Skill => "skill",
             ItemKind::Assistant => "assistant",
+            ItemKind::Memory => "memory",
         }
     }
 
@@ -71,14 +74,24 @@ impl ItemKind {
         match self {
             ItemKind::Skill => "Skill",
             ItemKind::Assistant => "Assistant",
+            ItemKind::Memory => "Memory",
         }
     }
 
-    /// The item's page (both routes answer on every hub host).
+    /// The item's page (every route answers on every hub host).
     pub(super) fn page(self, name: &str) -> String {
         match self {
             ItemKind::Skill => format!("/s/{name}"),
             ItemKind::Assistant => format!("/a/{name}"),
+            ItemKind::Memory => format!("/m/{name}"),
+        }
+    }
+
+    pub(super) fn format_kind(self) -> Kind {
+        match self {
+            ItemKind::Skill => Kind::Skill,
+            ItemKind::Assistant => Kind::Assistant,
+            ItemKind::Memory => Kind::Memory,
         }
     }
 }
@@ -127,6 +140,12 @@ fn listed_version(hub: &Hub, kind: ItemKind, name: &str) -> ApiResult<Option<Str
             .into_iter()
             .find(|a| a.skill.name == name)
             .and_then(|a| a.skill.latest),
+        ItemKind::Memory => hub
+            .memory_index()?
+            .skills
+            .into_iter()
+            .find(|m| m.skill.name == name)
+            .and_then(|m| m.skill.latest),
     })
 }
 
@@ -408,10 +427,7 @@ pub async fn install(
         &HubToServer::InstallRequest {
             request: InstallRequestInfo {
                 id: id.clone(),
-                kind: match kind {
-                    ItemKind::Skill => Kind::Skill,
-                    ItemKind::Assistant => Kind::Assistant,
-                },
+                kind: kind.format_kind(),
                 name: name.clone(),
                 version,
                 site,
@@ -707,10 +723,9 @@ pub async fn report_result(
             [&id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let kind = match ItemKind::parse(&kind) {
-            Some(ItemKind::Assistant) => peckboard_skill_format::format::Kind::Assistant,
-            _ => peckboard_skill_format::format::Kind::Skill,
-        };
+        let kind = ItemKind::parse(&kind)
+            .unwrap_or(ItemKind::Skill)
+            .format_kind();
         store.record_install(kind, &name, &key)?;
     }
     let state = if req.result == "installed" {

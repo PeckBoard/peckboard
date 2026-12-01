@@ -322,6 +322,17 @@ pub fn skill_meta(doc: &SkillDoc) -> String {
 pub fn check_skill<S: SecretValues + ?Sized>(doc: &SkillDoc, secrets: &S) -> Vec<Finding> {
     scan_document(&skill_meta(doc), &doc.body, secrets)
 }
+
+/// What a memory item must pass before it is published: [`check_skill`]
+/// plus the personal-detail scan a server runs on every note (phone numbers,
+/// passwords in words, street addresses). Findings keep body line numbers.
+pub fn check_memory_item<S: SecretValues + ?Sized>(doc: &SkillDoc, secrets: &S) -> Vec<Finding> {
+    let mut out = check_skill(doc, secrets);
+    out.extend(scan_personal(&doc.body));
+    out.sort_by_key(|f| f.line);
+    out
+}
+
 fn phone_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?:\+|\b)\(?\d[\d \t().-]{6,}\d\b").expect("phone"))

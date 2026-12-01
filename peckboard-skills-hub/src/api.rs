@@ -128,6 +128,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
             "/assistants/{name}/{version}/ASSISTANT.md",
             get(assistant_md),
         )
+        .route("/memory/index.json", get(memory_index))
+        .route("/memory/{name}/{version}/MEMORY.md", get(memory_md))
         .route("/api/challenge", get(challenge))
         .route("/api/publish", post(publish))
         .route("/api/yank", post(yank))
@@ -207,6 +209,18 @@ async fn assistant_md(
     Path((name, version)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     served_doc(&hub, format::Kind::Assistant, &name, &version)
+}
+
+async fn memory_index(State(hub): State<Arc<Hub>>) -> ApiResult<Response> {
+    let idx = hub.memory_index()?;
+    Ok(([(header::CACHE_CONTROL, "public, max-age=60")], Json(idx)).into_response())
+}
+
+async fn memory_md(
+    State(hub): State<Arc<Hub>>,
+    Path((name, version)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    served_doc(&hub, format::Kind::Memory, &name, &version)
 }
 
 /// A released version of `name`, only when the name is of `kind`: a preset
@@ -385,6 +399,43 @@ struct PublishResponse {
     url: String,
 }
 
+/// Every `hub` part of a preset must name a listed (not yanked or taken
+/// down) version of that kind. Team parts are never resolved or fetched.
+fn resolve_hub_parts(store: &crate::store::Store, doc: &format::SkillDoc) -> ApiResult<()> {
+    let preset = format::parse_preset_body(&doc.body);
+    for part in preset.hub_dependencies().map_err(ApiError::bad_request)? {
+        let kind = match part.kind {
+            format::DepKind::Skill => format::Kind::Skill,
+            format::DepKind::Memory => format::Kind::Memory,
+        };
+        let listed = store.skill(&part.name)?.is_some_and(|r| r.kind == kind)
+            && store
+                .version(&part.name, &part.version)?
+                .is_some_and(|v| !v.yanked && !v.removed);
+        if !listed {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "unresolved_dependency",
+                format!(
+                    "The hub has no listed version for '{}'. Publish that part first.",
+                    part.line()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A bounded `changes:` list, screened like the rest of the document.
+pub(crate) fn changelog_findings(text: &str) -> ApiResult<Vec<Finding>> {
+    let changes =
+        format::changelog(text).map_err(|e| ApiError::bad_request(format!("SKILL.md: {e}.")))?;
+    Ok(guard::scan(&changes.join("\n"), &NoSecrets)
+        .into_iter()
+        .map(|f| Finding { line: 0, ..f })
+        .collect())
+}
+
 async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response> {
     let raw = read_body(body, MAX_REQUEST_BYTES).await?;
     let req: PublishRequest = serde_json::from_slice(&raw).map_err(|e| {
@@ -427,32 +478,44 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
         )));
     }
     let fork = format::split_fork_name(&doc.name).is_some();
-    if doc.kind == format::Kind::Memory {
-        // No memory store on the hub yet: a memory item stays in a team
-        // source or on its server until the hub lists them.
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "unsupported_kind",
-            "The hub doesn't take memory items yet. Share it with a team instead.",
-        ));
-    }
-    if doc.kind == format::Kind::Assistant {
+    if doc.kind != format::Kind::Skill {
         // Forks and merge requests are skill-only for now.
+        let what = kind_phrase(doc.kind);
         if fork {
-            return Err(ApiError::bad_request(
-                "An assistant preset can't have a fork name (name@handle).",
-            ));
+            return Err(ApiError::bad_request(format!(
+                "Only a skill can have a fork name (name@handle), not {what}."
+            )));
         }
         if !doc.groups.is_empty() {
-            return Err(ApiError::bad_request(
-                "An assistant preset can't be in a skill group. Remove the groups line.",
-            ));
+            return Err(ApiError::bad_request(format!(
+                "Only a skill can be in a group, not {what}. Remove the groups line."
+            )));
         }
-        format::validate_preset(&format::parse_preset_body(&doc.body)).map_err(|e| {
+    }
+    if doc.kind == format::Kind::Assistant {
+        let preset = format::parse_preset_body(&doc.body);
+        let invalid = |e: String| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_preset",
                 format!("Assistant preset: {e}."),
+            )
+        };
+        format::validate_preset(&preset).map_err(invalid)?;
+        // No part wider than the hub: nothing `local`.
+        format::check_part_scopes(&preset, &format::Scope::Public).map_err(invalid)?;
+    }
+    if doc.kind == format::Kind::Memory {
+        if !format::valid_name(&doc.name) {
+            return Err(ApiError::bad_request(
+                "A memory item's name: lowercase letters, digits and dashes.",
+            ));
+        }
+        format::parse_memory_notes(&doc.body).map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_memory",
+                format!("Memory item: {e}."),
             )
         })?;
     }
@@ -521,8 +584,15 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
             ),
         ));
     }
+    if doc.kind == format::Kind::Assistant {
+        resolve_hub_parts(&store, &doc)?;
+    }
     // Over the whole document: a preset's title and job are in its body.
-    let findings = guard::check_skill(&doc, &NoSecrets);
+    let mut findings = match doc.kind {
+        format::Kind::Memory => guard::check_memory_item(&doc, &NoSecrets),
+        _ => guard::check_skill(&doc, &NoSecrets),
+    };
+    findings.extend(changelog_findings(&req.skill_md)?);
     if !findings.is_empty() {
         return Err(content_findings(findings));
     }

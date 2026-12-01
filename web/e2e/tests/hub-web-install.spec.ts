@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { mkdtempSync } from 'node:fs'
@@ -369,5 +370,116 @@ test.describe('website install requests', () => {
       skills: { name: string; source_id: string | null }[]
     }
     expect(skills.skills.some((s) => s.name === SKILL && s.source_id)).toBe(false)
+  })
+})
+
+/**
+ * The hub website itself (the real hub binary, shared with teams.spec.ts):
+ * an assistant bundle page and its versions page. Documents are published
+ * straight to the hub the way PeckBoard does it.
+ */
+test.describe('hub assistant bundle pages', () => {
+  const hubUrl = process.env.PECKBOARD_E2E_TEAM_HUB ?? ''
+  test.skip(!hubUrl, 'the hub binary is not built')
+
+  const publishMessage = (nonce: string, md: string) =>
+    `peckboard-skills-publish-v1\n${nonce}\n${createHash('sha256').update(md).digest('hex')}`
+  const stamp = Date.now().toString(36)
+  const part = `scenes-${stamp}`
+  const preset = `house-${stamp}`
+  const publisher = generateKeyPairSync('ed25519')
+  const spki = publisher.publicKey.export({ type: 'spki', format: 'der' })
+  const rawKey = Buffer.from(spki.subarray(spki.length - 32))
+
+  async function publish(request: APIRequestContext, md: string) {
+    const challenge = (await (
+      await request.get(`${hubUrl}/api/challenge?public_key=${rawKey.toString('base64url')}`)
+    ).json()) as { nonce: string; pow_difficulty: number }
+    let pow = 0
+    const zeroBits = (digest: Buffer) => {
+      let bits = 0
+      for (const byte of digest) {
+        if (byte) return bits + Math.clz32(byte) - 24
+        bits += 8
+      }
+      return bits
+    }
+    while (
+      zeroBits(createHash('sha256').update(`${challenge.nonce}${pow}`).digest()) <
+      challenge.pow_difficulty
+    )
+      pow += 1
+    const message = publishMessage(challenge.nonce, md)
+    const res = await request.post(`${hubUrl}/api/publish`, {
+      data: {
+        skill_md: md,
+        public_key: rawKey.toString('base64'),
+        nonce: challenge.nonce,
+        pow: String(pow),
+        signature: sign(null, Buffer.from(message), publisher.privateKey).toString('base64'),
+      },
+    })
+    expect(res.status(), await res.text()).toBe(201)
+  }
+
+  const skillMd = [
+    '---',
+    `name: ${part}`,
+    'description: Builds smart home scenes',
+    'version: 1.0.0',
+    'tags: []',
+    'groups: []',
+    '---',
+    'Build the scene.',
+    '',
+  ].join('\n')
+  const presetMd = (version: string, changes: string[], job: string) =>
+    [
+      '---',
+      `name: ${preset}`,
+      'description: Runs the house',
+      `version: ${version}`,
+      'tags: []',
+      'groups: []',
+      'kind: assistant',
+      ...(changes.length ? ['changes:', ...changes.map((c) => `  - ${c}`)] : []),
+      '---',
+      '---',
+      'title: House Keeper',
+      'assistant_name: Hex',
+      'color: "#22c55e"',
+      'requires:',
+      `  - skill ${part} 1.0.0 hub`,
+      '  - memory house-notes 1.0.0 team:0123456789abcdef0123456789abcdef',
+      '---',
+      job,
+      '',
+    ].join('\n')
+
+  test.beforeAll(async ({ request }) => {
+    if (!hubUrl) return
+    await publish(request, skillMd)
+    await publish(request, presetMd('1.0.0', [], 'Look after the house.'))
+    await publish(request, presetMd('1.1.0', ['Quieter at night'], 'Look after the house quietly.'))
+  })
+
+  test('the assistant page lists what comes with it, and each version what changed', async ({
+    page,
+  }) => {
+    await page.goto(`${hubUrl}/a/${preset}`)
+    await expect(page.getByRole('heading', { name: 'Comes with' })).toBeVisible()
+    const parts = page.locator('ul.inc')
+    await expect(parts).toContainText(part)
+    await expect(parts).toContainText('Builds smart home scenes')
+    // A team part: its name and who may have it, never its content.
+    await expect(parts).toContainText('house-notes')
+    await expect(parts).toContainText('Team members only')
+
+    await page.getByRole('link', { name: 'What changed in each version' }).click()
+    await expect(page).toHaveURL(`${hubUrl}/assistants/${preset}/versions`)
+    const newest = page.getByRole('region', { name: 'Version 1.1.0' })
+    await expect(newest).toContainText('Quieter at night')
+    await expect(newest).toContainText('New job text')
+    await expect(page.getByRole('region', { name: 'Version 1.0.0' })).toContainText('First version')
   })
 })

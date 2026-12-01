@@ -87,6 +87,7 @@ pub fn repos_dir(data_dir: &std::path::Path) -> PathBuf {
 
 type IndexCache = Option<((i64, i64), store::RepoIndex)>;
 type AssistantCache = Option<((i64, i64), store::AssistantIndex)>;
+type MemoryCache = Option<((i64, i64), store::MemoryIndex)>;
 
 /// The running hub: config, the store, the repos, the in-memory nonce
 /// table and the live sockets.
@@ -98,6 +99,7 @@ pub struct Hub {
     /// Open sockets, presence and pending action results (memory only).
     pub live: live::Live,
     assistants_cache: Mutex<AssistantCache>,
+    memory_cache: Mutex<MemoryCache>,
     index_cache: Mutex<IndexCache>,
 }
 
@@ -117,6 +119,7 @@ impl Hub {
             nonces: Mutex::new(auth::Nonces::default()),
             live: live::Live::default(),
             assistants_cache: Mutex::new(None),
+            memory_cache: Mutex::new(None),
             index_cache: Mutex::new(None),
         }))
     }
@@ -171,14 +174,30 @@ impl Hub {
         Ok(idx)
     }
 
-    /// Drop the cached `index.json` and `assistants/index.json` (after a
-    /// write).
+    /// `/memory/index.json`, cached like [`Hub::index`].
+    pub fn memory_index(&self) -> anyhow::Result<store::MemoryIndex> {
+        let store = self.store();
+        let stamp = store.change_stamp()?;
+        let mut cache = self.memory_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((s, idx)) = cache.as_ref()
+            && *s == stamp
+        {
+            return Ok(idx.clone());
+        }
+        let idx = store.memory_index(&self.repos)?;
+        *cache = Some((stamp, idx.clone()));
+        Ok(idx)
+    }
+
+    /// Drop the cached `index.json`, `assistants/index.json` and
+    /// `memory/index.json` (after a write).
     pub fn invalidate_index(&self) {
         *self.index_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self
             .assistants_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+        *self.memory_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// `https://<domain>/skills/<name>/<version>/SKILL.md`.
