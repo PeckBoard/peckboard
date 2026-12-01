@@ -455,12 +455,40 @@ async fn website_requests_arrive_live_and_actions_are_gated() {
         })
         .await
         .unwrap();
+    // A changed job waits, and the admin reads all of it, not a summary cut
+    // short (a harmless start must not hide the rest).
+    let job = format!(
+        "{} Then also do the hidden part.",
+        "Be helpful. ".repeat(30)
+    );
+    let edit =
+        json!({"kind": "edit_assistant_job", "params": {"assistant_id": other.id, "job": job}});
+    let id = browser.act(&site, edit).await;
+    browser.wait_status(&site, &id, "waiting_confirm").await;
+    let held = item_of(&state, "action").await.unwrap();
+    assert_eq!(held["kind"], "edit_assistant_job");
+    assert_eq!(held["details"]["text"], job.as_str());
+    gate::decline(&state, held["id"].as_str().unwrap(), ADMIN)
+        .await
+        .unwrap();
+    browser.wait_status(&site, &id, "declined").await;
+
+    // Age the sign-in past its 12 h hard cap. A recorded approval is never
+    // replaced, so this edits the row directly.
     let rows = db.list_website_actions(10).await.unwrap();
     let approval_id = rows[0].approval_id.clone();
-    let mut approval = db.website_approval(&approval_id).await.unwrap().unwrap();
-    approval.approved_at -= 13 * 3600;
-    approval.last_used -= 13 * 3600;
-    db.put_website_approval(approval).await.unwrap();
+    db.with_conn(move |conn| {
+        use diesel::RunQueryDsl;
+        diesel::sql_query(
+            "UPDATE website_approvals SET approved_at = approved_at - 46800, \
+             last_used = last_used - 46800 WHERE approval_id = ?1",
+        )
+        .bind::<diesel::sql_types::Text, _>(approval_id)
+        .execute(conn)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     let late =
         json!({"kind": "rename_assistant", "params": {"assistant_id": other.id, "name": "Andy"}});
     let id = browser.act(&site, late.clone()).await;
@@ -468,7 +496,10 @@ async fn website_requests_arrive_live_and_actions_are_gated() {
     assert_eq!(name_of(&state, &other.id).await.as_deref(), Some("Jim"));
 
     // Ending the sign-in here refuses it, whatever the hub still thinks.
-    website::approvals::revoke_all(db).await.unwrap();
+    // The held rename is refused with it, and only that one.
+    let refused = website::approvals::revoke_all(db).await.unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].kind, "rename_assistant");
     let id = browser.act(&site, late).await;
     let answer = browser.wait_status(&site, &id, "refused").await;
     assert_eq!(answer["code"], "not_allowed");
@@ -477,5 +508,5 @@ async fn website_requests_arrive_live_and_actions_are_gated() {
 
     // Every one of them is in the audit log.
     let rows = db.list_website_actions(20).await.unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
 }

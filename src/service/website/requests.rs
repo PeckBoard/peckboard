@@ -154,6 +154,9 @@ pub async fn combined(state: &AppState) -> Value {
                 if !targets.is_empty() {
                     item["assistants"] = targets.into();
                 }
+                if let Some(details) = super::exec::details(&row.params) {
+                    item["details"] = details;
+                }
                 items.push(item);
             }
         }

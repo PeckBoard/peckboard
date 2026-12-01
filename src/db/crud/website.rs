@@ -76,26 +76,41 @@ const ACTION_COLUMNS: &str = "id, action_id, approval_id, site, browser, kind, p
      signature, status, code, message, created_at, decided_at, decided_by";
 
 impl Db {
-    /// Record an approval (replacing one with the same id).
+    /// Record an approval. An id already on file is never replaced: a hub
+    /// answering with a used id must not revive a revoked sign-in, swap its
+    /// key or restart its hard cap. The same approval recorded again (same
+    /// key, still live) is accepted unchanged.
     pub async fn put_website_approval(&self, a: WebsiteApproval) -> anyhow::Result<()> {
         self.with_conn(move |conn| {
-            diesel::sql_query(format!(
-                "INSERT OR REPLACE INTO website_approvals ({APPROVAL_COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            let n = diesel::sql_query(format!(
+                "INSERT INTO website_approvals ({APPROVAL_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT (approval_id) DO NOTHING"
             ))
-            .bind::<Text, _>(a.approval_id)
-            .bind::<Text, _>(a.browser_alg)
-            .bind::<Text, _>(a.browser_key)
-            .bind::<Text, _>(a.fingerprint)
-            .bind::<Text, _>(a.host)
-            .bind::<Text, _>(a.browser)
-            .bind::<Text, _>(a.approved_by)
+            .bind::<Text, _>(&a.approval_id)
+            .bind::<Text, _>(&a.browser_alg)
+            .bind::<Text, _>(&a.browser_key)
+            .bind::<Text, _>(&a.fingerprint)
+            .bind::<Text, _>(&a.host)
+            .bind::<Text, _>(&a.browser)
+            .bind::<Text, _>(&a.approved_by)
             .bind::<BigInt, _>(a.approved_at)
             .bind::<BigInt, _>(a.last_used)
             .bind::<BigInt, _>(a.expires_at)
             .bind::<Nullable<BigInt>, _>(a.revoked_at)
             .execute(conn)?;
-            Ok(())
+            if n == 1 {
+                return Ok(());
+            }
+            let existing: Vec<WebsiteApproval> = diesel::sql_query(format!(
+                "SELECT {APPROVAL_COLUMNS} FROM website_approvals WHERE approval_id = ?1"
+            ))
+            .bind::<Text, _>(&a.approval_id)
+            .load(conn)?;
+            match existing.first() {
+                Some(e) if e.revoked_at.is_none() && e.fingerprint == a.fingerprint => Ok(()),
+                _ => anyhow::bail!("that sign-in id was already used; sign in again"),
+            }
         })
         .await
     }
@@ -174,12 +189,14 @@ impl Db {
     }
 
     /// Append an audit row. `Ok(false)` when its `(approval_id, nonce)` was
-    /// already used: the unique index is the replay guard.
+    /// already used: the unique index is the replay guard. Only uniqueness
+    /// conflicts are ignored; a CHECK or NOT NULL violation is an error.
     pub async fn insert_website_action(&self, r: WebsiteActionRow) -> anyhow::Result<bool> {
         self.with_conn(move |conn| {
             let n = diesel::sql_query(format!(
-                "INSERT OR IGNORE INTO website_actions ({ACTION_COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                "INSERT INTO website_actions ({ACTION_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                 ON CONFLICT DO NOTHING"
             ))
             .bind::<Text, _>(r.id)
             .bind::<Text, _>(r.action_id)
@@ -259,6 +276,35 @@ impl Db {
             .bind::<BigInt, _>(at)
             .execute(conn)?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Refuse a held action, but only while it is still held: a row an
+    /// admin already claimed (`running`) or decided is left alone. `true`
+    /// when this call refused it.
+    pub async fn refuse_held_website_action(
+        &self,
+        id: &str,
+        code: &str,
+        message: &str,
+        at: i64,
+    ) -> anyhow::Result<bool> {
+        let id = id.to_string();
+        let code = code.to_string();
+        let message = message.to_string();
+        self.with_conn(move |conn| {
+            let n = diesel::sql_query(
+                "UPDATE website_actions \
+                 SET status = 'refused', code = ?2, message = ?3, decided_at = ?4 \
+                 WHERE id = ?1 AND status = 'waiting_confirm'",
+            )
+            .bind::<Text, _>(id)
+            .bind::<Text, _>(code)
+            .bind::<Text, _>(message)
+            .bind::<BigInt, _>(at)
+            .execute(conn)?;
+            Ok(n == 1)
         })
         .await
     }

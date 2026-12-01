@@ -303,12 +303,13 @@ pub async fn revoke(db: &Db, data_dir: &Path, actor: &Actor, id: &str) -> SkillR
         .as_array()
         .and_then(|a| a.iter().find(|s| s["id"] == id))
     {
-        approvals::revoke_matching(
+        let refused = approvals::revoke_matching(
             db,
             s["site"].as_str().unwrap_or_default(),
             s["browser"].as_str().unwrap_or_default(),
         )
         .await?;
+        website::gate::send_results(data_dir, &refused);
         website::runtime(data_dir).mark_dirty();
     }
     client
@@ -321,7 +322,8 @@ pub async fn revoke(db: &Db, data_dir: &Path, actor: &Actor, id: &str) -> SkillR
 /// approved browser key ends first, so it holds even if the hub is down.
 pub async fn revoke_all(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult<()> {
     actor.require_admin("Ending website sessions")?;
-    approvals::revoke_all(db).await?;
+    let refused = approvals::revoke_all(db).await?;
+    website::gate::send_results(data_dir, &refused);
     website::runtime(data_dir).mark_dirty();
     let client = client(db).await?;
     let identity = hub::identity(db, data_dir).await?;

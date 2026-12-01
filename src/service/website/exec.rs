@@ -634,6 +634,22 @@ async fn brings(state: &AppState, name: &str) -> String {
 }
 
 /// What the action will do, in plain words, for the person confirming it.
+/// The full text a held action would write, for the Requests item: the new
+/// instructions of `edit_assistant_job`, the listing text of `edit_listing`.
+/// The admin confirms what they read in full, never a shortened summary.
+pub fn details(params: &str) -> Option<Value> {
+    match serde_json::from_str::<WebAction>(params).ok()? {
+        WebAction::EditAssistantJob(p) => {
+            Some(json!({ "label": "New instructions", "text": p.job }))
+        }
+        WebAction::EditListing(p) if p.listed => Some(json!({
+            "label": "Public listing",
+            "text": format!("{}\n\n{}", p.name, p.description),
+        })),
+        _ => None,
+    }
+}
+
 pub async fn summary(state: &AppState, action: &WebAction) -> String {
     match action {
         WebAction::Install(i) if i.item_kind == Kind::Assistant => {
@@ -659,10 +675,12 @@ pub async fn summary(state: &AppState, action: &WebAction) -> String {
             assistant_name(state, &p.assistant_id).await,
             p.name
         ),
+        // The full text is in the request's `details` (see [`details`]): a
+        // summary cut short would let a harmless start hide the rest.
         WebAction::EditAssistantJob(p) => format!(
-            "Change the instructions of {} to: {}",
+            "Change the instructions of {} ({} characters, shown in full below).",
             assistant_name(state, &p.assistant_id).await,
-            p.job.chars().take(180).collect::<String>()
+            p.job.chars().count()
         ),
         WebAction::DeleteAssistant(p) => format!(
             "Delete the assistant {}.",

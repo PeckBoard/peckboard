@@ -162,6 +162,29 @@
   margin-top: 6px;
 }
 
+/* The full text a held website action would write. */
+.mk-req-fulltext {
+  margin-bottom: 6px;
+}
+
+.mk-req-fulltext-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.mk-req-fulltext-body {
+  margin-top: 4px;
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  color: var(--text);
+}
+
 .mk-req-actions {
   display: flex;
   gap: 6px;

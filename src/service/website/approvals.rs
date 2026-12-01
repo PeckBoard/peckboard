@@ -69,10 +69,10 @@ pub async fn still_admin(db: &Db, a: &WebsiteApproval) -> anyhow::Result<Option<
         .await?
         .filter(|u| u.role == "admin"))
 }
-
 /// "End all website sessions": revoke every approval and refuse everything
-/// still waiting. Takes effect before the hub is even told.
-pub async fn revoke_all(db: &Db) -> anyhow::Result<()> {
+/// still waiting. Takes effect before the hub is even told. Returns the
+/// rows it refused, so the caller can tell the hub (`gate::send_results`).
+pub async fn revoke_all(db: &Db) -> anyhow::Result<Vec<WebsiteActionRow>> {
     let now = chrono::Utc::now().timestamp();
     db.revoke_website_approvals(None, now).await?;
     refuse_held(db, |_| true).await
@@ -80,8 +80,12 @@ pub async fn revoke_all(db: &Db) -> anyhow::Result<()> {
 
 /// Ending one website session: revoke the approvals of that site and
 /// browser (the hub's session id does not name an approval, so this errs on
-/// the side of revoking more).
-pub async fn revoke_matching(db: &Db, host: &str, browser: &str) -> anyhow::Result<()> {
+/// the side of revoking more). Returns the rows it refused.
+pub async fn revoke_matching(
+    db: &Db,
+    host: &str,
+    browser: &str,
+) -> anyhow::Result<Vec<WebsiteActionRow>> {
     let now = chrono::Utc::now().timestamp();
     let host = host.to_ascii_lowercase();
     db.revoke_website_approvals(Some((host.clone(), browser.to_string())), now)
@@ -92,17 +96,35 @@ pub async fn revoke_matching(db: &Db, host: &str, browser: &str) -> anyhow::Resu
     .await
 }
 
-async fn refuse_held(db: &Db, pick: impl Fn(&WebsiteActionRow) -> bool) -> anyhow::Result<()> {
+/// Refuse the held rows `pick` chooses. A row an admin claimed in the
+/// meantime (`running`) is left alone, so a refusal is never recorded for
+/// an action that ran.
+async fn refuse_held(
+    db: &Db,
+    pick: impl Fn(&WebsiteActionRow) -> bool,
+) -> anyhow::Result<Vec<WebsiteActionRow>> {
+    const CODE: &str = "not_allowed";
+    const MESSAGE: &str = "The website session was ended.";
     let now = chrono::Utc::now().timestamp();
-    for row in db.held_website_actions().await?.iter().filter(|r| pick(r)) {
-        db.finish_website_action(
-            &row.id,
-            "refused",
-            Some("not_allowed"),
-            Some("The website session was ended."),
-            now,
-        )
-        .await?;
+    let mut refused = Vec::new();
+    for row in db
+        .held_website_actions()
+        .await?
+        .into_iter()
+        .filter(|r| pick(r))
+    {
+        if db
+            .refuse_held_website_action(&row.id, CODE, MESSAGE, now)
+            .await?
+        {
+            refused.push(WebsiteActionRow {
+                status: "refused".into(),
+                code: Some(CODE.into()),
+                message: Some(MESSAGE.into()),
+                decided_at: Some(now),
+                ..row
+            });
+        }
     }
-    Ok(())
+    Ok(refused)
 }

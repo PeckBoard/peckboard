@@ -407,9 +407,23 @@ function describe(
             {a.browser ? ` (${a.browser})` : ''}
           </>
         ),
-        detail: isDanger(a)
-          ? 'This removes or hands over something. It happens as soon as you accept.'
-          : 'Nothing happens until you accept it here.',
+        detail: (
+          <>
+            {a.details && (
+              <div className="mk-req-fulltext" data-testid={`request-details-${a.id}`}>
+                <p className="mk-detail-line mk-req-fulltext-label">{a.details.label}</p>
+                <div className="mk-req-fulltext-body" tabIndex={0}>
+                  {a.details.text}
+                </div>
+              </div>
+            )}
+            <p className="mk-detail-line">
+              {isDanger(a)
+                ? 'This removes or hands over something. It happens as soon as you accept.'
+                : 'Nothing happens until you accept it here.'}
+            </p>
+          </>
+        ),
         accept: CONFIRM_WORDS[a.kind] ?? 'Confirm',
       }
     }

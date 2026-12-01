@@ -236,22 +236,57 @@ impl Draft {
         }
     }
 
-    /// Audit a refusal, announce it and answer the hub.
+    /// Audit a refusal, announce it and answer the hub. A frame whose
+    /// signature did not verify is something a hub can send on its own, so
+    /// those are audited and announced only within [`UNVERIFIED_PER_MINUTE`]:
+    /// a hostile hub cannot grow the audit log or flood the admins' tabs.
     async fn refuse(mut self, state: &AppState, code: &str, message: &str) -> ActionResult {
         self.row.status = "refused".into();
         self.row.code = Some(code.into());
         self.row.message = Some(one_line(message));
         self.row.nonce = None;
-        if let Err(e) = state.db.insert_website_action(self.row.clone()).await {
-            tracing::warn!("website action: audit failed: {e:#}");
+        if self.row.signature == "ok" || unverified_allowed(chrono::Utc::now().timestamp()) {
+            if let Err(e) = state.db.insert_website_action(self.row.clone()).await {
+                tracing::warn!("website action: audit failed: {e:#}");
+            }
+            announce(state, &self.row, None).await;
+        } else {
+            tracing::debug!("website action: unverified refusal not audited (rate limit)");
         }
-        announce(state, &self.row, None).await;
         result(
             &self.row.action_id,
             ActionStatus::Refused,
             Some(code),
             message,
         )
+    }
+}
+
+/// Most unverified refusals audited per minute (per process).
+const UNVERIFIED_PER_MINUTE: u32 = 30;
+
+/// Whether one more unverified refusal fits in this minute's budget.
+fn unverified_allowed(now: i64) -> bool {
+    static WINDOW: std::sync::Mutex<(i64, u32)> = std::sync::Mutex::new((0, 0));
+    let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let minute = now.div_euclid(60);
+    if w.0 != minute {
+        *w = (minute, 0);
+    }
+    if w.1 >= UNVERIFIED_PER_MINUTE {
+        return false;
+    }
+    w.1 += 1;
+    true
+}
+
+/// Tell the hub the outcome of rows decided outside a hub frame (a session
+/// ended, a held action expired), so the website stops showing them as
+/// waiting.
+pub fn send_results(data_dir: &std::path::Path, rows: &[WebsiteActionRow]) {
+    let rt = runtime(data_dir);
+    for result in rows.iter().filter_map(row_result) {
+        rt.send(ServerToHub::ActionResult { result });
     }
 }
 
@@ -457,16 +492,23 @@ async fn held(state: &AppState, id: &str) -> Result<WebsiteActionRow, GateError>
         .ok_or_else(|| GateError::new(404, "That request is no longer waiting."))?;
     let now = chrono::Utc::now().timestamp();
     if now - row.created_at > HELD_FOR_SECS {
-        state
+        let (code, message) = ("expired", "Nobody confirmed it in time.");
+        // Only while still held: an admin may have claimed it meanwhile.
+        if state
             .db
-            .finish_website_action(
-                &row.id,
-                "refused",
-                Some("expired"),
-                Some("Nobody confirmed it in time."),
-                now,
-            )
-            .await?;
+            .refuse_held_website_action(&row.id, code, message, now)
+            .await?
+        {
+            let row = WebsiteActionRow {
+                status: "refused".into(),
+                code: Some(code.into()),
+                message: Some(message.into()),
+                decided_at: Some(now),
+                ..row
+            };
+            announce(state, &row, None).await;
+            send_results(&state.config.data_dir, std::slice::from_ref(&row));
+        }
         return Err(GateError::new(404, "That request has expired."));
     }
     Ok(row)
@@ -527,6 +569,13 @@ async fn announce(state: &AppState, row: &WebsiteActionRow, undo: Option<Value>)
     }
     super::to_admins(state, ACTION_EVENT, view).await;
     if crate::service::push::delivery_suppressed() {
+        return;
+    }
+    // No phone push for a refusal a hub can cause without a browser's
+    // signature, or by replaying one it already relayed: the event above
+    // still shows it in every open tab.
+    if row.status == "refused" && (row.signature != "ok" || row.code.as_deref() == Some("replayed"))
+    {
         return;
     }
     let what = if row.kind.is_empty() {

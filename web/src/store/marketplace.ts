@@ -70,6 +70,9 @@ export interface ActionItem {
   created_at: number
   /** An assistant preset update: the assistants here it would change. */
   assistants?: { id: string; name: string }[]
+  /** The full text the action would write (new instructions, listing
+   * text): shown in full, so nothing is confirmed unread. */
+  details?: { label: string; text: string }
 }
 
 export type RequestItem = SignInItem | InstallItem | JoinItem | ActionItem
