@@ -459,9 +459,11 @@ pub async fn run_server(
     crate::service::retention::spawn_sweeper(state.clone());
 
     // Skills hub: poll for merge requests into skills this install owns
-    // (push + `skills-merge-requests` WS event on a new one). Skipped with
+    // (push + `skills-merge-requests` WS event on a new one) and, once this
+    // install is registered with the websites, for install requests from
+    // them (push + `hub-web-install-requests`). Skipped with
     // PECKBOARD_NO_RESUME=1 like the other schedulers; the Merge requests
-    // tab still checks on demand.
+    // tab and Settings → Websites still check on demand.
     if !no_resume {
         crate::service::skills::collab::spawn_poller(
             state.db.clone(),

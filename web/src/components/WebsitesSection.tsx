@@ -13,6 +13,7 @@ import {
   type WebLogin,
   type WebSession,
 } from '../store/hubWeb'
+import WebsiteInstallRequests from './WebsiteInstallRequests'
 import { CopyButton } from './ToolUseBlock'
 
 function formatWhen(at: string | null | undefined): string {
@@ -356,6 +357,7 @@ export default function WebsitesSection() {
         )}
       </section>
 
+      <WebsiteInstallRequests />
       <section className="settings-section" data-testid="websites-sessions-section">
         <div className="settings-section-head">
           <h3>Website Sessions</h3>

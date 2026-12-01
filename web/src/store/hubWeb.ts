@@ -66,6 +66,46 @@ export interface HubIdentity {
   handle?: string | null
   registered_at?: string | null
 }
+/** A website visitor pressed "Install to my PeckBoard". Only the kind and
+ *  name come from the website; what gets installed is read from this
+ *  server's own public source. */
+export interface InstallRequest {
+  id: string
+  kind: 'skill' | 'assistant'
+  name: string
+  version: string
+  site: string
+  browser: string
+  created_at: string
+}
+
+/** What a request would install, to read before installing. `text` is a
+ *  skill's instructions or a preset's job. */
+export interface InstallRequestDoc {
+  request: InstallRequest
+  version: string
+  title: string
+  description: string
+  text: string
+  assistant_name: string
+  tags: string[]
+  source_name: string
+  installed: boolean
+}
+
+export interface InstallOutcome {
+  kind: 'skill' | 'assistant'
+  name: string
+  item_id: string
+  title: string
+  version: string
+  /** False when the website couldn't be told; it is installed either way. */
+  reported: boolean
+}
+
+export async function readInstallRequest(id: string): Promise<InstallRequestDoc> {
+  return readJson(await send(`/api/hub-web/install-requests/${encodeURIComponent(id)}`, 'GET'))
+}
 
 interface HubWebState {
   sessions: WebSession[]
@@ -76,14 +116,29 @@ interface HubWebState {
   identityError: string | null
   registering: boolean
   registerError: string | null
+  requests: InstallRequest[]
+  requestsLoading: boolean
+  requestsLoaded: boolean
+  requestsError: string | null
   load: () => Promise<void>
   end: (id: string) => Promise<void>
   endAll: () => Promise<void>
   loadIdentity: () => Promise<void>
   register: () => Promise<void>
+  /** Ask the websites for waiting requests (`cached`: the server's list
+   *  from its last check, without asking the websites). */
+  loadRequests: (cached?: boolean) => Promise<void>
+  installRequest: (id: string) => Promise<InstallOutcome>
+  declineRequest: (id: string) => Promise<void>
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/** Order of `loadRequests` calls, and the check of the websites in flight
+ *  (0: none). A cached read that answers while a check runs, or after a
+ *  newer call, is dropped, so the list never steps back to an older one. */
+let requestsSeq = 0
+let fullCheck = 0
 
 export const useHubWebStore = create<HubWebState>((set, get) => ({
   sessions: [],
@@ -94,6 +149,10 @@ export const useHubWebStore = create<HubWebState>((set, get) => ({
   identityError: null,
   registering: false,
   registerError: null,
+  requests: [],
+  requestsLoading: false,
+  requestsLoaded: false,
+  requestsError: null,
   load: async () => {
     set({ loading: true, error: null })
     try {
@@ -139,5 +198,45 @@ export const useHubWebStore = create<HubWebState>((set, get) => ({
     } catch (e) {
       set({ registering: false, registerError: msg(e) })
     }
+  },
+  loadRequests: async (cached = false) => {
+    const seq = ++requestsSeq
+    if (!cached) {
+      fullCheck = seq
+      set({ requestsLoading: true, requestsError: null })
+    }
+    try {
+      const body = await readJson<{ requests?: InstallRequest[] }>(
+        await send(`/api/hub-web/install-requests${cached ? '?cached=true' : ''}`, 'GET'),
+      )
+      const requests = body?.requests ?? []
+      if (!cached) {
+        // Only the newest check counts; its answer is fresher than any
+        // cached read that went out while it ran.
+        if (fullCheck !== seq) return
+        fullCheck = 0
+        set({ requests, requestsLoading: false, requestsLoaded: true })
+      } else if (seq === requestsSeq && fullCheck === 0) {
+        set({ requests })
+      }
+    } catch (e) {
+      if (!cached && fullCheck === seq) {
+        fullCheck = 0
+        set({ requestsLoading: false, requestsError: msg(e), requestsLoaded: true })
+      }
+    }
+  },
+  installRequest: async (id) => {
+    const out = await readJson<InstallOutcome>(
+      await send(`/api/hub-web/install-requests/${encodeURIComponent(id)}/install`, 'POST'),
+    )
+    if (out.reported) set({ requests: get().requests.filter((r) => r.id !== id) })
+    return out
+  },
+  declineRequest: async (id) => {
+    await readJson<void>(
+      await send(`/api/hub-web/install-requests/${encodeURIComponent(id)}/decline`, 'POST'),
+    )
+    set({ requests: get().requests.filter((r) => r.id !== id) })
   },
 }))

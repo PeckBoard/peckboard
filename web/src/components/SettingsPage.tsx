@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useAuthStore, authedFetch } from '../store/auth'
+import { useHubWebStore } from '../store/hubWeb'
 import { useResourcesStore } from '../store/resources'
 import { useProviderSetupStore } from '../store/providerSetup'
 import { useUiStore } from '../store/ui'
@@ -250,7 +251,7 @@ const GROUPS: { title: string | null; pages: PageDef[] }[] = [
       {
         id: 'websites',
         title: 'Websites',
-        blurb: 'Sign in to the PeckBoard websites with a code',
+        blurb: 'Sign in to the PeckBoard websites and confirm installs asked for there',
         adminOnly: true,
       },
     ],
@@ -987,6 +988,19 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
       })
       .catch(() => {})
   }, [isAdmin])
+
+  // Install requests from the PeckBoard websites, for the Websites badge:
+  // the server's list from its last check (no request to the websites), and
+  // again whenever it changes (`hub-web-install-requests` WS event).
+  const waitingRequests = useHubWebStore((s) => s.requests.length)
+  const loadRequests = useHubWebStore((s) => s.loadRequests)
+  useEffect(() => {
+    if (!isAdmin) return
+    void loadRequests(true)
+    const onEvent = () => void loadRequests(true)
+    window.addEventListener('peckboard:hub-web-install-requests', onEvent)
+    return () => window.removeEventListener('peckboard:hub-web-install-requests', onEvent)
+  }, [isAdmin, loadRequests])
 
   useEffect(() => {
     fetchModels()
@@ -2000,6 +2014,15 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
                     {p.id === 'security' && bypassPermissions && (
                       <span className="settings-nav-badge" data-testid="settings-bypass-badge">
                         Tool permissions bypassed
+                      </span>
+                    )}
+                    {p.id === 'websites' && waitingRequests > 0 && (
+                      <span
+                        className="settings-nav-badge settings-nav-badge-info"
+                        data-testid="settings-websites-badge"
+                        title="Install requests from the PeckBoard websites"
+                      >
+                        {waitingRequests} waiting
                       </span>
                     )}
                   </span>

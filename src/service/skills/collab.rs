@@ -756,15 +756,23 @@ async fn has_local_original(db: &Db) -> bool {
         .unwrap_or(false)
 }
 
-/// Poll [`check_incoming`] every 5 minutes (boot skips this under
-/// `PECKBOARD_NO_RESUME`; `POST /api/skills/hub/merge-requests/check` runs
-/// it on demand).
+/// Poll [`check_incoming`] every 5 minutes, and the website install
+/// requests ([`super::install_requests::check`], which asks nothing unless
+/// this install is registered with the hub). Boot skips this under
+/// `PECKBOARD_NO_RESUME`; `POST /api/skills/hub/merge-requests/check` and
+/// `GET /api/hub-web/install-requests` run them on demand.
 pub fn spawn_poller(db: Db, data_dir: PathBuf, broadcaster: Arc<Broadcaster>, push: PushService) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let mut tick = tokio::time::interval(POLL_EVERY);
         loop {
             tick.tick().await;
+            if let Err(e) =
+                super::install_requests::check(&db, &data_dir, Some(&broadcaster), Some(&push))
+                    .await
+            {
+                tracing::debug!("skills hub: install-request poll failed: {e}");
+            }
             if !has_local_original(&db).await {
                 continue;
             }

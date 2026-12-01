@@ -624,6 +624,41 @@ impl HubClient {
         .map(|_| ())
     }
 
+    // ── Website install requests (`install_requests`) ──────────────────────
+    // `id` is checked by the caller to be 24 hex digits.
+
+    /// `GET /api/web/install-requests` → `{requests: [{id, kind, name,
+    /// version, site, browser, created_at}]}`: this install's pending ones.
+    pub async fn install_requests(&self, identity: &BoxIdentity) -> SkillResult<Value> {
+        self.signed(
+            identity,
+            reqwest::Method::GET,
+            "/api/web/install-requests",
+            None,
+            "list the install requests",
+        )
+        .await
+    }
+
+    /// `POST /api/web/install-requests/<id>/result` `{result}` → 204.
+    /// `result` is `installed` or `declined`.
+    pub async fn resolve_install_request(
+        &self,
+        identity: &BoxIdentity,
+        id: &str,
+        result: &str,
+    ) -> SkillResult<()> {
+        self.signed(
+            identity,
+            reqwest::Method::POST,
+            &format!("/api/web/install-requests/{id}/result"),
+            Some(&serde_json::json!({ "result": result })),
+            "report the install request",
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// `POST /api/register` (idempotent) → `{key_id, handle, registered_at,
     /// banned}`: this install introduces itself to the hub.
     pub async fn register(&self, identity: &BoxIdentity) -> SkillResult<Value> {

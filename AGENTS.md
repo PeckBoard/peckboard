@@ -769,8 +769,18 @@ and is required to be idempotent.
     bound to the target host and to a state cookie of the browser that
     asked, and the Continue page sends `Referrer-Policy: strict-origin`.
 - A website session may only **ask** a server to do something; whatever it
-  asks for (installs, later) is confirmed inside PeckBoard before it
-  happens.
+  asks for is confirmed inside PeckBoard before it happens.
+- **Install requests** (Install on a hub site → the hub queues it):
+  `src/service/skills/install_requests.rs`, routes
+  `/api/hub-web/install-requests*` (admin only), shown in Settings →
+  Websites (`web/src/components/WebsiteInstallRequests.tsx`). A request
+  decides only kind + name (validated); the text and version come from this
+  server's own public source, never from the request. Only a registered
+  server (`web_login::local_identity`) asks: the collab poller and the
+  Websites page check; the last pending list sits in `core.skills-hub` →
+  `install_requests` ("seen before" for the push + the
+  `hub-web-install-requests` WS event, and the Settings badge via
+  `?cached=true`). Nothing installs without an admin pressing Install.
 
 ## Database Upkeep
 

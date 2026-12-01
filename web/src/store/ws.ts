@@ -315,6 +315,15 @@ export const useWsStore = create<WsState>((set, get) => ({
         )
         return
       }
+      if (msg.type === 'hub-web-install-requests') {
+        // Install requests from the PeckBoard websites changed (`{pending,
+        // new}` counts only). Settings (admins) re-reads the server's list
+        // for the Websites badge and block.
+        window.dispatchEvent(
+          new CustomEvent('peckboard:hub-web-install-requests', { detail: msg.data ?? {} }),
+        )
+        return
+      }
       if (msg.type === 'team-update') {
         // A team of servers this one is in (or wants to join) changed, or a
         // join request is waiting (`{waiting_requests?}`). The Teams

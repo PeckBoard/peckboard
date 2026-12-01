@@ -55,13 +55,13 @@ fn session_id(id: &str) -> SkillResult<&str> {
     }
 }
 
-async fn client(db: &Db) -> SkillResult<HubClient> {
+pub(super) async fn client(db: &Db) -> SkillResult<HubClient> {
     let source = collab::public_source(db).await?;
     HubClient::new(&sources::hub_base_url(&source))
 }
 
 /// The hub's generic error, reworded for this feature.
-fn reword(e: SkillError, not_found: &str) -> SkillError {
+pub(super) fn reword(e: SkillError, not_found: &str) -> SkillError {
     let refused = |status: u16, code: &str, message: &str| SkillError::Refused {
         status,
         code: code.into(),
@@ -234,7 +234,10 @@ pub async fn register_by(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult
     register(db, data_dir).await
 }
 
-async fn local_identity(db: &Db) -> SkillResult<Option<Value>> {
+/// The record of this install's last successful registration, if any. No
+/// hub request: what decides whether this install may contact the hub for
+/// anything it did not ask for.
+pub(super) async fn local_identity(db: &Db) -> SkillResult<Option<Value>> {
     Ok(db
         .list_plugin_settings(collab::SETTINGS_ID)
         .await?

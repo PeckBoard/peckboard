@@ -20,6 +20,7 @@ pub mod collab;
 pub mod format;
 pub mod guard;
 pub mod hub;
+pub mod install_requests;
 pub mod presets;
 pub mod session;
 pub mod sources;

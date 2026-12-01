@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::auth::middleware::{AuthUser, require_auth, require_session_access};
-use crate::service::skills::{self, Actor, Kind, SkillError, collab, web_login};
+use crate::service::skills::{self, Actor, Kind, SkillError, collab, install_requests, web_login};
 use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -103,6 +103,22 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/hub-web/sessions/{id}",
             axum::routing::delete(hub_web_revoke),
+        )
+        .route(
+            "/api/hub-web/install-requests",
+            get(hub_web_install_requests),
+        )
+        .route(
+            "/api/hub-web/install-requests/{id}",
+            get(hub_web_install_request),
+        )
+        .route(
+            "/api/hub-web/install-requests/{id}/install",
+            post(hub_web_install),
+        )
+        .route(
+            "/api/hub-web/install-requests/{id}/decline",
+            post(hub_web_decline),
         )
         .route("/api/skills/{id}/publish", post(publish))
         .route("/api/skill-groups", get(list_groups).post(create_group))
@@ -386,6 +402,78 @@ async fn hub_web_identity(
         .await
         .map(Json)
         .map_err(api_err)
+}
+
+// ── Website install requests (admin only; enforced in `install_requests`) ──
+
+#[derive(Deserialize, Default)]
+struct InstallListQuery {
+    /// `true`: the list remembered from the last check, no hub request.
+    #[serde(default)]
+    cached: bool,
+}
+
+async fn hub_web_install_requests(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Query(q): Query<InstallListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    install_requests::list(
+        &state.db,
+        &state.config.data_dir,
+        &actor(&user),
+        q.cached,
+        Some(&state.broadcaster),
+        Some(&state.push_service),
+    )
+    .await
+    .map(Json)
+    .map_err(api_err)
+}
+
+async fn hub_web_install_request(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    install_requests::read(&state.db, &state.config.data_dir, &actor(&user), &id)
+        .await
+        .map(Json)
+        .map_err(api_err)
+}
+
+async fn hub_web_install(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    install_requests::install(
+        &state.db,
+        &state.config.data_dir,
+        &actor(&user),
+        &id,
+        Some(&state.broadcaster),
+    )
+    .await
+    .map(Json)
+    .map_err(api_err)
+}
+
+async fn hub_web_decline(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    install_requests::decline(
+        &state.db,
+        &state.config.data_dir,
+        &actor(&user),
+        &id,
+        Some(&state.broadcaster),
+    )
+    .await
+    .map(|()| StatusCode::NO_CONTENT)
+    .map_err(api_err)
 }
 
 // ── Public hub: handle, forks, merge requests, history ──────────────────
