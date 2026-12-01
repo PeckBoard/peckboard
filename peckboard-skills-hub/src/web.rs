@@ -46,6 +46,7 @@ use crate::{Config, Hub, auth, rfc3339_at};
 
 pub mod install;
 pub mod pages;
+pub mod teams;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS web_logins (
@@ -111,6 +112,8 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/", get(pages::home))
         .route("/s/{name}", get(pages::skill_page))
         .route("/a/{name}", get(pages::preset_page))
+        .route("/t/{team}", get(teams::team_page))
+        .route("/web/teams/{id}/join", post(teams::join))
         .route("/web/site.css", get(pages::css))
         .route("/web/login", get(login_page).post(start_login))
         .route("/web/logout", post(logout))

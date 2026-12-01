@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -27,7 +27,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::api::{ApiError, ApiResult, read_body, verify_signed};
-use crate::{Hub, auth, now_rfc3339};
+use crate::{Hub, auth, listing, now_rfc3339};
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS teams (
@@ -73,6 +73,14 @@ CREATE TABLE IF NOT EXISTS team_join_requests (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_join_requests_team ON team_join_requests(team_id, state);
+-- The newest signed `Listing` of each team that ever had one. An unlisted
+-- one is kept: the next listing must follow it.
+CREATE TABLE IF NOT EXISTS team_listings (
+    team_id TEXT PRIMARY KEY REFERENCES teams(id),
+    listed INTEGER NOT NULL,
+    doc TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 const MAX_SIGNED_BODY: usize = 16 * 1024;
@@ -115,7 +123,7 @@ pub fn routes(r: Router<Arc<Hub>>) -> Router<Arc<Hub>> {
 /// re-checks every record, so a record the hub accepted but a member
 /// refuses would break the team for that member; and one server must not
 /// appear under two spellings of the same key.
-fn verify(key: &str, msg: &str, signature: &str) -> bool {
+pub(crate) fn verify(key: &str, msg: &str, signature: &str) -> bool {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     let canonical_signature = STANDARD
@@ -148,7 +156,7 @@ fn invite_invalid() -> ApiError {
     )
 }
 
-fn bad_record(e: LogError) -> ApiError {
+pub(crate) fn bad_record(e: LogError) -> ApiError {
     match e {
         LogError::OutOfOrder => ApiError::conflict("log_conflict", e.to_string()),
         LogError::NotAllowed(_) => {
@@ -162,7 +170,7 @@ fn bad_record(e: LogError) -> ApiError {
     }
 }
 
-fn valid_team_id(id: &str) -> bool {
+pub(crate) fn valid_team_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -176,23 +184,23 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn random_id() -> String {
+pub(crate) fn random_id() -> String {
     let mut bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 
-fn parse<T: serde::de::DeserializeOwned>(body: &[u8], shape: &str) -> ApiResult<T> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(body: &[u8], shape: &str) -> ApiResult<T> {
     serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request(format!("Expected JSON {shape}: {e}")))
 }
 
-struct Signed {
-    key: String,
-    body: axum::body::Bytes,
+pub(crate) struct Signed {
+    pub(crate) key: String,
+    pub(crate) body: axum::body::Bytes,
 }
 
-async fn signed(
+pub(crate) async fn signed(
     hub: &Hub,
     method: &Method,
     uri: &Uri,
@@ -204,7 +212,7 @@ async fn signed(
     Ok(Signed { key, body })
 }
 
-fn load_log(conn: &Connection, team_id: &str) -> anyhow::Result<Vec<Record>> {
+pub(crate) fn load_log(conn: &Connection, team_id: &str) -> anyhow::Result<Vec<Record>> {
     let mut stmt = conn.prepare(
         "SELECT seq, prev, at, body, signer, signature FROM team_log
          WHERE team_id = ?1 ORDER BY seq",
@@ -237,7 +245,11 @@ fn load_team(conn: &Connection, team_id: &str) -> anyhow::Result<Option<(Team, V
 }
 
 /// The team, for a caller that must be a member of it.
-fn team_for_member(conn: &Connection, team_id: &str, key: &str) -> ApiResult<(Team, Vec<Record>)> {
+pub(crate) fn team_for_member(
+    conn: &Connection,
+    team_id: &str,
+    key: &str,
+) -> ApiResult<(Team, Vec<Record>)> {
     let (team, log) = load_team(conn, team_id)?.ok_or_else(not_member)?;
     if team.role_of(key).is_none() {
         return Err(not_member());
@@ -427,8 +439,9 @@ async fn append(
     }
     let next = Team::apply(Some(&team), &req.record, &verify).map_err(bad_record)?;
 
-    // An `add` that approves a join request settles that request and uses
-    // up its invite.
+    // An `add` that approves a join request settles that request and, when
+    // it was filed with an invite, uses that invite up.
+    listing::expire_public_requests(store.conn())?;
     let approved = match (&req.request_id, &action) {
         (Some(rid), Action::Add { key, .. }) => {
             let row: Option<(String, String, String)> = store
@@ -471,15 +484,26 @@ async fn append(
             "UPDATE team_join_requests SET state = 'approved' WHERE id = ?1",
             [rid],
         )?;
+        // A request from the public page has no invite (empty id).
+        if !invite_id.is_empty() {
+            tx.execute(
+                "UPDATE team_invites SET used_by = ?3 WHERE team_id = ?1 AND id = ?2",
+                params![id, invite_id, key],
+            )?;
+            // The other requests filed with the same invite are now moot.
+            tx.execute(
+                "UPDATE team_join_requests SET state = 'rejected'
+                 WHERE team_id = ?1 AND invite_id = ?2 AND state = 'pending'",
+                params![id, invite_id],
+            )?;
+        }
+    }
+    // A server that is in the team now is no longer asking from the page.
+    if let Action::Add { key, .. } = &action {
         tx.execute(
-            "UPDATE team_invites SET used_by = ?3 WHERE team_id = ?1 AND id = ?2",
-            params![id, invite_id, key],
-        )?;
-        // The other requests filed with the same invite are now moot.
-        tx.execute(
-            "UPDATE team_join_requests SET state = 'rejected'
-             WHERE team_id = ?1 AND invite_id = ?2 AND state = 'pending'",
-            params![id, invite_id],
+            "UPDATE team_join_requests SET state = 'approved'
+             WHERE team_id = ?1 AND public_key = ?2 AND source = ?3 AND state = 'pending'",
+            params![id, key, listing::SOURCE_PUBLIC],
         )?;
     }
     // A removed server's own open invites and the requests against them die
@@ -759,9 +783,18 @@ async fn join(
         .into_response())
 }
 
+#[derive(Deserialize)]
+struct RequestsQuery {
+    /// `public` adds the requests filed from the public team page. A server
+    /// that predates them does not ask, and so never sees a request it
+    /// could not explain.
+    include: Option<String>,
+}
+
 async fn list_requests(
     State(hub): State<Arc<Hub>>,
     Path(id): Path<String>,
+    Query(q): Query<RequestsQuery>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -776,7 +809,7 @@ async fn list_requests(
          WHERE r.team_id = ?1 AND r.state = 'pending' AND i.used_by IS NULL AND i.expires_at > ?2
          ORDER BY r.created_at",
     )?;
-    let requests: Vec<serde_json::Value> = stmt
+    let mut requests: Vec<serde_json::Value> = stmt
         .query_map(params![id, now_rfc3339()], |r| {
             Ok(serde_json::json!({
                 "request_id": r.get::<_, String>(0)?,
@@ -786,9 +819,35 @@ async fn list_requests(
                 "proof": r.get::<_, String>(4)?,
                 "created_at": r.get::<_, String>(5)?,
                 "invited_by": r.get::<_, String>(6)?,
+                "source": "invite",
             }))
         })?
         .collect::<Result<_, _>>()?;
+    if q.include.as_deref() == Some(listing::SOURCE_PUBLIC) {
+        listing::expire_public_requests(store.conn())?;
+        let mut stmt = store.conn().prepare(
+            "SELECT r.id, r.public_key, r.label, r.created_at FROM team_join_requests r
+             WHERE r.team_id = ?1 AND r.state = 'pending' AND r.source = ?2
+               AND NOT EXISTS (SELECT 1 FROM publishers p
+                               WHERE p.public_key = r.public_key AND p.banned = 1)
+             ORDER BY r.created_at",
+        )?;
+        let public = stmt.query_map(params![id, listing::SOURCE_PUBLIC], |r| {
+            Ok(serde_json::json!({
+                "request_id": r.get::<_, String>(0)?,
+                "invite_id": null,
+                "key": r.get::<_, String>(1)?,
+                "label": r.get::<_, String>(2)?,
+                "proof": null,
+                "created_at": r.get::<_, String>(3)?,
+                "invited_by": null,
+                "source": listing::SOURCE_PUBLIC,
+            }))
+        })?;
+        for request in public {
+            requests.push(request?);
+        }
+    }
     Ok(Json(serde_json::json!({ "requests": requests })).into_response())
 }
 

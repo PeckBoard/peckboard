@@ -291,6 +291,137 @@ not exist), `not_allowed` 403, `invite_invalid` 403, `already_member` 409,
 `log_conflict` 409 (another change landed first: reload and retry),
 `team_exists` 409, `invite_exists` 409, `bad_record` 422.
 
+## Public Listing
+
+Every team is private unless one of its **owners** lists it. Listing makes
+only this public: the team id, a name and a one-line description written for
+the purpose, and the number of members (counted by the hub from the log).
+The member list, labels, keys, the team's own name and everything the team
+shares stay members-only.
+
+### Listing Document
+
+A listing is its own signed document, **not a log record**: servers that
+predate a record kind refuse a log that holds it, so a new kind would break
+the team for them. Existing records are judged exactly as before, and a
+server or team that never uses listings sees no difference.
+
+```json
+{
+  "team_id": "<32 hex>",
+  "seq": 0,
+  "prev": "",
+  "log_len": 3,
+  "log_head": "<hash of record log_len - 1>",
+  "listed": true,
+  "name": "Anvil Makers",
+  "description": "We make anvils.",
+  "at": "2026-12-01T10:00:00Z",
+  "signer": "<owner key>",
+  "signature": "<base64 Ed25519>"
+}
+```
+
+- All fields are required; unknown fields are refused.
+- `seq` / `prev`: listings of one team form a chain. The first has `seq` 0
+  and an empty `prev`; each next one has the stored `seq` + 1 and `prev` =
+  `hex(sha256(message + "\n" + signer + "\n" + signature))` of the stored
+  one. So an older listing cannot be sent again, and in particular cannot
+  undo an unlisting.
+- `log_len` / `log_head`: the end of the membership log when it was signed.
+- `listed: false` takes the team off the list; `name` and `description` are
+  then empty strings.
+- `name`: 1 to 60 characters. `description`: 0 to 200 characters. Both one
+  line of plain text (no control characters, line or paragraph separators or
+  bidirectional overrides), no leading or trailing spaces.
+- `at`: RFC 3339, at most 40 characters. Signed, not checked.
+- `signature`, by `signer`, over these lines joined with `\n`:
+  `peckboard-team-listing-v1`, `team_id`, `seq`, `prev`, `log_len`,
+  `log_head`, `listed` (`true` / `false`), `at`, `hex(sha256(name))`,
+  `hex(sha256(description))`.
+
+A listing may be **stored** only if it follows the stored one, names the
+log's current end, is signed by a current owner and has valid text. A stored
+listing **counts** only while `listed` is true and its signer has been an
+owner at `log_len` and ever since; demoting or removing the signer takes the
+team off the list, and making them an owner again does not bring it back
+(another listing does). The hub also hides a listing whose signer is banned,
+and screens `name` and `description` with the content guard used for
+published text. The rules are `Listing::check_new` and `Listing::in_effect`
+in `peckboard-team-format`; a member server uses the same ones.
+
+### Routes
+
+- `GET /api/teams/<id>/listing` (signed, member) → `{listing, public}`:
+  the stored listing or `null` (what the next one must follow), and whether
+  the team is listed right now.
+- `PUT /api/teams/<id>/listing` (signed, owner) `{listing}` →
+  `{team_id, listed, seq}`. `listing.signer` must be the caller. Lists,
+  changes the text, or unlists; takes effect at once.
+- `GET /api/teams/public?q=` (no signature) →
+  `{teams: [{team_id, slug, name, description, members, listed_at}]}`,
+  sorted by name. `q` matches name or description, ignoring case.
+- `GET /api/teams/public/<id or slug>` (no signature) → one such object,
+  or `not_found` 404. The slug is made from the name plus the first 8 chars
+  of the id, so it changes when the name does.
+- `GET /api/teams/my-requests` (signed) →
+  `{requests: [{request_id, team_id, team_name, label, state,
+created_at}]}`: the caller's own join requests **from the public page**,
+  newest first (at most 100). `team_name` is the public name at the time of
+  asking.
+- `GET /api/teams/<id>/requests?include=public` (signed, owner/admin): the
+  usual list plus the public-page requests. Every entry then has `source`:
+  `invite` or `public`. A public one is
+  `{request_id, invite_id: null, key, label, proof: null, created_at,
+invited_by: null, source: "public"}`. Without `include=public` they are
+  not listed, so a server that predates them never sees a request it cannot
+  explain. (The query string is not part of the signed message.)
+
+### Request to Join
+
+`POST /web/teams/<team id>/join` (form `csrf`, `label`; a signed-in web
+session on this host; `Origin` of this host) files a join request for the
+session's install key. `label` (1 to 64 characters) is the name that server
+would have in the team. Success is a 303 to `/t/<slug>?r=sent`, `already`
+or `member`.
+
+There is no invite, so there is no `proof`, and the hub's word is all that
+says who the key belongs to. What keeps the owner in control:
+
+- the request is marked `source: "public"`, and a client must show it as
+  coming from the public page, from someone who was **not** invited;
+- nothing is shared until an owner or admin signs the `add` record, with
+  `request_id`, exactly as for an invited server (only the requesting key is
+  added; the role is `member`);
+- both people can compare a code, computed on each side and never taken from
+  the hub: the first 16 hex chars of
+  `sha256("peckboard-team-public-request-v1\n" + team_id + "\n" + key)`
+  shown as `abcd ef01 2345 6789` (`public_request_code`). Anyone can
+  compute it for any key; it is long enough that nobody can make up a key
+  with another key's code. Unlike an invite's code it does not show that the
+  person was sent anything.
+
+The requester follows the request with `my-requests`, or
+`GET` / `DELETE /api/teams/<id>/requests/<request_id>` as for an invited
+request. `reject` works the same way. Approving one leaves invites and other
+requests alone. Unlisting stops new requests; open ones stay for the owners
+to answer.
+
+Limits: one open public request per team and key, 5 open per key across
+teams, 50 open per team. One nobody answers is `rejected` after 30 days. A
+banned key has no web session and no signed access, and its requests are not
+listed.
+
+### Listing Errors
+
+`not_member` 403, `not_allowed` 403 (not an owner), `bad_request` 400 (the
+signer is not the caller, or the body is not `{listing}`), `log_conflict`
+409 (the log or the stored listing moved on: reload, sign again),
+`bad_record` 422 (another team's listing, bad text or signature), and the
+content guard's findings, as for publishing. In the browser: a page with 400
+(`Origin`, name), 403 (signed out, stale form), 404 (not listed) or 409 (too
+many requests waiting).
+
 ## Registration
 
 `POST /api/register` (signed; body empty or `{}`, signed but not read) →
@@ -443,10 +574,13 @@ proof-of-work path of every signed request, which limits code guessing.
 
 Server-rendered, read-only, no JavaScript. `/` depends on the host's first
 label: `skills.` → the skills catalog (search with `?q=`), `assistant.` →
-the assistant presets, `team.` → a short teams page; any other host shows
-the skills catalog, and `?site=skills|assistant|team` overrides the host.
-`/s/<name>` shows a skill (description, versions, the `SKILL.md` body),
-`/a/<name>` a preset (its job). The header shows "Sign in with your
+the assistant presets, `team.` → the publicly listed teams (search with
+`?q=`); any other host shows the skills catalog, and
+`?site=skills|assistant|team` overrides the host. `/s/<name>` shows a skill
+(description, versions, the `SKILL.md` body), `/a/<name>` a preset (its
+job), `/t/<team id or slug>` a listed team (see [Public
+Listing](#public-listing)). The header shows "Sign in with your PeckBoard"
+or "Signed in as <handle>" with the `key_id` in small text.
 PeckBoard" or "Signed in as <handle>" with the `key_id` in small text.
 
 When `PECKBOARD_HUB_HOSTS` is set, the pages and every `/web/*` route answer

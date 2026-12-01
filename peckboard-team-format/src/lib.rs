@@ -11,6 +11,8 @@
 //! - [`Team::apply`] / [`replay`]: the rules (who may add, remove, promote).
 //! - [`Invite`]: the invite link, and what the joiner and the approver
 //!   derive from its secret ([`gate`], [`join_proof`], [`verification_code`]).
+//! - [`Listing`]: an owner's separate signed statement that the team is
+//!   publicly listed, and [`public_request_code`] for requests from there.
 //!
 //! A member is a server, named by its Ed25519 public key (standard base64
 //! of the 32 bytes — the same text form the skills hub uses).
@@ -495,6 +497,230 @@ pub fn verification_code(secret: &str, team_id: &str, joiner_key: &str) -> Strin
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
 
+// ── Public listing ──────────────────────────────────────────────────────
+//
+// A team is private unless an owner lists it. The listing is its own signed
+// document, not a log record: a new record kind would make every server that
+// predates it fail to replay the log, so the team would break for them.
+// Listings are chained to each other (`seq`, `prev`), so an older one cannot
+// be put back over a newer one (an unlisting in particular), and each names
+// the point of the log it was made at.
+
+/// Signed-message prefix of a [`Listing`].
+pub const LISTING_CONTEXT: &str = "peckboard-team-listing-v1";
+const PUBLIC_REQUEST_CONTEXT: &str = "peckboard-team-public-request-v1";
+
+/// Longest public name, in chars.
+pub const MAX_LISTING_NAME_CHARS: usize = 60;
+/// Longest public description, in chars.
+pub const MAX_LISTING_DESCRIPTION_CHARS: usize = 200;
+
+/// An owner's statement that the team is (or is no longer) publicly listed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Listing {
+    pub team_id: String,
+    /// Position among this team's listings, from 0.
+    pub seq: u64,
+    /// [`Listing::hash`] of the listing this one replaces; empty for the first.
+    pub prev: String,
+    /// Length of the membership log when this was signed.
+    pub log_len: u64,
+    /// [`Record::hash`] of the record at `log_len - 1`.
+    pub log_head: String,
+    /// `false` takes the team off the public list.
+    pub listed: bool,
+    /// Public name; empty when unlisting.
+    pub name: String,
+    /// Public one-line description; may be empty; empty when unlisting.
+    pub description: String,
+    /// When the signer made it (RFC 3339). Signed, not checked.
+    pub at: String,
+    /// Public key of the signing owner.
+    pub signer: String,
+    /// Its Ed25519 signature (standard base64) over [`Listing::message`].
+    pub signature: String,
+}
+
+/// A character that would break, or visually reorder, a line of public text.
+fn breaks_a_line(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn check_line(stored: &str, what: &str, min: usize, max: usize) -> Result<(), LogError> {
+    let chars = stored.chars().count();
+    if chars < min {
+        return Err(LogError::Invalid(format!("{what} must not be empty.")));
+    }
+    if chars > max {
+        return Err(LogError::Invalid(format!(
+            "{what} must be {max} characters or fewer."
+        )));
+    }
+    if stored.chars().any(breaks_a_line) {
+        return Err(LogError::Invalid(format!(
+            "{what} must be one line of plain text."
+        )));
+    }
+    if stored.trim() != stored {
+        return Err(LogError::Invalid(format!(
+            "{what} must not start or end with spaces."
+        )));
+    }
+    Ok(())
+}
+
+impl Listing {
+    /// The next listing for `team` after `previous` (the stored one, if
+    /// any), with an empty signature: sign [`Listing::message`] with the
+    /// key of `signer` and set `signature`.
+    pub fn unsigned(
+        team: &Team,
+        previous: Option<&Listing>,
+        listed: bool,
+        name: &str,
+        description: &str,
+        at: &str,
+        signer: &str,
+    ) -> Listing {
+        Listing {
+            team_id: team.id.clone(),
+            seq: previous.map_or(0, |p| p.seq + 1),
+            prev: previous.map_or_else(String::new, Listing::hash),
+            log_len: team.len,
+            log_head: team.head.clone(),
+            listed,
+            name: name.to_string(),
+            description: description.to_string(),
+            at: at.to_string(),
+            signer: signer.to_string(),
+            signature: String::new(),
+        }
+    }
+
+    /// The text this listing's signature covers.
+    pub fn message(&self) -> String {
+        format!(
+            "{LISTING_CONTEXT}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.team_id,
+            self.seq,
+            self.prev,
+            self.log_len,
+            self.log_head,
+            self.listed,
+            self.at,
+            sha256_hex(self.name.as_bytes()),
+            sha256_hex(self.description.as_bytes()),
+        )
+    }
+
+    /// What the next listing must carry as `prev`.
+    pub fn hash(&self) -> String {
+        sha256_hex(format!("{}\n{}\n{}", self.message(), self.signer, self.signature).as_bytes())
+    }
+
+    fn check_text(&self) -> Result<(), LogError> {
+        if self.at.len() > 40 || self.at.chars().any(char::is_control) {
+            return Err(LogError::Malformed("the listing time is malformed".into()));
+        }
+        if self.listed {
+            check_line(&self.name, "The public name", 1, MAX_LISTING_NAME_CHARS)?;
+            check_line(
+                &self.description,
+                "The description",
+                0,
+                MAX_LISTING_DESCRIPTION_CHARS,
+            )?;
+        } else if !self.name.is_empty() || !self.description.is_empty() {
+            return Err(LogError::Invalid(
+                "Taking a team off the list carries no name or description.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// May this listing be stored over `previous` for `team` as its log
+    /// stands now? Only an owner may; it must name the log's current end
+    /// and follow the stored listing.
+    pub fn check_new(
+        &self,
+        team: &Team,
+        previous: Option<&Listing>,
+        verify: &dyn Fn(&str, &str, &str) -> bool,
+    ) -> Result<(), LogError> {
+        if self.team_id != team.id {
+            return Err(LogError::Invalid(
+                "This listing was made for another team.".into(),
+            ));
+        }
+        let follows = match previous {
+            Some(p) => p.seq.checked_add(1) == Some(self.seq) && self.prev == p.hash(),
+            None => self.seq == 0 && self.prev.is_empty(),
+        };
+        if !follows || self.log_len != team.len || self.log_head != team.head {
+            return Err(LogError::OutOfOrder);
+        }
+        if team.role_of(&self.signer) != Some(Role::Owner) {
+            return Err(LogError::NotAllowed(
+                "Only an owner can list the team publicly or take it off the list.".into(),
+            ));
+        }
+        self.check_text()?;
+        if !verify(&self.signer, &self.message(), &self.signature) {
+            return Err(LogError::BadSignature);
+        }
+        Ok(())
+    }
+
+    /// Does this stored listing make the team `team_id`, whose whole log is
+    /// `log`, public? If so, the team as the log has it now. The signer must
+    /// have been an owner at the point the listing names and ever since.
+    pub fn in_effect(
+        &self,
+        team_id: &str,
+        log: &[Record],
+        verify: &dyn Fn(&str, &str, &str) -> bool,
+    ) -> Option<Team> {
+        if !self.listed
+            || self.team_id != team_id
+            || self.check_text().is_err()
+            || !verify(&self.signer, &self.message(), &self.signature)
+        {
+            return None;
+        }
+        let mut team: Option<Team> = None;
+        let mut at_point = false;
+        for record in log {
+            let next = Team::apply(team.as_ref(), record, verify).ok()?;
+            if next.len == self.log_len {
+                at_point = next.head == self.log_head;
+            }
+            if next.len >= self.log_len && next.role_of(&self.signer) != Some(Role::Owner) {
+                return None;
+            }
+            team = Some(next);
+        }
+        team.filter(|t| at_point && t.id == team_id)
+    }
+}
+
+/// The code for a join request filed from the public page, shown to both
+/// people: `abcd ef01 2345 6789`. There is no invite secret, so anyone can
+/// compute it for any key; it is long enough that nobody can make up a key
+/// with someone else's code. It says which server is asking, not who that
+/// server belongs to.
+pub fn public_request_code(team_id: &str, joiner_key: &str) -> String {
+    let hex = sha256_hex(format!("{PUBLIC_REQUEST_CONTEXT}\n{team_id}\n{joiner_key}").as_bytes());
+    format!(
+        "{} {} {} {}",
+        &hex[..4],
+        &hex[4..8],
+        &hex[8..12],
+        &hex[12..16]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,5 +985,157 @@ mod tests {
             join_proof(&invite.secret, &invite.team_id, "key-b")
         );
         assert_ne!(gate(&invite.secret), gate("another secret"));
+    }
+
+    fn listing(
+        team: &Team,
+        previous: Option<&Listing>,
+        signer: &str,
+        listed: bool,
+        name: &str,
+        description: &str,
+    ) -> Listing {
+        let mut l = Listing::unsigned(
+            team,
+            previous,
+            listed,
+            name,
+            description,
+            "2026-12-01T10:00:00Z",
+            signer,
+        );
+        l.signature = sign(signer, &l.message());
+        l
+    }
+
+    #[test]
+    fn only_an_owner_may_list_the_team() {
+        let (mut team, mut log) = create("owner");
+        step(&mut team, &mut log, "owner", add("admin", Role::Admin)).unwrap();
+        step(&mut team, &mut log, "owner", add("member", Role::Member)).unwrap();
+
+        let ok = listing(&team, None, "owner", true, "Acme", "We make anvils.");
+        ok.check_new(&team, None, &verify).unwrap();
+        assert!(ok.in_effect(&team.id, &log, &verify).is_some());
+
+        for signer in ["admin", "member", "stranger"] {
+            let l = listing(&team, None, signer, true, "Acme", "");
+            assert!(
+                matches!(
+                    l.check_new(&team, None, &verify),
+                    Err(LogError::NotAllowed(_))
+                ),
+                "{signer}"
+            );
+            assert!(l.in_effect(&team.id, &log, &verify).is_none(), "{signer}");
+        }
+
+        // Signed by someone else in the owner's name.
+        let mut forged = ok.clone();
+        forged.signature = sign("mallory", &forged.message());
+        assert_eq!(
+            forged.check_new(&team, None, &verify),
+            Err(LogError::BadSignature)
+        );
+        assert!(forged.in_effect(&team.id, &log, &verify).is_none());
+        // Text changed after signing.
+        let mut edited = ok.clone();
+        edited.name = "Evil".into();
+        assert!(edited.in_effect(&team.id, &log, &verify).is_none());
+        // Made for another team.
+        let mut other = ok.clone();
+        other.team_id = "f".repeat(32);
+        assert!(other.check_new(&team, None, &verify).is_err());
+        assert!(other.in_effect(&team.id, &log, &verify).is_none());
+    }
+
+    #[test]
+    fn a_former_owners_listing_stops_counting_and_cannot_be_sent_again() {
+        let (mut team, mut log) = create("owner");
+        step(&mut team, &mut log, "owner", add("second", Role::Owner)).unwrap();
+        let l = listing(&team, None, "second", true, "Acme", "");
+        l.check_new(&team, None, &verify).unwrap();
+        // An unrelated change leaves it standing.
+        step(
+            &mut team,
+            &mut log,
+            "owner",
+            Action::Rename {
+                name: "Acme Ltd".into(),
+            },
+        )
+        .unwrap();
+        assert!(l.in_effect(&team.id, &log, &verify).is_some());
+        // Naming an older point of the log is not a new listing.
+        assert_eq!(l.check_new(&team, None, &verify), Err(LogError::OutOfOrder));
+
+        step(
+            &mut team,
+            &mut log,
+            "owner",
+            Action::SetRole {
+                key: "second".into(),
+                role: Role::Member,
+            },
+        )
+        .unwrap();
+        assert!(l.in_effect(&team.id, &log, &verify).is_none());
+        // Being made an owner again does not bring it back.
+        step(
+            &mut team,
+            &mut log,
+            "owner",
+            Action::SetRole {
+                key: "second".into(),
+                role: Role::Owner,
+            },
+        )
+        .unwrap();
+        assert!(l.in_effect(&team.id, &log, &verify).is_none());
+        // A log that does not reach the listing's point does not carry it.
+        assert!(l.in_effect(&team.id, &log[..1], &verify).is_none());
+    }
+
+    #[test]
+    fn an_unlisting_wins_over_an_older_listing() {
+        let (team, log) = create("owner");
+        let first = listing(&team, None, "owner", true, "Acme", "");
+        first.check_new(&team, None, &verify).unwrap();
+        let off = listing(&team, Some(&first), "owner", false, "", "");
+        off.check_new(&team, Some(&first), &verify).unwrap();
+        assert!(off.in_effect(&team.id, &log, &verify).is_none());
+        // The old listing sent again, against what is stored now.
+        assert_eq!(
+            first.check_new(&team, Some(&off), &verify),
+            Err(LogError::OutOfOrder)
+        );
+        let again = listing(&team, Some(&off), "owner", true, "Acme", "");
+        again.check_new(&team, Some(&off), &verify).unwrap();
+    }
+
+    #[test]
+    fn listing_text_is_short_single_line_plain_text() {
+        let (team, _) = create("owner");
+        let check = |listed: bool, name: &str, description: &str| {
+            listing(&team, None, "owner", listed, name, description).check_new(&team, None, &verify)
+        };
+        check(true, &"n".repeat(60), &"d".repeat(200)).unwrap();
+        check(false, "", "").unwrap();
+        for (name, description) in [
+            ("", ""),
+            (" Acme", ""),
+            ("Ac\nme", ""),
+            ("Acme", "two\u{2028}lines"),
+            ("Acme", "right\u{202e}to left"),
+        ] {
+            assert!(check(true, name, description).is_err(), "{name:?}");
+        }
+        assert!(check(true, &"n".repeat(61), "").is_err());
+        assert!(check(true, "Acme", &"d".repeat(201)).is_err());
+        assert!(check(false, "Acme", "").is_err());
+
+        let code = public_request_code(&team.id, "key-a");
+        assert_eq!(code.len(), 19);
+        assert_ne!(code, public_request_code(&team.id, "key-b"));
     }
 }

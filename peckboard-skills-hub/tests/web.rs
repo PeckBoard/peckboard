@@ -1074,7 +1074,7 @@ async fn host_picks_the_page_and_machine_routes_are_unchanged() {
     assert!(body.contains("<h1>Skills</h1>"));
     let (_, body) = t.page("/?site=team", "skills.example", &[]).await;
     assert!(
-        body.contains("<h1>Teams</h1>") && body.contains("private today"),
+        body.contains("<h1>Teams</h1>") && body.contains("private unless an owner lists them"),
         "{body}"
     );
     let (_, body) = t.page("/", "team.example", &[]).await;

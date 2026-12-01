@@ -120,7 +120,7 @@ impl Ctx {
     /// Link to the front page of `site`: its own host when one is listed
     /// (through the handoff when signed in here, so the sign-in carries
     /// over), else `?site=` on this host.
-    fn link(&self, site: Site) -> String {
+    pub(super) fn link(&self, site: Site) -> String {
         match self
             .hosts
             .iter()
@@ -410,13 +410,7 @@ pub async fn home(
     match ctx.site {
         Site::Skills => skills_list(&hub, &ctx, &search),
         Site::Assistant => presets_list(&hub, &ctx, &search),
-        Site::Team => Ok(render(
-            &ctx,
-            StatusCode::OK,
-            "Teams",
-            "<h1>Teams</h1><p>A team is a group of PeckBoard servers that share skills, assistants and notes. Teams are private today: you join one with an invite from someone already in it, inside your PeckBoard. A list of public teams you can ask to join is coming.</p>",
-            false,
-        )),
+        Site::Team => super::teams::team_list(&hub, &ctx, &search),
     }
 }
 
@@ -425,7 +419,7 @@ fn matches(search: &str, fields: &[&str]) -> bool {
     s.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(&s))
 }
 
-fn search_form(ctx: &Ctx, label: &str, search: &str) -> String {
+pub(super) fn search_form(ctx: &Ctx, label: &str, search: &str) -> String {
     format!(
         r#"<form method="get" action="/" class="search" role="search"><label for="q">{label}</label><input id="q" name="q" type="search" value="{}">{}<button type="submit">Search</button></form>"#,
         esc(search),
@@ -740,4 +734,10 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
   border-radius: 8px; padding: .25rem 1rem; margin: 1rem 0;
 }
 .notice p { overflow-wrap: anywhere; }
+.install label { width: 100%; font-weight: 600; }
+.install input[type="text"] {
+  flex: 1 1 12rem; min-width: 0; max-width: 24rem; font: inherit; padding: .4rem .6rem;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+}
+.request-code { font-size: 1.35rem; letter-spacing: .02em; }
 "#;

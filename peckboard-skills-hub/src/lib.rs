@@ -22,6 +22,7 @@ pub mod auth;
 pub mod backup;
 pub mod collab;
 pub mod git;
+pub mod listing;
 pub mod store;
 pub mod teams;
 pub mod tls;

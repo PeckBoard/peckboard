@@ -180,7 +180,7 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 // ── forms ───────────────────────────────────────────────────────────────
 
 /// A field of an urlencoded form body, percent-decoded (`+` is a space).
-fn form_param(body: &str, name: &str) -> String {
+pub(super) fn form_param(body: &str, name: &str) -> String {
     let Some((_, raw)) = body
         .split('&')
         .filter_map(|kv| kv.split_once('='))
@@ -244,7 +244,7 @@ pub(super) fn signed_out_note(ctx: &Ctx) -> String {
     }
 }
 
-fn signed_out_block(sentence: &str) -> String {
+pub(super) fn signed_out_block(sentence: &str) -> String {
     format!(
         r#"<div class="install"><p>{}</p><form method="post" action="/web/login"><button type="submit">Sign in with your PeckBoard</button></form></div>"#,
         esc(sentence)

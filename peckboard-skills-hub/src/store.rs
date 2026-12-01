@@ -121,6 +121,11 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // NULL = skill (every name published before kinds). Fixed at a name's
     // first publish.
     ("skills", "kind", "TEXT"),
+    // NULL = filed with an invite; `public` = from the public team page,
+    // which then has no invite and no proof.
+    ("team_join_requests", "source", "TEXT"),
+    // The public name the requester saw (`source = public` only).
+    ("team_join_requests", "team_name", "TEXT"),
 ];
 
 /// Indexes on added columns (created once the columns exist).
