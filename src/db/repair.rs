@@ -97,6 +97,7 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_session_view_nodes_terminal_column(conn)?;
     ensure_dashboard_widgets_filters_column(conn)?;
     ensure_website_tables(conn)?;
+    ensure_assistant_version_tables(conn)?;
     ensure_lookup_indexes(conn)?;
     ensure_provider_limits_table(conn)?;
     ensure_project_status_log_table(conn)?;
@@ -107,6 +108,77 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Heal DBs that predate `1796170000_assistant_versions`. Idempotent CREATE
+/// TABLE / INDEX IF NOT EXISTS; DDL mirrors the migration. Runs after
+/// `ensure_assistants_table` (the foreign keys point there) and before
+/// `ensure_lookup_indexes` (`idx_assistant_snapshots_assistant`).
+fn ensure_assistant_version_tables(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    log_if_healing_table(conn, "assistant_snapshots")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS assistant_snapshots (
+            id           TEXT PRIMARY KEY NOT NULL,
+            assistant_id TEXT NOT NULL REFERENCES assistants(id) ON DELETE CASCADE,
+            kind         TEXT NOT NULL CHECK (kind IN ('base', 'backup', 'backup_base')),
+            base_id      TEXT REFERENCES assistant_snapshots(id) ON DELETE SET NULL,
+            source_id    TEXT,
+            slug         TEXT,
+            version      TEXT,
+            job          TEXT NOT NULL,
+            reason       TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL
+        )",
+    )
+    .execute(conn)?;
+    sql_query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_snapshots_assistant \
+         ON assistant_snapshots (assistant_id, kind, created_at)",
+    )
+    .execute(conn)?;
+    sql_query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_snapshots_one_base \
+         ON assistant_snapshots (assistant_id) WHERE kind = 'base'",
+    )
+    .execute(conn)?;
+    log_if_healing_table(conn, "assistant_snapshot_skills")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS assistant_snapshot_skills (
+            snapshot_id  TEXT NOT NULL REFERENCES assistant_snapshots(id) ON DELETE CASCADE,
+            name         TEXT NOT NULL,
+            skill_id     TEXT,
+            version      TEXT NOT NULL,
+            from_preset  BOOLEAN NOT NULL,
+            attached     BOOLEAN NOT NULL,
+            PRIMARY KEY (snapshot_id, name)
+        )",
+    )
+    .execute(conn)?;
+    log_if_healing_table(conn, "assistant_snapshot_notes")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS assistant_snapshot_notes (
+            snapshot_id TEXT NOT NULL REFERENCES assistant_snapshots(id) ON DELETE CASCADE,
+            position    INTEGER NOT NULL,
+            category    TEXT,
+            content     TEXT NOT NULL,
+            origin      TEXT,
+            PRIMARY KEY (snapshot_id, position)
+        )",
+    )
+    .execute(conn)?;
+    log_if_healing_table(conn, "assistant_publications")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS assistant_publications (
+            assistant_id     TEXT NOT NULL REFERENCES assistants(id) ON DELETE CASCADE,
+            preset_name      TEXT NOT NULL,
+            version          TEXT NOT NULL,
+            target_source_id TEXT NOT NULL,
+            published_at     TEXT NOT NULL,
+            unpublished_at   TEXT,
+            PRIMARY KEY (assistant_id, preset_name, version, target_source_id)
+        )",
+    )
+    .execute(conn)?;
+    Ok(())
+}
 /// Heal DBs that predate `1796112376_website_actions`. Idempotent CREATE
 /// TABLE / INDEX IF NOT EXISTS; DDL mirrors the migration.
 fn ensure_website_tables(conn: &mut SqliteConnection) -> anyhow::Result<()> {
@@ -3876,5 +3948,28 @@ mod tests {
                 .get_result(&mut conn)
                 .unwrap();
         assert_eq!(n.n, 1);
+    }
+
+    /// A DB that missed `1796170000_assistant_versions` gets its four tables
+    /// and both indexes back (the Versions tab, update and delete read them).
+    #[test]
+    fn ensure_schema_heals_the_assistant_version_tables() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        sql_query("CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
+            .execute(&mut conn)
+            .unwrap();
+
+        ensure_schema(&mut conn).unwrap();
+        ensure_schema(&mut conn).unwrap();
+
+        let n: CountRow = sql_query(
+            "SELECT count(*) AS n FROM sqlite_master WHERE name IN \
+             ('assistant_snapshots', 'assistant_snapshot_skills', \
+              'assistant_snapshot_notes', 'assistant_publications', \
+              'idx_assistant_snapshots_assistant', 'idx_assistant_snapshots_one_base')",
+        )
+        .get_result(&mut conn)
+        .unwrap();
+        assert_eq!(n.n, 6);
     }
 }
