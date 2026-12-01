@@ -1219,6 +1219,14 @@ pub async fn approve_request_as(
         .cloned()
         .ok_or_else(|| TeamError::not_found("Join request"))?;
     let public = request["source"] == SOURCE_PUBLIC;
+    // Nothing vouches for a public request beyond what its page showed, so
+    // it joins as a plain member (CLAUDE.md "Public listing"); a wider role
+    // is given afterwards, on purpose.
+    if public && role != Role::Member {
+        return Err(TeamError::bad_request(
+            "A request from the public page joins as a member. Change the role after it joins.",
+        ));
+    }
     if !public && request["can_approve"] != true {
         return Err(TeamError::new(
             403,
