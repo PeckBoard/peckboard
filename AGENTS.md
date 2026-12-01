@@ -763,12 +763,34 @@ and is required to be idempotent.
   Membership is this server's own team list. Installing makes a **new**
   assistant and records `assistants.origin_*`; every install path (Start
   from, website request, website action) goes through `bundles::install`.
+- **Origin and updates** (`src/service/skills/versions.rs`; tables
+  `assistant_snapshots*`, `assistant_publications`): an installed assistant
+  remembers its preset (`assistants.origin_*`) so a newer version can be
+  offered. The poller only **looks** for newer versions; an update runs only
+  when an admin asks (Versions tab, update dialog, or a website `update`
+  confirmed in Requests), **never automatically**. An update is three-way
+  (installed as / now / new version): a job the user edited is kept unless
+  they choose otherwise, notes are never removed, and a backup (last 5) is
+  taken first; the Versions tab switches between backups. Delete asks what
+  else goes (`DeleteOptions`: the skills it brought, its memory kept as a
+  private memory item, its published versions).
+- **Memory items** (`Kind::Memory`, `src/service/skills/memory_items.rs`,
+  `/api/memory-items*`): the notes an assistant starts with, shared like
+  skills (private / team / public), filed at
+  `memory/<name>/<version>/MEMORY.md`. Export screens every note
+  (`guard::check_notes`) and proposes flagged ones unticked; the folder's
+  long-term notes are never exported. Only an item made on this server is
+  shared onward, and the screen runs again for every target. Install
+  **copies** the notes into the assistant's own notes
+  (`session_memories.origin = memory:<name>@<version>`, never expire);
+  nothing links them afterwards.
 
 ## Hub Websites
 
 - The hub (`peckboard-skills-hub`) serves web pages on skills.,
-  assistant. and team.peckboard.com (`src/web.rs`, `src/web/pages.rs`):
-  server-rendered, **no JavaScript**, strict CSP. Everything shown there is
+  assistant., team. and memory.peckboard.com (`src/web.rs`, `src/web/*.rs`,
+  the A1 theme in `src/web/site.css`): server-rendered HTML that works
+  without its one script, strict CSP. Everything shown there is
   attacker-controlled (names, descriptions, bodies, handles): every
   interpolated value goes through `esc()`.
 - There are no accounts. **Sign-in is approved from the user's own
@@ -793,8 +815,44 @@ and is required to be idempotent.
     (`/web/handoff*`): the one-time code travels only in a POST body, is
     bound to the target host and to a state cookie of the browser that
     asked, and the Continue page sends `Referrer-Policy: strict-origin`.
-- A website session may only **ask** a server to do something; whatever it
-  asks for is confirmed inside PeckBoard before it happens.
+  - **One first-party script**, `static/live.js`, served as
+    `/static/live.<hash>.js` (first 16 hex of its SHA-256,
+    `src/web/live.rs`). The CSP pins `script-src` to that exact URL (never
+    `'self'`), with `require-trusted-types-for 'script'`,
+    `trusted-types 'none'`, `base-uri 'none'`, `form-action` self + the
+    handoff targets, and `wss://<host>` in `connect-src`. The script never
+    writes HTML (only `textContent`, attributes, classes). Every response
+    that can carry user text (`/s/*`, `SKILL.md` / `ASSISTANT.md` /
+    `MEMORY.md`, `/index.json`, `/api/*`, error pages) has a non-JS
+    `Content-Type` and `X-Content-Type-Options: nosniff`.
+  - **WebSockets** (`src/live.rs`, `src/web/live.rs`; limits in
+    `peckboard_skill_format::live`). `/web/live` is push-only to the
+    browser: exact `Origin` at upgrade, login cookie required, no query
+    string; every action stays on an Origin-checked POST
+    (`POST /web/actions`). `/api/live` is a server's channel: its handshake
+    is signed over host + path + time (±60 s) + nonce (replay cache), one
+    socket per server identity (a new one replaces the old), frames routed
+    only by the verified identity, failed handshakes rate-limited per
+    address. Both ping every 25 s and close after two missed pongs; async
+    tasks with small queues and frame caps; caps per session / login, per
+    address (`X-Real-IP`, set by the proxy) and a global 2000. **No token in
+    any WS URL or query string** (the proxy logs request lines).
+- **Trusted website session** (owner + Infra, 2026-12-01). At sign-in the
+  browser makes a non-extractable WebCrypto key pair; its public key is
+  shown and approved in PeckBoard together with the code
+  (`website_approvals`). Every action is signed by that key in the browser
+  and verified by PeckBoard, so the hub can relay an action but never mint
+  one. The window is bound to that browser session + host, sliding 8 h with
+  a 12 h hard cap (`actions::trusted_until`); "End all website sessions"
+  takes effect at once; every website action shows a notification.
+  **Which actions run directly is the one `CLASSIFICATION` table in
+  `peckboard-skill-format/src/actions.rs`** (mirrored in `API.md`): direct =
+  `rename_assistant`, `approve_join`, `decline_join`, `invite`,
+  `edit_listing`; everything else (install, update, on/off, assistant job,
+  remove skill, delete assistant, remove member, leave team, publish,
+  unpublish, transfer) waits for an admin in Settings → Marketplace →
+  Requests, which shows the full text it would write. Change the table
+  there only; never decide a class by matching kind names elsewhere.
 - **Install requests** (Install on a hub site → the hub queues it):
   `src/service/skills/install_requests.rs`, routes
   `/api/hub-web/install-requests*` (admin only), shown in Settings →
@@ -830,8 +888,9 @@ and is required to be idempotent.
   and, better, a delete in the parent's delete path. Never add a rule for
   `usage_events`, `card_sessions` or `pending_actions`: they outlive their
   parents on purpose.
-- Rules marked `hourly` (expired logins and tokens) also run from the
-  retention sweeper, followed by `PRAGMA optimize`.
+- Rules marked `hourly` (expired logins and tokens, old website activity
+  and sign-ins) also run from the retention sweeper, followed by
+  `PRAGMA optimize`.
 - The integrity check and the table counts go through `Db::read` (see
   below), so they do not hold the write connection. `VACUUM` stays on
   `with_conn`.
