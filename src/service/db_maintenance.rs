@@ -6,7 +6,7 @@
 //! condition, and both the preview (`SELECT COUNT(*)`) and the delete are
 //! built from that same pair, so a preview cannot name rows the cleanup then
 //! leaves, or the other way round. Rules marked `hourly` (expired logins and
-//! tokens) also run from the retention sweeper.
+//! tokens, old website activity) also run from the retention sweeper.
 //!
 //! Never removed here: usage / billing history (`usage_events` outlives the
 //! events it was read from, by design), card run history (`card_sessions`),
@@ -143,7 +143,9 @@ const RULES: &[Rule] = &[
         bind: Bind::NowOauth,
         hourly: true,
     },
-    // Neither website table has a parent row.
+    // Neither website table has a parent row. Both run hourly: every frame a
+    // hub sends leaves an audit row, so they must not wait for a manual
+    // cleanup to stay bounded.
     Rule {
         key: "website_actions",
         label: "Website activity older than 90 days",
@@ -151,7 +153,7 @@ const RULES: &[Rule] = &[
         // Held ones expire after 7 days, so nothing this old is still open.
         condition: "created_at < ?1 - 7776000",
         bind: Bind::NowSecs,
-        hourly: false,
+        hourly: true,
     },
     Rule {
         key: "website_approvals",
@@ -159,7 +161,7 @@ const RULES: &[Rule] = &[
         table: "website_approvals",
         condition: "expires_at < ?1 - 2592000 OR revoked_at < ?1 - 2592000",
         bind: Bind::NowSecs,
-        hourly: false,
+        hourly: true,
     },
 ];
 
