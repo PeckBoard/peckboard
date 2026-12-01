@@ -14,7 +14,7 @@ import path from 'node:path'
 
 /**
  * Skills, end to end through the UI:
- *  - Settings → Skills: create a local skill and a group, search, edit (new
+ *  - Settings → Marketplace: create a local skill and a group, search, edit (new
  *    version) and diff two versions.
  *  - Browse the public catalog (a mock index this spec serves on the port
  *    the server's PECKBOARD_SKILLS_INDEX_URL points at), subscribe to a

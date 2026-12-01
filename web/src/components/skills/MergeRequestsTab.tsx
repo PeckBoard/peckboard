@@ -36,7 +36,7 @@ const stateBadge = (s: MergeRequest['state']) =>
   `plugin-badge ${s === 'open' ? 'plugin-badge--pending' : s === 'merged' ? 'plugin-badge--approved' : ''}`
 
 /**
- * Settings → Skills → Merge requests: requests into skills this PeckBoard
+ * Settings → Marketplace → Installed → Merge requests: requests into skills this PeckBoard
  * owns (Incoming) and the ones it sent from its forks (Outgoing), by state.
  * Also where this PeckBoard's handle on Peckboard Public is set.
  */

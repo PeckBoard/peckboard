@@ -671,8 +671,8 @@ and is required to be idempotent.
   appended for every provider in `provider::manager`. Change the rules text
   there, not per provider.
 - **Teams** are sets of PeckBoard servers with no accounts
-  (`src/service/teams.rs`, `src/routes/teams.rs`, Settings → Teams). A team
-  is a signed membership log; the format and the role rules live in the
+  (`src/service/teams.rs`, `src/routes/teams.rs`, Settings → Marketplace →
+  Teams). A team is a signed membership log; the format and the role rules live in the
   `peckboard-team-format` crate, shared with the hub
   (`peckboard-skills-hub/src/teams.rs`, contract in its `API.md`). **Change
   a rule in that crate only**, never on one side: the hub and every member
@@ -681,7 +681,7 @@ and is required to be idempotent.
 - The server never trusts the hub about membership: every fetched log is
   replayed and must continue the pinned `teams.log_len` / `log_head`. Keep
   that check on any new read path.
-- **Public listing** (Settings → Teams, `PublicListing.tsx`; `get_listing` /
+- **Public listing** (Settings → Marketplace → Teams, `PublicListing.tsx`; `get_listing` /
   `set_listing` in `service::teams`, `GET`/`PUT /api/teams/{id}/listing`):
   only an owner lists a team, changes its public name and description, or
   unlists it. The listing is a separately signed `Listing` document, never a

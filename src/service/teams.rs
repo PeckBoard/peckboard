@@ -1277,7 +1277,7 @@ pub async fn reject_request(
 // signed document (`peckboard_team_format::Listing`), judged by the same
 // rules on both sides (`check_new`, `in_effect`).
 
-/// What Settings → Teams shows about a team's public listing.
+/// What Settings → Marketplace → Teams shows about a team's public listing.
 #[derive(Serialize, Debug, Clone)]
 pub struct ListingView {
     pub team_id: String,

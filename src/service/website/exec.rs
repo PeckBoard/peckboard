@@ -192,7 +192,9 @@ async fn run(state: &Arc<AppState>, admin_id: &str, action: WebAction) -> Outcom
             // The link holds the invite secret: it never goes to the hub.
             team_done(
                 state,
-                r.map(|_| "Invite made. The link is in PeckBoard: Settings → Teams.".into()),
+                r.map(|_| {
+                    "Invite made. The link is in PeckBoard: Settings → Marketplace → Teams.".into()
+                }),
             )
             .await
         }

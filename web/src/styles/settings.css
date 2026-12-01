@@ -118,7 +118,7 @@
   color: var(--text2);
   min-width: 100px;
 }
-/* Settings → Websites, "This PeckBoard": a block of its own between the
+/* Settings → Marketplace → Website account, "This PeckBoard": a block of its own between the
    intro and the code field, values in one column, the Copy button level
    with its label. */
 .websites-identity {

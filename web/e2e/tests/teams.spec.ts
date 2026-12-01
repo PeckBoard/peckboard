@@ -12,7 +12,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /**
- * Settings → Teams (teams of Peckboard servers), end to end against a REAL
+ * Settings → Marketplace → Teams (teams of Peckboard servers), end to end against a REAL
  * team hub: the skills hub binary the Playwright config starts on the
  * shard's PORT+4 (PECKBOARD_TEAM_HUB_URL points the box at it). The spec
  * itself plays "the other server": it holds its own Ed25519 key and talks

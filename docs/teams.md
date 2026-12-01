@@ -9,14 +9,15 @@ A team links your PeckBoard server with your coworkers' servers. There are
 no accounts and nothing to sign up for: a member of a team is a **server**,
 identified by a key that server created for itself and never shares.
 
-Teams live under **Settings → Teams** and can be managed by admins.
+Teams live under **Settings → Marketplace → Teams** and can be managed by
+admins.
 
 > In Settings → Marketplace, a "team source" is a shared git repository of
 > skills. That is a separate feature; a team of servers does not need one.
 
 ## Create a Team
 
-1. Open **Settings → Teams** and choose **Create a team**.
+1. Open **Settings → Marketplace → Teams** and choose **Create a team**.
 2. Give the team a name, and give this server a name the others will see
    in the member list (for example "office server").
 
@@ -27,7 +28,8 @@ Your server is the team's first **owner**.
 1. In the team, choose **Invite a server**. You get an invite link.
 2. Send the link to one coworker, any way you like. It works once and
    expires (after three days unless you pick another length, up to seven).
-3. Your coworker opens **Settings → Teams → Join with an invite link** on
+3. Your coworker opens **Settings → Marketplace → Teams → Join with an
+   invite link** on
    their PeckBoard, pastes the link, and chooses **Ask to join**. Their page
    now shows a six-digit **verification code**.
 4. The request appears under **Requests to join** on your page, with a

@@ -19,7 +19,8 @@ use crate::api::{ApiResult, read_body};
 use crate::listing::{self, Asked, PublicTeam};
 
 const LEAD: &str = "A team is a group of PeckBoard servers that share skills, assistants and notes. Teams are private unless an owner lists them here. Open one to ask to join; its owners decide.";
-const INVITED: &str = "Have an invite link? Paste it into your PeckBoard under Settings → Teams.";
+const INVITED: &str =
+    "Have an invite link? Paste it into your PeckBoard under Settings → Marketplace → Teams.";
 
 fn members(n: usize) -> String {
     format!("{n} member{}", if n == 1 { "" } else { "s" })

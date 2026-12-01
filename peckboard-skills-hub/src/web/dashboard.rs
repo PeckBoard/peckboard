@@ -902,7 +902,7 @@ fn teams_pane(ctx: &Ctx, mine: &Mine) -> String {
     );
     if mine.teams.is_empty() {
         return format!(
-            r#"{head}<ul class="tbl"><li class="tr note">Not in a team yet. Create one or join with an invite link under Settings → Teams in PeckBoard.</li></ul>"#
+            r#"{head}<ul class="tbl"><li class="tr note">Not in a team yet. Create one or join with an invite link under Settings → Marketplace → Teams in PeckBoard.</li></ul>"#
         );
     }
     let rows: String = mine

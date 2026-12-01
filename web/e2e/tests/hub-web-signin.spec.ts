@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 
 /**
- * Settings → Websites: "Sign in with your PeckBoard" on the hosted sites.
+ * Settings → Marketplace → Website account: "Sign in with your PeckBoard" on the hosted sites.
  * The public hub is a stub on the port the server's
  * PECKBOARD_SKILLS_INDEX_URL points at (the same one skills.spec.ts and
  * assistant-presets.spec.ts use). It answers `/api/challenge`,
