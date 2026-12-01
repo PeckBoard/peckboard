@@ -118,6 +118,36 @@
   color: var(--text2);
   min-width: 100px;
 }
+/* Settings → Websites, "This PeckBoard": a block of its own between the
+   intro and the code field, values in one column, the Copy button level
+   with its label. */
+.websites-identity {
+  margin: 16px 0 20px;
+}
+.websites-identity h4 {
+  margin: 0 0 4px;
+  font-size: var(--text-sm);
+}
+.websites-identity .settings-row {
+  align-items: center;
+}
+.websites-identity .settings-label {
+  min-width: 160px;
+}
+@media (max-width: 480px) {
+  .websites-identity .settings-row {
+    flex-wrap: wrap;
+    gap: 2px 12px;
+  }
+  .websites-identity .settings-label {
+    min-width: 0;
+    width: 100%;
+  }
+}
+/* Who is asking to sign in: clear of the code field above it. */
+.websites-who {
+  margin-top: 12px;
+}
 /* A whole settings row that is one checkbox — the <label> wrapper makes
    the text itself the hit target and the accessible name. */
 .settings-row-toggle {

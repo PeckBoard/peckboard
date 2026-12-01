@@ -137,7 +137,9 @@ pub async fn approve(db: &Db, data_dir: &Path, actor: &Actor, code: &str) -> Ski
         .approve_web_login(&identity, &code)
         .await
         .map_err(|e| reword(e, CODE_GONE))?;
-    Ok(pick(&v, &["expires_at", "key_id", "handle"]))
+    let out = pick(&v, &["expires_at", "key_id", "handle"]);
+    refresh_local_identity(db, out["key_id"].as_str(), out["handle"].as_str()).await?;
+    Ok(out)
 }
 
 /// `{sessions: [{id, site, browser, created_at, last_seen_at, expires_at}]}`,
@@ -249,6 +251,30 @@ pub(crate) async fn local_identity(db: &Db) -> SkillResult<Option<Value>> {
         })
         .cloned())
 }
+/// Bring the saved registration record in line with what the hub just said
+/// about this install (`key_id` and/or `handle`, from an approve or a handle
+/// change), keeping `registered_at`. Does nothing when this install never
+/// registered: only [`register`] creates the record.
+pub(super) async fn refresh_local_identity(
+    db: &Db,
+    key_id: Option<&str>,
+    handle: Option<&str>,
+) -> SkillResult<()> {
+    let Some(mut record) = local_identity(db).await? else {
+        return Ok(());
+    };
+    let before = record.clone();
+    for (k, v) in [("key_id", key_id), ("handle", handle)] {
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            record[k] = json!(v);
+        }
+    }
+    if record != before {
+        db.set_plugin_setting(collab::SETTINGS_ID, IDENTITY_KEY, &record)
+            .await?;
+    }
+    Ok(())
+}
 
 /// `{registered, key_id?, handle?, registered_at?}` from the local record of
 /// the last successful registration. No hub request.
@@ -290,6 +316,8 @@ mod tests {
         approved: bool,
         /// Live website sessions: `(id, site)`.
         sessions: Vec<(String, String)>,
+        /// This install's handle on the hub, when changed from the default.
+        handle: Option<String>,
     }
     type Shared = Arc<Mutex<Stub>>;
 
@@ -352,12 +380,19 @@ mod tests {
             )
         };
         let path = uri.path().to_string();
+        let handle = st.handle.clone().unwrap_or_else(|| "k-1a2b3c4d".into());
         match (method.as_str(), path.as_str()) {
             ("POST", "/api/register") => (
                 StatusCode::OK,
-                Json(json!({"key_id": "1a2b3c4d5e6f7a8b", "handle": "k-1a2b3c4d",
+                Json(json!({"key_id": "1a2b3c4d5e6f7a8b", "handle": handle,
                     "registered_at": "2026-11-30T09:00:00Z", "banned": false})),
             ),
+            ("POST", "/api/handle") => {
+                let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let asked = asked["handle"].as_str().unwrap_or_default().to_string();
+                st.handle = Some(asked.clone());
+                (StatusCode::OK, Json(json!({ "handle": asked })))
+            }
             ("GET", "/api/web/login/ABCD-1234") => (
                 StatusCode::OK,
                 Json(json!({"code": "ABCD-1234", "site": "skills.peckboard.com",
@@ -379,7 +414,7 @@ mod tests {
                 (
                     StatusCode::OK,
                     Json(json!({"expires_at": "2026-12-30T10:00:00Z",
-                        "key_id": "1a2b3c4d5e6f7a8b", "handle": "k-1a2b3c4d"})),
+                        "key_id": "1a2b3c4d5e6f7a8b", "handle": handle})),
                 )
             }
             ("GET", "/api/web/sessions") => {
@@ -419,6 +454,7 @@ mod tests {
         let app = Router::new()
             .route("/api/challenge", get(challenge))
             .route("/api/register", post(web))
+            .route("/api/handle", post(web))
             .route("/api/web/login/{code}", get(web))
             .route("/api/web/login/{code}/approve", post(web))
             .route("/api/web/sessions", get(web).delete(web))
@@ -502,6 +538,26 @@ mod tests {
             (e.status(), e.body()["code"].clone()),
             (409, json!("already_used"))
         );
+        // The handle was changed on the hub some other way: the next approve
+        // refreshes the saved record, keeping when it registered.
+        {
+            let mut st = hub.lock().unwrap();
+            st.approved = false;
+            st.handle = Some("renamed-box".into());
+        }
+        let ok = approve(&db, dir.path(), &admin, "ABCD-1234").await.unwrap();
+        assert_eq!(ok["handle"], "renamed-box");
+        let me = identity(&db, &admin).await.unwrap();
+        assert_eq!(me["handle"], "renamed-box");
+        assert_eq!(me["registered_at"], "2026-11-30T09:00:00Z");
+        // Changing the handle through this server refreshes it too.
+        collab::set_handle(&db, dir.path(), &admin, "picked-name")
+            .await
+            .unwrap();
+        let me = identity(&db, &admin).await.unwrap();
+        assert_eq!(me["handle"], "picked-name");
+        assert_eq!(me["key_id"], "1a2b3c4d5e6f7a8b");
+        assert_eq!(me["registered_at"], "2026-11-30T09:00:00Z");
         // The Register button: idempotent on the hub.
         let reg = register_by(&db, dir.path(), &admin).await.unwrap();
         assert_eq!(reg["banned"], false);
@@ -537,6 +593,8 @@ mod tests {
                 "POST /api/register",
                 "POST /api/web/login/ABCD-1234/approve",
                 "POST /api/web/login/ABCD-1234/approve",
+                "POST /api/web/login/ABCD-1234/approve",
+                "POST /api/handle",
                 "POST /api/register",
                 "GET /api/web/sessions",
                 "DELETE /api/web/sessions/ws1",

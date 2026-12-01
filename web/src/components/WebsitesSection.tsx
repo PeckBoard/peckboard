@@ -41,7 +41,7 @@ function ThisPeckBoard() {
   }, [loadIdentity])
 
   return (
-    <div className="settings-info-grid" data-testid="websites-identity">
+    <div className="settings-info-grid websites-identity" data-testid="websites-identity">
       <h4>This PeckBoard</h4>
       {identityError ? (
         <div className="form-error" data-testid="websites-identity-error">
@@ -315,7 +315,7 @@ export default function WebsitesSection() {
         </form>
 
         {who && (
-          <div className="settings-info-grid" data-testid="websites-who">
+          <div className="settings-info-grid websites-who" data-testid="websites-who">
             <div className="settings-row">
               <span className="settings-label">Website</span>
               <span data-testid="websites-who-site">{who.site}</span>

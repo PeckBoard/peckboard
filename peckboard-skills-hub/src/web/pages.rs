@@ -172,6 +172,11 @@ pub fn ctx(hub: &Hub, headers: &HeaderMap, uri: &Uri, forced: Option<Site>) -> A
     })
 }
 
+/// The site a host name serves, from its first label (`memory.…` has none).
+pub(crate) fn site_of_host(host: &str) -> Option<Site> {
+    host.split('.').next().and_then(Site::parse)
+}
+
 /// The one layout, with the security headers every HTML response carries.
 /// No `Strict-Transport-Security`: the load balancer sends it.
 pub fn render(ctx: &Ctx, status: StatusCode, title: &str, body: &str, refresh: bool) -> Response {
@@ -217,6 +222,42 @@ pub fn render(ctx: &Ctx, status: StatusCode, title: &str, body: &str, refresh: b
         site = ctx.site.name(),
         home = esc(&ctx.link(ctx.site)),
     );
+    html_response(status, html)
+}
+
+/// A listed host with no site of its own (e.g. `memory.…`, which serves
+/// only machine routes): a neutral page linking the three sites, with no
+/// sign-in and nobody shown as signed in. 200 on `/`, 404 elsewhere.
+pub(crate) fn no_site(hosts: &[String], front: bool) -> Response {
+    let links: String = [Site::Skills, Site::Assistant, Site::Team]
+        .iter()
+        .filter_map(|s| {
+            let h = hosts.iter().find(|h| site_of_host(h) == Some(*s))?;
+            Some(format!(
+                r#"<li><a href="https://{}/">PeckBoard {}</a></li>"#,
+                esc(h),
+                s.name()
+            ))
+        })
+        .collect();
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nothing to see here · PeckBoard</title><link rel="stylesheet" href="/web/site.css"></head>
+<body><header class="top"><span class="brand">PeckBoard</span></header>
+<main><h1>Nothing to see here</h1><p>This address has no pages. Try one of the PeckBoard sites:</p><ul class="sites">{links}</ul></main>
+</body></html>
+"#
+    );
+    let status = if front {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    html_response(status, html)
+}
+
+fn html_response(status: StatusCode, html: String) -> Response {
     let mut resp = (status, html).into_response();
     let h = resp.headers_mut();
     h.insert(

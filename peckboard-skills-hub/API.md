@@ -585,8 +585,12 @@ PeckBoard" or "Signed in as <handle>" with the `key_id` in small text.
 
 When `PECKBOARD_HUB_HOSTS` is set, the pages and every `/web/*` route answer
 only on those hosts; any other `Host` gets 421 (Misdirected Request) with a
-one-line text body. The machine routes (`/index.json`, `/skills/…`,
-`/assistants/…`, `/groups/…`, `/api/…`) answer the same on every host.
+one-line text body. A listed host whose first label is not `skills`,
+`assistant` or `team` (e.g. `memory.`) has no pages: every page and `/web/*`
+route there (except `/web/site.css`) answers a neutral "Nothing to see here"
+page linking the three sites, 200 on `/` and 404 elsewhere, with no sign-in.
+The machine routes (`/index.json`, `/skills/…`, `/assistants/…`,
+`/groups/…`, `/api/…`) answer the same on every host.
 
 Every page is sent with a strict `Content-Security-Policy` (`default-src
 'none'`, stylesheet `/web/site.css` only, `form-action 'self'`,

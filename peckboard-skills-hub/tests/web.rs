@@ -622,6 +622,57 @@ async fn unknown_hosts_get_421_for_pages_only() {
 }
 
 #[tokio::test]
+async fn a_listed_host_without_a_site_shows_a_neutral_page() {
+    let t = setup_with(|c| c.hosts = vec![HOST.into(), OTHER.into(), "memory.test".into()]);
+    let (resp, body) = t.page("/", "memory.test", &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    assert!(body.contains("Nothing to see here"));
+    assert!(body.contains(r#"href="https://skills.test/""#));
+    assert!(body.contains(r#"href="https://assistant.test/""#));
+    // Not the skills catalog, and no way to sign in here.
+    assert!(!body.contains("/web/login"));
+    assert!(!body.contains("<form"));
+    // `?site=` does not pick another site's catalog here.
+    let (resp, body) = t.page("/?site=skills", "memory.test", &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body.contains("Nothing to see here"));
+    assert!(!body.contains("/web/login"));
+    // Every other page, sign-in included: the same page, as a 404.
+    for uri in ["/s/x", "/a/x", "/t/x", "/web/login", "/web/requests"] {
+        let (resp, body) = t.page(uri, "memory.test", &[]).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        assert!(body.contains("Nothing to see here"), "{uri}");
+    }
+    let (resp, body) = t
+        .post(
+            "/web/login",
+            "memory.test",
+            Some("https://memory.test"),
+            &[],
+            "",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(body.contains("Nothing to see here"));
+    assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    // The stylesheet and the machine routes still answer there.
+    let (resp, _) = t.page("/web/site.css", "memory.test", &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (resp, _) = t.page("/index.json", "memory.test", &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // A site's own host is unchanged.
+    let (resp, body) = t.page("/", HOST, &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body.contains("/web/login"));
+}
+
+#[tokio::test]
 async fn handoff_between_two_hosts() {
     let t = setup_hosts();
     let sk = new_key();

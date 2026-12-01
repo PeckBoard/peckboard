@@ -38,10 +38,13 @@ served on their own routes and never in `/index.json`, `/groups/` or at a
 
 The hub also serves read-only web pages, picked by the host name:
 `skills.peckboard.com` lists skills, `assistant.peckboard.com` assistant
-presets, `team.peckboard.com` the publicly listed teams (any other host shows
-skills; `/?site=skills|assistant|team` picks one, for local runs). With
-`PECKBOARD_HUB_HOSTS` set, the pages answer only on those hosts (421
-elsewhere); the machine routes answer on any host. People sign in from
+presets, `team.peckboard.com` the publicly listed teams. Without
+`PECKBOARD_HUB_HOSTS` any other host shows skills (`/?site=skills|assistant|team`
+picks one, for local runs). With it set, the pages answer only on those hosts
+(421 elsewhere), and a listed host with no site of its own
+(`memory.peckboard.com`) shows a neutral "Nothing to see here" page with links
+to the three sites and no sign-in; the machine routes answer on any host.
+People sign in from
 their own PeckBoard (Settings → Websites) with a short code; no accounts.
 Cookies are host-only (`__Host-` names, never a `Domain`), so each site
 has its own session and a sign-in carries over through a one-click

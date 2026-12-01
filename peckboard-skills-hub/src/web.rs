@@ -141,10 +141,19 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
 }
 
 /// 421 for a page or `/web/*` request on a host outside
-/// `PECKBOARD_HUB_HOSTS` (when that is set).
+/// `PECKBOARD_HUB_HOSTS` (when that is set). A listed host with no site of
+/// its own (`memory.…`) gets a neutral page instead of another site's, and
+/// offers no sign-in (only the stylesheet is served there).
 async fn known_host(State(hub): State<Arc<Hub>>, req: Request, next: Next) -> Response {
     let host = pages::request_host(req.headers(), req.uri());
     if hub.cfg.host_allowed(&host) {
+        if !hub.cfg.hosts.is_empty()
+            && pages::site_of_host(&host).is_none()
+            && req.uri().path() != "/web/site.css"
+        {
+            let front = req.method() == axum::http::Method::GET && req.uri().path() == "/";
+            return pages::no_site(&hub.cfg.hosts, front);
+        }
         return next.run(req).await;
     }
     (

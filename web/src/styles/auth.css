@@ -122,6 +122,11 @@ html[data-keyboard-open] .modal {
   font-size: var(--text-xl);
   font-weight: 600;
 }
+/* A one-line intro under a dialog title: closer to the title, clear of the
+   first field (`.form-hint` alone keeps only 2px, so the next label touched it). */
+.modal h2 + .form-hint {
+  margin: -8px 0 16px;
+}
 
 .modal-brand-icon {
   margin-bottom: 8px;
