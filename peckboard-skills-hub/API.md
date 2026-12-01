@@ -246,6 +246,50 @@ requires: # in the preset body's frontmatter; written only when non-empty
   taken down) is likewise left out and named.
 - Old presets have no `requires:` line and render byte-identically.
 
+### Memory Items (`kind: memory`)
+
+A memory item is notes an assistant starts with: a third kind of the same
+document (`Kind::Memory` in `peckboard-skill-format`), with the same
+storage, versions, sources and content guard as a skill.
+
+- **Filed** at `memory/<name>/<version>/MEMORY.md` (a directory per item, so
+  it never collides with a team-memory note, `memory/<slug>.md`). Name rules
+  as a preset: `valid_name`, no fork names, no `groups`.
+- **Body**: one note per line, `- <category>: <text>`; blank lines are
+  skipped. `category` is one of `fact`, `preference`, `convention`,
+  `decision`, `pending` (`MEMORY_NOTE_CATEGORIES`). At least one note, at
+  most 200, each one line of at most 2000 characters
+  (`parse_memory_notes` / `validate_memory_notes`).
+
+  ```text
+  ---
+  name: home-notes
+  description: How the house is set up
+  version: 1.0.0
+  tags: []
+  groups: []
+  kind: memory
+  ---
+  - fact: Living room lights are three Hue bulbs called sofa, window, shelf.
+  - convention: Ask before turning anything off in the kids' rooms after 19:00.
+  ```
+
+- **Personal details**: besides the content guard, notes are screened with
+  `guard::scan_note` (= `scan` + `scan_personal`: phone numbers, a password
+  or PIN written in words, street addresses). A server exporting an
+  assistant's memory unticks every flagged note; the user may tick it back
+  for a private item. Publishing to a team or the hub still runs the
+  content guard over the whole document.
+- **Hub**: not stored yet. `POST /api/publish` of a `kind: memory` document
+  is `unsupported_kind` 400 until the hub has a memory store; a
+  `memory … hub` preset part is `unresolved_dependency` (above). Team
+  sources carry memory items today.
+- **Installing** a memory item into an assistant (PeckBoard, not the hub)
+  adds each note to that assistant's own notes, never expiring, marked with
+  where it came from (`memory:<name>@<version>`) and keeping its category, so
+  exporting that assistant's memory again keeps it. A note it already has is
+  not added twice.
+
 ## Teams (`team.peckboard.com`)
 
 A team is a set of PeckBoard servers. There are no accounts: a member is a

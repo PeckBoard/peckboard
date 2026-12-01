@@ -23,6 +23,7 @@ pub mod link_preview;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod me;
+pub mod memory_items;
 pub mod misc;
 pub mod mockup_frame;
 pub mod notifications;
@@ -134,6 +135,7 @@ pub fn api_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(voice_actions::router(state.clone()))
         .merge(voice_tts::router(state.clone()))
         .merge(assistants::router(state.clone()))
+        .merge(memory_items::router(state.clone()))
         .merge(voice_prompt::router(state.clone()))
         .merge(voice_lexicon::router(state.clone()))
         .merge(agent_vars::router(state.clone()))

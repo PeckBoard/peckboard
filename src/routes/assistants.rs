@@ -23,6 +23,12 @@
 //!   catalog preset to the gallery
 //! - `POST   /api/assistant-presets/{id}/share {target_source_id}`: share it
 //!   with a team source or the public registry
+//! - `GET    /api/assistants/{id}/skills` → `{skills, groups, resolved,
+//!   memory: {recent, notes, installed}}`: the skills it always uses (those
+//!   of its conversation) and how much it remembers; 409 while it has no
+//!   conversation yet
+//! - `PUT    /api/assistants/{id}/skills {skills: [id|name]}` → the same:
+//!   replace its skills (its skill groups stay)
 //!
 //! An assistant's voice session is made when it is created
 //! (`routes::voice::create_assistant_session`); when that is not possible
@@ -50,6 +56,7 @@ use crate::repeating::TARGET_ASSISTANT;
 use crate::routes::voice::{
     create_assistant_session, ensure_assistant_session, error_text, lock_voice_sessions,
 };
+use crate::service::assistants::AssistantRef;
 use crate::service::skills::{Actor, SkillError, presets};
 use crate::state::AppState;
 
@@ -57,6 +64,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/assistants", get(list).post(create))
         .route("/api/assistants/{id}", patch(update).delete(remove))
+        .route(
+            "/api/assistants/{id}/skills",
+            get(get_skills).put(put_skills),
+        )
         .route(
             "/api/assistant-presets",
             get(list_presets).post(create_preset),
@@ -296,7 +307,7 @@ fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Stri
 }
 
 #[derive(Deserialize)]
-struct UpdateBody {
+pub(crate) struct UpdateBody {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -314,7 +325,7 @@ struct UpdateBody {
     is_default: Option<bool>,
 }
 
-async fn update(
+pub(crate) async fn update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<UpdateBody>,
@@ -378,7 +389,7 @@ async fn update(
 /// assistant in place (and owning its session) for a retry, instead of a
 /// live voice session with no owner. Holds the voice get-or-create lock so
 /// an open racing the delete can't create a session for the departing row.
-async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub(crate) async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let lock = lock_voice_sessions().await;
     let row = match state.db.get_assistant(&id).await {
         Ok(Some(a)) => a,
@@ -474,6 +485,100 @@ async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
     .into_response()
 }
 
+// ── Skills and memory ─────────────────────────────────────────────────────
+//
+// An assistant's skills are the skills of its voice session (the same
+// `session_skills` rows every session has), so its conversation loads them
+// like any other session's: on the next spawn.
+
+/// The assistant `id` with its conversation, or the response to send: 404
+/// for no such assistant, 409 while it has no conversation yet.
+pub(crate) async fn assistant_ref(state: &AppState, id: &str) -> Result<AssistantRef, Response> {
+    match crate::service::assistants::resolve(&state.db, Some(id)).await {
+        Ok(Some(r)) if r.assistant().id == id => Ok(r),
+        Ok(_) => match state.db.get_assistant(id).await {
+            Ok(Some(a)) => Err(err(
+                StatusCode::CONFLICT,
+                format!(
+                    "{0} has no conversation yet. Open {0} once on the Assistant page.",
+                    a.name
+                ),
+            )),
+            Ok(None) => Err(err(StatusCode::NOT_FOUND, "no such assistant")),
+            Err(e) => Err(internal(e)),
+        },
+        Err(e) => Err(internal(e)),
+    }
+}
+
+/// How much an assistant remembers: `recent` (its Recent Memory ring),
+/// `notes` (its conversation's own notes) and how many of those were
+/// `installed` from a memory item.
+async fn memory_summary(state: &AppState, a: &AssistantRef) -> serde_json::Value {
+    let now = chrono::Utc::now();
+    let recent = crate::service::assistant_memory::list_live(&state.db, a.session_id(), now)
+        .await
+        .map(|m| m.len())
+        .unwrap_or_default();
+    let notes = state
+        .db
+        .list_session_memories(a.session_id())
+        .await
+        .unwrap_or_default();
+    let installed = notes.iter().filter(|n| n.origin.is_some()).count();
+    serde_json::json!({ "recent": recent, "notes": notes.len(), "installed": installed })
+}
+
+/// `{skills, groups, resolved, memory}`: the session-skills shape of its
+/// conversation plus [`memory_summary`].
+async fn skills_json(state: &AppState, a: &AssistantRef) -> Response {
+    let mut v = match crate::service::skills::session_skills(&state.db, a.session_id()).await {
+        Ok(v) => v,
+        Err(e) => return preset_err(e),
+    };
+    v["memory"] = memory_summary(state, a).await;
+    Json(v).into_response()
+}
+
+/// `GET /api/assistants/{id}/skills`.
+async fn get_skills(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match assistant_ref(&state, &id).await {
+        Ok(a) => skills_json(&state, &a).await,
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct SkillsBody {
+    /// Installed skills, by id or name. Only skills: a preset or memory
+    /// item id is "not found".
+    skills: Vec<String>,
+}
+
+/// `PUT /api/assistants/{id}/skills {skills}`: replace the skills the
+/// assistant always uses. Skill groups its conversation has stay.
+async fn put_skills(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SkillsBody>,
+) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let groups: Vec<String> = match state.db.list_session_skills(a.session_id()).await {
+        Ok(rows) => rows.into_iter().filter_map(|r| r.group_id).collect(),
+        Err(e) => return internal(e),
+    };
+    if let Err(e) =
+        crate::service::skills::set_session_skills(&state.db, a.session_id(), body.skills, groups)
+            .await
+    {
+        return preset_err(e);
+    }
+    skills_json(&state, &a).await
+}
+
 // ── Presets ───────────────────────────────────────────────────────────────
 //
 // The "Start from" gallery. Presets are items of the skills system
@@ -483,14 +588,14 @@ async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
 
 /// The actor every preset call runs as. The router already requires an
 /// admin; the user id is kept as the preset's author.
-fn preset_actor(user: &AuthUser) -> Actor {
+pub(crate) fn preset_actor(user: &AuthUser) -> Actor {
     Actor {
         user_id: Some(user.user_id.clone()),
         is_admin: user.is_admin(),
     }
 }
 
-fn preset_err(e: SkillError) -> Response {
+pub(crate) fn preset_err(e: SkillError) -> Response {
     if let SkillError::Internal(inner) = &e {
         tracing::warn!("assistant presets route: {inner:#}");
     }
@@ -1486,5 +1591,108 @@ mod tests {
             assert_eq!(s, StatusCode::FORBIDDEN, "{method} {path}: {body}");
             assert!(body["error"].as_str().unwrap().contains("admin"));
         }
+    }
+
+    /// An assistant's skills are its conversation's: set through the
+    /// assistant, read back the same way and through its session, with
+    /// the skill groups it had left alone.
+    #[tokio::test]
+    async fn skills_attached_to_an_assistant_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let admin = seed_authenticated_user(&state, "admin").await;
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "f".into(),
+                name: "f".into(),
+                path: dir.path().to_string_lossy().into_owned(),
+                created_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        let (s, nova) = call(
+            &state,
+            &admin,
+            "POST",
+            "/api/assistants",
+            Some(serde_json::json!({ "name": "Nova" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{nova}");
+        let id = nova["id"].as_str().unwrap().to_string();
+        let session_id = nova["session_id"].as_str().unwrap().to_string();
+        let actor = Actor {
+            user_id: None,
+            is_admin: true,
+        };
+        let skill = crate::service::skills::create(
+            &state.db,
+            &actor,
+            crate::service::skills::Kind::Skill,
+            crate::service::skills::CreateSkill {
+                name: "plain-words".into(),
+                body: "Write plainly.".into(),
+                groups: vec!["style".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let skill_id = skill.id.clone().unwrap();
+        // A group the conversation already had.
+        crate::service::skills::set_session_skills(
+            &state.db,
+            &session_id,
+            vec![],
+            vec!["style".into()],
+        )
+        .await
+        .unwrap();
+
+        let path = format!("/api/assistants/{id}/skills");
+        let (s, body) = call(
+            &state,
+            &admin,
+            "PUT",
+            &path,
+            Some(serde_json::json!({ "skills": ["plain-words"] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["skills"], serde_json::json!([skill_id]));
+        assert_eq!(body["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(body["memory"]["notes"], 0);
+
+        let (s, body) = call(&state, &admin, "GET", &path, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body["skills"], serde_json::json!([skill_id]));
+        let via_session = crate::service::skills::session_skills(&state.db, &session_id)
+            .await
+            .unwrap();
+        assert_eq!(via_session["skills"], serde_json::json!([skill_id]));
+
+        // Removing it; an unknown skill or assistant is refused.
+        let (s, body) = call(
+            &state,
+            &admin,
+            "PUT",
+            &path,
+            Some(serde_json::json!({ "skills": [] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body["skills"], serde_json::json!([]));
+        let (s, _) = call(
+            &state,
+            &admin,
+            "PUT",
+            &path,
+            Some(serde_json::json!({ "skills": ["nope"] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = call(&state, &admin, "GET", "/api/assistants/nope/skills", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 }

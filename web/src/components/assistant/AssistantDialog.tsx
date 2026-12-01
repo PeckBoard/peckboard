@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   describeMoved,
   useVoiceStore,
@@ -17,6 +17,9 @@ import AssistantColorPicker from './AssistantColorPicker'
 import AssistantPresetBrowser from './AssistantPresetBrowser'
 import AssistantPresetEditor from './AssistantPresetEditor'
 import { ASSISTANT_COLORS } from './assistantColors'
+import AssistantSkillsTab from './AssistantSkillsTab'
+import AssistantMemoryTab from './AssistantMemoryTab'
+import { getAssistantSkills, type AssistantSkills } from '../../store/memoryItems'
 
 const MAX_NAME = 24
 const MAX_JOB = 4000
@@ -83,6 +86,25 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [previewError, setPreviewError] = useState('')
   const [voices, setVoices] = useState<VoiceOption[]>(() => getSpeechEngine().getVoices())
+  // Edit mode only: the Skills and Memory tabs, and what they show.
+  const [tab, setTab] = useState<'general' | 'skills' | 'memory'>('general')
+  const [bundle, setBundle] = useState<AssistantSkills | null>(null)
+  const [bundleError, setBundleError] = useState<string | null>(null)
+  const assistantId = assistant?.id ?? null
+  const loadBundle = useCallback(() => {
+    if (!assistantId) return
+    getAssistantSkills(assistantId)
+      .then((b) => {
+        setBundle(b)
+        setBundleError(null)
+      })
+      .catch((e: unknown) =>
+        setBundleError(e instanceof Error ? e.message : "Couldn't load the skills."),
+      )
+  }, [assistantId])
+  useEffect(() => {
+    loadBundle()
+  }, [loadBundle])
 
   useEffect(() => {
     const engine = getSpeechEngine()
@@ -196,245 +218,311 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
       <p className="form-hint">
         Each assistant has its own name, job, voice and conversation. Say its name to talk to it.
       </p>
-      <form onSubmit={submit}>
-        {!assistant && (
-          <div className="form-field">
-            <span className="form-label" id="assistant-template-label">
-              Start from
-            </span>
-            <div
-              className="assistant-template-grid"
-              role="group"
-              aria-labelledby="assistant-template-label"
+      {assistant && (
+        <div className="registry-tabs assistant-dialog-tabs" role="tablist">
+          {(
+            [
+              ['general', 'General', null],
+              ['skills', 'Skills', bundle ? bundle.skills.length : null],
+              ['memory', 'Memory', bundle ? bundle.memory.recent + bundle.memory.notes : null],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              className={`registry-tab ${tab === key ? 'registry-tab--active' : ''}`}
+              data-testid={`assistant-tab-${key}`}
+              onClick={() => setTab(key)}
             >
-              {templates.map((t) => {
-                const tag = t.origin
-                  ? originLabel({ origin: t.origin, source_name: t.source_name ?? null })
-                  : null
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className="assistant-template"
-                    aria-pressed={pickedId === t.id}
-                    data-testid={`assistant-template-${t.id}`}
-                    onClick={() => applyTemplate(t)}
-                  >
-                    <span className="assistant-template-dot" style={{ background: t.color }} />
-                    <span className="assistant-template-title">{t.title}</span>
-                    {tag && (
-                      <span
-                        className="assistant-template-origin"
-                        data-testid={`assistant-template-origin-${t.id}`}
-                      >
-                        {tag}
-                      </span>
-                    )}
-                    <span className="assistant-template-summary">{t.summary}</span>
-                  </button>
-                )
-              })}
+              {label}
+              {count !== null && <span className="assistant-tab-count">{count}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === 'general' && (
+        <form onSubmit={submit}>
+          {!assistant && (
+            <div className="form-field">
+              <span className="form-label" id="assistant-template-label">
+                Start from
+              </span>
+              <div
+                className="assistant-template-grid"
+                role="group"
+                aria-labelledby="assistant-template-label"
+              >
+                {templates.map((t) => {
+                  const tag = t.origin
+                    ? originLabel({ origin: t.origin, source_name: t.source_name ?? null })
+                    : null
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className="assistant-template"
+                      aria-pressed={pickedId === t.id}
+                      data-testid={`assistant-template-${t.id}`}
+                      onClick={() => applyTemplate(t)}
+                    >
+                      <span className="assistant-template-dot" style={{ background: t.color }} />
+                      <span className="assistant-template-title">{t.title}</span>
+                      {tag && (
+                        <span
+                          className="assistant-template-origin"
+                          data-testid={`assistant-template-origin-${t.id}`}
+                        >
+                          {tag}
+                        </span>
+                      )}
+                      <span className="assistant-template-summary">{t.summary}</span>
+                    </button>
+                  )
+                })}
+                <button
+                  type="button"
+                  className="assistant-template assistant-template--more"
+                  onClick={() => setBrowsing(true)}
+                  data-testid="assistant-presets-browse"
+                >
+                  <span className="assistant-template-title">Browse more…</span>
+                  <span className="assistant-template-summary">
+                    Your presets, your team&rsquo;s, and public ones
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="form-field">
+            <label className="form-label" htmlFor="assistant-name">
+              Name
+            </label>
+            <input
+              id="assistant-name"
+              className="form-input"
+              value={name}
+              maxLength={MAX_NAME}
+              onChange={(e) => setName(e.target.value)}
+              onBlur={() => setTouched(true)}
+              placeholder="Nova"
+              data-testid="assistant-name"
+              autoFocus
+            />
+            <p className="form-hint">
+              Pick a name that is easy to say and doesn&rsquo;t sound like the others.
+            </p>
+            <FieldError message={touched ? nameErr : ''} testId="assistant-name-error" />
+          </div>
+
+          <div className="form-field">
+            <label className="form-label" htmlFor="assistant-job">
+              Job
+            </label>
+            <textarea
+              id="assistant-job"
+              className="form-input"
+              rows={5}
+              value={job}
+              onChange={(e) => setJob(e.target.value)}
+              placeholder="What this assistant looks after, in a few sentences."
+              data-testid="assistant-job"
+            />
+            <FieldError message={jobErr} testId="assistant-job-error" />
+            <div className="assistant-save-preset-row">
               <button
                 type="button"
-                className="assistant-template assistant-template--more"
-                onClick={() => setBrowsing(true)}
-                data-testid="assistant-presets-browse"
+                className="btn-secondary btn-sm"
+                onClick={() => {
+                  setSavedPreset(null)
+                  setSavingPreset(true)
+                }}
+                disabled={!job.trim() || busy}
+                data-testid="assistant-save-preset"
               >
-                <span className="assistant-template-title">Browse more…</span>
-                <span className="assistant-template-summary">
-                  Your presets, your team&rsquo;s, and public ones
-                </span>
+                Save as preset…
               </button>
+              {!job.trim() ? (
+                <span className="form-actions-reason" data-testid="assistant-save-preset-reason">
+                  Write a job first
+                </span>
+              ) : (
+                savedPreset && (
+                  <span
+                    className="form-hint"
+                    role="status"
+                    data-testid="assistant-save-preset-done"
+                  >
+                    Saved “{savedPreset}” as a preset.
+                  </span>
+                )
+              )}
             </div>
           </div>
-        )}
 
-        <div className="form-field">
-          <label className="form-label" htmlFor="assistant-name">
-            Name
-          </label>
-          <input
-            id="assistant-name"
-            className="form-input"
-            value={name}
-            maxLength={MAX_NAME}
-            onChange={(e) => setName(e.target.value)}
-            onBlur={() => setTouched(true)}
-            placeholder="Nova"
-            data-testid="assistant-name"
-            autoFocus
-          />
-          <p className="form-hint">
-            Pick a name that is easy to say and doesn&rsquo;t sound like the others.
-          </p>
-          <FieldError message={touched ? nameErr : ''} testId="assistant-name-error" />
-        </div>
-
-        <div className="form-field">
-          <label className="form-label" htmlFor="assistant-job">
-            Job
-          </label>
-          <textarea
-            id="assistant-job"
-            className="form-input"
-            rows={5}
-            value={job}
-            onChange={(e) => setJob(e.target.value)}
-            placeholder="What this assistant looks after, in a few sentences."
-            data-testid="assistant-job"
-          />
-          <FieldError message={jobErr} testId="assistant-job-error" />
-          <div className="assistant-save-preset-row">
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              onClick={() => {
-                setSavedPreset(null)
-                setSavingPreset(true)
-              }}
-              disabled={!job.trim() || busy}
-              data-testid="assistant-save-preset"
-            >
-              Save as preset…
-            </button>
-            {!job.trim() ? (
-              <span className="form-actions-reason" data-testid="assistant-save-preset-reason">
-                Write a job first
-              </span>
-            ) : (
-              savedPreset && (
-                <span className="form-hint" role="status" data-testid="assistant-save-preset-done">
-                  Saved “{savedPreset}” as a preset.
-                </span>
-              )
-            )}
+          <div className="form-field">
+            <label className="form-label" htmlFor="assistant-voice">
+              Voice
+            </label>
+            <div className="assistant-voice-row">
+              <select
+                id="assistant-voice"
+                className="form-input"
+                onChange={(e) => {
+                  setVoice(e.target.value)
+                  setPreviewError('')
+                }}
+                value={voice}
+                data-testid="assistant-voice"
+              >
+                <option value="">Same as this browser&rsquo;s voice</option>
+                {voices.some((v) => isKokoroVoice(v.voiceURI)) && (
+                  <optgroup label="Natural (server)">
+                    {voices
+                      .filter((v) => isKokoroVoice(v.voiceURI))
+                      .map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                {voices.some((v) => isStudioVoice(v.voiceURI)) && (
+                  <optgroup label="Speech server">
+                    {voices
+                      .filter((v) => isStudioVoice(v.voiceURI))
+                      .map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                {voices.some((v) => !isServerVoice(v.voiceURI)) && (
+                  <optgroup label="Browser (this device only)">
+                    {voices
+                      .filter((v) => !isServerVoice(v.voiceURI))
+                      .map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                {voice && !voices.some((v) => v.voiceURI === voice) && (
+                  <option value={voice}>{voice} (not on this device)</option>
+                )}
+              </select>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={preview}
+                data-testid="assistant-voice-preview"
+              >
+                Preview
+              </button>
+            </div>
+            <FieldError message={previewError} testId="assistant-voice-error" />
           </div>
-        </div>
 
-        <div className="form-field">
-          <label className="form-label" htmlFor="assistant-voice">
-            Voice
-          </label>
-          <div className="assistant-voice-row">
-            <select
-              id="assistant-voice"
-              className="form-input"
-              onChange={(e) => {
-                setVoice(e.target.value)
-                setPreviewError('')
-              }}
-              value={voice}
-              data-testid="assistant-voice"
-            >
-              <option value="">Same as this browser&rsquo;s voice</option>
-              {voices.some((v) => isKokoroVoice(v.voiceURI)) && (
-                <optgroup label="Natural (server)">
-                  {voices
-                    .filter((v) => isKokoroVoice(v.voiceURI))
-                    .map((v) => (
-                      <option key={v.voiceURI} value={v.voiceURI}>
-                        {v.name}
-                      </option>
-                    ))}
-                </optgroup>
-              )}
-              {voices.some((v) => isStudioVoice(v.voiceURI)) && (
-                <optgroup label="Speech server">
-                  {voices
-                    .filter((v) => isStudioVoice(v.voiceURI))
-                    .map((v) => (
-                      <option key={v.voiceURI} value={v.voiceURI}>
-                        {v.name}
-                      </option>
-                    ))}
-                </optgroup>
-              )}
-              {voices.some((v) => !isServerVoice(v.voiceURI)) && (
-                <optgroup label="Browser (this device only)">
-                  {voices
-                    .filter((v) => !isServerVoice(v.voiceURI))
-                    .map((v) => (
-                      <option key={v.voiceURI} value={v.voiceURI}>
-                        {v.name} ({v.lang})
-                      </option>
-                    ))}
-                </optgroup>
-              )}
-              {voice && !voices.some((v) => v.voiceURI === voice) && (
-                <option value={voice}>{voice} (not on this device)</option>
-              )}
-            </select>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={preview}
-              data-testid="assistant-voice-preview"
-            >
-              Preview
-            </button>
-          </div>
-          <FieldError message={previewError} testId="assistant-voice-error" />
-        </div>
-
-        <div className="form-field">
-          <span className="form-label" id="assistant-color-label">
-            Colour
-          </span>
-          <AssistantColorPicker
-            value={color}
-            onChange={setColor}
-            labelledBy="assistant-color-label"
-            testIdPrefix="assistant-color"
-          />
-        </div>
-
-        {assistant && !assistant.is_default && (
-          <label className="assistant-default-row">
-            <input
-              type="checkbox"
-              checked={makeDefault}
-              onChange={(e) => setMakeDefault(e.target.checked)}
-              data-testid="assistant-make-default"
-            />
-            <span>Answer when no name is said (make this the default assistant)</span>
-          </label>
-        )}
-
-        {error && (
-          <p className="form-error" role="alert" data-testid="assistant-dialog-error">
-            {error}
-          </p>
-        )}
-        <div className="form-actions">
-          {assistant && !assistant.is_default && (
-            <button
-              type="button"
-              className="btn-danger assistant-dialog-delete"
-              onClick={() => setConfirmDelete(true)}
-              disabled={busy}
-              data-testid="assistant-delete"
-            >
-              Delete
-            </button>
-          )}
-          {((touched && reason) || limitErr) && (
-            <span className="form-actions-reason" data-testid="assistant-dialog-reason">
-              {(touched && reason) || limitErr}
+          <div className="form-field">
+            <span className="form-label" id="assistant-color-label">
+              Colour
             </span>
+            <AssistantColorPicker
+              value={color}
+              onChange={setColor}
+              labelledBy="assistant-color-label"
+              testIdPrefix="assistant-color"
+            />
+          </div>
+
+          {assistant && !assistant.is_default && (
+            <label className="assistant-default-row">
+              <input
+                type="checkbox"
+                checked={makeDefault}
+                onChange={(e) => setMakeDefault(e.target.checked)}
+                data-testid="assistant-make-default"
+              />
+              <span>Answer when no name is said (make this the default assistant)</span>
+            </label>
           )}
-          <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
-            Cancel
-          </button>
-          <button
-            type="submit"
-            className="btn-primary"
-            disabled={busy || (touched && !!reason)}
-            data-testid="assistant-save"
-          >
-            {busy ? 'Saving…' : assistant ? 'Save' : 'Add assistant'}
-          </button>
-        </div>
-      </form>
+
+          {error && (
+            <p className="form-error" role="alert" data-testid="assistant-dialog-error">
+              {error}
+            </p>
+          )}
+          <div className="form-actions">
+            {assistant && !assistant.is_default && (
+              <button
+                type="button"
+                className="btn-danger assistant-dialog-delete"
+                onClick={() => setConfirmDelete(true)}
+                disabled={busy}
+                data-testid="assistant-delete"
+              >
+                Delete
+              </button>
+            )}
+            {((touched && reason) || limitErr) && (
+              <span className="form-actions-reason" data-testid="assistant-dialog-reason">
+                {(touched && reason) || limitErr}
+              </span>
+            )}
+            <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={busy || (touched && !!reason)}
+              data-testid="assistant-save"
+            >
+              {busy ? 'Saving…' : assistant ? 'Save' : 'Add assistant'}
+            </button>
+          </div>
+        </form>
+      )}
+      {assistant && tab !== 'general' && (
+        <>
+          {bundleError ? (
+            <p className="form-error" role="alert" data-testid="assistant-bundle-error">
+              {bundleError}
+            </p>
+          ) : !bundle ? (
+            <p className="assistant-tab-empty">Loading…</p>
+          ) : tab === 'skills' ? (
+            <AssistantSkillsTab
+              assistantId={assistant.id}
+              assistantName={assistant.name}
+              bundle={bundle}
+              onChange={setBundle}
+              onOpenMemory={() => setTab('memory')}
+            />
+          ) : (
+            <AssistantMemoryTab
+              assistantId={assistant.id}
+              assistantName={assistant.name}
+              onChanged={loadBundle}
+            />
+          )}
+          <div className="form-actions">
+            <span className="form-actions-reason">Changes save as you go.</span>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={onClose}
+              data-testid="assistant-tab-done"
+            >
+              Done
+            </button>
+          </div>
+        </>
+      )}
       {browsing && (
         <AssistantPresetBrowser
           onUse={(p) => {

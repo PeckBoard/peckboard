@@ -21,6 +21,7 @@ pub mod format;
 pub mod guard;
 pub mod hub;
 pub mod install_requests;
+pub mod memory_items;
 pub mod presets;
 pub mod session;
 pub mod sources;
@@ -170,6 +171,7 @@ fn noun(kind: Kind) -> &'static str {
     match kind {
         Kind::Skill => "skill",
         Kind::Assistant => "assistant preset",
+        Kind::Memory => "memory item",
     }
 }
 
@@ -188,11 +190,12 @@ async fn row_or_404(db: &Db, kind: Kind, id: &str) -> SkillResult<SkillRow> {
 }
 
 /// The rules a body must meet beyond the shared ones: an assistant preset's
-/// body is a [`format::PresetBody`].
+/// body is a [`format::PresetBody`], a memory item's is one note per line.
 fn validate_kind_body(kind: Kind, body: &str) -> SkillResult<()> {
     match kind {
         Kind::Skill => Ok(()),
         Kind::Assistant => format::validate_preset(&format::parse_preset_body(body)).map_err(bad),
+        Kind::Memory => format::parse_memory_notes(body).map(|_| ()).map_err(bad),
     }
 }
 
@@ -1497,10 +1500,10 @@ pub async fn sync_source(
     if let Err(e) = upsert_remote_groups(db, &source, &index).await {
         errors.push(e.to_string());
     }
-    // Subscribed assistant presets from this source move with it. Their
-    // catalog is read separately and is best effort: a source that has none
-    // still syncs.
-    for kind in [Kind::Skill, Kind::Assistant] {
+    // Subscribed assistant presets and memory items from this source move
+    // with it. Their catalogs are read separately and are best effort: a
+    // source that has none still syncs.
+    for kind in [Kind::Skill, Kind::Assistant, Kind::Memory] {
         let catalog = match kind {
             Kind::Skill => index.clone(),
             _ => match remote_index(db, data_dir, &source, kind).await {

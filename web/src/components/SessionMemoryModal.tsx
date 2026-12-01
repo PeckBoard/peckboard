@@ -14,6 +14,8 @@ export interface SessionMemoryEntry {
   updated_at: string
   /** When the note is deleted; `null` for older notes kept without expiry. */
   expires_at: string | null
+  /** `memory:<name>@<version>` when installed from a memory item. */
+  origin?: string | null
 }
 
 export interface FolderMemoryEntry {
@@ -225,6 +227,11 @@ function SessionNotes({ sessionId }: { sessionId: string }) {
                 data-testid="session-memory-expiry"
               >
                 expires in {timeLeft(m.expires_at, now)}
+              </span>
+            )}
+            {m.origin?.startsWith('memory:') && (
+              <span className="session-memory-expiry" data-testid="session-memory-origin">
+                from {m.origin.slice('memory:'.length)}
               </span>
             )}
             {fading && (

@@ -236,6 +236,11 @@ pub enum Kind {
     /// A ready-made voice assistant: the body is a [`PresetBody`]
     /// (`assistants/<name>/<ver>/ASSISTANT.md`).
     Assistant,
+    /// Notes an assistant starts with: the body is one note per line
+    /// ([`parse_memory_notes`]), filed at `memory/<name>/<ver>/MEMORY.md`.
+    /// A directory per item, so it never collides with a team-memory note
+    /// (`memory/<slug>.md`, a file).
+    Memory,
 }
 
 impl Kind {
@@ -243,6 +248,7 @@ impl Kind {
         match self {
             Kind::Skill => "skill",
             Kind::Assistant => "assistant",
+            Kind::Memory => "memory",
         }
     }
 
@@ -252,6 +258,7 @@ impl Kind {
         match s {
             "" | "skill" => Some(Kind::Skill),
             "assistant" => Some(Kind::Assistant),
+            "memory" => Some(Kind::Memory),
             _ => None,
         }
     }
@@ -263,6 +270,7 @@ impl Kind {
         match self {
             Kind::Skill => "skills",
             Kind::Assistant => "assistants",
+            Kind::Memory => "memory",
         }
     }
 
@@ -270,6 +278,7 @@ impl Kind {
         match self {
             Kind::Skill => "SKILL.md",
             Kind::Assistant => "ASSISTANT.md",
+            Kind::Memory => "MEMORY.md",
         }
     }
 }
@@ -920,6 +929,107 @@ pub fn serialize_memory(doc: &MemoryDoc) -> String {
     out
 }
 
+/// What a memory note records. A fixed list, so a hub page and every server
+/// show the same words.
+pub const MEMORY_NOTE_CATEGORIES: &[&str] =
+    &["fact", "preference", "convention", "decision", "pending"];
+/// Most notes one memory item holds (an assistant's own pool holds 200).
+pub const MAX_MEMORY_NOTES: usize = 200;
+/// Longest note, in chars (the same cap as one assistant note).
+pub const MAX_MEMORY_NOTE_CHARS: usize = 2_000;
+
+/// One note of a [`Kind::Memory`] item. In the body it is one line,
+/// `- <category>: <text>`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryNote {
+    pub category: String,
+    pub text: String,
+}
+
+impl MemoryNote {
+    /// A note from free text: whitespace (newlines included) folded to
+    /// single spaces, an unknown category read as `fact`.
+    pub fn new(category: &str, text: &str) -> MemoryNote {
+        let category = category.trim().to_ascii_lowercase();
+        MemoryNote {
+            category: if MEMORY_NOTE_CATEGORIES.contains(&category.as_str()) {
+                category
+            } else {
+                "fact".to_string()
+            },
+            text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        }
+    }
+}
+
+/// Read a memory item's body. Blank lines are skipped; every other line
+/// must be `- <category>: <text>`. Runs [`validate_memory_notes`].
+pub fn parse_memory_notes(body: &str) -> Result<Vec<MemoryNote>, String> {
+    let mut out = Vec::new();
+    for (i, raw) in body.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = || format!("line {}: a note must read '- <category>: <text>'", i + 1);
+        let rest = line.strip_prefix("- ").ok_or_else(bad)?;
+        let (category, text) = rest.split_once(':').ok_or_else(bad)?;
+        let category = category.trim();
+        if !MEMORY_NOTE_CATEGORIES.contains(&category) {
+            return Err(format!(
+                "line {}: unknown category '{category}' (use one of: {})",
+                i + 1,
+                MEMORY_NOTE_CATEGORIES.join(", ")
+            ));
+        }
+        out.push(MemoryNote {
+            category: category.to_string(),
+            text: text.trim().to_string(),
+        });
+    }
+    validate_memory_notes(&out)?;
+    Ok(out)
+}
+
+/// The body of a memory item: one `- <category>: <text>` line per note.
+pub fn serialize_memory_notes(notes: &[MemoryNote]) -> String {
+    let mut out = String::new();
+    for n in notes {
+        out.push_str(&format!("- {}: {}\n", n.category, n.text));
+    }
+    out
+}
+
+/// The rules a memory item must meet to be stored, shared or shown: at
+/// least one note, at most [`MAX_MEMORY_NOTES`], each one non-empty line of
+/// at most [`MAX_MEMORY_NOTE_CHARS`] in a known category.
+pub fn validate_memory_notes(notes: &[MemoryNote]) -> Result<(), String> {
+    if notes.is_empty() {
+        return Err("a memory item needs at least one note".into());
+    }
+    if notes.len() > MAX_MEMORY_NOTES {
+        return Err(format!(
+            "a memory item can hold at most {MAX_MEMORY_NOTES} notes"
+        ));
+    }
+    for (i, n) in notes.iter().enumerate() {
+        if !MEMORY_NOTE_CATEGORIES.contains(&n.category.as_str()) {
+            return Err(format!("note {}: unknown category '{}'", i + 1, n.category));
+        }
+        let text = n.text.trim();
+        if text.is_empty() {
+            return Err(format!("note {} is empty", i + 1));
+        }
+        if text.contains(['\n', '\r']) || text.chars().count() > MAX_MEMORY_NOTE_CHARS {
+            return Err(format!(
+                "note {} must be one line of at most {MAX_MEMORY_NOTE_CHARS} characters",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `^[a-z0-9][a-z0-9-]{0,63}$` — skill names and group/memory slugs.
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
@@ -1305,5 +1415,42 @@ mod tests {
         assert_eq!(json["kind"], "memory");
         let back: PresetDependency = serde_json::from_value(json).unwrap();
         assert_eq!(back, deps[1]);
+    }
+
+    #[test]
+    fn a_memory_item_roundtrips_and_refuses_bad_notes() {
+        let notes = vec![
+            MemoryNote::new("fact", "Living room lights are\nthree bulbs."),
+            MemoryNote::new("Convention", "Ask before 19:00: kids' rooms."),
+            MemoryNote::new("whatever", "Unknown category reads as a fact"),
+        ];
+        assert_eq!(notes[0].text, "Living room lights are three bulbs.");
+        assert_eq!(notes[1].category, "convention");
+        assert_eq!(notes[2].category, "fact");
+        let body = serialize_memory_notes(&notes);
+        assert_eq!(parse_memory_notes(&body).unwrap(), notes);
+
+        // The whole document: kind memory, filed under memory/.
+        let doc = SkillDoc {
+            name: "home-notes".into(),
+            version: "1.0.0".into(),
+            kind: Kind::Memory,
+            body: body.clone(),
+            ..Default::default()
+        };
+        let text = serialize_skill(&doc);
+        assert!(text.contains("kind: memory\n"));
+        assert_eq!(parse_skill(&text).unwrap().kind, Kind::Memory);
+        assert_eq!(Kind::Memory.dir(), "memory");
+        assert_eq!(Kind::Memory.file(), "MEMORY.md");
+
+        assert!(parse_memory_notes("").is_err());
+        assert!(parse_memory_notes("just text").is_err());
+        assert!(parse_memory_notes("- secret: x").is_err());
+        assert!(parse_memory_notes("- fact:   ").is_err());
+        let long = format!("- fact: {}", "a".repeat(MAX_MEMORY_NOTE_CHARS + 1));
+        assert!(parse_memory_notes(&long).is_err());
+        let many = "- fact: x\n".repeat(MAX_MEMORY_NOTES + 1);
+        assert!(parse_memory_notes(&many).is_err());
     }
 }

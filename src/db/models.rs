@@ -1691,6 +1691,12 @@ pub struct SessionMemory {
     /// Short-term note: deleted once this time passes. `None` = never
     /// expires (every note written before short-term memory existed).
     pub expires_at: Option<String>,
+    /// Where it came from: `None` for a note the agent or the user wrote,
+    /// `memory:<name>@<version>` for one installed from a memory item.
+    pub origin: Option<String>,
+    /// The memory item's note category (`fact`, `convention`, …) for an
+    /// installed note; `None` for one the agent or the user wrote.
+    pub category: Option<String>,
 }
 
 #[derive(Insertable, Debug, Default)]
@@ -1702,6 +1708,8 @@ pub struct NewSessionMemory {
     pub created_at: String,
     pub updated_at: String,
     pub expires_at: Option<String>,
+    pub origin: Option<String>,
+    pub category: Option<String>,
 }
 
 /// One long-term memory note of a folder: architecture, a design decision,

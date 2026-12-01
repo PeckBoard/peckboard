@@ -191,6 +191,7 @@ pub(crate) fn kind_phrase(kind: format::Kind) -> &'static str {
     match kind {
         format::Kind::Skill => "a skill",
         format::Kind::Assistant => "an assistant preset",
+        format::Kind::Memory => "a memory item",
     }
 }
 
@@ -212,6 +213,7 @@ fn served_doc(hub: &Hub, kind: format::Kind, name: &str, version: &str) -> ApiRe
     let what = match kind {
         format::Kind::Skill => "Skill version",
         format::Kind::Assistant => "Assistant preset version",
+        format::Kind::Memory => "Memory item version",
     };
     if !format::valid_skill_name(name) {
         return Err(ApiError::not_found(what));
@@ -423,6 +425,15 @@ async fn publish(State(hub): State<Arc<Hub>>, body: Body) -> ApiResult<Response>
         )));
     }
     let fork = format::split_fork_name(&doc.name).is_some();
+    if doc.kind == format::Kind::Memory {
+        // No memory store on the hub yet: a memory item stays in a team
+        // source or on its server until the hub lists them.
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unsupported_kind",
+            "The hub doesn't take memory items yet. Share it with a team instead.",
+        ));
+    }
     if doc.kind == format::Kind::Assistant {
         // Forks and merge requests are skill-only for now.
         if fork {

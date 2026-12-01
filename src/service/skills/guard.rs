@@ -52,6 +52,17 @@ async fn masker(db: &crate::db::Db) -> SecretMasker {
 pub async fn check_document(db: &crate::db::Db, meta: &str, body: &str) -> Vec<Finding> {
     shared::scan_document(meta, body, &masker(db).await)
 }
+/// Screen memory notes one by one: the credential scan, this instance's
+/// configured secrets, plus personal details (phone numbers, a password
+/// said in words, street addresses — `shared::scan_personal`). One list of
+/// findings per note, in order; the secrets are loaded once.
+pub async fn check_notes(db: &crate::db::Db, notes: &[String]) -> Vec<Vec<Finding>> {
+    let secrets = masker(db).await;
+    notes
+        .iter()
+        .map(|n| shared::scan_note(n, &secrets))
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {

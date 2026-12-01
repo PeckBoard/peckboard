@@ -211,6 +211,7 @@ fn noun(kind: Kind) -> &'static str {
     match kind {
         Kind::Skill => "skill",
         Kind::Assistant => "assistant preset",
+        Kind::Memory => "memory item",
     }
 }
 
@@ -290,7 +291,7 @@ pub async fn read(db: &Db, data_dir: &Path, actor: &Actor, id: &str) -> SkillRes
         .await?
         .is_some_and(|row| super::row_kind(&row) == kind);
     let (title, text, assistant_name) = match kind {
-        Kind::Skill => (r.name.clone(), doc.body.clone(), String::new()),
+        Kind::Skill | Kind::Memory => (r.name.clone(), doc.body.clone(), String::new()),
         Kind::Assistant => {
             let body = format::parse_preset_body(&doc.body);
             let title = body.title.trim();
@@ -355,8 +356,11 @@ pub async fn install(
     let kind = r.kind();
     let source = collab::public_source(db).await?;
     let done = match kind {
-        Kind::Skill => {
-            super::subscribe(db, data_dir, actor, Kind::Skill, &source.id, &r.name, None)
+        // A memory item from a website request is installed like a skill
+        // (kept in the gallery); which assistant gets its notes is picked in
+        // the Assistant dialog.
+        Kind::Skill | Kind::Memory => {
+            super::subscribe(db, data_dir, actor, kind, &source.id, &r.name, None)
                 .await
                 .map(|v| (v.id.unwrap_or_default(), r.name.clone(), v.version))
         }

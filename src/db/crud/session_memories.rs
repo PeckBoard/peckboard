@@ -131,6 +131,8 @@ fn insert_entry(
             created_at: now.clone(),
             updated_at: now,
             expires_at,
+            origin: None,
+            category: None,
         };
         diesel::insert_into(session_memories::table)
             .values(&new)
@@ -182,6 +184,61 @@ impl Db {
     }
 
     /// Rewrite one memory's content. A short-term note's clock restarts
+    /// Add `notes` (`(category, text)`) to `session_id` as notes that never
+    /// expire, each marked with `origin` (`memory:<name>@<version>`) and its
+    /// category. A note whose text the pool already holds is skipped.
+    /// All-or-nothing: an invalid note or a pool that would pass its limits
+    /// adds nothing. Returns how many were added.
+    pub async fn add_installed_memories(
+        &self,
+        session_id: &str,
+        notes: &[(String, String)],
+        origin: &str,
+    ) -> anyhow::Result<usize> {
+        let session_id = session_id.to_string();
+        let origin = origin.to_string();
+        let notes = notes
+            .iter()
+            .map(|(c, n)| validate_memory_content(n).map(|n| (c.clone(), n)))
+            .collect::<anyhow::Result<Vec<(String, String)>>>()?;
+        self.with_conn(move |conn| {
+            conn.transaction::<_, anyhow::Error, _>(|conn| {
+                let mut pool: Vec<String> = load_pool(conn, &session_id)?
+                    .into_iter()
+                    .map(|m| m.content)
+                    .collect();
+                let at = Utc::now().to_rfc3339();
+                let mut rows: Vec<NewSessionMemory> = Vec::new();
+                for (idx, (category, content)) in notes.into_iter().enumerate() {
+                    if pool.contains(&content) {
+                        continue;
+                    }
+                    pool.push(content.clone());
+                    rows.push(NewSessionMemory {
+                        // Sequential ids keep the item's order: every row
+                        // shares one `created_at`.
+                        id: format!("{idx:04}-{}", uuid::Uuid::new_v4()),
+                        session_id: session_id.clone(),
+                        content,
+                        created_at: at.clone(),
+                        updated_at: at.clone(),
+                        expires_at: None,
+                        origin: Some(origin.clone()),
+                        category: Some(category),
+                    });
+                }
+                check_pool_limits(&pool)?;
+                if !rows.is_empty() {
+                    diesel::insert_into(session_memories::table)
+                        .values(&rows)
+                        .execute(conn)?;
+                }
+                Ok(rows.len())
+            })
+        })
+        .await
+    }
+
     /// (`lifetime_hours` from now); a note without expiry stays that way.
     /// `Ok(None)` when `id` is not a live memory of `session_id` — ids from
     /// other sessions are indistinguishable from unknown ones.
@@ -310,6 +367,8 @@ impl Db {
                         created_at: now.clone(),
                         updated_at: now.clone(),
                         expires_at: expires_at.clone(),
+                        origin: None,
+                        category: None,
                     })
                     .collect();
                 if !rows.is_empty() {
@@ -761,6 +820,8 @@ mod tests {
             created_at: String::new(),
             updated_at: (now - chrono::Duration::hours(written_h_ago)).to_rfc3339(),
             expires_at: left_h.map(|h| expiry_key(now + chrono::Duration::hours(h))),
+            origin: None,
+            category: None,
         }
     }
 

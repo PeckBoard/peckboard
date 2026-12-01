@@ -738,6 +738,8 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         expires_at -> Nullable<Text>,
+        origin -> Nullable<Text>,
+        category -> Nullable<Text>,
     }
 }
 

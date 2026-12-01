@@ -1594,3 +1594,193 @@
   flex: none;
   letter-spacing: 0.02em;
 }
+
+/* ─── Assistant dialog: Skills and Memory tabs ─── */
+.assistant-dialog-tabs {
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+.assistant-tab-count {
+  margin-left: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text3);
+}
+.assistant-tab {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.assistant-tab .form-hint {
+  margin: 0;
+}
+.assistant-tab-empty {
+  margin: var(--space-2) 0;
+  color: var(--text3);
+  font-size: var(--text-sm);
+}
+.assistant-row-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* One skill / the memory summary: initials tile, two lines, tag, action. */
+.assistant-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.assistant-row--muted {
+  background: var(--surface2);
+}
+.assistant-row-mono {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius);
+  background: var(--surface3);
+  color: var(--text2);
+  font: 600 12px var(--font-mono, ui-monospace, monospace);
+}
+.assistant-row-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.assistant-row-title {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.assistant-row-sub {
+  color: var(--text3);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.assistant-row .list-view-tag {
+  flex: none;
+}
+.assistant-scope-tag--public {
+  background: var(--success-bg);
+}
+.assistant-scope-tag--local {
+  background: var(--warning-bg);
+}
+.assistant-section-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  color: var(--text3);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.assistant-section-heading::after {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  content: '';
+}
+.assistant-memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.assistant-memory-actions .assistant-memory-install {
+  flex: 1 1 220px;
+  width: auto;
+}
+/* Memory notes: one row each — tick (export only), category, text. A note
+   the check flagged is tinted and says why; an unticked one is struck. */
+.memory-export-list {
+  max-height: min(50vh, 420px);
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  list-style: none;
+}
+.memory-export-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+.memory-export-row:first-child {
+  border-top: 0;
+}
+.memory-export-row input[type='checkbox'] {
+  flex: none;
+  margin-top: 3px;
+}
+.memory-export-category {
+  flex: none;
+  width: 84px;
+  padding-top: 2px;
+  color: var(--text3);
+  font-size: var(--text-xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.memory-export-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.memory-export-row--flagged {
+  background: var(--danger-bg);
+}
+.memory-export-row--off .memory-export-text {
+  color: var(--text3);
+  text-decoration: line-through;
+}
+/* Inline-block: a parent's line-through does not reach into an atomic
+   inline, so the reason stays readable while the note is struck. */
+.memory-export-why {
+  display: inline-block;
+  width: 100%;
+  margin-top: 2px;
+  color: var(--danger);
+  font-size: var(--text-xs);
+}
+@media (max-width: 480px) {
+  .memory-export-row {
+    flex-wrap: wrap;
+  }
+  .memory-export-category {
+    width: auto;
+  }
+  .memory-export-text {
+    flex-basis: 100%;
+  }
+  /* Tile + text take the first line; the tag and the action wrap under
+     the text instead of squeezing it to a word per line. */
+  .assistant-row {
+    flex-wrap: wrap;
+    row-gap: var(--space-2);
+  }
+  .assistant-row-main {
+    flex-basis: calc(100% - 32px - var(--space-3));
+  }
+  .assistant-row > .list-view-tag {
+    margin-left: calc(32px + var(--space-3));
+  }
+  .assistant-row > button {
+    margin-left: auto;
+  }
+}

@@ -414,8 +414,8 @@ impl WebAction {
 fn check_item(kind: Kind, name: &str) -> Result<(), String> {
     let ok = match kind {
         Kind::Skill => valid_skill_name(name),
-        // Presets never have fork names.
-        Kind::Assistant => valid_name(name),
+        // Presets and memory items never have fork names.
+        Kind::Assistant | Kind::Memory => valid_name(name),
     };
     if ok {
         Ok(())

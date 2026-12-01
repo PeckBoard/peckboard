@@ -58,6 +58,7 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_terminals_table(conn)?;
     ensure_session_memories_table(conn)?;
     ensure_memory_terms(conn)?;
+    ensure_session_memory_origin(conn)?;
     ensure_teams_tables(conn)?;
     ensure_projects_review_columns(conn)?;
     ensure_projects_worktree_isolation_column(conn)?;
@@ -1497,6 +1498,26 @@ fn ensure_session_memories_table(conn: &mut SqliteConnection) -> anyhow::Result<
          ON session_memories (session_id, created_at)",
     )
     .execute(conn)?;
+    Ok(())
+}
+/// Heal DBs that missed `1796111233_session_memory_origin`: where a session
+/// note came from and its memory-item category (both NULL = written by the
+/// agent or the user).
+fn ensure_session_memory_origin(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(session_memories)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for column in ["origin", "category"] {
+        if !existing.iter().any(|c| c == column) {
+            tracing::info!("Repairing schema: adding session_memories.{column}");
+            sql_query(format!(
+                "ALTER TABLE session_memories ADD COLUMN {column} TEXT"
+            ))
+            .execute(conn)?;
+        }
+    }
     Ok(())
 }
 

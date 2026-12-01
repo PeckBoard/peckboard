@@ -322,6 +322,121 @@ pub fn skill_meta(doc: &SkillDoc) -> String {
 pub fn check_skill<S: SecretValues + ?Sized>(doc: &SkillDoc, secrets: &S) -> Vec<Finding> {
     scan_document(&skill_meta(doc), &doc.body, secrets)
 }
+fn phone_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:\+|\b)\(?\d[\d \t().-]{6,}\d\b").expect("phone"))
+}
+
+fn date_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{1,2}-\d{1,2}").expect("date"))
+}
+
+fn password_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:password|passwd|passphrase|passcode|pin(?:\s+code)?|wi-?fi\s+key|(?:door|alarm|gate|safe|lock)\s+code)\b[^.\n]{0,40}?(?:\bis\b|\bwas\b|=|:)\s*["'“‘]?([^\s"'”’]+)"#,
+        )
+        .expect("password")
+    })
+}
+
+fn street_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b\d{1,5}[A-Za-z]?\s+(?:[A-Z][\w'.-]*\s+){1,4}(?i:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|way|court|ct|place|pl|close|crescent|terrace|square)\b|\b[A-ZÄÖÜ][\wäöüß-]*(?:straße|strasse|weg|gasse|platz|allee)\s+\d{1,4}[a-z]?\b",
+        )
+        .expect("street")
+    })
+}
+
+/// Words that follow "password is" without being one.
+fn is_not_a_password(v: &str) -> bool {
+    matches!(
+        v.to_lowercase().as_str(),
+        "the"
+            | "a"
+            | "an"
+            | "in"
+            | "on"
+            | "at"
+            | "stored"
+            | "saved"
+            | "kept"
+            | "written"
+            | "set"
+            | "not"
+            | "no"
+            | "changed"
+            | "required"
+            | "needed"
+            | "same"
+            | "unknown"
+            | "secret"
+            | "private"
+            | "hidden"
+            | "empty"
+    )
+}
+
+/// Personal details that the credential scan does not look for: phone
+/// numbers, a password or PIN said in words ("the wifi password is …"),
+/// and street addresses. Used on memory notes, where people write such
+/// things down; a finding there unticks the note rather than refusing it.
+/// Kinds: `phone`, `password`, `street_address`.
+pub fn scan_personal(text: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let n = idx + 1;
+        let mut taken: Vec<(usize, usize)> = Vec::new();
+        let mut push = |taken: &mut Vec<(usize, usize)>, kind: &str, s: usize, e: usize| {
+            if taken.iter().any(|&(a, b)| s < b && a < e) {
+                return;
+            }
+            taken.push((s, e));
+            findings.push(Finding {
+                line: n,
+                kind: kind.to_string(),
+                excerpt: excerpt(line, s, e),
+            });
+        };
+        for c in password_re().captures_iter(line) {
+            let v = c.get(1).expect("value group");
+            let value = v.as_str().trim_end_matches(['.', ',', ';', '!', '?', ')']);
+            if value.is_empty() || is_not_a_password(value) {
+                continue;
+            }
+            push(&mut taken, "password", v.start(), v.start() + value.len());
+        }
+        for m in phone_re().find_iter(line) {
+            let s = m.as_str();
+            let digits = s.bytes().filter(u8::is_ascii_digit).count();
+            // Versions, IPs and dates are digits with dots or dashes too.
+            if !(9..=15).contains(&digits)
+                || (s.contains('.') && !s.starts_with('+'))
+                || date_re().is_match(s.trim_start_matches('('))
+            {
+                continue;
+            }
+            push(&mut taken, "phone", m.start(), m.end());
+        }
+        for m in street_re().find_iter(line) {
+            push(&mut taken, "street_address", m.start(), m.end());
+        }
+    }
+    findings
+}
+
+/// Everything a memory note is screened for: [`scan`] plus
+/// [`scan_personal`], by line.
+pub fn scan_note<S: SecretValues + ?Sized>(text: &str, secrets: &S) -> Vec<Finding> {
+    let mut out = scan(text, secrets);
+    out.extend(scan_personal(text));
+    out.sort_by_key(|f| f.line);
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -436,5 +551,42 @@ mod tests {
         assert!(lines.contains(&(0, "email")), "{lines:?}");
         assert!(lines.contains(&(2, "internal_host")), "{lines:?}");
         assert!(lines.contains(&(3, "aws_access_key")), "{lines:?}");
+    }
+
+    #[test]
+    fn personal_details_in_notes_are_flagged_and_plain_notes_are_not() {
+        let flagged = |t: &str| -> Vec<String> {
+            scan_note(t, &NoSecrets)
+                .into_iter()
+                .map(|f| f.kind)
+                .collect()
+        };
+        assert_eq!(
+            flagged("The wifi password is tangerine-42-otter."),
+            ["password"]
+        );
+        assert_eq!(flagged("Alarm code: 4711"), ["password"]);
+        assert_eq!(flagged("Dana's phone is +44 7700 900123."), ["phone"]);
+        assert_eq!(flagged("Call (020) 7946 0958 for the plumber"), ["phone"]);
+        assert_eq!(
+            flagged("We live at 221B Baker Street now"),
+            ["street_address"]
+        );
+        assert_eq!(
+            flagged("Office: Hauptstraße 12, 2nd floor"),
+            ["street_address"]
+        );
+        assert_eq!(flagged("Mail dana@acme-corp.com"), ["email"]);
+        for plain in [
+            "Living room lights are three Hue bulbs called sofa, window, shelf.",
+            "Reminders are read out at 08:00 and 18:00 unless asked otherwise.",
+            "Released 1.2.3 on 2026-12-01; the password is stored in the vault.",
+            "Movie scene: window off, others 20 %, warm white.",
+        ] {
+            assert!(flagged(plain).is_empty(), "{plain}: {:?}", flagged(plain));
+        }
+        // The value is never echoed.
+        let f = scan_note("The wifi password is tangerine-42-otter.", &NoSecrets);
+        assert!(!f[0].excerpt.contains("tangerine"), "{}", f[0].excerpt);
     }
 }

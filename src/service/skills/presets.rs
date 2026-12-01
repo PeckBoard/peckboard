@@ -304,6 +304,12 @@ impl PresetInput {
 /// `Project Manager!` → `project-manager`: the name the skills system files
 /// the preset under.
 fn slugify(title: &str) -> String {
+    slugify_or(title, "assistant")
+}
+
+/// [`slugify`] with `fallback` for a title with no ASCII letter or digit
+/// (memory items use it too).
+pub(super) fn slugify_or(title: &str, fallback: &str) -> String {
     let mut out = String::new();
     for c in title.trim().chars() {
         if c.is_ascii_alphanumeric() {
@@ -314,11 +320,7 @@ fn slugify(title: &str) -> String {
     }
     let out: String = out.trim_matches('-').chars().take(56).collect();
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "assistant".into()
-    } else {
-        out
-    }
+    if out.is_empty() { fallback.into() } else { out }
 }
 
 async fn one(db: &Db, id: &str) -> SkillResult<PresetView> {
