@@ -65,7 +65,9 @@ test('the Welcome page walks through the steps and its gallery follows the use c
 
     // "Try it" starts the matching flow.
     await page.getByTestId('welcome-card-skills-try').click()
-    await expect(page).toHaveURL(/\/settings\/skills$/)
+    // Skills live in Settings → Marketplace → Browse (`/settings/skills`
+    // redirects there).
+    await expect(page).toHaveURL(/\/settings\/browse$/)
     await page.goBack()
     await expect(welcome).toBeVisible()
     await page.getByTestId('welcome-card-chats-try').click()
