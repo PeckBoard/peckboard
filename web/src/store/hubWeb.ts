@@ -27,6 +27,13 @@ export interface WebSession {
   created_at: string
   last_seen_at: string | null
   expires_at: string
+  /** From this server's own approval record of that site and browser:
+   *  `null` when it has none (no key, or approved elsewhere). */
+  browser_key_fingerprint?: string | null
+  /** End of the trusted window (direct changes); `null` once closed. */
+  trusted_until?: string | null
+  /** The window never lasts past this. */
+  trust_ends_by?: string | null
 }
 
 const CODE_CHARS = 8

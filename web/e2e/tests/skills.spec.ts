@@ -520,8 +520,8 @@ test.describe('skills', () => {
   }) => {
     const { token } = await authenticate(request)
     const name = `e2e-local-${Date.now()}`
-    await loadAt(page, token, '/settings/skills')
-    const root = page.getByTestId('settings-skills')
+    await loadAt(page, token, '/settings/installed')
+    const root = page.getByTestId('marketplace-installed')
     await expect(root).toBeVisible()
 
     // 1. New local skill.
@@ -545,7 +545,7 @@ test.describe('skills', () => {
     await expect(page.getByTestId(`skill-row-${name}`)).toBeVisible()
 
     // 3. A group holding the skill, membership picked from the combobox.
-    await page.getByTestId('skills-tab-groups').click()
+    await page.getByTestId('installed-open-groups').click()
     await page.getByTestId('skill-group-new').click()
     const groupModal = page.getByTestId('skill-group-modal')
     const groupSlug = `e2e-group-${Date.now()}`
@@ -561,7 +561,7 @@ test.describe('skills', () => {
     await expect(page.locator('.list-view-row', { hasText: 'E2E Group' })).toContainText('1 skill')
 
     // 4. Edit → minor bump → v1.1.0, then diff it against v1.0.0.
-    await page.getByTestId('skills-tab-installed').click()
+    await page.getByTestId('installed-back').click()
     await page.getByTestId(`skill-row-${name}`).click()
     const detail = page.getByTestId('skill-detail-modal')
     await expect(detail).toContainText('v1.0.0')
@@ -589,10 +589,9 @@ test.describe('skills', () => {
     page,
   }) => {
     const { token } = await authenticate(request)
-    await loadAt(page, token, '/settings/skills')
-    await page.getByTestId('skills-tab-browse').click()
-    await page.getByTestId('skills-search').fill('review')
-    await page.getByTestId(`skill-row-${PUBLIC_SKILL}`).click()
+    await loadAt(page, token, '/settings/browse')
+    await page.getByTestId('browse-search').fill('review')
+    await page.getByTestId(`browse-open-skill-${PUBLIC_SKILL}`).first().click()
 
     const modal = page.getByTestId('skill-catalog-modal')
     const versionSelect = modal.getByTestId('skill-version-select')
@@ -602,7 +601,7 @@ test.describe('skills', () => {
     await modal.getByTestId('skill-subscribe').click()
     await expect(modal).toHaveCount(0)
 
-    await page.getByTestId('skills-tab-installed').click()
+    await page.getByTestId('settings-nav-installed').click()
     const row = page.locator('.list-view-row', {
       has: page.getByTestId(`skill-row-${PUBLIC_SKILL}`),
     })
@@ -617,9 +616,10 @@ test.describe('skills', () => {
     await expect(detail.getByTestId('skill-version-select')).toHaveValue('')
     await page.keyboard.press('Escape')
 
-    // The peckboard.com link opens the same skill in Browse.
+    // The peckboard.com link opens Browse on the same skill's catalog entry.
     await page.goto(`/settings?tab=skills&subscribe=${PUBLIC_SKILL}`)
-    await expect(page.getByTestId('skills-search')).toHaveValue(PUBLIC_SKILL)
+    await expect(page.getByTestId('marketplace-browse')).toBeVisible()
+    await expect(page.getByTestId('browse-search')).toHaveValue(PUBLIC_SKILL)
     await expect(page.getByTestId('skill-catalog-modal')).toBeVisible()
     await expect(page.getByTestId('skill-subscribe-reason')).toContainText('Already subscribed')
   })
@@ -682,8 +682,8 @@ test.describe('skills', () => {
     const repo = makeTeamRepo()
     const sourceName = `e2e-team-${Date.now()}`
 
-    await loadAt(page, token, '/settings/skills')
-    await page.getByTestId('skills-tab-sources').click()
+    await loadAt(page, token, '/settings/installed')
+    await page.getByTestId('installed-open-sources').click()
     await page.getByTestId('skill-source-new').click()
     const srcModal = page.getByTestId('skill-source-modal')
     await srcModal.getByTestId('skill-source-name').fill(sourceName)
@@ -692,7 +692,8 @@ test.describe('skills', () => {
     await expect(srcModal).toHaveCount(0)
     await expect(page.getByTestId(`skill-source-row-${sourceName}`)).toBeVisible()
 
-    await page.getByTestId('skills-tab-memory').click()
+    await page.getByTestId('installed-back').click()
+    await page.getByTestId('installed-open-team-memory').click()
     await page.getByTestId('skills-memory-source').selectOption({ label: sourceName })
     await page.getByTestId('skill-memory-new').click()
     const noteModal = page.getByTestId('skill-memory-modal')
@@ -755,7 +756,7 @@ test.describe('skills', () => {
       expect(res.ok(), `create ${name} failed: ${await res.text()}`).toBeTruthy()
     }
 
-    await loadAt(page, token, '/settings/skills')
+    await loadAt(page, token, '/settings/installed')
     const modal = page.getByTestId('skill-publish-modal')
 
     // 1. From the row menu: the guard blocks it and names each problem.
@@ -814,7 +815,7 @@ test.describe('skills', () => {
       expect(res.ok(), `create ${name} failed: ${await res.text()}`).toBeTruthy()
     }
 
-    await loadAt(page, token, '/settings/skills')
+    await loadAt(page, token, '/settings/installed')
     const modal = page.getByTestId('skill-publish-modal')
     const publicLabel = `${pub.name} (public catalog)`
 
@@ -856,12 +857,12 @@ test.describe('skills', () => {
   }) => {
     const { token } = await authenticate(request)
     const fork = `${PUBLIC_SKILL}@${HUB_ME}`
-    await loadAt(page, token, '/settings/skills')
+    await loadAt(page, token, '/settings/browse')
 
     // 1. Browse → a public skill someone else owns → Fork and edit opens the
     //    fork's local copy in the editor.
-    await page.getByTestId('skills-tab-browse').click()
-    await page.getByTestId(`skill-row-${PUBLIC_SKILL}`).first().click()
+    await page.getByTestId('browse-search').fill('review')
+    await page.getByTestId(`browse-open-skill-${PUBLIC_SKILL}`).first().click()
     const catalog = page.getByTestId('skill-catalog-modal')
     await expect(catalog.getByTestId('skill-catalog-tab-history')).toBeVisible()
     await catalog.getByTestId('skill-catalog-tab-history').click()
@@ -880,7 +881,7 @@ test.describe('skills', () => {
 
     // 2. The fork is installed; "Ask the author to merge" publishes the edit to
     //    the fork and opens the merge request.
-    await page.getByTestId('skills-tab-installed').click()
+    await page.getByTestId('settings-nav-installed').click()
     await page.getByTestId(`skill-row-${fork}`).click()
     await page.getByTestId('skill-detail-ask-merge').click()
     const ask = page.getByTestId('skill-ask-merge-modal')
@@ -896,7 +897,7 @@ test.describe('skills', () => {
     await ask.getByTestId('skill-mr-close').click()
 
     // 3. Merge requests → Outgoing lists it.
-    await page.getByTestId('skills-tab-merge-requests').click()
+    await page.getByTestId('installed-open-merge-requests').click()
     await page.getByTestId('skill-mr-role-outgoing').click()
     await expect(page.getByTestId(`skill-mr-row-${mr.id}`)).toContainText('Also run the linter')
 
@@ -904,8 +905,11 @@ test.describe('skills', () => {
     //    with a badge, and merges it as a new minor version.
     HUB_ACT_AS_OWNER = true
     mr.target_owner_key = MY_KEY
-    await page.goto('/settings/skills?tab=merge-requests')
+    await page.goto('/settings/installed')
     await expect(page.getByTestId('skills-mr-badge')).toContainText('1')
+    // The old `/settings/skills?tab=merge-requests` link opens Merge requests.
+    await page.goto('/settings/skills?tab=merge-requests')
+    await expect(page.getByTestId('installed-view-merge-requests')).toBeVisible()
     await page.getByTestId(`skill-mr-row-${mr.id}`).click()
     const detail = page.getByTestId('skill-mr-modal')
     await expect(detail.getByTestId('skill-mr-diff')).toContainText('Run the tests and the linter.')

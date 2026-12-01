@@ -1,0 +1,529 @@
+/* ═══════════════════════════════════════════════════
+   Settings → Marketplace: Requests inbox, Website account, Teams callout,
+   notices. The shared page chrome (`.mk-page`, `.mk-head`, `.mk-bar`,
+   `.mk-seg`, `.mk-tile`, `.mk-tag`, `.mk-switch`, list rows) lives in
+   marketplace-catalog.css. App tokens only; the hub's A1 theme is never
+   used here.
+   ═══════════════════════════════════════════════════ */
+
+@import './marketplace-catalog.css';
+
+.mk-page--narrow {
+  max-width: 960px;
+}
+
+.mk-head-text h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mk-select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+.mk-select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+/* Request rows. */
+.mk-req-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mk-req {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  transition:
+    opacity 0.28s ease,
+    transform 0.28s ease;
+}
+
+.mk-req--new {
+  animation: mk-in 0.4s ease;
+}
+
+.mk-req--leave {
+  opacity: 0;
+  transform: translateX(20px);
+  pointer-events: none;
+}
+
+@keyframes mk-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mk-req,
+  .mk-req--new,
+  .mk-notice {
+    animation: none;
+    transition: none;
+  }
+}
+
+.mk-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.mk-ico--install,
+.mk-ico--action {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.mk-ico--team {
+  background: #f3e8ff;
+  color: #7c3aed;
+}
+
+[data-theme='dark'] .mk-ico--team {
+  background: rgba(124, 58, 237, 0.15);
+  color: #c4b5fd;
+}
+
+.mk-ico--sign {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.mk-ico--danger {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.mk-req-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.mk-kind {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.mk-req-head {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.mk-req-head b {
+  font-weight: 600;
+}
+
+.mk-req-sub {
+  color: var(--text3);
+  font-size: 12.5px;
+  margin-top: 3px;
+}
+
+.mk-req-detail {
+  margin-top: 8px;
+  font-size: var(--text-sm);
+  color: var(--text2);
+  background: var(--surface2);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+}
+
+.mk-detail-line {
+  margin: 0;
+}
+
+.mk-detail-line + .mk-detail-line,
+.mk-bundle + .mk-detail-line {
+  margin-top: 6px;
+}
+
+.mk-req-actions {
+  display: flex;
+  gap: 6px;
+  flex: none;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 45%;
+}
+
+.mk-reason {
+  font-size: var(--text-xs);
+  max-width: 200px;
+  text-align: right;
+}
+.mk-warn-text {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.mk-code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  background: var(--surface3);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* Sign-in code entry inside a request row. */
+.mk-code-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.mk-code-label {
+  font-size: var(--text-sm);
+  color: var(--text2);
+}
+
+.mk-code-input.form-input {
+  width: 130px;
+  font-family: var(--font-mono);
+  letter-spacing: 0.05em;
+  padding: 4px 8px;
+}
+
+.mk-code-row + .mk-detail-line {
+  margin-top: 6px;
+}
+
+/* Bundle parts (assistant with skills and memory). */
+.mk-bundle {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.mk-bundle > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mk-bundle small {
+  color: var(--text3);
+  font-size: 12px;
+  margin-left: auto;
+}
+
+.mk-bundle-dim {
+  color: var(--text3);
+}
+
+.mk-tile--sm {
+  width: 26px;
+  height: 26px;
+  font-size: 10px;
+}
+
+.mk-tag--acc {
+  background: var(--accent-subtle);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+/* History / activity log. */
+.mk-hist {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.mk-hist-row {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+
+.mk-hist-row:first-child {
+  border-top: 0;
+}
+
+.mk-hist-when {
+  color: var(--text3);
+  font-size: 12.5px;
+  width: 90px;
+  flex: none;
+}
+
+.mk-hist-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mk-ok {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mk-no,
+.mk-muted {
+  color: var(--text3);
+  white-space: nowrap;
+}
+
+.mk-hist-text .mk-muted {
+  white-space: normal;
+}
+
+/* Panels (Website account). */
+/* Panels (Website account). */
+.mk-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+}
+
+.mk-panel h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+
+.mk-panel > p {
+  color: var(--text2);
+  font-size: var(--text-sm);
+  margin: 0 0 8px;
+}
+
+.mk-kv {
+  display: grid;
+  grid-template-columns: 160px 1fr;
+  gap: 6px 14px;
+  margin-top: 10px;
+  font-size: var(--text-sm);
+  align-items: baseline;
+}
+
+.mk-kv > span {
+  color: var(--text3);
+}
+
+.mk-who {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.mk-toggle {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.mk-toggle p {
+  color: var(--text2);
+  font-size: var(--text-sm);
+  margin: 0;
+}
+
+.mk-toggle .mk-switch {
+  margin-top: 2px;
+}
+
+.mk-sec {
+  margin: 14px 0 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mk-ln {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.mk-danger-text,
+.btn-secondary.mk-danger-text {
+  color: var(--danger);
+}
+.mk-row-sub {
+  color: var(--text3);
+  font-size: 12.5px;
+}
+
+/* Callout ("N join requests waiting → Review in Requests"). */
+.mk-callout {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  background: var(--accent-subtle);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  margin: 12px 0;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.mk-callout button {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 600;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* Settings nav: the Requests count pill. */
+.settings-nav-badge.settings-nav-badge-count {
+  background: var(--danger);
+  color: #fff;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 7px;
+  min-width: 18px;
+  text-align: center;
+}
+
+/* Notices, bottom right. */
+.mk-notices {
+  position: fixed;
+  right: 18px;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 1150;
+  max-width: min(380px, calc(100vw - 24px));
+}
+
+.mk-notice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  box-shadow: var(--shadow-lg);
+  border-radius: var(--radius-md);
+  padding: 10px 12px 10px 14px;
+  font-size: var(--text-sm);
+  color: var(--text);
+  animation: mk-in 0.3s ease;
+}
+
+.mk-notice--warn {
+  border-left-color: var(--warning);
+}
+
+.mk-notice-body {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mk-notice-body b {
+  font-weight: 600;
+}
+
+.mk-notice-detail {
+  color: var(--text3);
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.mk-notice-x {
+  border: 0;
+  background: none;
+  color: var(--text3);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.mk-notice-x:hover {
+  color: var(--text);
+}
+
+@media (max-width: 768px) {
+  .mk-req {
+    flex-wrap: wrap;
+  }
+
+  .mk-req-text {
+    flex-basis: calc(100% - 48px);
+  }
+
+  .mk-req-actions {
+    width: 100%;
+    max-width: none;
+    justify-content: flex-end;
+  }
+
+  .mk-reason {
+    max-width: none;
+    flex-basis: 100%;
+  }
+
+  .mk-kv {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .mk-kv > span {
+    margin-top: 6px;
+  }
+
+  .mk-hist-row {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+
+  .mk-hist-text {
+    flex-basis: 100%;
+    order: 3;
+  }
+
+  .mk-notices {
+    left: 12px;
+    right: 12px;
+    max-width: none;
+  }
+}

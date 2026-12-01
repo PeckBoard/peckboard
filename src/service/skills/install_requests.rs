@@ -180,7 +180,8 @@ pub async fn check(
     {
         let body = match new.as_slice() {
             [r] => format!(
-                "{} asks to install the {} {}. Confirm it in Settings → Websites.",
+                "{} asks to install the {} {}. Confirm it in Settings → Marketplace → \
+                 Requests.",
                 if r.site.is_empty() {
                     "A PeckBoard website"
                 } else {
@@ -191,14 +192,14 @@ pub async fn check(
             ),
             many => format!(
                 "{} install requests from the PeckBoard websites. Confirm them in Settings → \
-                 Websites.",
+                 Marketplace → Requests.",
                 many.len()
             ),
         };
         let msg = PushMessage {
             title: "Install request".into(),
             body,
-            url: "/settings/websites".into(),
+            url: "/settings/requests".into(),
             tag: "peckboard-hub-web-install".into(),
         };
         push.send_to_all(db, &crate::service::push::http_client(), &msg, 24 * 60 * 60)

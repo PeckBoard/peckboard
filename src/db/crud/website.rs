@@ -114,6 +114,21 @@ impl Db {
         .await
     }
 
+    /// Every approval not revoked and whose website session has not ended,
+    /// newest first (Settings → Website account).
+    pub async fn live_website_approvals(&self, now: i64) -> anyhow::Result<Vec<WebsiteApproval>> {
+        self.read(move |conn| {
+            diesel::sql_query(format!(
+                "SELECT {APPROVAL_COLUMNS} FROM website_approvals \
+                 WHERE revoked_at IS NULL AND expires_at > ?1 ORDER BY approved_at DESC"
+            ))
+            .bind::<BigInt, _>(now)
+            .load(conn)
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Move an approval's `last_used` (a verified action inside its window).
     pub async fn touch_website_approval(&self, id: &str, at: i64) -> anyhow::Result<()> {
         let id = id.to_string();

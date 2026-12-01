@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::middleware::{AuthUser, require_auth};
-use crate::service::skills::web_login;
+use crate::service::skills::{install_requests, web_login};
 use crate::service::website::{self, gate, requests, settings};
 use crate::state::AppState;
 
@@ -63,10 +63,10 @@ fn gate_error(e: gate::GateError) -> Response {
         e.message,
     )
 }
-
 #[derive(Deserialize, Default)]
 struct ListQuery {
-    /// `true`: first read the join requests from the team service.
+    /// `true`: first read the join requests from the team service and the
+    /// install requests from the hub (opening the Requests page).
     #[serde(default)]
     refresh: bool,
 }
@@ -78,7 +78,17 @@ async fn list_requests(
 ) -> Result<Response, Response> {
     require_admin(&user)?;
     if q.refresh {
-        requests::refresh_joins(&state).await;
+        let installs = install_requests::check(
+            &state.db,
+            &state.config.data_dir,
+            Some(&state.broadcaster),
+            Some(&state.push_service),
+        );
+        let ((), checked) = tokio::join!(requests::refresh_joins(&state), installs);
+        // The hub being down is not an error here: the remembered list stays.
+        if let Err(e) = checked {
+            tracing::debug!("requests: install check: {e}");
+        }
     }
     Ok(Json(requests::combined(&state).await).into_response())
 }

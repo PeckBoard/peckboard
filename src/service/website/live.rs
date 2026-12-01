@@ -475,10 +475,10 @@ fn notify_login(state: &Arc<AppState>, login: &PendingLogin) {
     let msg = PushMessage {
         title: "Website sign-in waiting".into(),
         body: format!(
-            "{} on {} wants to sign in. Type its code in Settings → Websites.",
+            "{} on {} wants to sign in. Type its code in Settings → Marketplace → Requests.",
             login.browser, login.site
         ),
-        url: "/settings/websites".into(),
+        url: "/settings/requests".into(),
         tag: "peckboard-website-login".into(),
     };
     let state = state.clone();

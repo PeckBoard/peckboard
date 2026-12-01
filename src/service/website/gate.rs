@@ -245,7 +245,7 @@ impl Draft {
         if let Err(e) = state.db.insert_website_action(self.row.clone()).await {
             tracing::warn!("website action: audit failed: {e:#}");
         }
-        announce(state, &self.row).await;
+        announce(state, &self.row, None).await;
         result(
             &self.row.action_id,
             ActionStatus::Refused,
@@ -405,13 +405,13 @@ pub async fn handle(state: &Arc<AppState>, req: ActionRequest) -> Option<ActionR
             finish(state, &mut row, outcome).await
         }
         None => {
-            announce(state, &row).await;
+            announce(state, &row, None).await;
             runtime(&state.config.data_dir).mark_dirty();
             result(
                 &req.id,
                 ActionStatus::WaitingConfirm,
                 None,
-                "Confirm it in PeckBoard: Settings → Websites.",
+                "Confirm it in PeckBoard: Settings → Marketplace → Requests.",
             )
         }
     };
@@ -437,7 +437,7 @@ async fn finish(state: &AppState, row: &mut WebsiteActionRow, outcome: Outcome) 
     {
         tracing::warn!("website action: recording the outcome failed: {e:#}");
     }
-    announce(state, row).await;
+    announce(state, row, outcome.undo.clone()).await;
     runtime(&state.config.data_dir).mark_dirty();
     result(
         &row.action_id,
@@ -504,6 +504,7 @@ pub async fn decline(state: &Arc<AppState>, id: &str, admin_id: &str) -> Result<
             status: ActionStatus::Declined,
             code: None,
             message: "Declined in PeckBoard.".into(),
+            undo: None,
         },
     )
     .await;
@@ -512,8 +513,13 @@ pub async fn decline(state: &Arc<AppState>, id: &str, admin_id: &str) -> Result<
 }
 
 /// A visible notification for every website action, not only the log line.
-async fn announce(state: &AppState, row: &WebsiteActionRow) {
-    super::to_admins(state, ACTION_EVENT, activity_view(row)).await;
+/// `undo` (a direct rename's old name) rides on the event only.
+async fn announce(state: &AppState, row: &WebsiteActionRow, undo: Option<Value>) {
+    let mut view = activity_view(row);
+    if let Some(undo) = undo {
+        view["undo"] = undo;
+    }
+    super::to_admins(state, ACTION_EVENT, view).await;
     if crate::service::push::delivery_suppressed() {
         return;
     }
@@ -532,7 +538,11 @@ async fn announce(state: &AppState, row: &WebsiteActionRow) {
     let msg = PushMessage {
         title: "Website action".into(),
         body: format!("{}: {what} {outcome}.", row.site),
-        url: "/settings/websites".into(),
+        url: if row.status == "waiting_confirm" {
+            "/settings/requests".into()
+        } else {
+            "/settings/website-account".into()
+        },
         tag: format!("peckboard-website-action-{}", row.id),
     };
     let state_db = state.db.clone();

@@ -22,16 +22,17 @@ import { fileURLToPath } from 'node:url'
  *
  *  - A pasted text that is not an invite link: inline error, no request.
  *  - Create a team in the UI: this server is its owner, one member.
- *  - UI invites: the spec joins with the link, the UI shows the same code
- *    the spec computes, approving makes the spec's key a member on the hub.
+ *  - UI invites: the spec joins with the link, the team card points to
+ *    Settings → Requests, the row there shows the same code the spec
+ *    computes, approving makes the spec's key a member on the hub.
  *  - UI joins: the spec's team and invite, the UI shows the code, the spec
  *    approves on the hub, "Check again" turns the UI into a member.
  *  - A leaked link: two requests, two different codes, only one matches.
  *  - Public listing: the UI owner lists the team (the hub's public JSON has
- *    it), the spec asks to join from a website session, the request shows
- *    as coming from the public page with the request code, approving adds
- *    it, unlisting takes the team off. A plain member sees the listing
- *    read-only.
+ *    it), the spec asks to join from a website session, the request row in
+ *    Requests is marked as coming from the public page with the request
+ *    code, approving adds it, unlisting takes the team off. A plain member
+ *    sees the listing read-only.
  *
  * Screenshots (light/dark, desktop and 380 px) go to `.tmp-teams-shots/`
  * at the repo root, an untracked scratch dir.
@@ -243,6 +244,15 @@ async function openTeams(page: Page, token: string) {
   await expect(page.getByTestId('teams-fingerprint')).toBeVisible()
 }
 
+async function openRequests(page: Page) {
+  await page.goto('/settings/requests')
+  await expect(page.getByTestId('marketplace-requests')).toBeVisible()
+}
+
+/** Settings → Requests: the join rows for one team (named in each row). */
+const joinRows = (page: Page, teamName: string) =>
+  page.locator('[data-request-type="join"]', { hasText: teamName })
+
 type UiTeam = { id: string; name: string; state: string }
 
 async function uiTeams(request: APIRequestContext, auth: Auth): Promise<UiTeam[]> {
@@ -318,7 +328,7 @@ test.describe('teams of servers', () => {
     await expect(memberRows(c)).toHaveCount(1)
     await expect(memberRows(c).first().getByTestId('team-member-self')).toBeVisible()
     await expect(memberRows(c).first().getByTestId('team-member-role-tag')).toHaveText('Owner')
-    await expect(c.getByTestId('team-requests-empty')).toBeVisible()
+    await expect(c.getByTestId('team-requests-callout')).toHaveCount(0)
   })
 
   test('the UI invites a server: same code on both sides, approving makes it a member', async ({
@@ -350,21 +360,21 @@ test.describe('teams of servers', () => {
     await askToJoin(coworker, inv, 'Coworker laptop')
     const code = verificationCode(inv, coworker.key)
 
-    await page.getByTestId('teams-refresh').click()
-    const req = c.getByTestId('team-request')
+    // Opening Teams reads join requests again; the card points to Requests.
+    await page.reload()
+    await expect(c.getByTestId('team-requests-callout')).toContainText('1 join request waiting')
+    await c.getByTestId('team-requests-review').click()
+    const req = joinRows(page, name)
     await expect(req).toHaveCount(1)
     await expect(req).toContainText('Coworker laptop')
-    await expect(req.getByTestId('team-request-code')).toHaveText(code)
+    await expect(req).toContainText('Compare this code with the one on their screen')
+    await expect(req.locator('[data-testid^="request-join-code-"]')).toHaveText(code)
 
-    await req.getByTestId('team-request-approve').click()
-    const confirm = page.getByTestId('team-approve-confirm')
-    await expect(confirm).toContainText(
-      `Approve only if the person you invited read you this code: ${code}.`,
-    )
-    await confirm.getByTestId('team-approve-confirm-button').click()
-    await expect(confirm).toBeHidden()
+    await req.locator('[data-testid^="request-accept-"]').click()
+    await expect(req).toHaveCount(0)
+    await page.getByTestId('settings-nav-teams').click()
     await expect(memberRows(c)).toHaveCount(2)
-    await expect(c.getByTestId('team-requests-empty')).toBeVisible()
+    await expect(c.getByTestId('team-requests-callout')).toHaveCount(0)
     // The invite is used up.
     await expect(c.getByTestId('team-invites')).toHaveCount(0)
 
@@ -442,14 +452,14 @@ test.describe('teams of servers', () => {
     await expect(memberRows(c)).toHaveCount(2)
     // A plain member manages nothing: no invites, no requests, no row menus.
     await expect(c.getByTestId('team-invite')).toHaveCount(0)
-    await expect(c.getByTestId('team-requests')).toHaveCount(0)
+    await expect(c.getByTestId('team-requests-callout')).toHaveCount(0)
     await expect(
       c.getByTestId('team-members').getByRole('button', { name: 'Row menu' }),
     ).toHaveCount(0)
 
     // The owner lists the team; a plain member sees that, read-only.
     await listOnHub(owner, teamId, 'Spec anvils', 'Listed by the owner')
-    await page.getByTestId('teams-refresh').click()
+    await page.reload()
     const block = c.getByTestId('team-listing')
     await expect(block.getByTestId('team-listing-state')).toHaveText('Listed')
     await expect(block.getByTestId('team-listing-status')).toContainText(
@@ -486,9 +496,11 @@ test.describe('teams of servers', () => {
 
     await openTeams(page, auth.token)
     const c = card(page, team.id)
-    const reqs = c.getByTestId('team-request')
+    await expect(c.getByTestId('team-requests-callout')).toContainText('2 join requests waiting')
+    await openRequests(page)
+    const reqs = joinRows(page, name)
     await expect(reqs).toHaveCount(2)
-    const codes = await reqs.getByTestId('team-request-code').allTextContents()
+    const codes = await reqs.locator('[data-testid^="request-join-code-"]').allTextContents()
     expect(codes).toHaveLength(2)
     expect(codes[0]).not.toBe(codes[1])
     expect(codes.filter((x) => x === spoken)).toHaveLength(1)
@@ -540,24 +552,29 @@ test.describe('teams of servers', () => {
     // A PeckBoard nobody invited asks to join on the public page.
     const stranger = newPeer()
     await askOnPublicPage(stranger, team.id, 'Stranger laptop')
-    await page.getByTestId('teams-refresh').click()
-    const req = c.locator('[data-testid="team-request"][data-source="public"]')
+    // Opening Teams reads join requests again; the card points to Requests.
+    await page.reload()
+    const callout = c.getByTestId('team-requests-callout')
+    await expect(callout).toContainText('1 join request waiting')
+    await callout.getByTestId('team-requests-review').click()
+    await expect(page).toHaveURL(/\/settings\/requests/)
+    const req = joinRows(page, name)
     await expect(req).toHaveCount(1)
     await expect(req).toContainText('Stranger laptop')
-    await expect(req.getByTestId('team-request-public-tag')).toHaveText('From the public page')
-    await expect(req.getByTestId('team-request-public-caution')).toHaveText(
+    await expect(req).toContainText('Asked on the team’s public page, without an invite')
+    await expect(req).toContainText(
       'You did not invite this PeckBoard. Approve only if you know who it is.',
     )
-    await expect(req.getByTestId('team-request-code')).toHaveText(
+    await expect(req.locator('[data-testid^="request-join-code-"]')).toHaveText(
       publicRequestCode(team.id, stranger.key),
     )
     await shots(page, 'public-request', req)
-    await req.getByTestId('team-request-approve').click()
-    const confirm = page.getByTestId('team-approve-confirm')
-    await expect(confirm).toContainText('You did not invite this PeckBoard')
-    await confirm.getByTestId('team-approve-confirm-button').click()
-    await expect(confirm).toBeHidden()
+    // Accept on a join request approves at once.
+    await req.locator('[data-testid^="request-accept-"]').click()
+    await expect(req).toHaveCount(0)
+    await page.getByTestId('settings-nav-teams').click()
     await expect(memberRows(c)).toHaveCount(2)
+    await expect(c.getByTestId('team-requests-callout')).toHaveCount(0)
     const log = await readLog(stranger, team.id)
     expect(JSON.parse(log[log.length - 1].body)).toMatchObject({
       type: 'add',

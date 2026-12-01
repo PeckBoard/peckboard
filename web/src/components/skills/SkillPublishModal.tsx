@@ -12,10 +12,10 @@ import {
   type SkillSource,
 } from '../../store/skills'
 
-/** What is being shared: a skill (the default) or an assistant preset. Both
- *  go through the same publish pipeline and content check; only the words
- *  and test ids differ. */
-type Noun = 'skill' | 'preset'
+/** What is being shared: a skill (the default), an assistant preset or a
+ *  memory item. All go through the same publish pipeline and content check;
+ *  only the words and test ids differ. */
+type Noun = 'skill' | 'preset' | 'memory'
 
 interface Props {
   skill: Pick<Skill, 'id' | 'name'> & { version?: string | null }
@@ -79,6 +79,23 @@ const COPY: Record<
     publicDone: 'Shared on Peckboard Public.',
     publicHint:
       "Everyone can find it in the public catalog within a minute. A shared version can't change: to update it, edit the preset and share it again.",
+  },
+  memory: {
+    heading: 'Share',
+    hint: 'Shares the newest version. People using the same team repository can add these notes to their assistants. The notes are checked for secrets and personal details first.',
+    label: 'Share with',
+    publicOption: 'everyone',
+    noTarget:
+      'No team repository to share with. Add one under Settings → Marketplace → Installed → Sources, then come back.',
+    refused:
+      'Not shared: some notes look like private or internal details. Remove them and try again.',
+    failed: 'Failed to share',
+    action: 'Share',
+    busy: 'Sharing…',
+    done: (t) => `Shared with ${t}.`,
+    unchanged: (t) => `${t} already has this version — nothing new to share.`,
+    publicDone: 'Shared on Peckboard Public.',
+    publicHint: 'Everyone can find it in the public catalog within a minute.',
   },
 }
 

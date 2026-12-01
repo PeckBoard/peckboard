@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 /**
- * Settings → Websites → "Requested from the Websites": a visitor pressed
- * "Install to my PeckBoard" on a hub site; this PeckBoard picks the request
- * up, shows what it would install (read from its own public source), and
+ * Settings → Marketplace → Requests: a visitor pressed "Install to my
+ * PeckBoard" on a hub site; this PeckBoard picks the request up as an install
+ * row, shows what it would install (read from its own public source), and
  * installs it only when an admin presses Install. Declining tells the site.
  *
  * The hub is a stub on the port the server's PECKBOARD_SKILLS_INDEX_URL
@@ -212,7 +212,7 @@ async function uninstall(request: APIRequestContext, auth: Record<string, string
   }
 }
 
-async function openWebsites(page: Page, token: string) {
+async function openRequests(page: Page, token: string) {
   await page.addInitScript((t) => {
     localStorage.setItem('peckboard_token', t)
     localStorage.setItem(
@@ -220,8 +220,8 @@ async function openWebsites(page: Page, token: string) {
       JSON.stringify({ autoListen: false, thinkingCue: false, thinkingFiller: false }),
     )
   }, token)
-  await page.goto('/settings/websites')
-  await expect(page.getByTestId('websites-section')).toBeVisible({ timeout: 10_000 })
+  await page.goto('/settings/requests')
+  await expect(page.getByTestId('marketplace-requests')).toBeVisible({ timeout: 10_000 })
 }
 
 test.describe('website install requests', () => {
@@ -247,45 +247,42 @@ test.describe('website install requests', () => {
     const { auth } = await login(request)
     await uninstall(request, auth)
   })
-
-  test('read a skill request, install it, and find it under Settings → Skills', async ({
+  test('read a skill request, install it, and find it under Installed', async ({
     request,
     page,
   }) => {
     const { token } = await login(request)
     hub.pending = [pendingReq(SKILL_REQ, 'skill', SKILL)]
-    await openWebsites(page, token)
+    await openRequests(page, token)
 
-    const row = page.getByTestId(`websites-request-${SKILL_REQ}`)
-    await expect(row).toContainText('Skill')
+    const row = page.getByTestId(`request-install-${SKILL_REQ}`)
+    await expect(row).toContainText('Install the skill')
     await expect(row).toContainText(SKILL)
     await expect(row).toContainText('skills.peckboard.com')
     await expect(row).toContainText('Firefox on Linux')
-    await expect(page.getByTestId('settings-websites-badge')).toHaveText('1 waiting')
+    await expect(page.getByTestId('settings-requests-badge')).toHaveText('1')
 
     // Read it: the text this PeckBoard fetched from its public source.
-    await page.getByTestId(`websites-request-read-${SKILL_REQ}`).click()
-    const reader = page.getByTestId('websites-request-reader')
-    await expect(reader.getByTestId('websites-request-reader-text')).toContainText(SKILL_TEXT)
-    await expect(reader.getByTestId('websites-request-reader-description')).toHaveText(
-      'Keep commits small and explained',
-    )
+    await page.getByTestId(`request-read-${SKILL_REQ}`).click()
+    const reader = page.getByTestId('request-reader')
+    await expect(reader.getByTestId('request-reader-text')).toContainText(SKILL_TEXT)
+    await expect(reader).toContainText('Keep commits small and explained')
+    await expect(reader.getByTestId('request-reader-installed')).toHaveCount(0)
     // Reading installed nothing.
     expect(hub.results).toEqual([])
 
-    await reader.getByTestId('websites-request-reader-install').click()
+    await reader.getByTestId('request-reader-install').click()
     await expect(reader).toHaveCount(0)
-    await expect(page.getByTestId(`websites-request-note-${SKILL_REQ}`)).toContainText(
-      `Installed the skill “${SKILL}”. It is under Settings → Skills`,
+    await expect(page.getByTestId('marketplace-notice').last()).toContainText(
+      'Installed. The website already shows it.',
     )
     await expect(row).toHaveCount(0)
-    await expect(page.getByTestId('websites-requests-empty')).toContainText(
-      'Nothing is waiting from the websites.',
-    )
-    await expect(page.getByTestId('settings-websites-badge')).toHaveCount(0)
+    await expect(page.getByTestId('requests-empty')).toBeVisible()
+    await expect(page.getByTestId('settings-requests-badge')).toHaveCount(0)
     expect(hub.results).toEqual([[SKILL_REQ, 'installed']])
 
-    await page.getByTestId('settings-nav-skills').click()
+    await page.getByTestId('settings-nav-installed').click()
+    await expect(page.getByTestId('marketplace-installed')).toBeVisible()
     await expect(page.getByTestId(`skill-row-${SKILL}`).first()).toBeVisible()
 
     expect(hub.seen.every((s) => s.signed)).toBe(true)
@@ -300,21 +297,22 @@ test.describe('website install requests', () => {
   test('install an assistant preset; it is under Start from', async ({ request, page }) => {
     const { token, auth } = await login(request)
     hub.pending = [pendingReq(PRESET_REQ, 'assistant', PRESET)]
-    await openWebsites(page, token)
+    await openRequests(page, token)
 
-    const row = page.getByTestId(`websites-request-${PRESET_REQ}`)
-    await expect(row).toContainText('Assistant preset')
-    await page.getByTestId(`websites-request-read-${PRESET_REQ}`).click()
-    const reader = page.getByTestId('websites-request-reader')
+    const row = page.getByTestId(`request-install-${PRESET_REQ}`)
+    await expect(row).toContainText('Add the assistant preset')
+    await page.getByTestId(`request-read-${PRESET_REQ}`).click()
+    const reader = page.getByTestId('request-reader')
     await expect(reader.getByRole('heading', { name: PRESET_TITLE })).toBeVisible()
-    await expect(reader.getByTestId('websites-request-reader-text')).toHaveText(PRESET_JOB)
+    await expect(reader.getByTestId('request-reader-text')).toHaveText(PRESET_JOB)
     await reader.getByRole('button', { name: 'Close' }).click()
     await expect(reader).toHaveCount(0)
 
     // Install straight from the row.
-    await page.getByTestId(`websites-request-install-${PRESET_REQ}`).click()
-    await expect(page.getByTestId(`websites-request-note-${PRESET_REQ}`)).toContainText(
-      `Added the assistant preset “${PRESET_TITLE}”. It is under “Start from”`,
+    await page.getByTestId(`request-accept-${PRESET_REQ}`).click()
+    await expect(row).toHaveCount(0)
+    await expect(page.getByTestId('marketplace-notice').last()).toContainText(
+      'Installed. The website already shows it.',
     )
     expect(hub.results).toEqual([[PRESET_REQ, 'installed']])
 
@@ -350,21 +348,19 @@ test.describe('website install requests', () => {
     page,
   }) => {
     const { token, auth } = await login(request)
-    await openWebsites(page, token)
-    // Nothing waiting yet: a quiet line, and a way to check again.
-    await expect(page.getByTestId('websites-requests-empty')).toContainText(
-      'Nothing is waiting from the websites.',
-    )
-    await expect(page.getByTestId('websites-requests-section')).toHaveCount(0)
+    await openRequests(page, token)
+    // Nothing waiting yet: a quiet empty state.
+    await expect(page.getByTestId('requests-empty')).toBeVisible()
 
+    // Opening the page asks the hub again.
     hub.pending = [pendingReq(DECLINE_REQ, 'skill', SKILL)]
-    await page.getByTestId('websites-requests-refresh').click()
-    const row = page.getByTestId(`websites-request-${DECLINE_REQ}`)
-    await expect(row).toBeVisible()
+    await page.reload()
+    const row = page.getByTestId(`request-install-${DECLINE_REQ}`)
+    await expect(row).toBeVisible({ timeout: 10_000 })
 
-    await page.getByTestId(`websites-request-decline-${DECLINE_REQ}`).click()
-    await expect(page.getByTestId(`websites-request-note-${DECLINE_REQ}`)).toContainText(
-      'Declined. skills.peckboard.com has been told; nothing was installed.',
+    await page.getByTestId(`request-decline-${DECLINE_REQ}`).click()
+    await expect(page.getByTestId('marketplace-notice').last()).toContainText(
+      'Declined. The website already shows it.',
     )
     await expect(row).toHaveCount(0)
     expect(hub.results).toEqual([[DECLINE_REQ, 'declined']])

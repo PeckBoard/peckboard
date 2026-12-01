@@ -75,6 +75,7 @@ import RestartPendingBanner from './components/RestartPendingBanner'
 import { startTabsAutoSync, useTabsStore, type TabType } from './store/tabs'
 import { parseUiNavigate, useVoiceNavStore, UI_PAGE_VIEWS } from './voice/navigation'
 import Toast from './components/Toast'
+import MarketplaceNotices from './components/marketplace/MarketplaceNotices'
 import './App.css'
 
 type View =
@@ -2318,7 +2319,7 @@ function App() {
                       action === 'connectAi'
                         ? 'providers'
                         : action === 'skills'
-                          ? 'skills'
+                          ? 'browse'
                           : 'registry'
                     setSettingsSub(sub)
                     navigate('settings', sub)
@@ -2552,6 +2553,7 @@ function App() {
           testId="agent-nav-toast"
         />
       )}
+      {authenticated && user?.role === 'admin' && <MarketplaceNotices />}
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
       {showNewView && (
         <NewViewModal

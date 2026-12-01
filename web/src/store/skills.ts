@@ -31,6 +31,8 @@ export interface Skill {
   /** null = follow the latest version. */
   pinned_version: string | null
   updated_at?: string
+  /** Agents may use it. Absent on servers without the on/off switch. */
+  enabled?: boolean
 }
 
 /** A browse-catalog row: a skill without its body, with every version the
@@ -166,6 +168,11 @@ export async function getSkillVersion(id: string, version: string): Promise<stri
   )
   const body = await readJson<{ body?: string } | string>(res)
   return typeof body === 'string' ? body : (body?.body ?? '')
+}
+
+/** Switch a skill on or off for agents (it stays installed either way). */
+export async function setSkillEnabled(id: string, enabled: boolean): Promise<void> {
+  await readJson(await send(`/api/skills/${encodeURIComponent(id)}/enabled`, 'PUT', { enabled }))
 }
 
 export async function listTeamMemory(sourceId: string): Promise<TeamMemoryNote[]> {

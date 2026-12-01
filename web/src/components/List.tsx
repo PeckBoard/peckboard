@@ -18,6 +18,10 @@ interface ListProps<T> {
   /** Per-row menu items used by BOTH the 3-dot button AND right-click /
    *  long-press. Pass an empty array (or omit) to hide the menu entirely. */
   getMenuItems?: (item: T) => MenuItem[]
+  /** Controls shown between the row's clickable area and its 3-dot menu
+   *  (an Update button, an on/off switch). They sit outside the item
+   *  button, so they may be buttons themselves. */
+  renderActions?: (item: T) => ReactNode
   /** Active item id — gets the `.active` style. */
   activeId?: string | null
   onActivate: (item: T) => void
@@ -55,6 +59,7 @@ export default function List<T>({
   getKey,
   renderItem,
   getMenuItems,
+  renderActions,
   activeId,
   onActivate,
   selectedIds,
@@ -117,6 +122,7 @@ export default function List<T>({
                   onToggleSelected={() => onToggleSelected?.(item)}
                   onActivate={() => onActivate(item)}
                   menuItems={menuItems}
+                  actions={renderActions?.(item)}
                 >
                   {renderItem(item)}
                 </ListRow>
@@ -138,6 +144,7 @@ function ListRow({
   onToggleSelected,
   onActivate,
   menuItems,
+  actions,
   children,
 }: {
   rowKey: string
@@ -147,6 +154,7 @@ function ListRow({
   onToggleSelected: () => void
   onActivate: () => void
   menuItems: MenuItem[]
+  actions?: ReactNode
   children: ReactNode
 }) {
   // Right-click / long-press menu mirrors the 3-dot menu — same items, same
@@ -189,6 +197,7 @@ function ListRow({
       >
         {children}
       </button>
+      {actions}
       {hasMenu && (
         <MenuButton
           items={menuItems}

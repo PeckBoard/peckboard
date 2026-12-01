@@ -391,8 +391,9 @@ export default function AssistantPresetBrowser({ onUse, onClose }: Props) {
 }
 
 /** One preset in full: its job (read from the catalog for one not added
- *  yet) and what can be done with it. */
-function PresetDetail({
+ *  yet) and what can be done with it. Also opened from Settings →
+ *  Marketplace → Browse. */
+export function PresetDetail({
   preset,
   busy,
   error,

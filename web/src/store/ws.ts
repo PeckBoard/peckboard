@@ -4,9 +4,10 @@ import type { Event } from '../types/api'
 import { useUiStore } from './ui'
 import { useSessionsStore } from './sessions'
 import { appendEventOrdered, nextLastSeq } from './eventOrder'
-import { getToken } from './auth'
+import { getToken, useAuthStore } from './auth'
 import { useBackgroundStore } from './background'
 import { useRestartStore } from './restart'
+import { useMarketplaceStore, type ActivityRow } from './marketplace'
 
 const SEQ_KEY = 'peckboard_last_seq'
 
@@ -317,10 +318,34 @@ export const useWsStore = create<WsState>((set, get) => ({
       }
       if (msg.type === 'hub-web-install-requests') {
         // Install requests from the PeckBoard websites changed (`{pending,
-        // new}` counts only). Settings (admins) re-reads the server's list
-        // for the Websites badge and block.
+        // new}` counts only): re-read the Requests inbox.
         window.dispatchEvent(
           new CustomEvent('peckboard:hub-web-install-requests', { detail: msg.data ?? {} }),
+        )
+        if (useAuthStore.getState().user?.role === 'admin')
+          void useMarketplaceStore.getState().load()
+        return
+      }
+      if (msg.type === 'marketplace-requests') {
+        // Everything waiting for an admin (`{items}`): Settings → Marketplace
+        // → Requests, its nav badge and the "new request" notices.
+        useMarketplaceStore.getState().apply(msg.data ?? {})
+        return
+      }
+      if (msg.type === 'website-action') {
+        // A website action was done, held or refused (the audit row). Direct
+        // ones get a visible notice (with Undo for a rename).
+        useMarketplaceStore.getState().onAction(msg.data as ActivityRow)
+        window.dispatchEvent(new CustomEvent('peckboard:website-action', { detail: msg.data }))
+        return
+      }
+      if (msg.type === 'team-changed') {
+        window.dispatchEvent(new CustomEvent('peckboard:team-changed', { detail: msg.data ?? {} }))
+        return
+      }
+      if (msg.type === 'skills-changed') {
+        window.dispatchEvent(
+          new CustomEvent('peckboard:skills-changed', { detail: msg.data ?? {} }),
         )
         return
       }

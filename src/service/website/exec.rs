@@ -27,6 +27,10 @@ pub struct Outcome {
     pub status: ActionStatus,
     pub code: Option<&'static str>,
     pub message: String,
+    /// What an admin can do to take a direct action back, sent with the
+    /// `website-action` event only (never stored, never sent to the hub).
+    /// Today only a rename: `{assistant_id, name}` with the old name.
+    pub undo: Option<Value>,
 }
 
 fn done(message: impl Into<String>) -> Outcome {
@@ -34,6 +38,7 @@ fn done(message: impl Into<String>) -> Outcome {
         status: ActionStatus::Done,
         code: None,
         message: message.into(),
+        undo: None,
     }
 }
 
@@ -42,6 +47,7 @@ fn failed(code: &'static str, message: impl Into<String>) -> Outcome {
         status: ActionStatus::Failed,
         code: Some(code),
         message: message.into(),
+        undo: None,
     }
 }
 
@@ -50,6 +56,7 @@ fn refused(code: &'static str, message: impl Into<String>) -> Outcome {
         status: ActionStatus::Refused,
         code: Some(code),
         message: message.into(),
+        undo: None,
     }
 }
 
@@ -152,7 +159,13 @@ async fn run(state: &Arc<AppState>, admin_id: &str, action: WebAction) -> Outcom
             "Unpublishing from the website isn't supported yet.",
         ),
         WebAction::RenameAssistant(p) => {
-            update_assistant(state, &p.assistant_id, json!({ "name": p.name })).await
+            let old = state.db.get_assistant(&p.assistant_id).await.ok().flatten();
+            let mut out = update_assistant(state, &p.assistant_id, json!({ "name": p.name })).await;
+            if let (ActionStatus::Done, Some(old)) = (out.status, old) {
+                out.message = format!("Renamed {} to {}.", old.name, p.name);
+                out.undo = Some(json!({ "assistant_id": p.assistant_id, "name": old.name }));
+            }
+            out
         }
         WebAction::EditAssistantJob(p) => {
             update_assistant(state, &p.assistant_id, json!({ "job": p.job })).await

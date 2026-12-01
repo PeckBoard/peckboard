@@ -1,0 +1,330 @@
+/* Settings → Marketplace → Browse / Installed
+   (`components/marketplace/`). App tokens only, so light and dark both
+   follow the theme. Rows reuse the shared `.list-view-row` skin; this file
+   adds the page head, the toolbar, the card grid and the row extras. */
+
+.mk-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* Page head: title + one-line blurb, actions on the right. */
+.mk-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mk-head-text {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.mk-head-text h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.mk-head-text p {
+  margin: 2px 0 0;
+  color: var(--text2);
+  font-size: var(--text-sm);
+  max-width: 620px;
+}
+.mk-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.mk-head-actions .skills-tab-badge {
+  margin-left: 6px;
+}
+.mk-back {
+  margin-bottom: 4px;
+}
+/* A link that looks like the secondary button next to it. */
+.mk-link-btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+/* Toolbar: search, segmented switch, selects. */
+.mk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.mk-bar .mk-search {
+  flex: 1 1 200px;
+  width: auto;
+  min-width: 0;
+}
+.mk-bar select {
+  width: auto;
+}
+
+.mk-seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface);
+}
+.mk-seg button {
+  border: 0;
+  background: none;
+  color: var(--text2);
+  padding: 5px 12px;
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.mk-seg button:hover {
+  background: var(--surface-hover);
+}
+.mk-seg button.mk-seg-on {
+  background: var(--surface3);
+  color: var(--text);
+  font-weight: 600;
+}
+.mk-seg-count {
+  margin-left: 5px;
+  font-size: var(--text-xs);
+  color: var(--text3);
+  font-weight: 400;
+}
+
+/* Initials tile in front of a card or row. */
+.mk-tile {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background: var(--surface3);
+  color: var(--text2);
+  display: inline-grid;
+  place-items: center;
+  font: 600 12px var(--font-mono);
+}
+
+/* Small pills. Text stays in the body colours so it reads on every tint. */
+.mk-tag {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface3);
+  color: var(--text2);
+  white-space: nowrap;
+}
+.mk-tag--ok {
+  background: var(--success-bg);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--success);
+}
+.mk-tag--warn {
+  background: var(--warning-bg);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--warning);
+}
+
+/* ── Browse: card grid ─────────────────────────────────────────────── */
+
+.mk-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px;
+}
+.mk-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+.mk-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+}
+.mk-card-top {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+}
+.mk-card-heading {
+  min-width: 0;
+}
+.mk-card-title {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.mk-card-title:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.mk-card-source {
+  font-size: var(--text-xs);
+  color: var(--text3);
+  overflow-wrap: anywhere;
+}
+.mk-card-desc {
+  flex: 1;
+  margin: 0;
+  color: var(--text2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.mk-card-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.mk-card-action {
+  margin-left: auto;
+}
+
+/* ── Installed: rows ───────────────────────────────────────────────── */
+
+.mk-list .list-view-item {
+  min-width: 0;
+  gap: 12px;
+}
+.mk-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.mk-row-text--off {
+  opacity: 0.6;
+}
+.mk-row-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mk-row-meta {
+  font-size: var(--text-xs);
+  color: var(--text3);
+  overflow-wrap: anywhere;
+}
+.mk-row-desc {
+  font-size: var(--text-xs);
+  color: var(--text2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mk-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 0 8px;
+  flex: none;
+}
+
+/* On/off switch (a `role="switch"` button; state from aria-checked). */
+.mk-switch {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  /* --text3, not --border-strong: the knob (--surface) must stand out on the
+     off track in the dark theme too. */
+  background: var(--text3);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.mk-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: left 0.15s ease;
+}
+.mk-switch[aria-checked='true'],
+.mk-switch.on {
+  background: var(--accent);
+}
+.mk-switch[aria-checked='true']::after,
+.mk-switch.on::after {
+  left: 16px;
+}
+.mk-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mk-switch:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Memory item notes in the detail modal. */
+.mk-notes {
+  margin: 8px 0;
+  padding-left: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--text-sm);
+}
+
+/* Narrow screens: one card per line; a row's actions drop below it. */
+@media (max-width: 560px) {
+  .mk-grid {
+    grid-template-columns: 1fr;
+  }
+  .mk-head-actions {
+    width: 100%;
+  }
+  .mk-list .list-view-row {
+    flex-wrap: wrap;
+  }
+  .mk-list .list-view-item {
+    flex: 1 1 0;
+  }
+  .mk-row-actions {
+    order: 1;
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    padding: 0 12px 10px;
+  }
+  .mk-bar .mk-search {
+    flex-basis: 100%;
+  }
+}

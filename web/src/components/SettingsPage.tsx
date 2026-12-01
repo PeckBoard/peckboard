@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useAuthStore, authedFetch } from '../store/auth'
-import { useHubWebStore } from '../store/hubWeb'
+import { useMarketplaceStore, waitingItems } from '../store/marketplace'
 import { useResourcesStore } from '../store/resources'
 import { useProviderSetupStore } from '../store/providerSetup'
 import { useUiStore } from '../store/ui'
@@ -45,7 +45,6 @@ import CodexAccountsSection from './CodexAccountsSection'
 import SoftwareUpdate from './SoftwareUpdate'
 import CustomWorkflowsSection from './CustomWorkflowsSection'
 import PluginSettingsForm from './PluginSettingsForm'
-import SkillsSection from './skills/SkillsSection'
 import SystemPromptsSection from './SystemPromptsSection'
 import ModelPicker from './ModelPicker'
 import OllamaPullModel from './OllamaPullModel'
@@ -72,7 +71,10 @@ import ProviderBasePrompt, { type ProviderPrompt } from './ProviderBasePrompt'
 import ProviderModelTiers from './ProviderModelTiers'
 import VoiceSettingsSection from './VoiceSettingsSection'
 import TeamsSection from './teams/TeamsSection'
-import WebsitesSection from './WebsitesSection'
+import MarketplaceRequests from './marketplace/MarketplaceRequests'
+import MarketplaceBrowse from './marketplace/MarketplaceBrowse'
+import MarketplaceInstalled from './marketplace/MarketplaceInstalled'
+import WebsiteAccount from './marketplace/WebsiteAccount'
 
 interface KeepAliveRun {
   provider: string
@@ -118,16 +120,18 @@ type SubPage =
   | 'sounds'
   | 'assistant'
   | 'chat'
-  | 'skills'
   | 'prompts'
   | 'workflows'
   | 'variables'
+  | 'requests'
+  | 'browse'
+  | 'installed'
+  | 'teams'
+  | 'website-account'
   | 'providers'
   | 'mcp'
   | 'ssh-keys'
   | 'remote-access'
-  | 'teams'
-  | 'websites'
   | 'external-access'
   | 'plugins'
   | 'registry'
@@ -136,6 +140,50 @@ type SubPage =
   | 'data'
   | 'tls'
   | 'users'
+
+/** Pages that moved into Marketplace, by their old id. */
+function legacyPage(id: string | null): string | null {
+  if (id === 'skills') {
+    return new URLSearchParams(window.location.search).has('subscribe') ? 'browse' : 'installed'
+  }
+  if (id === 'websites') return 'website-account'
+  return id
+}
+
+/** `?type=` on Browse (the Assistant dialog's "Browse more" uses it). */
+function browseType(): 'all' | 'skill' | 'assistant' | 'memory' {
+  const t = new URLSearchParams(window.location.search).get('type')
+  return t === 'skill' || t === 'assistant' || t === 'memory' ? t : 'all'
+}
+
+/** `?subscribe=<name>`: the peckboard.com "Add to Peckboard" link. */
+function subscribeName(): string | null {
+  return new URLSearchParams(window.location.search).get('subscribe')
+}
+
+/** `?view=` on Installed (the old Skills page's `?tab=` still works). */
+function installedView():
+  | 'skills'
+  | 'presets'
+  | 'memory'
+  | 'merge-requests'
+  | 'groups'
+  | 'sources'
+  | 'team-memory' {
+  const p = new URLSearchParams(window.location.search)
+  const v = p.get('view') ?? p.get('tab')
+  switch (v) {
+    case 'presets':
+    case 'memory':
+    case 'merge-requests':
+    case 'groups':
+    case 'sources':
+    case 'team-memory':
+      return v
+    default:
+      return 'skills'
+  }
+}
 
 interface PageDef {
   id: SubPage
@@ -194,11 +242,6 @@ const GROUPS: { title: string | null; pages: PageDef[] }[] = [
         blurb: 'Named prompts the cost-aware auto-switch picks from',
       },
       {
-        id: 'skills',
-        title: 'Skills',
-        blurb: 'Reusable instructions, groups, sources and team memory',
-      },
-      {
         id: 'workflows',
         title: 'Workflows',
         blurb: 'Define custom step sequences for projects and cards',
@@ -208,6 +251,39 @@ const GROUPS: { title: string | null; pages: PageDef[] }[] = [
         id: 'variables',
         title: 'Variables',
         blurb: 'Environment variables and shared agent variables',
+      },
+    ],
+  },
+  {
+    title: 'Marketplace',
+    pages: [
+      {
+        id: 'requests',
+        title: 'Requests',
+        blurb: 'What the websites and your teams ask of this server',
+        adminOnly: true,
+      },
+      {
+        id: 'browse',
+        title: 'Browse',
+        blurb: 'Skills, assistant presets and memory from the hub, teams and sources',
+      },
+      {
+        id: 'installed',
+        title: 'Installed',
+        blurb: 'Skills, presets and memory on this server, groups and sources',
+      },
+      {
+        id: 'teams',
+        title: 'Teams',
+        blurb: "Link this server with your coworkers' servers",
+        adminOnly: true,
+      },
+      {
+        id: 'website-account',
+        title: 'Website account',
+        blurb: 'Sign-ins, signed-in browsers and what the websites did',
+        adminOnly: true,
       },
     ],
   },
@@ -240,18 +316,6 @@ const GROUPS: { title: string | null; pages: PageDef[] }[] = [
         id: 'external-access',
         title: 'External Access',
         blurb: 'OAuth clients that let outside systems call the MCP server',
-        adminOnly: true,
-      },
-      {
-        id: 'teams',
-        title: 'Teams',
-        blurb: "Link this server with your coworkers' servers",
-        adminOnly: true,
-      },
-      {
-        id: 'websites',
-        title: 'Websites',
-        blurb: 'Sign in to the PeckBoard websites and confirm installs asked for there',
         adminOnly: true,
       },
     ],
@@ -427,10 +491,17 @@ const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords:
     keywords: 'library import auto-switch pre-hatcher prompt',
   },
   {
-    page: 'skills',
-    section: 'Skills',
-    anchor: 'skills',
-    keywords: 'skill skills groups subscribe catalog team repository memory version publish',
+    page: 'installed',
+    section: 'Installed',
+    anchor: 'installed',
+    keywords:
+      'skill skills marketplace installed groups sources merge requests team memory version publish update assistant presets memory items',
+  },
+  {
+    page: 'browse',
+    section: 'Browse',
+    anchor: 'browse',
+    keywords: 'marketplace browse catalog subscribe install skills assistants presets memory hub',
   },
   {
     page: 'workflows',
@@ -532,14 +603,21 @@ const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords:
     section: 'Teams',
     anchor: 'teams',
     keywords:
-      'team of servers coworkers link invite join approve verification code members owner admin',
+      'team of servers coworkers link invite join approve verification code members owner admin marketplace listing public',
   },
   {
-    page: 'websites',
-    section: 'Websites',
-    anchor: 'websites',
+    page: 'requests',
+    section: 'Requests',
+    anchor: 'requests',
     keywords:
-      'sign in login website code approve browser skills assistant team peckboard.com hub session end',
+      'marketplace requests inbox waiting install update join sign in approve decline confirm website action history',
+  },
+  {
+    page: 'website-account',
+    section: 'Website Account',
+    anchor: 'website-account',
+    keywords:
+      'websites sign in login website code approve browser key skills assistant team peckboard.com hub session end trusted direct changes live connection activity log',
   },
   {
     page: 'plugins',
@@ -694,7 +772,7 @@ const NAV_ICON_PATHS: Record<SubPage, ReactNode> = {
       <path d="M4.25 6.5v1.75h7.5V6.5M8 8.25V10" />
     </>
   ),
-  websites: (
+  'website-account': (
     <>
       <rect x="2" y="3" width="12" height="10" rx="1.5" />
       <path d="M2 6h12M6.5 9.5l1.25 1.25L10 8.5" />
@@ -712,10 +790,25 @@ const NAV_ICON_PATHS: Record<SubPage, ReactNode> = {
       <path d="M4.5 6 6 3.5h4L11.5 6M11.25 8.25h.01" />
     </>
   ),
-  skills: (
+  requests: (
+    <>
+      <path d="M2.5 9.5 4 3.5h8l1.5 6v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z" />
+      <path d="M2.5 9.5h3.25l.75 1.5h3l.75-1.5h3.25" />
+    </>
+  ),
+  browse: (
+    <>
+      <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" />
+      <rect x="9" y="2.5" width="4.5" height="4.5" rx="1" />
+      <rect x="2.5" y="9" width="4.5" height="4.5" rx="1" />
+      <circle cx="11.25" cy="11.25" r="1.9" />
+      <path d="m12.6 12.6 1.15 1.15" />
+    </>
+  ),
+  installed: (
     <>
       <path d="M4 2.5h6.5L12 4v9.5H4z" />
-      <path d="M6 6.5h4M6 9h4M6 11.5h2.5" />
+      <path d="m6 8.5 1.5 1.5L10.25 7" />
     </>
   ),
   security: (
@@ -817,12 +910,14 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
   // so an empty hub pane would be dead space. Mobile keeps the hub list
   // (`null`), which the nav rail renders as tappable cards.
   const [subPage, setSubPageRaw] = useState<SubPage | null>(() => {
+    // Old pages moved into Marketplace: `skills` → Installed (Browse for the
+    // peckboard.com `?subscribe=<name>` link), `websites` → Website account.
+    const wanted = legacyPage(initialSubPage)
     // Unknown ids AND admin-only ids out of this user's reach both fall
     // through to the default, so a bad deep link never shows a dead pane.
-    const known = visibleSubPages.some((p) => p.id === initialSubPage)
-    const initial = known ? (initialSubPage as SubPage) : null
-    // `?subscribe=<name>` (the peckboard.com skill link) lands on Skills.
-    if (!initial && new URLSearchParams(window.location.search).has('subscribe')) return 'skills'
+    const known = visibleSubPages.some((p) => p.id === wanted)
+    const initial = known ? (wanted as SubPage) : null
+    if (!initial && new URLSearchParams(window.location.search).has('subscribe')) return 'browse'
     return initial ?? (window.matchMedia('(min-width: 769px)').matches ? 'account' : null)
   })
   const isMobile = useMediaQuery('(max-width: 768px)')
@@ -853,9 +948,19 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
     // Legacy entry paths (`/plugins`, `/plugin-registry`, `/plugin-settings`,
     // `/users`, `/settings/voice`) keep working as bookmarks but canonicalize
     // to `/settings/<id>` once mounted, so the address bar shows the real URL.
-    const legacy = ['/plugins', '/plugin-registry', '/plugin-settings', '/users', '/settings/voice']
+    // `/settings/skills` and `/settings/websites` moved into Marketplace; their
+    // query (`?subscribe=`, `?tab=`, `?code=`) carries over.
+    const legacy = [
+      '/plugins',
+      '/plugin-registry',
+      '/plugin-settings',
+      '/users',
+      '/settings/voice',
+      '/settings/skills',
+      '/settings/websites',
+    ]
     if (legacy.includes(window.location.pathname) && activeSubPage) {
-      history.replaceState(null, '', `/settings/${activeSubPage}`)
+      history.replaceState(null, '', `/settings/${activeSubPage}${window.location.search}`)
     }
     // Mount-only: canonicalization applies to the URL the page was opened on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -988,18 +1093,14 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
       })
       .catch(() => {})
   }, [isAdmin])
-
-  // Install requests from the PeckBoard websites, for the Websites badge:
-  // the server's list from its last check (no request to the websites), and
-  // again whenever it changes (`hub-web-install-requests` WS event).
-  const waitingRequests = useHubWebStore((s) => s.requests.length)
-  const loadRequests = useHubWebStore((s) => s.loadRequests)
+  // Everything the websites and teams ask of this server, for the Requests
+  // badge: read once here, then kept live by the `marketplace-requests` WS
+  // event (store/ws.ts feeds the store directly).
+  const waitingRequests = useMarketplaceStore((s) => waitingItems(s).length)
+  const loadRequests = useMarketplaceStore((s) => s.load)
   useEffect(() => {
     if (!isAdmin) return
-    void loadRequests(true)
-    const onEvent = () => void loadRequests(true)
-    window.addEventListener('peckboard:hub-web-install-requests', onEvent)
-    return () => window.removeEventListener('peckboard:hub-web-install-requests', onEvent)
+    void loadRequests()
   }, [isAdmin, loadRequests])
 
   useEffect(() => {
@@ -1926,14 +2027,19 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
             <ExternalAccessSection />
           </div>
         )}
-        {activeSubPage === 'teams' && (
-          <div data-settings-anchor="teams">
-            <TeamsSection />
+        {activeSubPage === 'requests' && (
+          <div data-settings-anchor="requests">
+            <MarketplaceRequests />
           </div>
         )}
-        {activeSubPage === 'websites' && (
-          <div data-settings-anchor="websites">
-            <WebsitesSection />
+        {activeSubPage === 'teams' && (
+          <div data-settings-anchor="teams">
+            <TeamsSection onOpenRequests={() => setSubPage('requests')} />
+          </div>
+        )}
+        {activeSubPage === 'website-account' && (
+          <div data-settings-anchor="website-account">
+            <WebsiteAccount />
           </div>
         )}
         {activeSubPage === 'variables' && (
@@ -1961,9 +2067,14 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
             <SystemPromptsSection />
           </div>
         )}
-        {activeSubPage === 'skills' && (
-          <div data-settings-anchor="skills">
-            <SkillsSection />
+        {activeSubPage === 'browse' && (
+          <div data-settings-anchor="browse">
+            <MarketplaceBrowse initialType={browseType()} initialName={subscribeName()} />
+          </div>
+        )}
+        {activeSubPage === 'installed' && (
+          <div data-settings-anchor="installed">
+            <MarketplaceInstalled initialView={installedView()} />
           </div>
         )}
         {activeSubPage === 'workflows' && (
@@ -2016,13 +2127,13 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
                         Tool permissions bypassed
                       </span>
                     )}
-                    {p.id === 'websites' && waitingRequests > 0 && (
+                    {p.id === 'requests' && waitingRequests > 0 && (
                       <span
-                        className="settings-nav-badge settings-nav-badge-info"
-                        data-testid="settings-websites-badge"
-                        title="Install requests from the PeckBoard websites"
+                        className="settings-nav-badge settings-nav-badge-count"
+                        data-testid="settings-requests-badge"
+                        title="Requests waiting for you"
                       >
-                        {waitingRequests} waiting
+                        {waitingRequests}
                       </span>
                     )}
                   </span>

@@ -170,10 +170,11 @@ async function login(request: APIRequestContext): Promise<string> {
   return ((await res.json()) as { token: string }).token
 }
 
-async function openWebsites(page: Page, token: string, query = '') {
+async function openWebsites(page: Page, token: string, query = '', route = 'website-account') {
   await page.addInitScript((t) => localStorage.setItem('peckboard_token', t), token)
-  await page.goto(`/settings/websites${query}`)
-  await expect(page.getByTestId('websites-section')).toBeVisible({ timeout: 10_000 })
+  await page.goto(`/settings/${route}${query}`)
+  await expect(page.getByTestId('marketplace-account')).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByTestId('websites-section')).toBeVisible()
 }
 
 test.describe('website sign-in', () => {
@@ -196,7 +197,7 @@ test.describe('website sign-in', () => {
 
   // First in the file: a fresh server has not registered yet. (Approving a
   // sign-in registers too, so a retry may find it registered already.)
-  test('register this PeckBoard from Settings → Websites', async ({ request, page }) => {
+  test('register this PeckBoard from Settings → Website account', async ({ request, page }) => {
     const token = await login(request)
     await openWebsites(page, token)
     const identity = page.getByTestId('websites-identity')
@@ -263,33 +264,30 @@ test.describe('website sign-in', () => {
     // One sign-in, one session per site, each row named by its site.
     const skillsRow = page.getByTestId('websites-session-ws-abcd2345-skills')
     const assistantRow = page.getByTestId('websites-session-ws-abcd2345-assistant')
-    await expect(skillsRow).toHaveText(SITE)
-    await expect(assistantRow).toHaveText(OTHER_SITE)
+    await expect(skillsRow).toContainText(SITE)
+    await expect(assistantRow).toContainText(OTHER_SITE)
     await expect(page.getByTestId('websites-end-all')).toBeVisible()
 
-    // End one session from its row menu.
-    await page
-      .locator('.list-view-row', { has: assistantRow })
-      .getByRole('button', { name: 'Row menu' })
-      .click()
-    await page.getByRole('menuitem', { name: 'End session' }).click()
+    // End one session from its row.
+    await page.getByTestId('websites-end-ws-abcd2345-assistant').click()
     await page.getByTestId('websites-end-confirm').click()
     await expect(assistantRow).toHaveCount(0)
     await expect(skillsRow).toBeVisible()
-    // A single session: no "End all".
-    await expect(page.getByTestId('websites-end-all')).toHaveCount(0)
+    // "End all" stays while any session is left.
+    await expect(page.getByTestId('websites-end-all')).toBeVisible()
 
-    // The browser visits another site; after a refresh, End all ends both.
+    // The browser visits another site; after a reload, End all ends both.
     hub.sessions.unshift({
       id: 'ws-abcd2345-team',
       site: 'team.peckboard.com',
       browser: BROWSER,
       created_at: new Date().toISOString(),
     })
-    await page.getByTestId('websites-sessions-refresh').click()
-    await expect(page.getByTestId('websites-session-ws-abcd2345-team')).toHaveText(
+    await page.reload()
+    await expect(page.getByTestId('websites-session-ws-abcd2345-team')).toContainText(
       'team.peckboard.com',
     )
+    await expect(skillsRow).toBeVisible()
     await page.getByTestId('websites-end-all').click()
     await page.getByTestId('websites-end-all-confirm').click()
     await expect(page.getByTestId('websites-sessions-empty')).toBeVisible()
@@ -339,7 +337,10 @@ test.describe('website sign-in', () => {
 
   test('the ?code= link prefills and checks, but does not approve', async ({ request, page }) => {
     const token = await login(request)
-    await openWebsites(page, token, `?code=${LINK_CODE.toLowerCase()}`)
+    // The old /settings/websites link still lands here, and the code carries
+    // over (the page drops `?code=` from the address once it has read it).
+    await openWebsites(page, token, `?code=${LINK_CODE.toLowerCase()}`, 'websites')
+    await expect(page).toHaveURL(/\/settings\/website-account/)
 
     await expect(page.getByTestId('websites-code-input')).toHaveValue(LINK_CODE)
     await expect(page.getByTestId('websites-who-site')).toHaveText(SITE)

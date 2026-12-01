@@ -1,5 +1,5 @@
 import { authedFetch } from './auth'
-import { qs, readJson, send, type SessionSkills } from './skills'
+import { qs, readJson, send, type PublishResult, type SessionSkills } from './skills'
 
 /**
  * An assistant's skills and memory. Its skills are those of its
@@ -123,6 +123,39 @@ const BASE = '/api/memory-items'
 export async function listMemoryItems(): Promise<MemoryItem[]> {
   const body = await readJson<{ items?: MemoryItem[] }>(await authedFetch(BASE))
   return body?.items ?? []
+}
+
+export interface MemoryCatalog {
+  items: MemoryItem[]
+  /** Sources whose catalog could not be read this time (shown, not fatal). */
+  errors: { source_id: string; source_name?: string; error: string }[]
+}
+
+/** The team and public catalogs of memory items. */
+export async function browseMemoryItems(q: string, sourceId?: string): Promise<MemoryCatalog> {
+  const body = await readJson<Partial<MemoryCatalog>>(
+    await authedFetch(`${BASE}/browse${qs({ q, source_id: sourceId })}`),
+  )
+  return { items: body?.items ?? [], errors: body?.errors ?? [] }
+}
+
+/** Add a team or public memory item to this install. */
+export async function addMemoryItem(sourceId: string, name: string): Promise<MemoryItem> {
+  return readJson<MemoryItem>(await send(`${BASE}/add`, 'POST', { source_id: sourceId, name }))
+}
+
+/** Deletes a private item; takes a team / public one out of this install. */
+export async function deleteMemoryItem(id: string): Promise<void> {
+  await readJson(await send(`${BASE}/${encodeURIComponent(id)}`, 'DELETE'))
+}
+
+/** Share an item's newest version with a team repository. */
+export async function shareMemoryItem(id: string, targetSourceId: string): Promise<PublishResult> {
+  return readJson<PublishResult>(
+    await send(`${BASE}/${encodeURIComponent(id)}/share`, 'POST', {
+      target_source_id: targetSourceId,
+    }),
+  )
 }
 
 /** Save notes as a new private memory item (what Export does). */

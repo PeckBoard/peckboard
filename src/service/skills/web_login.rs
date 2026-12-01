@@ -117,6 +117,30 @@ fn pick(v: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
+fn rfc3339(secs: i64) -> Value {
+    chrono::DateTime::from_timestamp(secs, 0).map_or(Value::Null, |t| json!(t.to_rfc3339()))
+}
+
+/// Add this server's view of a website session's browser key and trusted
+/// window (`browser_key_fingerprint`, `trusted_until`, `trust_ends_by`).
+fn add_trust(out: &mut Value, approval: Option<&crate::db::crud::WebsiteApproval>, now: i64) {
+    use peckboard_skill_format::actions::{TRUSTED_MAX_SECS, trusted_until};
+    let Some(a) = approval else {
+        out["browser_key_fingerprint"] = Value::Null;
+        out["trusted_until"] = Value::Null;
+        out["trust_ends_by"] = Value::Null;
+        return;
+    };
+    let until = trusted_until(a.approved_at, a.last_used).min(a.expires_at);
+    out["browser_key_fingerprint"] = json!(a.fingerprint);
+    out["trusted_until"] = if until > now {
+        rfc3339(until)
+    } else {
+        Value::Null
+    };
+    out["trust_ends_by"] = rfc3339((a.approved_at + TRUSTED_MAX_SECS).min(a.expires_at));
+}
+
 /// Who is asking to sign in with `code`: `{code, site, browser, started_at,
 /// expires_at, browser_key_fingerprint}`. Nothing is approved. The
 /// fingerprint is computed **here** from the key (never taken from the hub)
@@ -216,8 +240,13 @@ pub async fn approve(
     Ok(out)
 }
 
-/// `{sessions: [{id, site, browser, created_at, last_seen_at, expires_at}]}`,
-/// newest first.
+/// `{sessions: [{id, site, browser, created_at, last_seen_at, expires_at,
+/// browser_key_fingerprint, trusted_until, trust_ends_by}]}`, newest first.
+///
+/// The key and trust fields come from **this server's** approval record of
+/// that site and browser (never from the hub): `browser_key_fingerprint` is
+/// `null` without one, `trusted_until` (RFC 3339) is `null` once the trusted
+/// window has closed, `trust_ends_by` is the hard cap.
 pub async fn sessions(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult<Value> {
     actor.require_admin("Website sessions are")?;
     let client = client(db).await?;
@@ -226,13 +255,15 @@ pub async fn sessions(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult<Va
         .web_sessions(&identity)
         .await
         .map_err(|e| reword(e, "The websites don't know this PeckBoard yet."))?;
+    let now = chrono::Utc::now().timestamp();
+    let approvals = db.live_website_approvals(now).await?;
     let list: Vec<Value> = v
         .get("sessions")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .map(|s| {
-                    pick(
+                    let mut out = pick(
                         s,
                         &[
                             "id",
@@ -242,7 +273,14 @@ pub async fn sessions(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult<Va
                             "last_seen_at",
                             "expires_at",
                         ],
-                    )
+                    );
+                    let site = s["site"].as_str().unwrap_or_default();
+                    let browser = s["browser"].as_str().unwrap_or_default();
+                    let approval = approvals
+                        .iter()
+                        .find(|a| a.host.eq_ignore_ascii_case(site) && a.browser == browser);
+                    add_trust(&mut out, approval, now);
+                    out
                 })
                 .collect()
         })
@@ -707,5 +745,38 @@ mod tests {
                 "GET /api/web/sessions",
             ]
         );
+    }
+
+    #[test]
+    fn a_session_shows_its_own_key_and_trust_window() {
+        use crate::db::crud::WebsiteApproval;
+        let now = 1_800_000_000;
+        let mut a = WebsiteApproval {
+            approval_id: "a".repeat(24),
+            browser_alg: "es256".into(),
+            browser_key: String::new(),
+            fingerprint: "3F9A71C2".into(),
+            host: "skills.example".into(),
+            browser: "Firefox".into(),
+            approved_by: "u".into(),
+            approved_at: now - 3600,
+            last_used: now - 60,
+            expires_at: now + 30 * 24 * 3600,
+            revoked_at: None,
+        };
+        let mut out = json!({});
+        add_trust(&mut out, Some(&a), now);
+        assert_eq!(out["browser_key_fingerprint"], "3F9A71C2");
+        // Sliding 8 h from the last use, capped 12 h after the approval.
+        assert_eq!(out["trusted_until"], rfc3339(now - 60 + 8 * 3600));
+        assert_eq!(out["trust_ends_by"], rfc3339(now - 3600 + 12 * 3600));
+
+        a.approved_at = now - 13 * 3600;
+        add_trust(&mut out, Some(&a), now);
+        assert!(out["trusted_until"].is_null(), "past the hard cap");
+
+        add_trust(&mut out, None, now);
+        assert!(out["browser_key_fingerprint"].is_null());
+        assert!(out["trusted_until"].is_null());
     }
 }

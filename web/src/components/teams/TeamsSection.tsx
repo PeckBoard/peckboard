@@ -8,7 +8,6 @@ import { MenuButton, type MenuItem } from '../Dropdown'
 import { copyText } from '../../lib/clipboard'
 import {
   ROLE_LABEL,
-  approveRequest,
   canChangeRole,
   canManage,
   canRemove,
@@ -20,7 +19,6 @@ import {
   listRequests,
   refreshTeam,
   refreshTeams,
-  rejectRequest,
   removeMember,
   renameTeam,
   setMemberRole,
@@ -35,6 +33,7 @@ import {
 import { CreateTeamModal, InviteModal, JoinTeamModal } from './TeamDialogs'
 import PublicListing from './PublicListing'
 import '../../styles/teams.css'
+import '../../styles/marketplace.css'
 
 /** How often a pending join asks whether it was approved. */
 const PENDING_POLL_MS = 10_000
@@ -42,18 +41,18 @@ const ROLES: TeamRole[] = ['owner', 'admin', 'member']
 const noop = () => {}
 
 /**
- * Settings → Teams: link this server with coworkers' servers. A member of a
- * team is a server (identified by its key), not a person. Not the skills
- * "team source", which is a shared git repo of skills.
+ * Settings → Marketplace → Teams: link this server with coworkers' servers.
+ * A member of a team is a server (identified by its key), not a person. Not
+ * the skills "team source", which is a shared git repo of skills.
  *
- * Local state comes from `GET /api/teams`; opening the page (and Refresh)
- * asks the team service for news. Any `team-update` event reloads it.
+ * Local state comes from `GET /api/teams`; opening the page asks the team
+ * service for news once, and `team-changed` / `team-update` events reload
+ * it. Join requests are answered in Requests (`onOpenRequests`).
  */
-export default function TeamsSection() {
+export default function TeamsSection({ onOpenRequests }: { onOpenRequests?: () => void } = {}) {
   const [overview, setOverview] = useState<TeamsOverview | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [refreshError, setRefreshError] = useState<string | null>(null)
-  const [refreshing, setRefreshing] = useState(false)
   // Bumped on every team-update so open teams refetch requests and invites.
   const [tick, setTick] = useState(0)
   const [dialog, setDialog] = useState<'create' | 'join' | null>(null)
@@ -70,13 +69,11 @@ export default function TeamsSection() {
   )
 
   const refresh = useCallback(() => {
-    setRefreshing(true)
     setRefreshError(null)
     return refreshTeams()
       .catch((e: Error) => setRefreshError(e.message))
       .then(load)
       .then(() => setTick((t) => t + 1))
-      .finally(() => setRefreshing(false))
   }, [load])
 
   useEffect(() => {
@@ -88,8 +85,15 @@ export default function TeamsSection() {
       void load()
       setTick((t) => t + 1)
     }
+    // `team-changed` (the website gate, join requests read from the team
+    // service) and the older `team-update` both reload the page, so there is
+    // no Refresh button.
     window.addEventListener('peckboard:team-update', onUpdate)
-    return () => window.removeEventListener('peckboard:team-update', onUpdate)
+    window.addEventListener('peckboard:team-changed', onUpdate)
+    return () => {
+      window.removeEventListener('peckboard:team-update', onUpdate)
+      window.removeEventListener('peckboard:team-changed', onUpdate)
+    }
   }, [load])
 
   const teams = overview?.teams ?? []
@@ -103,20 +107,24 @@ export default function TeamsSection() {
   }, [load])
 
   return (
-    <section className="settings-section teams-section" data-testid="teams-section">
-      <div className="settings-section-head">
-        <h3>Teams</h3>
+    <section className="teams-section mk-page" data-testid="teams-section">
+      <div className="mk-head">
+        <div className="mk-head-text">
+          <h2>
+            Teams
+            <HelpTip
+              title="Teams"
+              body="A team links this server with your coworkers' servers. Members share skills, assistant presets and memory. Each member is a server, not a person, and nobody needs an account."
+              testId="teams-help"
+            />
+          </h2>
+          <p>
+            Servers that share skills, presets and memory with this one. Join requests show up in
+            Requests.
+          </p>
+        </div>
         {teams.length > 0 && (
-          <div className="acct-row-actions teams-actions">
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              onClick={() => void refresh()}
-              disabled={refreshing}
-              data-testid="teams-refresh"
-            >
-              {refreshing ? 'Checking…' : 'Refresh'}
-            </button>
+          <div className="mk-head-actions teams-actions">
             <button
               type="button"
               className="btn-secondary btn-sm"
@@ -138,10 +146,6 @@ export default function TeamsSection() {
           </div>
         )}
       </div>
-      <p className="form-hint">
-        Link this server with your coworkers&rsquo; servers. In a team of servers each member is a
-        server, not a person, and nobody needs an account.
-      </p>
       {overview && (
         <p className="teams-identity">
           <span>This server&rsquo;s key</span>
@@ -200,6 +204,7 @@ export default function TeamsSection() {
           hubUrl={overview?.hub_url ?? ''}
           tick={tick}
           onChanged={reload}
+          onOpenRequests={onOpenRequests}
         />
       ))}
       {past.length > 0 && <PastTeams teams={past} onChanged={reload} />}
@@ -328,17 +333,20 @@ function PendingTeam({ team, onChanged }: { team: Team; onChanged: () => void })
 }
 
 /** A team this server is in: members, its public listing, and for
- *  owners/admins invites and requests. */
+ *  owners/admins invites. Join requests are answered in Marketplace →
+ *  Requests; a callout here says how many wait. */
 function MemberTeam({
   team,
   hubUrl,
   tick,
   onChanged,
+  onOpenRequests,
 }: {
   team: Team
   hubUrl: string
   tick: number
   onChanged: () => void
+  onOpenRequests?: () => void
 }) {
   const manager = canManage(team.role)
   const owners = team.members.filter((m) => m.role === 'owner').length
@@ -350,10 +358,8 @@ function MemberTeam({
   const [renaming, setRenaming] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const [removing, setRemoving] = useState<TeamMember | null>(null)
-  const [approving, setApproving] = useState<JoinRequest | null>(null)
   const [busy, setBusy] = useState(false)
   const [dialogError, setDialogError] = useState<string | null>(null)
-  const [declining, setDeclining] = useState<string | null>(null)
 
   const loadExtras = useCallback(() => {
     if (!manager) return
@@ -425,18 +431,6 @@ function MemberTeam({
     { label: 'Leave team', danger: true, onSelect: () => setLeaving(true), testId: 'team-leave' },
   ]
 
-  const decline = (r: JoinRequest) => {
-    setDeclining(r.request_id)
-    setActionError(null)
-    rejectRequest(team.id, r.request_id)
-      .then(() => {
-        loadExtras()
-        onChanged()
-      })
-      .catch((e: Error) => setActionError(e.message))
-      .finally(() => setDeclining(null))
-  }
-
   const withdraw = (inv: TeamInvite) => {
     setActionError(null)
     withdrawInvite(team.id, inv.invite_id)
@@ -469,108 +463,23 @@ function MemberTeam({
         </p>
       )}
 
-      {manager && (
-        <div className="team-block" data-testid="team-requests">
-          <div className="team-block-head">
-            <h5>Requests to join</h5>
-          </div>
-          {requestsError && (
-            <p className="team-warning" role="alert" data-testid="team-requests-error">
-              {requestsError}
-            </p>
+      {manager && requestsError && (
+        <p className="team-warning" role="alert" data-testid="team-requests-error">
+          {requestsError}
+        </p>
+      )}
+      {manager && requests && requests.length > 0 && (
+        <div className="mk-callout" data-testid="team-requests-callout">
+          <span>
+            {requests.length === 1
+              ? '1 join request waiting'
+              : `${requests.length} join requests waiting`}
+          </span>
+          {onOpenRequests && (
+            <button type="button" onClick={onOpenRequests} data-testid="team-requests-review">
+              Review in Requests →
+            </button>
           )}
-          {requests && requests.length === 0 && (
-            <p className="form-hint" data-testid="team-requests-empty">
-              No one is waiting to join.
-            </p>
-          )}
-          {requests?.map((r) => (
-            <div
-              key={r.request_id}
-              className={`team-request${r.source === 'public' ? ' team-request-public' : ''}`}
-              data-testid="team-request"
-              data-request-id={r.request_id}
-              data-source={r.source}
-            >
-              <div className="team-request-who">
-                <span className="team-request-label">{r.label}</span>
-                {r.source === 'public' && (
-                  <span
-                    className="list-view-tag team-public-tag"
-                    data-testid="team-request-public-tag"
-                  >
-                    From the public page
-                  </span>
-                )}
-                <code className="team-fingerprint" title={r.key}>
-                  {r.fingerprint}
-                </code>
-                <span className="team-muted">asked {formatWhen(r.created_at)}</span>
-              </div>
-              {r.source === 'public' && (
-                <>
-                  <p className="team-warning" data-testid="team-request-public-caution">
-                    You did not invite this PeckBoard. Approve only if you know who it is.
-                  </p>
-                  {r.code && (
-                    <div className="team-request-code-wrap">
-                      <span className="team-code-label">Request code</span>
-                      <span className="team-code team-code-long" data-testid="team-request-code">
-                        {r.code}
-                      </span>
-                      <span className="form-hint">
-                        Their PeckBoard shows the same code. Ask them to read it to you.
-                      </span>
-                    </div>
-                  )}
-                </>
-              )}
-              {r.source !== 'public' && r.can_approve && r.genuine && r.code && (
-                <div className="team-request-code-wrap">
-                  <span className="team-code-label">Verification code</span>
-                  <span className="team-code" data-testid="team-request-code">
-                    {r.code}
-                  </span>
-                </div>
-              )}
-              {r.source !== 'public' && !r.can_approve && (
-                <p className="form-hint" data-testid="team-request-elsewhere">
-                  This request used an invite made on another server. Approve it on the server that
-                  sent the invite.
-                </p>
-              )}
-              {r.source !== 'public' && r.can_approve && !r.genuine && (
-                <p className="team-warning" role="alert" data-testid="team-request-not-genuine">
-                  This request did not come from someone holding your invite link. Do not approve
-                  it. Decline it and send your coworker a new invite.
-                </p>
-              )}
-              <div className="team-card-actions">
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  onClick={() => decline(r)}
-                  disabled={declining === r.request_id}
-                  data-testid="team-request-decline"
-                >
-                  {declining === r.request_id ? 'Declining…' : 'Decline'}
-                </button>
-                {(r.source === 'public' || (r.can_approve && r.genuine)) && (
-                  <button
-                    type="button"
-                    className="btn-primary btn-sm"
-                    onClick={() => {
-                      setDialogError(null)
-                      setApproving(r)
-                    }}
-                    data-testid="team-request-approve"
-                  >
-                    Approve
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
         </div>
       )}
 
@@ -676,26 +585,6 @@ function MemberTeam({
           initialValue={team.name}
           onSubmit={(name) => renameTeam(team.id, name).then(onChanged)}
           onClose={() => setRenaming(false)}
-        />
-      )}
-      {approving && (
-        <ConfirmDialog
-          title="Approve this server?"
-          message={
-            approving.source === 'public'
-              ? `You did not invite this PeckBoard: it asked on the public page. Approve only if you know who it is and they confirm this request code: ${approving.code}. It joins as a member.`
-              : `Approve only if the person you invited read you this code: ${approving.code}.`
-          }
-          confirmLabel="Approve"
-          busy={busy}
-          busyLabel="Approving…"
-          error={dialogError}
-          testId="team-approve-confirm"
-          confirmTestId="team-approve-confirm-button"
-          onConfirm={() =>
-            runDialog(approveRequest(team.id, approving.request_id), () => setApproving(null))
-          }
-          onCancel={() => !busy && setApproving(null)}
         />
       )}
       {leaving && (

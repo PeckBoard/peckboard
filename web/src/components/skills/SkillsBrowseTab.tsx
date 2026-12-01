@@ -199,7 +199,9 @@ export default function SkillsBrowseTab({ initialName }: Props) {
   )
 }
 
-function CatalogDetailModal({
+/** One catalog skill: what it is, its versions, subscribe / fork. Also
+ *  opened from Settings → Marketplace → Browse. */
+export function CatalogDetailModal({
   skill,
   sourceLabel,
   onClose,

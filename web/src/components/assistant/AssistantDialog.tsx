@@ -49,7 +49,20 @@ function nameProblem(raw: string, others: AssistantInfo[]): string {
 interface Props {
   /** The assistant to edit; `null` adds a new one. */
   assistant: AssistantInfo | null
+  /** Adding only: a preset to start from, as if its gallery card was picked
+   *  (Settings → Marketplace → Browse → Use). */
+  startFrom?: Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'>
   onClose: () => void
+}
+
+/** Settings → Marketplace → Browse, showing assistant presets. In-app
+ *  navigation, the way other settings deep links do it. */
+function openMarketplaceBrowse() {
+  const path = '/settings/browse'
+  if (window.location.pathname !== path || !window.location.search.includes('type=assistant')) {
+    window.history.pushState(null, '', `${path}?type=assistant`)
+  }
+  window.dispatchEvent(new PopStateEvent('popstate'))
 }
 
 /**
@@ -57,7 +70,7 @@ interface Props {
  * from a gallery of ready-made jobs; every field stays editable. Deleting
  * (never the default assistant) removes its conversation too.
  */
-export default function AssistantDialog({ assistant, onClose }: Props) {
+export default function AssistantDialog({ assistant, startFrom, onClose }: Props) {
   const assistants = useVoiceStore((s) => s.assistants)
   const templates = useVoiceStore((s) => s.assistantTemplates)
   const saveAssistant = useVoiceStore((s) => s.saveAssistant)
@@ -65,13 +78,21 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
   const prefs = useVoiceStore((s) => s.prefs)
   const loadAssistants = useVoiceStore((s) => s.loadAssistants)
 
-  const [name, setName] = useState(assistant?.name ?? '')
-  const [job, setJob] = useState(assistant?.job ?? '')
+  const [name, setName] = useState(
+    assistant?.name ??
+      (startFrom?.name && !nameProblem(startFrom.name, assistants) ? startFrom.name : ''),
+  )
+  const [job, setJob] = useState(assistant?.job ?? startFrom?.job ?? '')
   const [voice, setVoice] = useState(assistant?.voice ?? '')
-  const [color, setColor] = useState(assistant?.color ?? ASSISTANT_COLORS[0].value)
-  const [template, setTemplate] = useState<string | null>(assistant?.template ?? null)
+  const [color, setColor] = useState(
+    assistant?.color ?? startFrom?.color ?? ASSISTANT_COLORS[0].value,
+  )
+  const [template, setTemplate] = useState<string | null>(
+    assistant?.template ??
+      (startFrom ? presetTemplateKey({ id: startFrom.id, slug: startFrom.slug ?? null }) : null),
+  )
   // The gallery card picked (its id), shown pressed; `template` is what is sent.
-  const [pickedId, setPickedId] = useState<string | null>(null)
+  const [pickedId, setPickedId] = useState<string | null>(startFrom?.id ?? null)
   const [browsing, setBrowsing] = useState(false)
   const [savingPreset, setSavingPreset] = useState(false)
   const [savedPreset, setSavedPreset] = useState<string | null>(null)
@@ -293,6 +314,17 @@ export default function AssistantDialog({ assistant, onClose }: Props) {
                   </span>
                 </button>
               </div>
+              <button
+                type="button"
+                className="form-link-btn"
+                onClick={() => {
+                  onClose()
+                  openMarketplaceBrowse()
+                }}
+                data-testid="assistant-presets-marketplace"
+              >
+                Browse more in the Marketplace
+              </button>
             </div>
           )}
 

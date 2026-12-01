@@ -102,7 +102,7 @@ test('starter prompts fit a phone-width screen', async ({ request, page }) => {
 for (const { key, route } of [
   { key: 'projects', route: '/projects' },
   { key: 'views', route: '/views' },
-  { key: 'skills', route: '/settings/skills' },
+  { key: 'skills', route: '/settings/installed' },
 ]) {
   test(`first-visit hint on ${key} dismisses for good`, async ({ request, page }) => {
     const { token } = await authenticate(request)
