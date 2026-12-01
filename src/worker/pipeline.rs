@@ -573,10 +573,11 @@ pub fn build_worker_prompt(
     // Cost-aware model selection. Only on the FIRST working step (the
     // planning entry — the step right after intake; the intake step itself
     // counts too for callers that still pass it) and only when auto-switch
-    // is ON for this card (NULL inherits ON — cards spawn workers). The
-    // capability judgment stays with the expensive model; the server only
-    // supplies tiers, usage, and the prompt library via `get_model_guidance`.
-    let autoswitch_on = card.model_autoswitch.unwrap_or(true);
+    // is ON for this card (NULL = OFF: opt-in only, owner decision
+    // 2026-12-02). The capability judgment stays with the expensive model;
+    // the server only supplies tiers, usage, and the prompt library via
+    // `get_model_guidance`.
+    let autoswitch_on = crate::service::mcp_server::autoswitch_enabled(card.model_autoswitch, true);
     let is_first_step =
         workflow_steps.is_empty() || workflow_steps.iter().take(2).any(|s| s == step);
     if autoswitch_on && is_first_step {

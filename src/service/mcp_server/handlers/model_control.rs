@@ -33,10 +33,11 @@ pub(crate) fn full_model_id(model_id: &str) -> String {
 }
 
 /// Resolve whether auto-switch is ON for a session: an explicit toggle wins,
-/// else the default (ON for workers, OFF for chats). Shared with the
-/// dispatch gate in `routes/mcp.rs`.
-pub fn autoswitch_enabled(model_autoswitch: Option<bool>, is_worker: bool) -> bool {
-    model_autoswitch.unwrap_or(is_worker)
+/// else OFF — for chats and workers alike (owner decision, 2026-12-02: a
+/// card that names a model must keep it unless someone opts in). Shared with
+/// the dispatch gate in `routes/mcp.rs`.
+pub fn autoswitch_enabled(model_autoswitch: Option<bool>, _is_worker: bool) -> bool {
+    model_autoswitch.unwrap_or(false)
 }
 
 fn catalog_models(providers: Vec<ProviderInfo>) -> impl Iterator<Item = (String, ModelInfo)> {

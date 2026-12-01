@@ -969,8 +969,8 @@ async fn spawn_worker_for_card(
                     // Owner: workers have no authed user in scope; inherit the
                     // sole-user fallback (multi-user installs stay NULL).
                     // Carry the card's explicit auto-switch choice onto the
-                    // worker row. NULL inherits the worker default (ON), so we
-                    // only need to propagate a card-level override.
+                    // worker row. NULL is the default (OFF), so we only
+                    // need to propagate a card-level override.
                     model_autoswitch: card.model_autoswitch,
                     system_prompt: worker_system_prompt,
                     system_prompt_name: worker_system_prompt_name,

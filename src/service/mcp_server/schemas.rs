@@ -732,7 +732,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         },
                         "model_autoswitch": {
                             "type": "boolean",
-                            "description": "Cost-aware model auto-switch opt-in for workers on this card. Omit to inherit the default (ON — cards spawn workers)."
+                            "description": "Cost-aware model auto-switch opt-in for workers on this card. Omit for the default (OFF: workers keep the card's model). Pass true only when the owner wants cheaper models chosen automatically."
                         },
                         "system_prompt_name": {
                             "type": "string",
@@ -928,7 +928,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         },
                         "model_autoswitch": {
                             "type": ["boolean", "null"],
-                            "description": "Cost-aware model auto-switch opt-in: true/false to force, null to reset to inherit the default."
+                            "description": "Cost-aware model auto-switch opt-in: true/false to force, null to reset to the default (OFF)."
                         },
                         "system_prompt_name": {
                             "type": "string",

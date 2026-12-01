@@ -2211,7 +2211,7 @@ export default function ChatView({
   const isClaudeSession = pluginEvalModel.includes(':')
     ? pluginEvalModel.startsWith('claude:')
     : true
-  const autoswitchOn = sessionDetail?.model_autoswitch ?? !!sessionDetail?.is_worker
+  const autoswitchOn = sessionDetail?.model_autoswitch ?? false
   const sessionMenuItems: MenuItem[] = [
     { label: 'Rename', onSelect: handleRename, testId: 'chat-menu-rename' },
     { divider: true },

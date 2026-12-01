@@ -410,7 +410,7 @@ function App() {
   const sessionMap = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
   const sessionAutoswitchOn = (id: string) => {
     const s = sessionMap.get(id)
-    return s?.model_autoswitch ?? !!s?.is_worker
+    return s?.model_autoswitch ?? false
   }
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects])
 

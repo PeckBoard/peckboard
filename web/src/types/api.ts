@@ -24,8 +24,8 @@ export interface Session {
   knowledge_summary: string | null
   knowledge_area: string | null
   scope_path: string | null
-  /** Cost-aware model auto-switch opt-in. null = inherit the default (ON
-   *  for worker sessions, OFF for chats); true/false forces it. */
+  /** Cost-aware model auto-switch opt-in. null = the default (OFF for every
+   *  session); true/false forces it. */
   model_autoswitch?: boolean | null
   is_permanent: boolean
   /** Temporary session — deleted automatically when the last tab pointing
@@ -227,7 +227,7 @@ export interface Card {
   /** Machine classification of `last_worker_error` (e.g. 'auth_expired'). */
   last_worker_error_kind?: string
   /** Cost-aware model auto-switch opt-in for this card's workers. null =
-   *  inherit the default (ON — cards spawn workers); true/false forces it. */
+   *  the default (OFF: workers keep the card's model); true/false forces it. */
   model_autoswitch?: boolean | null
   depends_on?: string[]
   created_at: string

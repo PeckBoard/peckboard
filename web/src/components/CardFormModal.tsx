@@ -65,7 +65,7 @@ export default function CardFormModal(props: CardFormProps) {
   const [effort, setEffort] = useState(card?.effort ?? '')
   const [blocked, setBlocked] = useState(card?.blocked ?? false)
   const [blockReason, setBlockReason] = useState(card?.block_reason ?? '')
-  const [modelAutoswitch, setModelAutoswitch] = useState(card?.model_autoswitch ?? true)
+  const [modelAutoswitch, setModelAutoswitch] = useState(card?.model_autoswitch ?? false)
   const [systemPromptName, setSystemPromptName] = useState<string | null>(
     card?.system_prompt_name ?? null,
   )
@@ -83,7 +83,7 @@ export default function CardFormModal(props: CardFormProps) {
         !!card.model ||
         !!card.effort ||
         !!card.system_prompt_name ||
-        card.model_autoswitch === false ||
+        card.model_autoswitch === true ||
         card.blocked ||
         (card.depends_on?.length ?? 0) > 0),
   )
