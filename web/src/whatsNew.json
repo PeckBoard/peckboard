@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.1.180",
+    "date": "2026-12-02",
+    "highlights": [
+      "The PeckBoard websites are now a marketplace: browse skills, assistants and memory with search and filters, see what's already on your PeckBoard, and send things to it in one click.",
+      "Settings has one Marketplace area: Requests, Browse, Installed, Teams and Website account. Everything the websites or your teams ask for waits in Requests, where you accept or decline it in one tap, and it updates live.",
+      "Signed in on the websites, you can manage your PeckBoard from there: rename assistants, approve join requests, invite to a team. Installs, updates, removals and publishing still wait for you to confirm in PeckBoard.",
+      "Assistants can have skills and memory. When you publish one, you choose for each skill and for its memory who gets it, and installing an assistant brings everything it needs in one step.",
+      "Assistants now have versions: you see when a newer one is out, can review what changed and keep your own edits, switch back, or delete an assistant along with what it brought.",
+      "Skills can be switched off without removing them.",
+      "Fixes: the session page no longer gets cut off on phones, long question lists scroll, and a worker no longer stops after it compacts its conversation."
+    ]
+  },
+  {
     "version": "0.1.179",
     "date": "2026-12-01",
     "highlights": [
