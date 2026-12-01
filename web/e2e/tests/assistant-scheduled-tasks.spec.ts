@@ -132,22 +132,25 @@ test('an Assistant-target task runs in the Assistant and its reply shows on the 
     await page.goto('/assistant')
     await expect(page.getByTestId('assistant-page')).toBeVisible()
     // Focus mode holds a scheduled task while the (shared) voice session was
+    // Focus mode holds a scheduled task while the (shared) voice session was
     // just in a conversation, e.g. a voice spec that ran before this one.
-    // Tapping "updates waiting" is the user asking for it.
+    // Tapping "updates waiting" is the user asking for it. One tap releases
+    // one topic, and an update another spec's session left behind may be
+    // ahead of the task, so keep tapping until the task's reply is there
+    // (it is then not necessarily the last line).
     const waiting = page.getByTestId('assistant-queue-badge')
-    if (
-      await waiting
-        .waitFor({ state: 'visible', timeout: 3_000 })
-        .then(() => true)
-        .catch(() => false)
-    ) {
-      await waiting.click()
-    }
-    await page.getByTestId('assistant-transcript-toggle').click()
+    await waiting.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => {})
     const transcript = page.getByTestId('assistant-transcript')
-    await expect(transcript.getByTestId('voice-line-assistant').last()).toContainText('PANGOLIN', {
-      timeout: 20_000,
-    })
+    const reply = transcript.getByTestId('voice-line-assistant').filter({ hasText: 'PANGOLIN' })
+    let transcriptOpen = false
+    await expect(async () => {
+      if (await waiting.isVisible()) await waiting.click()
+      if (!transcriptOpen) {
+        await page.getByTestId('assistant-transcript-toggle').click()
+        transcriptOpen = true
+      }
+      await expect(reply.last()).toBeVisible({ timeout: 4_000 })
+    }).toPass({ timeout: 40_000 })
   } finally {
     if (taskId) {
       await request.delete(`/api/repeating-tasks/${taskId}`, { headers: authHeader })

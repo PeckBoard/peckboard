@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.1.179",
+    "date": "2026-12-01",
+    "highlights": [
+      "skills.peckboard.com and assistant.peckboard.com now have pages you can browse: the shared skills and the shared assistant presets, with their full text.",
+      "You can sign in to those sites as your PeckBoard, without an account or a password: the site shows a code, and you approve it under Settings → Websites after seeing which site and browser is asking.",
+      "Install from the sites: press Install on a skill or a preset, and your PeckBoard shows the request under Settings → Websites with the text to read. Nothing is installed until you confirm it there.",
+      "Teams can be listed publicly: an owner turns it on under Settings → Teams, and team.peckboard.com then shows the team's name, description and size with a Request to join button. Who the members are, and what the team shares, stays private.",
+      "Settings → Websites also shows the name and ID your PeckBoard has on the sites, lists the browsers that are signed in, and lets you end one or all of them."
+    ]
+  },
+  {
     "version": "0.1.178",
     "date": "2026-11-30",
     "highlights": [
