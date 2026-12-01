@@ -103,11 +103,37 @@
 
 /* ─── Question modal ───
    The same card, centered: the modal panel gives up its padding and the
-   card gives up its border so the title bar becomes the dialog's header. */
+   card gives up its border so the title bar becomes the dialog's header.
+   The panel never grows past the visible viewport (`--app-height`, which
+   shrinks above the on-screen keyboard, minus the safe areas): the title
+   bar and Submit / Dismiss stay put and only the body scrolls (see
+   `.question-scroll-body` in question-options.css). It used to be clipped
+   instead: the backdrop is a column flexbox, so the `overflow: hidden`
+   panel shrank to the viewport and cut off the later options and the
+   buttons, with nothing to scroll. */
+
+.modal-backdrop.question-modal-backdrop {
+  padding-top: max(16px, env(safe-area-inset-top, 0px));
+  padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+}
 
 .modal.question-modal {
   padding: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+}
+
+.question-modal .question-card {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.question-modal .question-card-title-bar,
+.question-modal .question-card .question-actions {
+  flex-shrink: 0;
 }
 
 .question-modal .question-card {

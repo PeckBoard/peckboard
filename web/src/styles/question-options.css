@@ -27,6 +27,62 @@
   flex-direction: column;
   gap: 2px;
 }
+/* ─── Scrolling inside a height-bounded question dialog ───
+   The chat's question modal and the board's worker-questions dialog cap
+   their height at the visible viewport and keep their header and buttons
+   in view; the body between them scrolls. With a single question and room
+   to spare, only its options list scrolls, so the question itself stays
+   readable (its text gets its own scroll past ~30% of the screen). When
+   the visible area is short (on-screen keyboard up, landscape phone) the
+   whole body scrolls instead, or the options would get no room at all.
+   "Short" is measured on the backdrop, which follows `--app-height`: a
+   viewport media query would miss the iOS keyboard. Scoped to those two
+   dialogs: the inline card is never bounded. */
+.modal-backdrop.question-modal-backdrop {
+  container: question-dialog / size;
+}
+
+:is(.question-modal, .question-dialog) .question-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+@container question-dialog (min-height: 480px) {
+  :is(.question-modal, .question-dialog) .question-scroll-body.question-scroll-single {
+    display: flex;
+    flex-direction: column;
+    overflow-y: hidden;
+  }
+
+  :is(.question-modal, .question-dialog) .question-scroll-single > .question-item {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  :is(.question-modal, .question-dialog) .question-scroll-single > .question-item > * {
+    flex-shrink: 0;
+  }
+
+  :is(.question-modal, .question-dialog) .question-scroll-single .question-card-text {
+    max-height: calc(var(--app-height, 100dvh) * 0.3);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  :is(.question-modal, .question-dialog)
+    .question-scroll-single
+    > .question-item
+    > .question-options {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+}
 
 .question-option-label input[type='radio'],
 .question-option-label input[type='checkbox'] {

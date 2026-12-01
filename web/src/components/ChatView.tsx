@@ -57,6 +57,7 @@ import {
   BackgroundTasksPanel,
 } from './chat/BackgroundTasks'
 import { useBackgroundPanel } from '../hooks/useBackgroundPanel'
+import { useEdgeFade } from '../hooks/useEdgeFade'
 import PreHatchActivity from './chat/PreHatchActivity'
 import { chatMarkdownComponents } from './chat/markdown'
 import {
@@ -1148,6 +1149,7 @@ export default function ChatView({
   const [activeMatch, setActiveMatch] = useState(0)
   const [loadingAllHistory, setLoadingAllHistory] = useState(false)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const chipsRef = useEdgeFade<HTMLDivElement>()
 
   const subscribe = useWsStore((s) => s.subscribe)
   /** Set when the server refused this session's live stream. Streaming is
@@ -2413,55 +2415,63 @@ export default function ChatView({
         {/* The session name is this view's `h1` — one per view. A compact
             (split) pane shows it in the pane header instead. */}
         {!compact && <h1 className="chat-toolbar-name">{sessionDetail?.name ?? 'Session'}</h1>}
-        {sealed ? (
-          <span className="chat-toolbar-model" data-testid="chat-toolbar-model">
-            {modelDisplayName(sessionDetail?.model)}
+        {/* The chips (model, status, context, background tasks, workspace
+            extras). Desktop: `display: contents`, so they sit in the toolbar
+            row as before. Phones: one strip that scrolls sideways, with an
+            edge fade while more is hidden, so search + menu stay pinned. */}
+        <div className="chat-toolbar-chips" ref={chipsRef} data-testid="chat-toolbar-chips">
+          {sealed ? (
+            <span className="chat-toolbar-model" data-testid="chat-toolbar-model">
+              {modelDisplayName(sessionDetail?.model)}
+            </span>
+          ) : (
+            <ModelPicker
+              value={sessionDetail?.model ?? ''}
+              onChange={(id) => requestModelChange(id)}
+              models={availableModels}
+              valueLabel={modelDisplayName(sessionDetail?.model)}
+              triggerClassName="chat-toolbar-model"
+              showChevron={false}
+              align="left"
+              ariaLabel="Change model"
+              emptyHint={
+                modelsError ? 'Failed to load models — reopen to retry' : 'Loading models…'
+              }
+              onOpen={() => {
+                // Reopening after a failed fetch clears the error flag, which
+                // re-arms the load effect (it bails while `modelsError` is set).
+                if (modelsError) setModelsError(false)
+              }}
+              testId="chat-toolbar-model"
+            />
+          )}
+          <span className="chat-toolbar-status" data-testid="chat-toolbar-status">
+            <span className={getStatusDotClass(agentStatus)} aria-hidden="true" />
+            {getStatusLabel(agentStatus)}
           </span>
-        ) : (
-          <ModelPicker
-            value={sessionDetail?.model ?? ''}
-            onChange={(id) => requestModelChange(id)}
-            models={availableModels}
-            valueLabel={modelDisplayName(sessionDetail?.model)}
-            triggerClassName="chat-toolbar-model"
-            showChevron={false}
-            align="left"
-            ariaLabel="Change model"
-            emptyHint={modelsError ? 'Failed to load models — reopen to retry' : 'Loading models…'}
-            onOpen={() => {
-              // Reopening after a failed fetch clears the error flag, which
-              // re-arms the load effect (it bails while `modelsError` is set).
-              if (modelsError) setModelsError(false)
-            }}
-            testId="chat-toolbar-model"
+          {contextTokens > 0 && (
+            <span
+              className={`chat-toolbar-context${
+                contextTokens >= 150_000 ? ' over' : contextTokens >= 120_000 ? ' warn' : ''
+              }`}
+              title={`Context size: ${contextTokens.toLocaleString()} tokens${
+                sessionDetail?.is_worker
+                  ? ' (auto-compacts at 200k)'
+                  : " — you'll be prompted to compact past 150k"
+              }`}
+              data-testid="chat-toolbar-context"
+            >
+              {Math.round(contextTokens / 1000)}k ctx
+            </span>
+          )}
+          <BackgroundTasksButton
+            total={bgPanel.tasks.length}
+            running={bgPanel.running}
+            open={bgPanel.open}
+            onToggle={() => bgPanel.setOpen(!bgPanel.open)}
           />
-        )}
-        <span className="chat-toolbar-status" data-testid="chat-toolbar-status">
-          <span className={getStatusDotClass(agentStatus)} aria-hidden="true" />
-          {getStatusLabel(agentStatus)}
-        </span>
-        {contextTokens > 0 && (
-          <span
-            className={`chat-toolbar-context${
-              contextTokens >= 150_000 ? ' over' : contextTokens >= 120_000 ? ' warn' : ''
-            }`}
-            title={`Context size: ${contextTokens.toLocaleString()} tokens${
-              sessionDetail?.is_worker
-                ? ' (auto-compacts at 200k)'
-                : " — you'll be prompted to compact past 150k"
-            }`}
-            data-testid="chat-toolbar-context"
-          >
-            {Math.round(contextTokens / 1000)}k ctx
-          </span>
-        )}
-        <BackgroundTasksButton
-          total={bgPanel.tasks.length}
-          running={bgPanel.running}
-          open={bgPanel.open}
-          onToggle={() => bgPanel.setOpen(!bgPanel.open)}
-        />
-        {toolbarExtras}
+          {toolbarExtras}
+        </div>
         <button
           type="button"
           className="chat-toolbar-search"

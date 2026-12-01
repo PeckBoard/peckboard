@@ -143,28 +143,112 @@
 .chat-toolbar-menu:hover {
   background: var(--surface-hover);
   color: var(--text);
+}
 
-  /* Same chrome as .chat-toolbar-menu; separate class so specs that click
-   `.chat-toolbar-menu` keep a single match. */
-  .chat-toolbar-search {
-    width: 30px;
-    height: 30px;
-    border: none;
-    border-radius: var(--radius);
-    background: transparent;
-    color: var(--text3);
+/* Same chrome as .chat-toolbar-menu; separate class so specs that click
+   `.chat-toolbar-menu` keep a single match. (This block used to sit nested
+   inside `.chat-toolbar-menu:hover`, so it never matched and the button
+   kept the browser's default chrome.) */
+.chat-toolbar-search {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all var(--transition);
+}
+
+.chat-toolbar-search:hover,
+.chat-toolbar-search[aria-expanded='true'] {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* The chips group (model, status, context, background tasks, workspace
+   extras). On desktop it is layout-transparent: its children sit in the
+   toolbar row exactly as before. */
+.chat-toolbar-chips {
+  display: contents;
+}
+
+/* The short "Panes" label of the subagent-panes chip is for phones only. */
+.subagent-panes-toggle-short {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  /* Phones: nothing in the toolbar may push past the screen edge. The
+     name ellipsizes with a readable floor; the chips become one strip that
+     scrolls sideways (fading the edge that hides more); search + menu stay
+     pinned on the right. Side padding (incl. safe-area insets) lives in
+     mobile.css with the other stacked bars. */
+  .chat-toolbar {
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* The name gives way first (the large shrink factor): it keeps what the
+     chips leave, down to a short readable floor, and only then do the chips
+     start to scroll. The tab above carries the full name anyway. */
+  .chat-toolbar:has(> .chat-toolbar-chips) > .chat-toolbar-name {
+    flex: 1 100 auto;
+    min-width: 72px;
+  }
+  .chat-toolbar-chips {
     display: flex;
     align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: all var(--transition);
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    /* Room for focus rings, which overflow clipping would cut. */
+    padding: 2px;
+    margin: -2px 0;
   }
-
-  .chat-toolbar-search:hover,
-  .chat-toolbar-search[aria-expanded='true'] {
-    background: var(--surface-hover);
-    color: var(--text);
+  .chat-toolbar-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .chat-toolbar-chips > * {
+    flex-shrink: 0;
+  }
+  .chat-toolbar-chips[data-fade-end='true'] {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+  .chat-toolbar-chips[data-fade-start='true'] {
+    -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+  }
+  .chat-toolbar-chips[data-fade-start='true'][data-fade-end='true'] {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 28px,
+      #000 calc(100% - 28px),
+      transparent
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 28px,
+      #000 calc(100% - 28px),
+      transparent
+    );
+  }
+  .subagent-panes-toggle-long {
+    display: none;
+  }
+  .subagent-panes-toggle-short {
+    display: inline;
   }
 }
 

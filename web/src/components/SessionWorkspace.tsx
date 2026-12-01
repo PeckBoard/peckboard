@@ -384,6 +384,7 @@ export default function SessionWorkspace({
           aria-pressed={mode === 'auto'}
           data-testid="subagent-panes-toggle"
           data-mode={mode}
+          aria-label={`Subagent panes: ${mode === 'auto' ? 'Auto' : 'Off'}`}
           title="Open a pane for each running subagent automatically"
           onClick={() => {
             const m: PaneMode = mode === 'auto' ? 'off' : 'auto'
@@ -394,7 +395,13 @@ export default function SessionWorkspace({
             setWs(withShown({ ...state, pinned: [] }, m === 'auto' ? open : []))
           }}
         >
-          Subagent panes: {mode === 'auto' ? 'Auto' : 'Off'}
+          {/* Phones show "Panes: …" (chat-toolbar.css); the accessible
+              name stays the full one on every width. */}
+          <span className="subagent-panes-toggle-long">Subagent panes</span>
+          <span className="subagent-panes-toggle-short" aria-hidden="true">
+            Panes
+          </span>
+          : {mode === 'auto' ? 'Auto' : 'Off'}
         </button>
         {overflow.length > 0 && (
           <MenuButton

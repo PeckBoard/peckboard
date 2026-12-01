@@ -75,15 +75,20 @@
   font-size: 16px;
 }
 
-/* Question dialog. The modal panel flows naturally — the backdrop
-   (`.modal-backdrop`) owns the scroll, so the page scrolls when the
-   question + options run long instead of trapping the user inside a
-   nested scroll area. */
+/* Question dialog. The panel is capped at the visible viewport (the
+   backdrop's `--app-height` box, minus safe areas): the header and the
+   footer's Answer Later / Dismiss / Submit stay in view and the body scrolls between them
+   (`.question-scroll-body`, question-options.css). Flowing past the
+   viewport and scrolling the backdrop instead pushed the buttons off
+   screen on a phone. */
 .question-dialog {
   max-width: 520px;
   padding: 0 !important;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+  max-height: 100%;
 }
 
 .question-dialog-header {
@@ -125,6 +130,19 @@
   font-size: var(--text-xs);
   color: var(--text3);
   line-height: 1.4;
+  /* The header stays put, so a long card description scrolls on its own
+     rather than squeezing the question out of the dialog. */
+  max-height: calc(var(--app-height, 100dvh) * 0.2);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Short visible area (keyboard up): two lines of description, so the
+   question body keeps most of the room. Container: question-options.css. */
+@container question-dialog (max-height: 479px) {
+  .question-dialog-card-desc {
+    max-height: 2.8em;
+  }
 }
 
 .question-dialog-body {
@@ -144,9 +162,22 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  /* On a phone the action groups wrap onto two rows instead of pushing
+     Submit past the dialog's edge. */
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 16px 24px;
   border-top: 1px solid var(--border);
   background: var(--surface2);
+}
+
+.question-dialog-footer button {
+  white-space: nowrap;
+}
+
+/* Wrapped onto its own row, Submit keeps to the right edge. */
+.question-dialog-footer > .btn-primary {
+  margin-left: auto;
 }
 
 .question-dialog-left-actions {

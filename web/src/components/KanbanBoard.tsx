@@ -1035,6 +1035,7 @@ export default function KanbanBoard({
                 onClose={() => setQuestionDialogOpen(false)}
                 maxWidth={520}
                 className="question-dialog"
+                backdropClassName="question-modal-backdrop"
               >
                 {/* Header with context */}
                 <div className="question-dialog-header">
@@ -1055,7 +1056,12 @@ export default function KanbanBoard({
                 </div>
 
                 {/* Question content */}
-                <div className="question-dialog-body">
+                <div
+                  className={`question-dialog-body question-scroll-body${
+                    pq.questions.length === 1 ? ' question-scroll-single' : ''
+                  }`}
+                  data-testid="question-dialog-body"
+                >
                   {pq.questions.map((q, idx) => (
                     <div key={idx} className="question-item">
                       {q.header && <div className="question-header">{q.header}</div>}

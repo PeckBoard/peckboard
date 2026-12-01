@@ -27,57 +27,67 @@ function QuestionForm(target: QuestionTarget) {
           Input needed
         </span>
       </div>
-      {questions.map((q, idx) => (
-        <div key={idx} className="question-item">
-          {q.header && <div className="question-header">{q.header}</div>}
-          <div className="question-card-text">{q.question}</div>
-          {q.options && q.options.length > 0 ? (
-            <div className="question-options">
-              {q.options.map((opt, optIdx) => {
-                const optObj = q.optionObjects?.[optIdx]
-                return (
-                  <label key={opt} className="question-option-label">
-                    {q.multiSelect ? (
-                      <input
-                        type="checkbox"
-                        checked={selectedOptions(answers[idx]).includes(opt)}
-                        onChange={() => toggleMulti(idx, opt)}
-                        disabled={submitting}
-                      />
-                    ) : (
-                      <input
-                        type="radio"
-                        name={`question-${questionId}-${idx}`}
-                        checked={answers[idx] === opt}
-                        onChange={() => setAnswer(idx, opt)}
-                        disabled={submitting}
-                      />
-                    )}
-                    <span className="question-option-text">
-                      <span className="question-option-label-text">{opt}</span>
-                      {optObj?.description && (
-                        <span className="question-option-desc">{optObj.description}</span>
+      {/* In the modal the fields scroll here when they outgrow the dialog;
+          the title bar above and Submit / Dismiss below stay in view. With
+          one question only its options scroll (question-options.css). */}
+      <div
+        className={`question-card-body question-scroll-body${
+          questions.length === 1 ? ' question-scroll-single' : ''
+        }`}
+        data-testid="question-card-body"
+      >
+        {questions.map((q, idx) => (
+          <div key={idx} className="question-item">
+            {q.header && <div className="question-header">{q.header}</div>}
+            <div className="question-card-text">{q.question}</div>
+            {q.options && q.options.length > 0 ? (
+              <div className="question-options">
+                {q.options.map((opt, optIdx) => {
+                  const optObj = q.optionObjects?.[optIdx]
+                  return (
+                    <label key={opt} className="question-option-label">
+                      {q.multiSelect ? (
+                        <input
+                          type="checkbox"
+                          checked={selectedOptions(answers[idx]).includes(opt)}
+                          onChange={() => toggleMulti(idx, opt)}
+                          disabled={submitting}
+                        />
+                      ) : (
+                        <input
+                          type="radio"
+                          name={`question-${questionId}-${idx}`}
+                          checked={answers[idx] === opt}
+                          onChange={() => setAnswer(idx, opt)}
+                          disabled={submitting}
+                        />
                       )}
-                    </span>
-                  </label>
-                )
-              })}
-            </div>
-          ) : (
-            <input
-              className="question-input"
-              type="text"
-              placeholder="Type your answer..."
-              value={typeof answers[idx] === 'string' ? answers[idx] : ''}
-              onChange={(e) => setAnswer(idx, e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && questions.length === 1) void submit()
-              }}
-              disabled={submitting}
-            />
-          )}
-        </div>
-      ))}
+                      <span className="question-option-text">
+                        <span className="question-option-label-text">{opt}</span>
+                        {optObj?.description && (
+                          <span className="question-option-desc">{optObj.description}</span>
+                        )}
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+            ) : (
+              <input
+                className="question-input"
+                type="text"
+                placeholder="Type your answer..."
+                value={typeof answers[idx] === 'string' ? answers[idx] : ''}
+                onChange={(e) => setAnswer(idx, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && questions.length === 1) void submit()
+                }}
+                disabled={submitting}
+              />
+            )}
+          </div>
+        ))}
+      </div>
       <div className="question-actions">
         <button
           className="btn-primary"
@@ -115,6 +125,7 @@ export function QuestionModal({ onHide, ...target }: QuestionTarget & { onHide: 
       role="alertdialog"
       maxWidth={520}
       className="question-modal"
+      backdropClassName="question-modal-backdrop"
       data-testid="question-modal"
     >
       {/* Keyed on the question so a new question never inherits the

@@ -111,7 +111,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  /* Wraps the buttons under the text on a phone; centred and unwrapped,
+     it spilled past both screen edges at 320 px. */
+  flex-wrap: wrap;
+  gap: 6px 12px;
   padding: 8px 16px;
   background: var(--warn-bg, #e0a83218);
   border-bottom: 1px solid var(--warn-border, #e0a83255);
@@ -122,6 +125,7 @@
 
 .chat-context-banner-text {
   color: var(--text2);
+  min-width: 0;
 }
 
 .chat-context-banner-actions {
