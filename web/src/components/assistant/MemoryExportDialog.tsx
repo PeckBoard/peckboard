@@ -105,42 +105,12 @@ export default function MemoryExportDialog({ assistantName, notes, onClose, onSa
             {assistantName} doesn&rsquo;t remember anything yet.
           </p>
         ) : (
-          <ul className="memory-export-list" data-testid="memory-export-list">
-            {notes.map((n, i) => {
-              const on = ticked[i]
-              const isFlagged = n.flags.length > 0
-              return (
-                <li
-                  key={i}
-                  className={`memory-export-row${isFlagged ? ' memory-export-row--flagged' : ''}${on ? '' : ' memory-export-row--off'}`}
-                  data-testid={`memory-export-row-${i}`}
-                  data-flagged={isFlagged ? 'true' : undefined}
-                >
-                  <input
-                    type="checkbox"
-                    id={`memory-export-note-${i}`}
-                    checked={on}
-                    onChange={(e) =>
-                      setTicked((t) => t.map((v, j) => (j === i ? e.target.checked : v)))
-                    }
-                    data-testid={`memory-export-check-${i}`}
-                  />
-                  <span className="memory-export-category">
-                    {MEMORY_CATEGORY_LABEL[n.category] ?? n.category}
-                  </span>
-                  <label className="memory-export-text" htmlFor={`memory-export-note-${i}`}>
-                    {n.text}
-                    {isFlagged && (
-                      <span className="memory-export-why" data-testid={`memory-export-why-${i}`}>
-                        {n.flags.map(flagLabel).join(', ')}: unticked for you. Tick it only if you
-                        really mean to keep it in the item.
-                      </span>
-                    )}
-                  </label>
-                </li>
-              )
-            })}
-          </ul>
+          <MemoryNoteChecklist
+            notes={notes}
+            ticked={ticked}
+            onChange={setTicked}
+            tickMeans="keep it in the item"
+          />
         )}
         {error && (
           <p className="form-error" role="alert" data-testid="memory-export-error">
@@ -165,5 +135,62 @@ export default function MemoryExportDialog({ assistantName, notes, onClose, onSa
         </div>
       </form>
     </Modal>
+  )
+}
+
+/**
+ * Every note, one row each: tick, category, text. A note the server's check
+ * flagged is tinted, says why and starts unticked; an unticked one is
+ * struck. Shared by Export and the publish wizard's Memory step.
+ */
+export function MemoryNoteChecklist({
+  notes,
+  ticked,
+  onChange,
+  tickMeans,
+  testIdPrefix = 'memory-export',
+}: {
+  notes: ExportNote[]
+  ticked: boolean[]
+  onChange: (next: boolean[]) => void
+  /** What ticking a flagged note does, e.g. "share it". */
+  tickMeans: string
+  testIdPrefix?: string
+}) {
+  return (
+    <ul className="memory-export-list" data-testid={`${testIdPrefix}-list`}>
+      {notes.map((n, i) => {
+        const on = ticked[i]
+        const isFlagged = n.flags.length > 0
+        return (
+          <li
+            key={i}
+            className={`memory-export-row${isFlagged ? ' memory-export-row--flagged' : ''}${on ? '' : ' memory-export-row--off'}`}
+            data-testid={`${testIdPrefix}-row-${i}`}
+            data-flagged={isFlagged ? 'true' : undefined}
+          >
+            <input
+              type="checkbox"
+              id={`${testIdPrefix}-note-${i}`}
+              checked={on}
+              onChange={(e) => onChange(ticked.map((v, j) => (j === i ? e.target.checked : v)))}
+              data-testid={`${testIdPrefix}-check-${i}`}
+            />
+            <span className="memory-export-category">
+              {MEMORY_CATEGORY_LABEL[n.category] ?? n.category}
+            </span>
+            <label className="memory-export-text" htmlFor={`${testIdPrefix}-note-${i}`}>
+              {n.text}
+              {isFlagged && (
+                <span className="memory-export-why" data-testid={`${testIdPrefix}-why-${i}`}>
+                  {n.flags.map(flagLabel).join(', ')}: unticked for you. Tick it only if you really
+                  mean to {tickMeans}.
+                </span>
+              )}
+            </label>
+          </li>
+        )
+      })}
+    </ul>
   )
 }

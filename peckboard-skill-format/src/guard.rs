@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::format::SkillDoc;
+use crate::format::{DepSource, PresetDependency, SkillDoc};
 use crate::patterns;
 
 /// One reason the text was refused. `line` is 1-based (0 = frontmatter
@@ -181,6 +181,20 @@ fn window(text: &str, focus: usize) -> String {
     format!("{}{}", if from > 0 { "…" } else { "" }, tail.trim())
 }
 
+/// The byte range of the team id in a preset's `requires:` line
+/// (`- skill <name> <version> team:<id>`). A team id is a public identifier
+/// that looks like a key; it is exempt only on a line that is exactly a
+/// dependency.
+fn dependency_team_id(line: &str) -> Option<(usize, usize)> {
+    let item = line.trim().strip_prefix("- ")?;
+    let item = item.trim().trim_matches(['"', '\'']);
+    let DepSource::Team(id) = PresetDependency::parse(item).ok()?.source else {
+        return None;
+    };
+    let start = line.rfind(&id)?;
+    Some((start, start + id.len()))
+}
+
 /// Scan `text`. `secrets` holds the instance's configured secret values;
 /// pass [`NoSecrets`] to skip that pass.
 pub fn scan<S: SecretValues + ?Sized>(text: &str, secrets: &S) -> Vec<Finding> {
@@ -216,6 +230,8 @@ pub fn scan<S: SecretValues + ?Sized>(text: &str, secrets: &S) -> Vec<Finding> {
         if line.contains("PRIVATE KEY-----") {
             taken.push((0, line.len()));
         }
+        // A dependency's team id: not reported, and not looked at again.
+        taken.extend(dependency_team_id(line));
         for m in patterns::token_re().find_iter(line) {
             if !overlaps(&taken, m.start(), m.end()) {
                 push(&mut taken, token_kind(m.as_str()), m.start(), m.end());
@@ -529,6 +545,14 @@ mod tests {
                   Commit 3f2c1a0 and uuid 123e4567-e89b-12d3-a456-426614174000.\n\
                   host.docker.internal works inside containers.\n";
         assert_eq!(kinds(ok), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dependency_team_id_is_not_a_secret_but_the_same_run_elsewhere_is() {
+        let id = "3f9a1c7e5b2d8046a1e9c3f7b5d2086e";
+        assert!(kinds(&format!("  - memory home-notes 1.0.0 team:{id}\n")).is_empty());
+        assert!(kinds(&format!("  - \"skill home-scenes 1.0.2 team:{id}\"\n")).is_empty());
+        assert_eq!(kinds(&format!("the key is {id}")), ["high_entropy"]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { readJson, send } from './skills'
+import type { BundlePlan } from './assistantBundles'
 
 /**
  * "Sign in with your PeckBoard" on the hosted sites (skills / assistant /
@@ -104,6 +105,9 @@ export interface InstallRequestDoc {
   tags: string[]
   source_name: string
   installed: boolean
+  /** What an assistant brings along, resolved for this server; `null` when
+   *  it brings nothing (or it is not an assistant). */
+  bundle?: BundlePlan | null
 }
 
 export interface InstallOutcome {

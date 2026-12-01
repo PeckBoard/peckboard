@@ -720,6 +720,7 @@ mod tests {
             last_sync_at: None,
             last_error: None,
             created_at: String::new(),
+            team_id: None,
         };
         assert_eq!(
             hub_base_url(&source("other", "http://127.0.0.1:9/hub/index.json")),

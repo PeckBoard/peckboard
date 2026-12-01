@@ -17,21 +17,23 @@
 //! how a request is known to be new (WS event + web push), and what the
 //! Settings badge reads without a hub request.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::format::{self, Kind};
+use super::format::{self, DepKind, Kind};
 use super::hub;
 use super::{
-    Actor, SkillError, SkillResult, bad, collab, fetch_remote, missing, presets, remote_index,
-    web_login,
+    Actor, SkillError, SkillResult, bad, bundles, collab, fetch_remote, missing, presets,
+    remote_index, web_login,
 };
 use crate::db::Db;
 use crate::service::push::{PushMessage, PushService};
+use crate::state::AppState;
 use crate::ws::broadcaster::{Broadcaster, WsEvent};
-
 /// `plugin_settings` key (under [`collab::SETTINGS_ID`]) holding the last
 /// pending list seen.
 const CACHE_KEY: &str = "install_requests";
@@ -57,6 +59,15 @@ pub struct InstallRequest {
     pub site: String,
     pub browser: String,
     pub created_at: String,
+    /// An assistant's title, when it brings parts along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What comes with an assistant, resolved for this server when the
+    /// request was first seen: `{kind, name, title, version, state, note}`,
+    /// the assistant first. `[]` = looked, it brings nothing; absent = not
+    /// looked up (yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<Value>>,
 }
 
 impl InstallRequest {
@@ -102,6 +113,8 @@ fn checked(v: &Value) -> Option<InstallRequest> {
         site: label(v, "site"),
         browser: label(v, "browser"),
         created_at: label(v, "created_at"),
+        title: None,
+        parts: None,
     })
 }
 
@@ -150,6 +163,67 @@ async fn fetch(db: &Db, data_dir: &Path) -> SkillResult<Option<Vec<InstallReques
     Ok(Some(list))
 }
 
+/// The parts of `plan` as the Requests inbox lists them, the assistant
+/// first.
+fn request_parts(plan: &bundles::BundlePlan) -> Vec<Value> {
+    let mut out = vec![json!({
+        "kind": "assistant", "name": plan.name, "title": plan.title,
+        "version": plan.version, "state": "new",
+    })];
+    for p in &plan.parts {
+        let (state, note) = match p.status {
+            "new" if p.kind == DepKind::Memory => (
+                "install",
+                Some(format!("{} notes", p.notes.as_ref().map_or(0, Vec::len))),
+            ),
+            "new" => ("install", None),
+            "installed" => match &p.installed_via {
+                Some(via) => (
+                    "via_team",
+                    Some(format!("you already have it through {via}")),
+                ),
+                None => ("installed", None),
+            },
+            "differs" => (
+                "differs",
+                Some(format!(
+                    "you have v{}",
+                    p.installed_version.as_deref().unwrap_or("?")
+                )),
+            ),
+            _ => (
+                "excluded",
+                Some(format!(
+                    "Not included · {}",
+                    p.note.as_deref().unwrap_or(format::NOT_INCLUDED_TEAM_ONLY)
+                )),
+            ),
+        };
+        out.push(json!({
+            "kind": p.kind, "name": p.name, "version": p.version,
+            "state": state, "note": note,
+        }));
+    }
+    out
+}
+
+/// Look up what assistant request `r` brings. A failed look-up leaves it
+/// unset, to be tried again at the next check.
+async fn describe_bundle(db: &Db, data_dir: &Path, r: &mut InstallRequest) {
+    let plan = async {
+        let source = collab::public_source(db).await?;
+        bundles::plan(db, data_dir, Some(&source.id), &r.name, Some(&r.version)).await
+    };
+    match plan.await {
+        Ok(plan) if plan.parts.is_empty() => r.parts = Some(Vec::new()),
+        Ok(plan) => {
+            r.title = Some(plan.title.clone());
+            r.parts = Some(request_parts(&plan));
+        }
+        Err(e) => tracing::debug!("website install request {}: {e}", r.id),
+    }
+}
+
 /// Ask the hub for the pending requests; remember them, broadcast the counts
 /// and announce the ones not seen before (web push). `{registered, requests,
 /// new}`. Not registered → `{registered: false, requests: []}` and no request
@@ -160,10 +234,19 @@ pub async fn check(
     broadcaster: Option<&Broadcaster>,
     push: Option<&PushService>,
 ) -> SkillResult<Value> {
-    let Some(list) = fetch(db, data_dir).await? else {
+    let Some(mut list) = fetch(db, data_dir).await? else {
         return Ok(json!({ "registered": false, "requests": [], "new": 0 }));
     };
     let seen = cached_list(db).await?;
+    // What each assistant brings is looked up once, when first seen.
+    for r in &mut list {
+        if let Some(known) = seen.iter().find(|s| s.id == r.id && s.parts.is_some()) {
+            r.title = known.title.clone();
+            r.parts = known.parts.clone();
+        } else if r.kind() == Kind::Assistant {
+            describe_bundle(db, data_dir, r).await;
+        }
+    }
     let new: Vec<&InstallRequest> = list
         .iter()
         .filter(|r| !seen.iter().any(|s| s.id == r.id))
@@ -307,6 +390,14 @@ pub async fn read(db: &Db, data_dir: &Path, actor: &Actor, id: &str) -> SkillRes
             )
         }
     };
+    // What comes with an assistant, resolved for this server.
+    let bundle = match kind {
+        Kind::Assistant => bundles::plan(db, data_dir, Some(&source.id), &r.name, Some(&version))
+            .await
+            .ok()
+            .filter(|p| !p.parts.is_empty()),
+        Kind::Skill | Kind::Memory => None,
+    };
     Ok(json!({
         "request": r,
         "version": version,
@@ -317,6 +408,7 @@ pub async fn read(db: &Db, data_dir: &Path, actor: &Actor, id: &str) -> SkillRes
         "tags": doc.tags,
         "source_name": source.name,
         "installed": installed,
+        "bundle": bundle,
     }))
 }
 
@@ -337,6 +429,75 @@ async fn forget(db: &Db, id: &str, broadcaster: Option<&Broadcaster>) -> SkillRe
     store(db, &list).await?;
     announce(broadcaster, list.len(), 0);
     Ok(())
+}
+
+/// What the admin chose on the confirmation of a bundle.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BundleAnswers {
+    /// Skill name → `keep` or `take`, for versions that differ.
+    #[serde(default)]
+    pub choices: HashMap<String, String>,
+    #[serde(default)]
+    pub assistant_name: Option<String>,
+}
+
+/// [`install`] for any request, with the app at hand: an assistant that
+/// brings skills or memory is installed as a bundle (a new assistant with
+/// all of it), everything else as before.
+pub async fn install_with_parts(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    id: &str,
+    answers: BundleAnswers,
+) -> SkillResult<Value> {
+    actor.require_admin("Installing from a website request")?;
+    let db = &state.db;
+    let data_dir = state.config.data_dir.as_path();
+    let r = pending_one(db, data_dir, id).await?;
+    if r.kind() == Kind::Assistant {
+        let source = collab::public_source(db).await?;
+        let plan = bundles::plan(db, data_dir, Some(&source.id), &r.name, Some(&r.version))
+            .await
+            .map_err(|e| match e {
+                SkillError::NotFound(_) => not_listed(&r, &source.name),
+                other => other,
+            })?;
+        if !plan.parts.is_empty() {
+            let out = bundles::install(
+                state,
+                actor,
+                bundles::InstallInput {
+                    source_id: Some(source.id.clone()),
+                    name: r.name.clone(),
+                    version: Some(plan.version.clone()),
+                    assistant_name: answers.assistant_name,
+                    choices: answers.choices,
+                },
+                true,
+            )
+            .await?;
+            let reported = match report(db, data_dir, &r.id, "installed").await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("website install request {}: reporting failed: {e}", r.id);
+                    false
+                }
+            };
+            if reported {
+                forget(db, &r.id, Some(&state.broadcaster)).await?;
+            }
+            return Ok(json!({
+                "kind": r.kind,
+                "name": r.name,
+                "item_id": out["assistant_id"],
+                "title": out["assistant_name"],
+                "version": out["version"],
+                "reported": reported,
+                "bundle": out,
+            }));
+        }
+    }
+    install(db, data_dir, actor, id, Some(&state.broadcaster)).await
 }
 
 /// Install what request `id` asks for, from this server's public source

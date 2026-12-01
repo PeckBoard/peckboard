@@ -61,6 +61,9 @@ export interface SkillSource {
   branch: string | null
   last_sync_at: string | null
   last_error: string | null
+  /** A team source: the verified team it belongs to (absent on an older
+   *  server). */
+  team_id?: string | null
 }
 
 export interface TeamMemoryNote {
@@ -481,6 +484,9 @@ interface SkillsState {
   addSource: (src: { kind: 'team'; name: string; url: string; branch?: string }) => Promise<void>
   deleteSource: (id: string) => Promise<void>
   syncSource: (id: string) => Promise<void>
+  /** Link a team source to one of this server's verified teams (`null`
+   *  unlinks it): what its skills and memory are shared with. */
+  setSourceTeam: (id: string, teamId: string | null) => Promise<void>
 }
 
 const normSkill = (s: Skill): Skill => ({
@@ -593,6 +599,12 @@ export const useSkillsStore = create<SkillsState>((set, get) => ({
       // The sync result (last_sync_at / last_error) lives on the source row.
       await Promise.all([get().fetchSources(), get().fetchSkills(), get().fetchGroups()])
     }
+  },
+  setSourceTeam: async (id, teamId) => {
+    await readJson(
+      await send(`/api/skill-sources/${encodeURIComponent(id)}/team`, 'PUT', { team_id: teamId }),
+    )
+    await get().fetchSources()
   },
 }))
 

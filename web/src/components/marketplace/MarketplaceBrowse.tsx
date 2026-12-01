@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import EmptyState from '../EmptyState'
 import HelpTip from '../HelpTip'
-import AssistantDialog from '../assistant/AssistantDialog'
+import AssistantDialog, { type PresetStart } from '../assistant/AssistantDialog'
 import { PresetDetail } from '../assistant/AssistantPresetBrowser'
 import SkillDetailModal from '../skills/SkillDetailModal'
 import { CatalogDetailModal } from '../skills/SkillsBrowseTab'
@@ -19,7 +19,7 @@ import {
   listMemoryItems,
   type MemoryItem,
 } from '../../store/memoryItems'
-import { useVoiceStore, type AssistantTemplate } from '../../store/voice'
+import { useVoiceStore } from '../../store/voice'
 import {
   initials,
   newestOf,
@@ -122,10 +122,7 @@ export default function MarketplaceBrowse({ initialType, initialName }: Props) {
   const [openSkillId, setOpenSkillId] = useState<string | null>(null)
   const [openPreset, setOpenPreset] = useState<AssistantPreset | null>(null)
   const [openMemory, setOpenMemory] = useState<MemoryItem | null>(null)
-  const [startFrom, setStartFrom] = useState<Pick<
-    AssistantTemplate,
-    'id' | 'job' | 'color' | 'name' | 'slug'
-  > | null>(null)
+  const [startFrom, setStartFrom] = useState<PresetStart | null>(null)
   const pendingDeepLink = useRef(initialName ?? null)
 
   useEffect(() => {
@@ -321,6 +318,9 @@ export default function MarketplaceBrowse({ initialType, initialName }: Props) {
         color: usable.color,
         name: usable.name,
         slug: usable.slug ?? undefined,
+        origin: usable.origin,
+        source_id: usable.source_id,
+        version: usable.version,
       })
     })
   }

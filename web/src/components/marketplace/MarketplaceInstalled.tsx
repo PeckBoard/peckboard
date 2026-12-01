@@ -6,7 +6,7 @@ import ConfirmDialog from '../ConfirmDialog'
 import HelpTip from '../HelpTip'
 import FirstVisitHint from '../FirstVisitHint'
 import type { MenuItem } from '../Dropdown'
-import AssistantDialog from '../assistant/AssistantDialog'
+import AssistantDialog, { type PresetStart } from '../assistant/AssistantDialog'
 import AssistantPresetEditor from '../assistant/AssistantPresetEditor'
 import SkillEditorModal from '../skills/SkillEditorModal'
 import SkillDetailModal from '../skills/SkillDetailModal'
@@ -41,7 +41,7 @@ import {
   shareMemoryItem,
   type MemoryItem,
 } from '../../store/memoryItems'
-import { useVoiceStore, type AssistantTemplate } from '../../store/voice'
+import { useVoiceStore } from '../../store/voice'
 import {
   initials,
   openSettingsPage,
@@ -83,7 +83,7 @@ const SYNC_MESSAGE: Record<SyncStatus, string> = {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
-type StartFrom = Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'>
+type StartFrom = PresetStart
 
 interface Props {
   initialView?: InstalledView
@@ -798,7 +798,16 @@ function PresetsList({
   const applyPreset = (p: AssistantPreset) => {
     if (p.job === null) return
     void loadAssistants()
-    setStartFrom({ id: p.id, job: p.job, color: p.color, name: p.name, slug: p.slug ?? undefined })
+    setStartFrom({
+      id: p.id,
+      job: p.job,
+      color: p.color,
+      name: p.name,
+      slug: p.slug ?? undefined,
+      origin: p.origin,
+      source_id: p.source_id,
+      version: p.version,
+    })
   }
 
   const q = query.trim().toLowerCase()

@@ -101,6 +101,8 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_provider_limits_table(conn)?;
     ensure_project_status_log_table(conn)?;
     ensure_skills_kind_column(conn)?;
+    ensure_skill_source_team_column(conn)?;
+    ensure_assistant_origin_columns(conn)?;
     Ok(())
 }
 
@@ -520,6 +522,44 @@ fn ensure_remote_device_enrollments_table(conn: &mut SqliteConnection) -> anyhow
          ON remote_device_enrollments(state)",
     )
     .execute(conn)?;
+    Ok(())
+}
+
+/// Heal DBs that missed `1796140378_skill_source_team`: the Team a team
+/// skill source belongs to (NULL = not linked), one source per team.
+/// Skipped when `skill_sources` itself is missing.
+fn ensure_skill_source_team_column(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(skill_sources)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    if !existing.iter().any(|c| c == "team_id") {
+        tracing::info!("Repairing schema: adding skill_sources.team_id");
+        sql_query("ALTER TABLE skill_sources ADD COLUMN team_id TEXT").execute(conn)?;
+    }
+    sql_query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_sources_team \
+         ON skill_sources (team_id) WHERE team_id IS NOT NULL",
+    )
+    .execute(conn)?;
+    Ok(())
+}
+
+/// Heal DBs that missed `1796140379_assistant_origin`: where an assistant
+/// was installed from (all NULL = made by hand).
+fn ensure_assistant_origin_columns(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(assistants)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for column in ["origin_source_id", "origin_slug", "origin_version"] {
+        if !existing.iter().any(|c| c == column) {
+            tracing::info!("Repairing schema: adding assistants.{column}");
+            sql_query(format!("ALTER TABLE assistants ADD COLUMN {column} TEXT")).execute(conn)?;
+        }
+    }
     Ok(())
 }
 

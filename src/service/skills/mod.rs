@@ -16,6 +16,9 @@
 //! edit stores a new, bumped version; a remote skill's versions are cached
 //! as they are fetched.
 
+pub mod bundles;
+#[cfg(test)]
+mod bundles_tests;
 pub mod collab;
 pub mod format;
 pub mod guard;
@@ -293,6 +296,8 @@ pub struct SourceView {
     pub secret_ref: Option<String>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
+    /// The Team a team source belongs to (`None` = not linked).
+    pub team_id: Option<String>,
 }
 
 impl From<&SkillSourceRow> for SourceView {
@@ -310,6 +315,7 @@ impl From<&SkillSourceRow> for SourceView {
             secret_ref: s.secret_ref.clone(),
             last_sync_at: s.last_sync_at.clone(),
             last_error: s.last_error.clone(),
+            team_id: s.team_id.clone(),
         }
     }
 }
@@ -1453,6 +1459,7 @@ pub async fn create_source(db: &Db, actor: &Actor, input: SourceInput) -> SkillR
         last_sync_at: None,
         last_error: None,
         created_at: chrono::Utc::now().to_rfc3339(),
+        team_id: None,
     };
     db.insert_skill_source(row.clone()).await?;
     Ok(SourceView::from(&row))
@@ -1468,6 +1475,43 @@ pub async fn delete_source(db: &Db, data_dir: &Path, actor: &Actor, id: &str) ->
         let _ = std::fs::remove_dir_all(sources::repo_dir(data_dir, id));
     }
     Ok(())
+}
+
+/// `PUT /api/skill-sources/{id}/team` — say which Team a team source belongs
+/// to (`None` unlinks). Only a team this server is a verified member of, and
+/// one source per team: a preset's `team:<id>` parts are read from it.
+pub async fn set_source_team(
+    db: &Db,
+    actor: &Actor,
+    id: &str,
+    team_id: Option<String>,
+) -> SkillResult<SourceView> {
+    actor.require_admin("linking a skill source to a team")?;
+    let source = source_or_404(db, id).await?;
+    if source.kind != "team" {
+        return Err(bad("only a team source can belong to a team"));
+    }
+    let team_id = team_id
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    if let Some(team) = &team_id {
+        if !bundles::is_member(db, team).await? {
+            return Err(bad("this PeckBoard is not a member of that team"));
+        }
+        if let Some(other) = db
+            .list_skill_sources()
+            .await?
+            .into_iter()
+            .find(|s| s.id != source.id && s.team_id.as_ref() == Some(team))
+        {
+            return Err(SkillError::Conflict(format!(
+                "the source '{}' is already linked to that team; unlink it first",
+                other.name
+            )));
+        }
+    }
+    db.set_skill_source_team(&source.id, team_id).await?;
+    Ok(SourceView::from(&source_or_404(db, id).await?))
 }
 
 /// `POST /api/skill-sources/{id}/sync` — pull the catalog, mirror its groups,

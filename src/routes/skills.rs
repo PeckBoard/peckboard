@@ -127,6 +127,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             put(update_group).delete(delete_group),
         )
         .route("/api/skill-sources", get(list_sources).post(create_source))
+        .route("/api/skill-sources/{id}/team", put(put_source_team))
         .route(
             "/api/skill-sources/{id}",
             axum::routing::delete(delete_source),
@@ -461,17 +462,13 @@ async fn hub_web_install(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
+    body: Option<Json<install_requests::BundleAnswers>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    install_requests::install(
-        &state.db,
-        &state.config.data_dir,
-        &actor(&user),
-        &id,
-        Some(&state.broadcaster),
-    )
-    .await
-    .map(Json)
-    .map_err(api_err)
+    let answers = body.map(|Json(b)| b).unwrap_or_default();
+    install_requests::install_with_parts(&state, &actor(&user), &id, answers)
+        .await
+        .map(Json)
+        .map_err(api_err)
 }
 
 async fn hub_web_decline(
@@ -797,6 +794,25 @@ async fn delete_source(
         .await
         .map_err(api_err)?;
     Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+struct SourceTeamBody {
+    /// `null` unlinks.
+    #[serde(default)]
+    team_id: Option<String>,
+}
+
+/// `PUT /api/skill-sources/{id}/team`.
+async fn put_source_team(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<SourceTeamBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    skills::set_source_team(&state.db, &actor(&user), &id, body.team_id)
+        .await
+        .map(Json)
+        .map_err(api_err)
 }
 
 async fn sync_source(

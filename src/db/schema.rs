@@ -677,6 +677,9 @@ diesel::table! {
         position -> Integer,
         created_at -> Text,
         updated_at -> Text,
+        origin_source_id -> Nullable<Text>,
+        origin_slug -> Nullable<Text>,
+        origin_version -> Nullable<Text>,
     }
 }
 diesel::table! {
@@ -1025,6 +1028,7 @@ diesel::table! {
         last_sync_at -> Nullable<Text>,
         last_error -> Nullable<Text>,
         created_at -> Text,
+        team_id -> Nullable<Text>,
     }
 }
 

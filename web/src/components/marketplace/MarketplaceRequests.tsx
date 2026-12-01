@@ -77,6 +77,7 @@ const PART_STATE: Record<string, string> = {
   install: 'will be installed',
   installed: 'already installed',
   via_team: 'you already have it through a team',
+  differs: 'you have another version',
   excluded: 'not included',
 }
 
@@ -91,7 +92,17 @@ interface Rendered {
   blocked?: string | null
 }
 
-function InstallParts({ r }: { r: InstallItem }) {
+type Choices = Record<string, 'keep' | 'take'>
+
+function InstallParts({
+  r,
+  choices,
+  onChoose,
+}: {
+  r: InstallItem
+  choices: Choices
+  onChoose: (name: string, choice: 'keep' | 'take') => void
+}) {
   if (!r.parts || r.parts.length === 0) return null
   return (
     <div className="mk-bundle" data-testid={`request-bundle-${r.id}`}>
@@ -99,6 +110,7 @@ function InstallParts({ r }: { r: InstallItem }) {
         <div
           key={`${p.kind}:${p.name}`}
           className={p.state === 'excluded' || p.state === 'via_team' ? 'mk-bundle-dim' : ''}
+          data-testid={`request-part-${r.id}-${p.name}`}
         >
           <span className="mk-tile mk-tile--sm">{initials(p.title || p.name)}</span>
           <span>
@@ -113,6 +125,18 @@ function InstallParts({ r }: { r: InstallItem }) {
               (p.note ?? PART_STATE[p.state ?? ''] ?? '')
             )}
           </small>
+          {p.state === 'differs' && (
+            <select
+              className="form-input mk-bundle-choice"
+              aria-label={`Which version of ${p.name} to use`}
+              value={choices[p.name] ?? 'keep'}
+              onChange={(e) => onChoose(p.name, e.target.value as 'keep' | 'take')}
+              data-testid={`request-choice-${r.id}-${p.name}`}
+            >
+              <option value="keep">Keep mine</option>
+              <option value="take">Take v{p.version}</option>
+            </select>
+          )}
         </div>
       ))}
     </div>
@@ -351,6 +375,7 @@ function RequestRow({ r }: { r: RequestItem }) {
   const [reading, setReading] = useState(false)
   const [code, setCode] = useState('')
   const [fingerprint, setFingerprint] = useState<string | null | undefined>(undefined)
+  const [choices, setChoices] = useState<Choices>({})
   const id = idOf(r)
 
   const signInNode =
@@ -370,7 +395,16 @@ function RequestRow({ r }: { r: RequestItem }) {
     setBusy(accept ? 'accept' : 'decline')
     setError(null)
     try {
-      const out = await decide(r, accept, { code, fingerprint })
+      // Every skill that differs gets an answer: what the select shows.
+      const answers: Choices | undefined =
+        r.type === 'install' && r.parts?.some((p) => p.state === 'differs')
+          ? Object.fromEntries(
+              r.parts
+                .filter((p) => p.state === 'differs')
+                .map((p) => [p.name, choices[p.name] ?? 'keep']),
+            )
+          : undefined
+      const out = await decide(r, accept, { code, fingerprint, choices: answers })
       setReading(false)
       if (out.failed) {
         notify({ title: `Not done: ${out.message}`, tone: 'warn' })
@@ -420,7 +454,11 @@ function RequestRow({ r }: { r: RequestItem }) {
           <div className="mk-req-detail">
             {r.type === 'install' && (
               <>
-                <InstallParts r={r} />
+                <InstallParts
+                  r={r}
+                  choices={choices}
+                  onChoose={(name, c) => setChoices((m) => ({ ...m, [name]: c }))}
+                />
                 <p className="mk-detail-line">
                   From this server’s public source. Agents can use it once it is installed.{' '}
                   <button

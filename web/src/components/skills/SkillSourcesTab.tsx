@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import List from '../List'
 import Modal from '../Modal'
 import ConfirmDialog from '../ConfirmDialog'
 import FieldError from '../FieldError'
 import { useAuthStore } from '../../store/auth'
 import { useSkillsStore, type SkillSource } from '../../store/skills'
+import { getTeams, type Team } from '../../store/teams'
 import type { MenuItem } from '../Dropdown'
 
 const when = (at: string | null) => (at ? new Date(at).toLocaleString() : 'never')
@@ -26,6 +27,8 @@ export default function SkillSourcesTab() {
   const [confirmRemove, setConfirmRemove] = useState<SkillSource | null>(null)
   const [removing, setRemoving] = useState(false)
   const [removeError, setRemoveError] = useState<string | null>(null)
+  const setSourceTeam = useSkillsStore((s) => s.setSourceTeam)
+  const [teams, setTeams] = useState<Team[]>([])
 
   const sync = (s: SkillSource) => {
     setSyncing(s.id)
@@ -34,6 +37,17 @@ export default function SkillSourcesTab() {
       .catch((e: Error) => setSyncError(`${s.name}: ${e.message}`))
       .finally(() => setSyncing(null))
   }
+  // Verified teams, for "Belongs to team" (admins only; others can't read them).
+  useEffect(() => {
+    if (!isAdmin) return
+    let cancelled = false
+    getTeams()
+      .then((o) => !cancelled && setTeams(o.teams.filter((t) => t.state === 'member')))
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [isAdmin])
 
   const menu = (s: SkillSource): MenuItem[] => [
     { label: 'Sync now', onSelect: () => sync(s), testId: `skill-source-sync-${s.name}` },
@@ -106,6 +120,16 @@ export default function SkillSourcesTab() {
         emptyState={
           <div className="list-view-empty">{loaded ? 'No sources configured.' : 'Loading…'}</div>
         }
+        renderActions={(s) =>
+          s.kind === 'team' ? (
+            <SourceTeamSelect
+              source={s}
+              teams={teams}
+              disabled={!isAdmin}
+              onChange={(teamId) => setSourceTeam(s.id, teamId)}
+            />
+          ) : null
+        }
       />
       <p className="form-hint">Click a source to sync it now.</p>
       {adding && <AddSourceModal onClose={() => setAdding(false)} />}
@@ -134,6 +158,55 @@ export default function SkillSourcesTab() {
           }}
         />
       )}
+    </div>
+  )
+}
+
+/** "Belongs to team": the verified team a team source shares with. The
+ *  server's refusal (not a member, already linked) shows under it. */
+function SourceTeamSelect({
+  source,
+  teams,
+  disabled,
+  onChange,
+}: {
+  source: SkillSource
+  teams: Team[]
+  disabled: boolean
+  onChange: (teamId: string | null) => Promise<void>
+}) {
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const current = source.team_id ?? ''
+  const known = teams.some((t) => t.id === current)
+  return (
+    <div className="skill-source-team">
+      <label className="skill-source-team-label" htmlFor={`skill-source-team-${source.id}`}>
+        Belongs to team
+      </label>
+      <select
+        id={`skill-source-team-${source.id}`}
+        className="form-input skill-source-team-select"
+        value={current}
+        disabled={disabled || saving}
+        onChange={(e) => {
+          setSaving(true)
+          setError(null)
+          onChange(e.target.value || null)
+            .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
+            .finally(() => setSaving(false))
+        }}
+        data-testid={`skill-source-team-${source.name}`}
+      >
+        <option value="">No team</option>
+        {teams.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.name}
+          </option>
+        ))}
+        {current && !known && <option value={current}>A team this server has left</option>}
+      </select>
+      <FieldError message={error ?? undefined} testId={`skill-source-team-error-${source.name}`} />
     </div>
   )
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import FieldError from '../FieldError'
 import Modal from '../Modal'
 import { readInstallRequest, type InstallRequestDoc } from '../../store/hubWeb'
+import { BundleReading } from '../assistant/BundleInstallConfirm'
 import type { InstallItem } from '../../store/marketplace'
 
 function formatWhen(at: string | null | undefined): string {
@@ -83,6 +84,14 @@ export default function RequestReader({
           <pre className="websites-request-text" data-testid="request-reader-text">
             {doc.text}
           </pre>
+          {doc.bundle && doc.bundle.parts.length > 0 && (
+            <>
+              <p className="form-hint">
+                It comes with skills or memory, read from where this server would install them:
+              </p>
+              <BundleReading plan={doc.bundle} showJob={false} />
+            </>
+          )}
         </>
       )}
       <FieldError message={error ?? undefined} testId="request-reader-action-error" />

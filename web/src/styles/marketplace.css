@@ -241,6 +241,14 @@
   color: var(--text3);
 }
 
+/* Keep-or-take for a skill whose version here differs. */
+.mk-bundle-choice {
+  width: auto;
+  max-width: 100%;
+  padding: 2px 6px;
+  font-size: 12.5px;
+}
+
 .mk-tile--sm {
   width: 26px;
   height: 26px;

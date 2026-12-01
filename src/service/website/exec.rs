@@ -18,7 +18,7 @@ use super::{SKILLS_CHANGED_EVENT, TEAM_CHANGED_EVENT};
 use crate::db::models::SkillRow;
 use crate::routes::assistants;
 use crate::service::skills::format::Kind;
-use crate::service::skills::{self, Actor, SkillError, collab, presets};
+use crate::service::skills::{self, Actor, SkillError, bundles, collab, presets};
 use crate::service::teams::{self, TeamError};
 use crate::state::AppState;
 
@@ -266,7 +266,7 @@ async fn skills_done(state: &AppState, message: String) -> Outcome {
 }
 
 /// Install (or update) from this server's own public source.
-async fn install(state: &AppState, actor: &Actor, item: &ItemRef, update: bool) -> Outcome {
+async fn install(state: &Arc<AppState>, actor: &Actor, item: &ItemRef, update: bool) -> Outcome {
     let source = match collab::public_source(&state.db).await {
         Ok(s) => s,
         Err(e) => return skill_failed(e),
@@ -288,6 +288,29 @@ async fn install(state: &AppState, actor: &Actor, item: &ItemRef, update: bool) 
         );
     }
     let dir = state.config.data_dir.as_path();
+    // An assistant that brings skills or memory is installed with them, as
+    // a new assistant; a copy of a part that differs is kept.
+    if kind == Kind::Assistant && !update {
+        match bundles::plan(&state.db, dir, Some(&source.id), &item.name, None).await {
+            Ok(plan) if !plan.parts.is_empty() => {
+                let input = bundles::InstallInput {
+                    source_id: Some(source.id.clone()),
+                    name: item.name.clone(),
+                    version: Some(plan.version.clone()),
+                    ..Default::default()
+                };
+                return match bundles::install(state, actor, input, true).await {
+                    Ok(v) => {
+                        let name = v["assistant_name"].as_str().unwrap_or(&item.name);
+                        skills_done(state, format!("Added {name} with what it brings.")).await
+                    }
+                    Err(e) => skill_failed(e),
+                };
+            }
+            Ok(_) => {}
+            Err(e) => return skill_failed(e),
+        }
+    }
     let result = match (kind, update) {
         (Kind::Assistant, false) => presets::add(&state.db, dir, actor, &source.id, &item.name)
             .await
@@ -433,9 +456,49 @@ fn joiner(state: &AppState, request_id: &str) -> String {
         .unwrap_or_else(|| "A server".into())
 }
 
+/// " It brings the skill a 1.0.0, …" for a preset with parts, else "".
+async fn brings(state: &AppState, name: &str) -> String {
+    let plan = async {
+        let source = collab::public_source(&state.db).await?;
+        bundles::plan(
+            &state.db,
+            &state.config.data_dir,
+            Some(&source.id),
+            name,
+            None,
+        )
+        .await
+    };
+    let Ok(plan) = plan.await else {
+        return String::new();
+    };
+    if plan.parts.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = plan
+        .parts
+        .iter()
+        .map(|p| {
+            let left = match p.status {
+                "not_included" | "missing" => " (not included)",
+                _ => "",
+            };
+            format!("{} {} {}{left}", p.kind.as_str(), p.name, p.version)
+        })
+        .collect();
+    format!(" It becomes a new assistant with: {}.", parts.join(", "))
+}
+
 /// What the action will do, in plain words, for the person confirming it.
 pub async fn summary(state: &AppState, action: &WebAction) -> String {
     match action {
+        WebAction::Install(i) if i.item_kind == Kind::Assistant => {
+            format!(
+                "Install the assistant preset '{}'.{}",
+                i.name,
+                brings(state, &i.name).await
+            )
+        }
         WebAction::Install(i) => format!("Install the {} '{}'.", kind_word(i.item_kind), i.name),
         WebAction::Update(i) => format!(
             "Update the {} '{}' to the newest version.",

@@ -1784,3 +1784,310 @@
     margin-left: auto;
   }
 }
+
+/* ─── Assistant bundles: the publish wizard and the install confirmation ─── */
+.bundle-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: 0 0 var(--space-3);
+  padding: 0 0 var(--space-3);
+  border-bottom: 1px solid var(--border);
+  color: var(--text3);
+  font-size: var(--text-sm);
+  list-style: none;
+}
+.bundle-steps li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bundle-steps i {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface3);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 600;
+}
+.bundle-steps .bundle-step--on {
+  color: var(--text);
+  font-weight: 600;
+}
+.bundle-steps .bundle-step--on i {
+  background: var(--accent);
+  color: var(--text-inverse, #fff);
+}
+.bundle-steps .bundle-step--done i {
+  background: var(--success);
+  color: var(--text-inverse, #fff);
+}
+.bundle-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.bundle-body > .form-hint {
+  margin: 0;
+}
+.bundle-scope {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.bundle-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.bundle-scope-option input[type='radio'] {
+  flex: none;
+  margin-top: 4px;
+}
+.bundle-scope-option--on {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+.bundle-scope-option--off {
+  cursor: default;
+  opacity: 0.75;
+}
+.bundle-scope-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.bundle-scope-text b {
+  font-weight: 500;
+}
+.bundle-scope-text small {
+  color: var(--text3);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.bundle-team-select {
+  width: auto;
+  max-width: 100%;
+  margin-top: var(--space-1);
+}
+/* A part's choices: a small segmented control that wraps on a phone. */
+.bundle-part {
+  flex-wrap: wrap;
+}
+.bundle-choice {
+  display: flex;
+  flex-wrap: wrap;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.bundle-choice button {
+  padding: 4px 10px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text2);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.bundle-choice button:first-child {
+  border-left: 0;
+}
+.bundle-choice button.bundle-choice-on {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: 600;
+}
+.bundle-choice button:disabled {
+  color: var(--text3);
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+.bundle-part-problem {
+  color: var(--danger);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.bundle-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-2);
+}
+.bundle-summary-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.bundle-summary-cell small {
+  color: var(--text3);
+  font-size: var(--text-xs);
+}
+.bundle-summary-cell b {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.bundle-problems {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-md);
+  background: var(--danger-bg);
+  font-size: var(--text-sm);
+  list-style: none;
+}
+.bundle-problem {
+  overflow-wrap: anywhere;
+}
+.bundle-findings {
+  margin: 2px 0 0 var(--space-3);
+  padding: 0;
+  font-size: var(--text-xs);
+}
+.bundle-read {
+  font-size: var(--text-sm);
+}
+.bundle-read summary {
+  margin-bottom: var(--space-2);
+  color: var(--accent);
+  cursor: pointer;
+}
+.bundle-notes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-1) 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  list-style: none;
+}
+.bundle-notes li {
+  display: flex;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.bundle-failure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.bundle-failure .form-error,
+.bundle-failure .form-hint {
+  margin: 0;
+}
+/* The install confirmation: one row per part, the state on the right. */
+.bundle-install-list {
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  list-style: none;
+}
+.bundle-install-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+.bundle-install-row:first-child {
+  border-top: 0;
+}
+.bundle-install-row--dim {
+  color: var(--text3);
+}
+.bundle-install-main {
+  display: flex;
+  flex: 1 1 200px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bundle-install-label,
+.bundle-install-from {
+  color: var(--text3);
+  font-size: var(--text-xs);
+}
+.bundle-install-name {
+  max-width: 260px;
+}
+.bundle-install-state {
+  margin-left: auto;
+  color: var(--text3);
+  font-size: var(--text-xs);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.bundle-install-choice {
+  flex-basis: 100%;
+  width: auto;
+  max-width: 100%;
+  margin-left: calc(32px + var(--space-3));
+}
+.bundle-reading .form-label {
+  display: block;
+  margin-top: var(--space-2);
+}
+/* The dialogs' action rows hold up to four buttons: wrap on a phone. */
+.bundle-modal .form-actions,
+.assistant-dialog .form-actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 480px) {
+  .bundle-install-choice {
+    margin-left: 0;
+  }
+  .bundle-install-state {
+    flex-basis: 100%;
+    margin-left: calc(32px + var(--space-3));
+    text-align: left;
+  }
+  .bundle-part .bundle-choice,
+  .bundle-part > .list-view-tag {
+    margin-left: calc(32px + var(--space-3));
+  }
+}
+/* When a part's choices wrap, each one is its own chip (a split segmented
+   bar loses its borders). */
+@media (max-width: 480px) {
+  .bundle-choice {
+    gap: 4px;
+    overflow: visible;
+    border: 0;
+  }
+  .bundle-choice button,
+  .bundle-choice button:first-child {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+}
+.bundle-scope .bundle-team-select {
+  width: auto;
+}
+.bundle-install-list .bundle-install-choice {
+  width: auto;
+}
+.bundle-scope-text .bundle-team-select {
+  align-self: flex-start;
+}

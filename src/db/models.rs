@@ -1583,6 +1583,13 @@ pub struct Assistant {
     pub position: i32,
     pub created_at: String,
     pub updated_at: String,
+    /// The preset this assistant was installed from (`None` = made by
+    /// hand): its skill source (`None` for a private preset)...
+    pub origin_source_id: Option<String>,
+    /// ...its name there...
+    pub origin_slug: Option<String>,
+    /// ...and the version installed.
+    pub origin_version: Option<String>,
 }
 // ── Assistant Memories ───────────────────────────
 
@@ -2135,6 +2142,9 @@ pub struct SkillSourceRow {
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
+    /// The Team a team source belongs to (`None` = not linked). A preset
+    /// part written `team:<team_id>` is read from this source.
+    pub team_id: Option<String>,
 }
 
 /// An installed item of the skills system (local, or a subscribed remote

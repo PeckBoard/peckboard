@@ -314,6 +314,9 @@ fn ensure_default(conn: &mut SqliteConnection) -> anyhow::Result<()> {
             position: 0,
             created_at: at.clone(),
             updated_at: at,
+            origin_source_id: None,
+            origin_slug: None,
+            origin_version: None,
         })
         .execute(conn)?;
     Ok(())
@@ -409,6 +412,9 @@ impl Db {
                     position: all.iter().map(|a| a.position).max().unwrap_or(0) + 1,
                     created_at: at.clone(),
                     updated_at: at,
+                    origin_source_id: None,
+                    origin_slug: None,
+                    origin_version: None,
                 };
                 diesel::insert_into(assistants::table)
                     .values(&row)
@@ -417,6 +423,68 @@ impl Db {
             }))
         })
         .await?
+    }
+
+    /// Whether an assistant named `name` could be added now: the checks of
+    /// [`Db::create_assistant`] without writing, for a caller that installs
+    /// other things first. Returns the name as it would be stored.
+    pub async fn check_new_assistant(&self, name: &str) -> Result<String, AssistantError> {
+        let name = validate_name(name)?;
+        let all = self.list_assistants().await?;
+        if all.len() >= MAX_ASSISTANTS {
+            return Err(AssistantError::LimitReached(format!(
+                "there are already {MAX_ASSISTANTS} assistants; delete one first"
+            )));
+        }
+        check_name(&all, &name, None)?;
+        Ok(name)
+    }
+
+    /// A name for a new assistant that nobody has: `wanted`, else `wanted 2`,
+    /// `wanted 3`, … Falls back to `wanted` when none is free, so the create
+    /// call says why.
+    pub async fn free_assistant_name(&self, wanted: &str) -> anyhow::Result<String> {
+        let all = self.list_assistants().await?;
+        let stem: String = wanted
+            .trim()
+            .chars()
+            .take(MAX_ASSISTANT_NAME_CHARS - 2)
+            .collect();
+        let stem = stem.trim_end();
+        let candidates = std::iter::once(wanted.trim().to_string())
+            .chain((2..=9).map(|n| format!("{stem} {n}")));
+        for name in candidates {
+            if validate_name(&name).is_ok() && check_name(&all, &name, None).is_ok() {
+                return Ok(name);
+            }
+        }
+        Ok(wanted.trim().to_string())
+    }
+
+    /// Record which preset assistant `id` was installed from.
+    pub async fn set_assistant_origin(
+        &self,
+        id: &str,
+        source_id: Option<&str>,
+        slug: &str,
+        version: &str,
+    ) -> anyhow::Result<()> {
+        let id = id.to_string();
+        let source_id = source_id.map(str::to_string);
+        let slug = slug.to_string();
+        let version = version.to_string();
+        self.with_conn(move |conn| {
+            diesel::update(assistants::table.find(&id))
+                .set((
+                    assistants::origin_source_id.eq(source_id),
+                    assistants::origin_slug.eq(Some(slug)),
+                    assistants::origin_version.eq(Some(version)),
+                    assistants::updated_at.eq(now()),
+                ))
+                .execute(conn)?;
+            Ok(())
+        })
+        .await
     }
 
     /// Apply `patch`; `None` when there is no such assistant. A name is
@@ -764,6 +832,9 @@ mod tests {
             position: 50,
             created_at: now(),
             updated_at: now(),
+            origin_source_id: None,
+            origin_slug: None,
+            origin_version: None,
         };
         let rows = vec![old("old-team", "Team"), old("old-zoe", "Zoë")];
         db.with_conn(move |conn| {

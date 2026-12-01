@@ -57,7 +57,7 @@ use crate::routes::voice::{
     create_assistant_session, ensure_assistant_session, error_text, lock_voice_sessions,
 };
 use crate::service::assistants::AssistantRef;
-use crate::service::skills::{Actor, SkillError, presets};
+use crate::service::skills::{Actor, SkillError, bundles, presets};
 use crate::state::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -68,6 +68,11 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/assistants/{id}/skills",
             get(get_skills).put(put_skills),
         )
+        .route("/api/assistants/{id}/publish-plan", get(publish_plan))
+        .route("/api/assistants/{id}/publish/check", post(publish_check))
+        .route("/api/assistants/{id}/publish", post(publish_bundle))
+        .route("/api/assistant-presets/bundle", get(bundle_plan))
+        .route("/api/assistant-presets/install", post(bundle_install))
         .route(
             "/api/assistant-presets",
             get(list_presets).post(create_preset),
@@ -124,7 +129,7 @@ pub const ASSISTANTS_CHANGED_EVENT: &str = "assistants-changed";
 /// roster is server-wide and admin-only). A per-user frame with an empty
 /// `session_id`, like `views-changed`, so it reaches tabs that are not
 /// subscribed to any assistant's session.
-async fn notify_roster_changed(state: &AppState) {
+pub(crate) async fn notify_roster_changed(state: &AppState) {
     let users = match state.db.list_users().await {
         Ok(users) => users,
         Err(e) => {
@@ -216,7 +221,7 @@ async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
 /// The roster changed (someone was added, renamed, given a new job or
 /// removed): every assistant's prompt names the others, so bring them all
 /// up to date. Each live agent picks it up after its current turn.
-async fn refresh_prompts(state: &AppState) -> Result<(), Response> {
+pub(crate) async fn refresh_prompts(state: &AppState) -> Result<(), Response> {
     crate::service::voice_prompt::apply_to_voice_session(&state.db, Some(&state.provider_registry))
         .await
         .map(|_| ())
@@ -738,6 +743,107 @@ async fn share_preset(
     .await
     {
         Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+// ── Bundles ───────────────────────────────────────────────────────────────
+//
+// An assistant published with its skills and memory, and installed with
+// them (`service::skills::bundles`).
+
+/// `GET /api/assistants/{id}/publish-plan`.
+async fn publish_plan(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match bundles::publish_plan(&state.db, &a).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+/// `POST /api/assistants/{id}/publish/check`.
+async fn publish_check(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<bundles::PublishInput>,
+) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match bundles::check(&state.db, &state.config.data_dir, &a, &body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+/// `POST /api/assistants/{id}/publish`. A failure also says what had
+/// already gone out (`published`) and, for a refused check, `problems`.
+async fn publish_bundle(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<bundles::PublishInput>,
+) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let actor = preset_actor(&user);
+    match bundles::publish(&state.db, &state.config.data_dir, &actor, &a, &body).await {
+        Ok(v) => {
+            notify_roster_changed(&state).await;
+            Json(v).into_response()
+        }
+        Err(f) => {
+            let mut out = f.error.body();
+            out["published"] = f.published.into();
+            out["problems"] = f.problems.into();
+            (
+                StatusCode::from_u16(f.error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(out),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BundleQuery {
+    #[serde(default)]
+    source_id: Option<String>,
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// `GET /api/assistant-presets/bundle?source_id=&name=&version=`.
+async fn bundle_plan(State(state): State<Arc<AppState>>, Query(q): Query<BundleQuery>) -> Response {
+    match bundles::plan(
+        &state.db,
+        &state.config.data_dir,
+        q.source_id.as_deref().filter(|s| !s.is_empty()),
+        &q.name,
+        q.version.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+/// `POST /api/assistant-presets/install`: "Install all".
+async fn bundle_install(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<bundles::InstallInput>,
+) -> Response {
+    match bundles::install(&state, &preset_actor(&user), body, false).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => preset_err(e),
     }
 }

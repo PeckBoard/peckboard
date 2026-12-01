@@ -67,6 +67,23 @@ impl Db {
     }
 
     /// Delete a source; its skills, groups (and through them their versions,
+    /// Link a source to a team (`None` unlinks). The unique index refuses a
+    /// second source for one team.
+    pub async fn set_skill_source_team(
+        &self,
+        id: &str,
+        team_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            diesel::update(skill_sources::table.find(&id))
+                .set(skill_sources::team_id.eq(team_id))
+                .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// subscriptions and session assignments) cascade.
     pub async fn delete_skill_source(&self, id: &str) -> anyhow::Result<bool> {
         let id = id.to_string();

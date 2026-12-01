@@ -20,6 +20,9 @@ import { ASSISTANT_COLORS } from './assistantColors'
 import AssistantSkillsTab from './AssistantSkillsTab'
 import AssistantMemoryTab from './AssistantMemoryTab'
 import { getAssistantSkills, type AssistantSkills } from '../../store/memoryItems'
+import { bundleRef, getBundlePlan, type BundlePlan } from '../../store/assistantBundles'
+import BundleInstallConfirm from './BundleInstallConfirm'
+import PublishAssistantWizard from './PublishAssistantWizard'
 
 const MAX_NAME = 24
 const MAX_JOB = 4000
@@ -46,12 +49,17 @@ function nameProblem(raw: string, others: AssistantInfo[]): string {
   return ''
 }
 
+/** A preset to start from: what fills the form, and where it comes from
+ *  (to check whether it brings skills or memory). */
+export type PresetStart = Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'> &
+  Partial<Pick<AssistantTemplate, 'origin' | 'source_id' | 'version'>>
+
 interface Props {
   /** The assistant to edit; `null` adds a new one. */
   assistant: AssistantInfo | null
   /** Adding only: a preset to start from, as if its gallery card was picked
    *  (Settings → Marketplace → Browse → Use). */
-  startFrom?: Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'>
+  startFrom?: PresetStart
   onClose: () => void
 }
 
@@ -110,6 +118,9 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   // Edit mode only: the Skills and Memory tabs, and what they show.
   const [tab, setTab] = useState<'general' | 'skills' | 'memory'>('general')
   const [bundle, setBundle] = useState<AssistantSkills | null>(null)
+  const [bundlePlan, setBundlePlan] = useState<BundlePlan | null>(null)
+  const [checkingBundle, setCheckingBundle] = useState(false)
+  const [publishing, setPublishing] = useState(false)
   const [bundleError, setBundleError] = useState<string | null>(null)
   const assistantId = assistant?.id ?? null
   const loadBundle = useCallback(() => {
@@ -150,6 +161,37 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
     // Keep a name the user already typed; suggest one otherwise, unless taken.
     if (!name.trim() && t.name && !nameProblem(t.name, others)) setName(t.name)
   }
+  /** Pick a preset: one that brings skills or memory asks for one
+   *  confirmation that installs all of it (`BundleInstallConfirm`); any
+   *  other fills the form as before. A failed look-up falls back to that. */
+  const pickTemplate = (t: PresetStart) => {
+    const ref = bundleRef(t)
+    if (!ref) {
+      applyTemplate(t)
+      return
+    }
+    setCheckingBundle(true)
+    getBundlePlan(ref)
+      .then((plan) => (plan.parts.length > 0 ? setBundlePlan(plan) : applyTemplate(t)))
+      .catch(() => applyTemplate(t))
+      .finally(() => setCheckingBundle(false))
+  }
+
+  // Opened from Marketplace → Browse with a preset: the form is already
+  // filled; a bundle still gets its confirmation.
+  const startRef = startFrom && !assistant ? bundleRef(startFrom) : null
+  const startKey = startRef ? `${startRef.sourceId}:${startRef.name}:${startRef.version}` : null
+  useEffect(() => {
+    if (!startKey || !startRef) return
+    let cancelled = false
+    getBundlePlan(startRef)
+      .then((plan) => !cancelled && plan.parts.length > 0 && setBundlePlan(plan))
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on startKey
+  }, [startKey])
 
   const preview = () => {
     const engine = getSpeechEngine()
@@ -233,8 +275,27 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
     )
   }
 
+  // Edit mode: publish what is saved (job, skills, memory) as a preset.
+  const publishButton = assistant ? (
+    <button
+      type="button"
+      className="btn-secondary"
+      onClick={() => setPublishing(true)}
+      disabled={busy}
+      title="Share this assistant with its skills and memory"
+      data-testid="assistant-publish"
+    >
+      Publish…
+    </button>
+  ) : null
+
   return (
-    <Modal onClose={busy ? undefined : onClose} maxWidth={560} data-testid="assistant-dialog">
+    <Modal
+      onClose={busy ? undefined : onClose}
+      maxWidth={560}
+      className="assistant-dialog"
+      data-testid="assistant-dialog"
+    >
       <h2>{assistant ? `Edit ${assistant.name}` : 'Add an assistant'}</h2>
       <p className="form-hint">
         Each assistant has its own name, job, voice and conversation. Say its name to talk to it.
@@ -286,7 +347,8 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
                       className="assistant-template"
                       aria-pressed={pickedId === t.id}
                       data-testid={`assistant-template-${t.id}`}
-                      onClick={() => applyTemplate(t)}
+                      onClick={() => pickTemplate(t)}
+                      disabled={checkingBundle}
                     >
                       <span className="assistant-template-dot" style={{ background: t.color }} />
                       <span className="assistant-template-title">{t.title}</span>
@@ -505,6 +567,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
                 {(touched && reason) || limitErr}
               </span>
             )}
+            {publishButton}
             <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
               Cancel
             </button>
@@ -544,6 +607,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
           )}
           <div className="form-actions">
             <span className="form-actions-reason">Changes save as you go.</span>
+            {publishButton}
             <button
               type="button"
               className="btn-primary"
@@ -558,8 +622,8 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       {browsing && (
         <AssistantPresetBrowser
           onUse={(p) => {
-            applyTemplate(p)
             setBrowsing(false)
+            pickTemplate(p)
           }}
           onClose={() => setBrowsing(false)}
         />
@@ -574,6 +638,24 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
             // The gallery shows it now, not only after the WS push.
             void loadAssistants()
           }}
+        />
+      )}
+      {bundlePlan && (
+        <BundleInstallConfirm
+          plan={bundlePlan}
+          onClose={() => setBundlePlan(null)}
+          onInstalled={() => {
+            setBundlePlan(null)
+            void loadAssistants()
+            onClose()
+          }}
+        />
+      )}
+      {publishing && assistant && (
+        <PublishAssistantWizard
+          assistantId={assistant.id}
+          assistantName={assistant.name}
+          onClose={() => setPublishing(false)}
         />
       )}
     </Modal>

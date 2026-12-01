@@ -19,7 +19,8 @@ export interface BundlePart {
   title?: string | null
   version?: string | null
   /** `new` / `install`: will be added; `installed` / `via_team`: already
-   *  here; `excluded`: not included (e.g. team members only). */
+   *  here; `differs`: another version is here (keep it or take this one);
+   *  `excluded`: not included (e.g. team members only). */
   state?: string | null
   note?: string | null
 }
@@ -230,7 +231,11 @@ interface MarketplaceState {
   decide: (
     r: RequestItem,
     accept: boolean,
-    opts?: { code?: string; fingerprint?: string | null },
+    opts?: {
+      code?: string
+      fingerprint?: string | null
+      choices?: Record<string, 'keep' | 'take'>
+    },
   ) => Promise<DecideOutcome>
   loadActivity: () => Promise<void>
   /** A `website-action` event. */
@@ -336,6 +341,8 @@ export const useMarketplaceStore = create<MarketplaceState>((set, get) => ({
         await send(
           `/api/hub-web/install-requests/${encodeURIComponent(r.id)}/${accept ? 'install' : 'decline'}`,
           'POST',
+          // A bundle's keep-or-take answers for the skills that differ.
+          accept && opts?.choices ? { choices: opts.choices } : undefined,
         ),
       )
     } else if (r.type === 'join') {

@@ -753,6 +753,16 @@ and is required to be idempotent.
     live link: a changed public preset must never rewrite the instructions
     of a running assistant.
   - The five built-ins stay in `service::assistants::TEMPLATES`.
+- **Assistant bundles** (`src/service/skills/bundles.rs`): a preset whose
+  `requires:` lines bring skills and memory. Publishing goes skills →
+  memory → preset **last**, after the content check on everything that
+  leaves the server, so a stopped publish never leaves a preset pointing at
+  a missing part. A part's source is its scope (`hub`, `team:<id>`,
+  `local`); a team part goes only to the source linked to that team
+  (`skill_sources.team_id`, one source per team), never to the hub.
+  Membership is this server's own team list. Installing makes a **new**
+  assistant and records `assistants.origin_*`; every install path (Start
+  from, website request, website action) goes through `bundles::install`.
 
 ## Hub Websites
 

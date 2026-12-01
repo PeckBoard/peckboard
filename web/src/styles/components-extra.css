@@ -1292,3 +1292,38 @@ select.form-input {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* "Belongs to team" on a team source row (Settings → Marketplace → Sources). */
+.skill-source-team {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 220px;
+  padding: 0 var(--space-2, 8px);
+}
+.skill-source-team-label {
+  color: var(--text3);
+  font-size: var(--text-xs);
+}
+.skill-source-team-select {
+  width: auto;
+  max-width: 100%;
+  padding: 3px 6px;
+  font-size: var(--text-sm);
+}
+/* On a phone the select gets its own line under the source, so the name and
+   the sync time keep their width. */
+@media (max-width: 600px) {
+  .list-view-row:has(.skill-source-team) {
+    flex-wrap: wrap;
+  }
+  .list-view-row:has(.skill-source-team) .list-view-item {
+    flex: 1 1 calc(100% - 48px);
+  }
+  .skill-source-team {
+    order: 3;
+    flex-basis: 100%;
+    max-width: none;
+    padding: 0 var(--space-3, 12px) var(--space-2, 8px);
+  }
+}
