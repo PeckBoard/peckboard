@@ -186,6 +186,64 @@ async fn local_skills_version_group_and_resolve_for_a_session() {
     );
 }
 
+/// A switched-off skill stays installed but reaches no session: not by a
+/// direct assignment, not through a group, not by `skill_read`.
+#[tokio::test]
+async fn a_switched_off_skill_is_not_injected_into_a_session() {
+    let db = Db::in_memory().unwrap();
+    seed_session(&db, "s1").await;
+    let mut ids = Vec::new();
+    for name in ["alpha", "beta", "gamma"] {
+        let v = skills::create(&db, &admin(), Kind::Skill, create(name, "body", &["g1"]))
+            .await
+            .unwrap();
+        assert_eq!(v.enabled, Some(true));
+        ids.push(v.id.unwrap());
+    }
+    // alpha directly; beta and gamma through the group.
+    skills::set_session_skills(&db, "s1", vec!["alpha".into()], vec!["g1".into()])
+        .await
+        .unwrap();
+
+    let other = Actor {
+        user_id: Some("u2".into()),
+        is_admin: false,
+    };
+    let err = skills::set_enabled(&db, &other, &ids[0], false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SkillError::Forbidden(_)), "{err}");
+
+    for id in &ids[..2] {
+        skills::set_enabled(&db, &admin(), id, false).await.unwrap();
+    }
+    let off = skills::get(&db, Kind::Skill, &ids[0]).await.unwrap();
+    assert_eq!(off.enabled, Some(false));
+    let names: Vec<String> = skills::session::resolve(&db, "s1")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.skill.name)
+        .collect();
+    assert_eq!(names, vec!["gamma"]);
+    let spawn = skills::session::for_spawn(&db, "s1", "mock", "mock:happy-path").await;
+    let prompt = spawn.prompt.unwrap();
+    assert!(
+        prompt.contains("`gamma`") && !prompt.contains("`alpha`") && !prompt.contains("`beta`"),
+        "{prompt}"
+    );
+    assert!(
+        skills::session::read_for_session(&db, "s1", "alpha")
+            .await
+            .is_err()
+    );
+    // The assignment itself is kept, so switching on brings it back.
+    for id in &ids[..2] {
+        skills::set_enabled(&db, &admin(), id, true).await.unwrap();
+    }
+    assert_eq!(skills::session::resolve(&db, "s1").await.unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn team_source_publish_sync_subscribe_pin_and_guard() {
     let tmp = tempfile::tempdir().unwrap();
@@ -742,6 +800,25 @@ async fn rest_create_list_and_source_listing() {
     assert_eq!(sources["sources"][0]["id"], "public");
     assert_eq!(sources["sources"][0]["name"], "Peckboard Public");
 
+    // The on/off switch: 204, and the list says what it is.
+    assert_eq!(list["skills"][0]["enabled"], true);
+    let uri = format!("/api/skills/{}/enabled", created["id"].as_str().unwrap());
+    let res = app
+        .clone()
+        .oneshot(call(
+            "PUT",
+            &uri,
+            Some(serde_json::json!({ "enabled": false })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let res = app
+        .clone()
+        .oneshot(call("GET", "/api/skills", None))
+        .await
+        .unwrap();
+    assert_eq!(json(res).await["skills"][0]["enabled"], false);
     // Unauthenticated requests are refused.
     let res = app
         .oneshot(

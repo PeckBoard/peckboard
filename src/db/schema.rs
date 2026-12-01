@@ -1045,6 +1045,7 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         kind -> Text,
+        enabled -> Bool,
     }
 }
 

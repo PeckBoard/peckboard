@@ -925,4 +925,43 @@ test.describe('skills', () => {
     expect(merge?.body).toEqual({ publish: true, bump: 'minor' })
     HUB_ACT_AS_OWNER = false
   })
+
+  test('switching a skill off on Installed survives a reload and agents lose it', async ({
+    request,
+    page,
+  }) => {
+    const { token, auth } = await authenticate(request)
+    const name = `e2e-switch-${Date.now()}`
+    const made = await request.post('/api/skills', {
+      headers: auth,
+      data: { name, description: 'Switch me', tags: [], groups: [], body: '# Switch\n' },
+    })
+    expect(made.ok(), `create failed: ${await made.text()}`).toBeTruthy()
+    const { id } = (await made.json()) as { id: string }
+
+    await loadAt(page, token, '/settings/installed')
+    const toggle = page.getByTestId(`skill-enabled-${name}`)
+    const row = page.locator('.list-view-row', { has: page.getByTestId(`skill-row-${name}`) })
+    await expect(toggle).toHaveAttribute('aria-checked', 'true')
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-checked', 'false')
+    await expect(row).toContainText('Off')
+    // The switch is not a click on the row.
+    await expect(page.getByTestId('skill-detail-modal')).toHaveCount(0)
+
+    await page.reload()
+    await expect(toggle).toHaveAttribute('aria-checked', 'false')
+    const listed = (await (await request.get('/api/skills', { headers: auth })).json()) as {
+      skills: { id: string; enabled: boolean }[]
+    }
+    expect(listed.skills.find((s) => s.id === id)?.enabled).toBe(false)
+
+    // Someone else switches it back on: the open page follows (skills-changed).
+    const on = await request.put(`/api/skills/${id}/enabled`, {
+      headers: auth,
+      data: { enabled: true },
+    })
+    expect(on.status()).toBe(204)
+    await expect(toggle).toHaveAttribute('aria-checked', 'true')
+  })
 })

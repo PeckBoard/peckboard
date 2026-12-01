@@ -91,6 +91,12 @@ async fn items(state: &AppState) -> anyhow::Result<Vec<DashItem>> {
         let mut rows = state.db.list_skills(kind).await?;
         // The public copy of a name first, so it is the one kept.
         rows.sort_by_key(|r| r.source_id != public_id);
+        // Names with any copy switched on: that is what agents can get.
+        let on: std::collections::HashSet<String> = rows
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.name.clone())
+            .collect();
         for row in rows {
             if !valid_skill_name(&row.name)
                 || out.iter().any(|i| i.kind == kind && i.name == row.name)
@@ -102,12 +108,13 @@ async fn items(state: &AppState) -> anyhow::Result<Vec<DashItem>> {
                 .flatten()
                 .filter(|l| newer(l, &row.version))
                 .cloned();
+            // Only a skill has the switch.
+            let enabled = kind != Kind::Skill || on.contains(&row.name);
             out.push(DashItem {
                 kind,
                 name: row.name,
                 version: short(&row.version, 64),
-                // Skills have no off switch yet.
-                enabled: true,
+                enabled,
                 update_available,
             });
         }

@@ -64,6 +64,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/skills/{id}/subscription",
             put(set_subscription).delete(unsubscribe),
         )
+        .route("/api/skills/{id}/enabled", put(set_enabled))
         .route(
             "/api/skills/hub/handle",
             get(hub_handle).put(hub_set_handle),
@@ -307,6 +308,29 @@ async fn unsubscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+/// The on/off switch (admin only); open pages hear of it by `skills-changed`.
+async fn set_enabled(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<EnabledBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    skills::set_enabled(&state.db, &actor(&user), &id, body.enabled)
+        .await
+        .map_err(api_err)?;
+    crate::service::website::to_admins(
+        &state,
+        crate::service::website::SKILLS_CHANGED_EVENT,
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
 #[derive(Deserialize)]
 struct PublishBody {
     target_source_id: String,

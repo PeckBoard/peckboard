@@ -103,6 +103,7 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_skills_kind_column(conn)?;
     ensure_skill_source_team_column(conn)?;
     ensure_assistant_origin_columns(conn)?;
+    ensure_skills_enabled_column(conn)?;
     Ok(())
 }
 
@@ -575,6 +576,23 @@ fn ensure_skills_kind_column(conn: &mut SqliteConnection) -> anyhow::Result<()> 
     if !existing.iter().any(|c| c == "kind") {
         tracing::info!("Repairing schema: adding skills.kind");
         sql_query("ALTER TABLE skills ADD COLUMN kind TEXT NOT NULL DEFAULT 'skill'")
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
+/// Heal DBs that missed `1796148014_skill_enabled` (the on/off switch).
+/// Every existing row is on, as in the migration. Skipped when the `skills`
+/// table itself is missing.
+fn ensure_skills_enabled_column(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(skills)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    if !existing.iter().any(|c| c == "enabled") {
+        tracing::info!("Repairing schema: adding skills.enabled");
+        sql_query("ALTER TABLE skills ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1")
             .execute(conn)?;
     }
     Ok(())
@@ -3826,6 +3844,31 @@ mod tests {
         )
         .get_result(&mut conn)
         .unwrap();
+        assert_eq!(n.n, 1);
+    }
+
+    /// A `skills` table that missed `1796148014_skill_enabled` gets the
+    /// column back, and every skill already there stays switched on.
+    #[test]
+    fn ensure_schema_adds_skills_enabled_column_switched_on() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        sql_query("CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
+            .execute(&mut conn)
+            .unwrap();
+        sql_query("CREATE TABLE skills (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL)")
+            .execute(&mut conn)
+            .unwrap();
+        sql_query("INSERT INTO skills (id, kind) VALUES ('s1', 'skill')")
+            .execute(&mut conn)
+            .unwrap();
+
+        ensure_schema(&mut conn).unwrap();
+        ensure_schema(&mut conn).unwrap();
+
+        let n: CountRow =
+            sql_query("SELECT count(*) AS n FROM skills WHERE id = 's1' AND enabled = 1")
+                .get_result(&mut conn)
+                .unwrap();
         assert_eq!(n.n, 1);
     }
 }

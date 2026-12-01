@@ -259,6 +259,21 @@ impl Db {
         .await
     }
 
+    /// Switch an installed skill on or off. `false` = no such row.
+    pub async fn set_skill_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<bool> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let n = diesel::update(skills::table.find(&id))
+                .set((
+                    skills::enabled.eq(enabled),
+                    skills::updated_at.eq(chrono::Utc::now().to_rfc3339()),
+                ))
+                .execute(conn)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
     pub async fn delete_skill(&self, id: &str) -> anyhow::Result<bool> {
         let id = id.to_string();
         self.with_conn(move |conn| {
@@ -594,6 +609,7 @@ mod tests {
             kind: "skill".into(),
             created_at: now.clone(),
             updated_at: now,
+            enabled: true,
         }
     }
 

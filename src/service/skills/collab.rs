@@ -416,6 +416,7 @@ async fn install_fork_copy(
         created_at: now.clone(),
         updated_at: now,
         kind: Kind::Skill.as_str().into(),
+        enabled: true,
     };
     let id = row.id.clone();
     db.insert_skill_with_version(row, version_row(&id, &doc.version, &doc.body))

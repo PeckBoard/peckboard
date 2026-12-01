@@ -10,7 +10,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::response::Response;
-use peckboard_skill_format::actions::{ActionStatus, ItemRef, JoinRole, WebAction};
+use peckboard_skill_format::actions::{
+    ActionStatus, ItemRef, JoinRole, SetEnabledParams, WebAction,
+};
 use serde_json::{Value, json};
 
 use super::gate::{AdminConfirmation, TrustedWebSession};
@@ -148,10 +150,7 @@ async fn run(state: &Arc<AppState>, admin_id: &str, action: WebAction) -> Outcom
     match action {
         WebAction::Install(i) => install(state, &actor, &i, false).await,
         WebAction::Update(i) => install(state, &actor, &i, true).await,
-        WebAction::SetEnabled(_) => failed(
-            "invalid",
-            "This PeckBoard has no on/off switch for skills yet.",
-        ),
+        WebAction::SetEnabled(p) => set_enabled(state, &actor, &p).await,
         WebAction::RemoveSkill(i) => remove_item(state, &actor, &i).await,
         WebAction::Publish(i) => publish(state, &actor, &i).await,
         WebAction::Unpublish(_) => failed(
@@ -330,6 +329,29 @@ async fn install(state: &Arc<AppState>, actor: &Actor, item: &ItemRef, update: b
         }
         Err(e) => skill_failed(e),
     }
+}
+
+/// Switch the skill on or off: every installed copy of that name, since the
+/// website names a skill and not a copy (off must mean no session gets it).
+async fn set_enabled(state: &AppState, actor: &Actor, p: &SetEnabledParams) -> Outcome {
+    let rows = match state.db.list_skills(Kind::Skill).await {
+        Ok(r) => r,
+        Err(e) => return db_failed(e),
+    };
+    let named: Vec<&SkillRow> = rows.iter().filter(|r| r.name == p.name).collect();
+    if named.is_empty() {
+        return failed(
+            "not_found",
+            format!("The skill '{}' is not installed.", p.name),
+        );
+    }
+    for row in named {
+        if let Err(e) = skills::set_enabled(&state.db, actor, &row.id, p.enabled).await {
+            return skill_failed(e);
+        }
+    }
+    let word = if p.enabled { "on" } else { "off" };
+    skills_done(state, format!("Turned {} {word}.", p.name)).await
 }
 
 async fn remove_item(state: &AppState, actor: &Actor, item: &ItemRef) -> Outcome {

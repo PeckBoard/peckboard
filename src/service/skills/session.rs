@@ -53,14 +53,20 @@ fn pick_member<'a>(
 /// Resolve a session's skills. Duplicates (by name) keep the first: direct
 /// assignments outrank groups. A skill whose version body isn't stored is
 /// skipped with a warning.
+///
+/// This is the one place a skill reaches a session (spawn prompt, Claude
+/// plugin dir, `skill_read`), so a switched-off skill is dropped here and
+/// nowhere else.
 pub async fn resolve(db: &Db, session_id: &str) -> anyhow::Result<Vec<ResolvedSkill>> {
     let rows = db.list_session_skills(session_id).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     // Skills only: an assistant preset shares the table but is never
-    // something a session loads.
-    let skills = db.list_skills(super::Kind::Skill).await?;
+    // something a session loads. Switched-off skills are out before any
+    // assignment or group can pick them.
+    let mut skills = db.list_skills(super::Kind::Skill).await?;
+    skills.retain(|s| s.enabled);
     let groups = db.list_skill_groups().await?;
     let members = super::group_members(&groups, &db.list_skill_group_members().await?);
     let subs = db.list_skill_subscriptions().await?;

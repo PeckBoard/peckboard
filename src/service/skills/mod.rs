@@ -273,6 +273,9 @@ pub struct SkillView {
     pub available_versions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed: Option<bool>,
+    /// The on/off switch: installed skills only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -408,6 +411,7 @@ impl Catalog {
             updated_at: Some(skill.updated_at.clone()),
             available_versions: None,
             installed: None,
+            enabled: (row_kind(skill) == Kind::Skill).then_some(skill.enabled),
         }
     }
 
@@ -651,6 +655,7 @@ pub async fn create(
         created_at: now.clone(),
         updated_at: now,
         kind: kind.as_str().into(),
+        enabled: true,
     };
     let id = row.id.clone();
     db.insert_skill_with_version(row, version_row(&id, &version, &input.body))
@@ -979,6 +984,7 @@ pub async fn subscribe(
                 created_at: now.clone(),
                 updated_at: now,
                 kind: kind.as_str().into(),
+                enabled: true,
             };
             let id = row.id.clone();
             db.insert_skill_with_version(row, version_row(&id, &latest, &doc.body))
@@ -1036,6 +1042,15 @@ pub async fn unsubscribe(db: &Db, actor: &Actor, kind: Kind, id: &str) -> SkillR
     }
     actor.require_editor(&s)?;
     db.delete_skill(id).await?;
+    Ok(())
+}
+
+/// `PUT /api/skills/{id}/enabled` — switch an installed skill on or off. A
+/// switched-off skill stays installed; [`session::resolve`] leaves it out.
+pub async fn set_enabled(db: &Db, actor: &Actor, id: &str, enabled: bool) -> SkillResult<()> {
+    actor.require_admin("switching a skill on or off")?;
+    row_or_404(db, Kind::Skill, id).await?;
+    db.set_skill_enabled(id, enabled).await?;
     Ok(())
 }
 
@@ -1108,6 +1123,7 @@ pub async fn search(
                     updated_at: None,
                     available_versions: Some(entry.versions.clone()),
                     installed: Some(false),
+                    enabled: None,
                 },
             };
             items.push(item);

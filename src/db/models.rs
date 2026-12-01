@@ -2166,6 +2166,9 @@ pub struct SkillRow {
     pub updated_at: String,
     /// `skill` or `assistant`. Read it through `service::skills::Kind`.
     pub kind: String,
+    /// Off = still installed, but no agent session gets it. Only means
+    /// something for a skill.
+    pub enabled: bool,
 }
 
 /// One immutable stored version of a skill body.
