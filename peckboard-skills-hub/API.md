@@ -1103,8 +1103,9 @@ The hub, before upgrading:
 
 0. refuses with 429 `rate_limited`, before any other check, a client
    address with 20 failed handshakes (any 401/403 below) in the last 10
-   minutes (`live::MAX_FAILED_HANDSHAKES_PER_ADDRESS`), and with 503 when
-   the global socket cap is reached (the server then polls);
+   minutes (`live::MAX_FAILED_HANDSHAKES_PER_ADDRESS`) or with
+   `live::MAX_SOCKETS_PER_ADDRESS` server sockets already open, and with
+   503 when the global socket cap is reached (the server then polls);
 1. checks the time is within 60 s of its clock and the nonce is well formed
    (`live::check_handshake_fields`) → else 401 `stale_handshake` with
    `server_time`;
@@ -1169,7 +1170,8 @@ Server → hub (at most 256 KiB each, checked by `ServerToHub::parse`):
 - `status` after `hello` and on change; display only (the websites grey out
   what is off). The server still decides every action.
 - `dashboard` after `hello`, on `want_dashboard`, and on change (at most
-  every 2 s): `{generated_at, server_label, version, items: [{kind, name,
+  every 2 s; the hub drops one that comes within 1 s of the last it took):
+  `{generated_at, server_label, version, items: [{kind, name,
 version, enabled, update_available?}], assistants: [{id, name, job,
 color, is_default, origin?, origin_version?, edited?, update_available?,
 skills?, notes?}], teams: [{team_id, name, role, members, listed,

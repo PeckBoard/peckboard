@@ -72,10 +72,21 @@ impl Drop for Slot {
 
 struct ServerConn {
     id: u64,
+    /// Where the socket came from (`client_address`), for the per-address
+    /// cap.
+    address: String,
     tx: mpsc::Sender<Out>,
     snapshot: Option<DashboardSnapshot>,
     status: Option<ServerStatus>,
+    /// When the last `dashboard` frame was taken (Unix ms).
+    last_dashboard_ms: i64,
 }
+
+/// Shortest gap between two `dashboard` frames the hub takes from one
+/// server. A server promises [`wire::DASHBOARD_MIN_INTERVAL_SECS`]; half of
+/// it leaves room for timer jitter, and a server sending faster only loses
+/// the extra frames (each costs a parse and a copy under the registry lock).
+const DASHBOARD_MIN_GAP_MS: i64 = wire::DASHBOARD_MIN_INTERVAL_SECS as i64 * 1000 / 2;
 
 /// The last `status` frame of a connected server (display only: the server
 /// still decides every action).
@@ -171,8 +182,17 @@ impl Live {
 
     // ── servers ─────────────────────────────────────────────────────────
 
+    /// Server sockets from `address` right now.
+    fn servers_at(&self, address: &str) -> usize {
+        self.lock()
+            .servers
+            .values()
+            .filter(|s| s.address == address)
+            .count()
+    }
+
     /// Register `key`'s socket; an older one is closed with 4409.
-    fn add_server(&self, key: &str, tx: mpsc::Sender<Out>) -> u64 {
+    fn add_server(&self, key: &str, address: &str, tx: mpsc::Sender<Out>) -> u64 {
         let mut inner = self.lock();
         inner.next_id += 1;
         let id = inner.next_id;
@@ -180,9 +200,11 @@ impl Live {
             key.to_string(),
             ServerConn {
                 id,
+                address: address.to_string(),
                 tx,
                 snapshot: None,
                 status: None,
+                last_dashboard_ms: 0,
             },
         );
         if let Some(old) = old {
@@ -549,9 +571,13 @@ impl Live {
         }
     }
 
+    /// Keep `snapshot` as `key`'s newest. False when the socket was replaced
+    /// or the frame came sooner than [`DASHBOARD_MIN_GAP_MS`] after the last.
     fn set_snapshot(&self, key: &str, id: u64, snapshot: DashboardSnapshot) -> bool {
+        let t = chrono::Utc::now().timestamp_millis();
         match self.lock().servers.get_mut(key) {
-            Some(c) if c.id == id => {
+            Some(c) if c.id == id && t - c.last_dashboard_ms >= DASHBOARD_MIN_GAP_MS => {
+                c.last_dashboard_ms = t;
                 c.snapshot = Some(snapshot);
                 true
             }
@@ -746,6 +772,15 @@ pub async fn api_live(
             "Too many failed handshakes. Wait a few minutes.",
         );
     }
+    // Generous per address (CGNAT and offices share one), counted like the
+    // browser sockets; a server replacing its own socket is the same count.
+    if hub.live.servers_at(&address) >= wire::MAX_SOCKETS_PER_ADDRESS {
+        return refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many live connections from this address.",
+        );
+    }
     let Some(slot) = hub.live.slot() else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -767,7 +802,7 @@ pub async fn api_live(
     };
     match ws {
         Ok(ws) => limited(ws, wire::MAX_SERVER_FRAME_BYTES)
-            .on_upgrade(move |socket| server_socket(hub, key, slot, socket)),
+            .on_upgrade(move |socket| server_socket(hub, key, address, slot, socket)),
         Err(rejection) => rejection.into_response(),
     }
 }
@@ -779,9 +814,15 @@ fn banned(hub: &Hub, key: &str) -> bool {
         .is_ok_and(|p| p.is_some_and(|p| p.banned))
 }
 
-async fn server_socket(hub: Arc<Hub>, key: String, _slot: Slot, mut socket: WebSocket) {
+async fn server_socket(
+    hub: Arc<Hub>,
+    key: String,
+    address: String,
+    _slot: Slot,
+    mut socket: WebSocket,
+) {
     let (tx, mut rx) = mpsc::channel(SERVER_QUEUE);
-    let id = hub.live.add_server(&key, tx);
+    let id = hub.live.add_server(&key, &address, tx);
     let ping_secs = hub.cfg.live_ping_secs.max(1);
     let hello = HubToServer::Hello {
         connection_id: hex::encode(rand::random::<[u8; 12]>()),
@@ -890,7 +931,8 @@ fn server_frame(hub: &Hub, key: &str, id: u64, frame: ServerToHub) {
             },
         ),
         ServerToHub::Dashboard { snapshot } => {
-            if hub.live.set_snapshot(key, id, snapshot) {
+            // Copied out for browsers only when one is watching.
+            if hub.live.set_snapshot(key, id, snapshot) && hub.live.has_browser(key) {
                 hub.live.push_key_browsers(key, hub.live.dashboard(key));
             }
         }
