@@ -179,6 +179,7 @@ async fn attached_skills(db: &Db, assistant: &AssistantRef) -> SkillResult<Vec<P
 pub async fn publish_plan(db: &Db, assistant: &AssistantRef) -> SkillResult<Value> {
     let a = assistant.assistant();
     let all_sources = db.list_skill_sources().await?;
+    let previous = previous_publish(db, assistant, &all_sources).await?;
     let teams: Vec<Value> = member_teams(db)
         .await?
         .into_iter()
@@ -202,6 +203,102 @@ pub async fn publish_plan(db: &Db, assistant: &AssistantRef) -> SkillResult<Valu
         "public_source": public,
         "skills": attached_skills(db, assistant).await?,
         "memory": memory_items::export_preview(db, assistant).await?,
+        "previous": previous,
+    }))
+}
+
+/// The choices of the last publish of this assistant (so "Publish new
+/// version" starts from them) with suggested changelog lines; `null` when
+/// it was never published.
+async fn previous_publish(
+    db: &Db,
+    assistant: &AssistantRef,
+    all: &[SkillSourceRow],
+) -> SkillResult<Value> {
+    let a = assistant.assistant();
+    let Some(last) = db
+        .assistant_publications(&a.id)
+        .await?
+        .into_iter()
+        .find(|p| p.unpublished_at.is_none())
+    else {
+        return Ok(Value::Null);
+    };
+    let (mut body, mut summary) = (PresetBody::default(), String::new());
+    if let Some(row) = db
+        .find_skill(None, &last.preset_name)
+        .await?
+        .filter(|r| row_kind(r) == Kind::Assistant)
+        && let Some(v) = db.get_skill_version(&row.id, &last.version).await?
+    {
+        body = format::parse_preset_body(&v.body);
+        summary = row.description;
+    }
+    let (scope, team_id) = match all.iter().find(|s| s.id == last.target_source_id) {
+        Some(s) if s.kind == "team" => ("team", s.team_id.clone()),
+        Some(_) => ("public", None),
+        None => ("private", None),
+    };
+    let share = |source: &DepSource| match source {
+        DepSource::Hub => ("public", None),
+        DepSource::Team(t) => ("team", Some(t.clone())),
+        DepSource::Local => ("private", None),
+    };
+    let deps = body.dependencies().unwrap_or_default();
+    let attached = attached_skills(db, assistant).await?;
+    let skills: Vec<Value> = attached
+        .iter()
+        .map(|s| {
+            match deps
+                .iter()
+                .find(|d| d.kind == DepKind::Skill && d.name == s.name)
+            {
+                Some(d) => {
+                    let (scope, team) = share(&d.source);
+                    json!({ "id": s.id, "scope": scope, "team_id": team })
+                }
+                None => json!({ "id": s.id, "scope": "out" }),
+            }
+        })
+        .collect();
+    let memory = match deps.iter().find(|d| d.kind == DepKind::Memory) {
+        Some(d) => {
+            let (scope, team) = share(&d.source);
+            json!({ "scope": scope, "team_id": team })
+        }
+        None => json!({ "scope": "out" }),
+    };
+    let mut changes = Vec::new();
+    if !body.job.trim().is_empty() && body.job.trim() != a.job.trim() {
+        changes.push("New job text".to_string());
+    }
+    for s in &attached {
+        match deps
+            .iter()
+            .find(|d| d.kind == DepKind::Skill && d.name == s.name)
+        {
+            None => changes.push(format!("Adds skill {} {}", s.name, s.version)),
+            Some(d) if d.version != s.version => {
+                changes.push(format!("{} {} → {}", s.name, d.version, s.version))
+            }
+            Some(_) => {}
+        }
+    }
+    for d in deps.iter().filter(|d| d.kind == DepKind::Skill) {
+        if !attached.iter().any(|s| s.name == d.name) {
+            changes.push(format!("Drops skill {}", d.name));
+        }
+    }
+    changes.truncate(format::MAX_CHANGES);
+    Ok(json!({
+        "preset_name": last.preset_name,
+        "version": last.version,
+        "scope": scope,
+        "team_id": team_id,
+        "summary": summary,
+        "skills": skills,
+        "memory": memory,
+        "changes": changes,
     }))
 }
 
@@ -249,6 +346,9 @@ pub struct PublishInput {
     pub skills: Vec<SkillChoice>,
     #[serde(default)]
     pub memory: Option<MemoryChoice>,
+    /// The changelog lines of this version.
+    #[serde(default)]
+    pub changes: Vec<String>,
 }
 
 /// A local skill that has to be published before the preset.
@@ -279,6 +379,7 @@ struct Planned {
     slug: String,
     summary: String,
     preset: PresetBody,
+    changes: Vec<String>,
     /// Why it can't go out as chosen.
     problems: Vec<Value>,
 }
@@ -517,6 +618,13 @@ async fn plan_publish(
 
     let title: String = a.name.trim().to_string();
     let slug = super::presets::slugify_or(&title, "assistant");
+    let changes: Vec<String> = input
+        .changes
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    format::changelog(&sources::with_changes("---\n---\n", &changes)).map_err(bad)?;
     let summary = match input.summary.trim() {
         "" => format!("The assistant {title}."),
         s => s.to_string(),
@@ -615,7 +723,7 @@ async fn plan_publish(
         }
     }
     if preset_target.is_some() {
-        let meta = format!("{slug}\n{summary}\n{title}");
+        let meta = format!("{slug}\n{summary}\n{title}\n{}", changes.join("\n"));
         let findings = guard::check_document(db, &meta, &preset.job).await;
         if !findings.is_empty() {
             problems.push(json!({
@@ -637,6 +745,7 @@ async fn plan_publish(
         slug,
         summary,
         preset,
+        changes,
         problems,
     })
 }
@@ -849,6 +958,7 @@ async fn push(
     name: &str,
     version: &str,
     target: &SkillSourceRow,
+    changes: &[String],
 ) -> SkillResult<Option<String>> {
     let row = db
         .get_skill(id, kind)
@@ -874,7 +984,8 @@ async fn push(
     {
         return Ok(None);
     }
-    let out = super::publish(db, data_dir, actor, kind, id, &target.id).await?;
+    let out =
+        super::publish_with_changes(db, data_dir, actor, kind, id, &target.id, changes).await?;
     Ok(out["url"].as_str().map(str::to_string))
 }
 
@@ -924,7 +1035,8 @@ pub async fn publish(
                 &up.id,
                 &up.name,
                 &up.version,
-                &up.target
+                &up.target,
+                &[],
             )
             .await
         );
@@ -958,7 +1070,8 @@ pub async fn publish(
                     &id,
                     &name,
                     &version,
-                    target
+                    target,
+                    &[],
                 )
                 .await
             );
@@ -1008,13 +1121,30 @@ pub async fn publish(
                 &id,
                 &name,
                 &version,
-                target
+                target,
+                &p.changes,
             )
             .await
         );
         published.push(json!({
             "kind": "assistant", "name": name, "version": version, "to": target.name,
         }));
+    }
+    // What this server published for the assistant, for its Versions tab.
+    let record = crate::db::crud::assistant_versions::Publication {
+        assistant_id: assistant.assistant().id.clone(),
+        preset_name: name.clone(),
+        version: version.clone(),
+        target_source_id: p
+            .preset_target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default(),
+        published_at: chrono::Utc::now().to_rfc3339(),
+        unpublished_at: None,
+    };
+    if let Err(e) = db.add_assistant_publication(record).await {
+        tracing::warn!("publish: recording the publication failed: {e:#}");
     }
     Ok(json!({
         "preset": {
@@ -1052,10 +1182,10 @@ pub struct PlanPart {
     pub notes: Option<Vec<MemoryNote>>,
     /// The skill already here (what "keep" attaches).
     #[serde(skip)]
-    local_id: Option<String>,
+    pub(crate) local_id: Option<String>,
     /// Where to subscribe from.
     #[serde(skip)]
-    source_id: Option<String>,
+    pub(crate) source_id: Option<String>,
 }
 
 /// What installing a preset would do here.
@@ -1574,6 +1704,10 @@ pub async fn install(
         &plan.version,
     )
     .await?;
+    // What it was installed from, for "edited here" and the next update.
+    if let Err(e) = super::versions::record_base(db, &assistant.id, &plan).await {
+        tracing::warn!("bundle install: recording the base version: {e}");
+    }
     crate::routes::assistants::notify_roster_changed(state).await;
     if let Err(r) = crate::routes::assistants::refresh_prompts(state).await {
         tracing::warn!("bundle install: refreshing prompts: {}", r.status());

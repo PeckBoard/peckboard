@@ -28,6 +28,9 @@ const STEP_LABEL: Record<Step, string> = {
   check: 'Check & publish',
 }
 const MAX_SUMMARY = 200
+// The server's limits (`format::MAX_CHANGES`, `MAX_CHANGE_CHARS`).
+const MAX_CHANGES = 12
+const MAX_CHANGE_CHARS = 200
 
 /** One choice a part offers. `key` is unique in its list (`team:<id>`). */
 interface Opt {
@@ -140,6 +143,7 @@ export default function PublishAssistantWizard({
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<PublishResult | null>(null)
   const [failure, setFailure] = useState<PublishFailure | null>(null)
+  const [changes, setChanges] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -150,6 +154,17 @@ export default function PublishAssistantWizard({
         setTicked(p.memory.map((n) => n.include))
         const linked = p.teams.find((t) => t.source_id)
         if (linked) setTeamId(linked.id)
+        // Published before: start from what was chosen then.
+        const last = p.previous
+        if (!last) return
+        const key = (c: { scope: Share; team_id?: string | null }) =>
+          c.scope === 'team' ? `team:${c.team_id}` : c.scope
+        setScope(last.scope)
+        if (last.team_id) setTeamId(last.team_id)
+        setSummary(last.summary)
+        setSkillPick(Object.fromEntries(last.skills.map((s) => [s.id, key(s)])))
+        setMemoryPick(key(last.memory))
+        setChanges(last.changes.join('\n'))
       })
       .catch((e: unknown) => !cancelled && setLoadError(e instanceof Error ? e.message : String(e)))
     return () => {
@@ -232,10 +247,26 @@ export default function PublishAssistantWizard({
   const at = Math.max(0, steps.indexOf(step))
   const keptNotes = (plan?.memory ?? []).filter((_, i) => ticked[i])
 
+  // A changelog goes out with a team or public version; a private preset
+  // keeps none, so the field is only offered for those.
+  const askChanges = !!plan?.previous && scope !== 'private'
+  const changeLines = askChanges
+    ? changes
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+    : []
+  const changesErr =
+    changeLines.length > MAX_CHANGES
+      ? `Use ${MAX_CHANGES} lines or fewer`
+      : changeLines.some((l) => l.length > MAX_CHANGE_CHARS)
+        ? `Keep each line to ${MAX_CHANGE_CHARS} characters`
+        : ''
   const input = (): PublishInput => ({
     scope,
     team_id: scope === 'team' ? teamId : undefined,
     summary: summary.trim(),
+    changes: askChanges ? changeLines : undefined,
     skills: (plan?.skills ?? []).map((s) => {
       const c = skillChoice(s)
       return { id: s.id, scope: c.scope, team_id: c.teamId }
@@ -346,6 +377,7 @@ export default function PublishAssistantWizard({
     const unlinked = plan.teams.filter((t) => !t.source_id)
     if (scope === 'team' && !team) reason = 'Choose a team'
     else if (summary.length > MAX_SUMMARY) reason = `Use ${MAX_SUMMARY} characters or fewer`
+    else if (changesErr) reason = 'Shorten what changed'
     const options: { id: Scope; label: string; hint: ReactNode; off?: string }[] = [
       { id: 'private', label: 'Only me', hint: 'Stays on this server as a private preset.' },
       {
@@ -428,6 +460,23 @@ export default function PublishAssistantWizard({
             message={summary.length > MAX_SUMMARY ? `Use ${MAX_SUMMARY} characters or fewer` : ''}
           />
         </div>
+        {askChanges && plan.previous && (
+          <div className="form-field">
+            <label className="form-label" htmlFor="bundle-changes">
+              What changed since v{plan.previous.version}
+            </label>
+            <textarea
+              id="bundle-changes"
+              className="form-input"
+              rows={4}
+              value={changes}
+              onChange={(e) => setChanges(e.target.value)}
+              data-testid="bundle-changes"
+            />
+            <p className="form-hint">One line per change. People see this before they update.</p>
+            <FieldError message={changesErr} testId="bundle-changes-error" />
+          </div>
+        )}
       </>
     )
   } else if (step === 'parts') {

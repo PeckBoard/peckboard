@@ -131,6 +131,13 @@ impl BoxIdentity {
             .to_bytes()
     }
 
+    /// Sign a skills-hub yank (unpublish) of `name@version`:
+    /// `"peckboard-skills-yank-v1\n" + nonce + "\n" + name + "@" + version`.
+    pub fn sign_skills_yank(&self, nonce: &str, name: &str, version: &str) -> [u8; 64] {
+        self.signing
+            .sign(format!("{SKILLS_YANK_CONTEXT}{nonce}\n{name}@{version}").as_bytes())
+            .to_bytes()
+    }
     /// Sign one signed-header skills-hub request (see
     /// [`skills_request_message`]).
     pub fn sign_request(
@@ -184,7 +191,7 @@ impl BoxIdentity {
 pub const LIVE_HANDSHAKE_CONTEXT: &str = "peckboard-live-v1\n";
 
 const SKILLS_PUBLISH_CONTEXT: &str = "peckboard-skills-publish-v1\n";
-
+const SKILLS_YANK_CONTEXT: &str = "peckboard-skills-yank-v1\n";
 /// What a box signs to publish a skill to the hub (skills.peckboard.com):
 /// `"peckboard-skills-publish-v1\n" + nonce + "\n" + hex(sha256(SKILL.md))`.
 pub fn skills_publish_message(nonce: &str, skill_sha256_hex: &str) -> Vec<u8> {

@@ -260,6 +260,7 @@ test('add, switch between, rename and delete assistants', async ({ request, page
   await dialog.getByTestId('assistant-delete').click()
   const confirm = page.getByTestId('assistant-delete-confirm')
   await expect(confirm).toContainText('Delete Max?')
+  await confirm.getByTestId('assistant-delete-name').fill('Max')
   await confirm.getByTestId('confirm-dialog-confirm').click()
   await expect(chipName).toHaveText(defaultName)
   // The page moves to the default assistant first, then deletes.
@@ -532,9 +533,10 @@ test('deleting an assistant says its scheduled task moves to the default one, an
     await page.getByTestId('assistant-dialog').getByTestId('assistant-delete').click()
     const confirm = page.getByTestId('assistant-delete-confirm')
     // What is lost, and what moves.
-    await expect(confirm).toContainText('conversation, topics and memory are deleted')
+    await expect(confirm).toContainText('conversation and topics are deleted')
     await expect(confirm).toContainText('Its 1 scheduled task')
     await expect(confirm).toContainText(`to ${def.name}.`)
+    await confirm.getByTestId('assistant-delete-name').fill('Nova')
     await confirm.getByTestId('confirm-dialog-confirm').click()
     await expect(confirm).toBeHidden()
     await expect(chipName).toHaveText(def.name)

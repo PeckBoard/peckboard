@@ -293,6 +293,12 @@ pub(crate) const LOOKUP_INDEXES: &[(&str, &str, &[&str], &str)] = &[
         &["created_at"],
         "(created_at)",
     ),
+    (
+        "idx_assistant_snapshots_assistant",
+        "assistant_snapshots",
+        &["assistant_id", "kind", "created_at"],
+        "(assistant_id, kind, created_at)",
+    ),
 ];
 
 /// Mirror of `1795810000_lookup_indexes` for a DB that skipped it. `CREATE

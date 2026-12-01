@@ -194,6 +194,7 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
             scope: Share::Public,
             team_id: None,
         }],
+        changes: Vec::new(),
         memory: Some(MemoryChoice {
             scope: Share::Team,
             team_id: Some(TEAM.into()),
@@ -330,6 +331,7 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
             scope: Share::Public,
             team_id: None,
         }],
+        changes: Vec::new(),
         memory: Some(MemoryChoice {
             scope: Share::Public,
             team_id: None,
@@ -381,6 +383,7 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
             scope: Share::Private,
             team_id: None,
         }],
+        changes: Vec::new(),
         memory: None,
     };
     let out = bundles::publish(&publisher.db, &data_dir, &admin(), &home, &private)

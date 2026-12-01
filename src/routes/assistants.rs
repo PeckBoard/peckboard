@@ -31,9 +31,15 @@
 //!   replace its skills (its skill groups stay)
 //!
 //! An assistant's voice session is made when it is created
+//! - Versions (`service::skills::versions`): `GET .../versions`,
+//!   `GET .../update-plan?version=`, `POST .../update`,
+//!   `POST .../backups/{backup}/restore`, `POST .../unpublish`,
+//!   `GET .../delete-plan`, `POST .../delete {remove_skills, keep_memory,
+//!   unpublish}`
+//!
+//! An assistant's voice session is made when it is created
 //! (`routes::voice::create_assistant_session`); when that is not possible
 //! yet (no folder), the first `POST /api/voice/session {"assistant": id}`
-//! makes it.
 
 use std::sync::Arc;
 
@@ -57,7 +63,7 @@ use crate::routes::voice::{
     create_assistant_session, ensure_assistant_session, error_text, lock_voice_sessions,
 };
 use crate::service::assistants::AssistantRef;
-use crate::service::skills::{Actor, SkillError, bundles, presets};
+use crate::service::skills::{Actor, SkillError, bundles, presets, versions};
 use crate::state::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -70,6 +76,16 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/assistants/{id}/publish-plan", get(publish_plan))
         .route("/api/assistants/{id}/publish/check", post(publish_check))
+        .route("/api/assistants/{id}/versions", get(versions_view))
+        .route("/api/assistants/{id}/update-plan", get(update_plan))
+        .route("/api/assistants/{id}/update", post(apply_update))
+        .route(
+            "/api/assistants/{id}/backups/{backup}/restore",
+            post(restore_backup),
+        )
+        .route("/api/assistants/{id}/unpublish", post(unpublish_version))
+        .route("/api/assistants/{id}/delete-plan", get(delete_plan))
+        .route("/api/assistants/{id}/delete", post(delete_with_options))
         .route("/api/assistants/{id}/publish", post(publish_bundle))
         .route("/api/assistant-presets/bundle", get(bundle_plan))
         .route("/api/assistant-presets/install", post(bundle_install))
@@ -130,7 +146,16 @@ pub const ASSISTANTS_CHANGED_EVENT: &str = "assistants-changed";
 /// `session_id`, like `views-changed`, so it reaches tabs that are not
 /// subscribed to any assistant's session.
 pub(crate) async fn notify_roster_changed(state: &AppState) {
-    let users = match state.db.list_users().await {
+    send_roster_changed(&state.db, &state.broadcaster).await;
+}
+
+/// [`notify_roster_changed`] for a caller without the app state (the
+/// update poller).
+pub(crate) async fn send_roster_changed(
+    db: &crate::db::Db,
+    broadcaster: &crate::ws::broadcaster::Broadcaster,
+) {
+    let users = match db.list_users().await {
         Ok(users) => users,
         Err(e) => {
             tracing::warn!("assistants-changed: listing users failed: {e}");
@@ -138,7 +163,7 @@ pub(crate) async fn notify_roster_changed(state: &AppState) {
         }
     };
     for u in users.iter().filter(|u| u.role == "admin") {
-        state.broadcaster.send_to_user(
+        broadcaster.send_to_user(
             &u.id,
             crate::ws::broadcaster::UserAudience::AllTabs,
             crate::ws::broadcaster::WsEvent {
@@ -149,7 +174,6 @@ pub(crate) async fn notify_roster_changed(state: &AppState) {
         );
     }
 }
-
 /// How many Assistant-target repeating tasks `a` performs: those naming it,
 /// and for the default also those naming no assistant (or a deleted one).
 fn scheduled_tasks(a: &Assistant, tasks: &[RepeatingTask], roster: &[Assistant]) -> usize {
@@ -215,6 +239,13 @@ async fn to_json(state: &AppState, a: &Assistant) -> serde_json::Value {
     v["waiting_items"] = waiting_items.into();
     v["working"] = working.into();
     v["scheduled_tasks"] = scheduled_tasks(a, &tasks, &roster).into();
+    // From the last look only; nothing remote is asked here.
+    if a.origin_slug.is_some()
+        && let Ok(s) =
+            crate::service::skills::versions::status(&state.db, &state.config.data_dir, a).await
+    {
+        v["update_available"] = s.update_available.into();
+    }
     v
 }
 
@@ -258,6 +289,19 @@ struct CreateBody {
     icon: Option<String>,
     #[serde(default)]
     template: Option<String>,
+    /// The preset the form was filled from, so its later versions can be
+    /// offered.
+    #[serde(default)]
+    from_preset: Option<FromPreset>,
+}
+
+#[derive(Deserialize)]
+struct FromPreset {
+    #[serde(default)]
+    source_id: Option<String>,
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
 }
 
 async fn create(
@@ -299,11 +343,49 @@ async fn create(
     if let Err(r) = refresh_prompts(&state).await {
         return r;
     }
+    if let Some(p) = &body.from_preset {
+        record_origin(&state, &created.id, p).await;
+        if let Ok(Some(row)) = state.db.get_assistant(&created.id).await {
+            created = row;
+        }
+    }
     let mut out = to_json(&state, &created).await;
     if let Some(w) = warning {
         out["warning"] = w.into();
     }
     (StatusCode::CREATED, Json(out)).into_response()
+}
+
+/// Remember which preset version a hand-filled assistant came from. A
+/// failure only means no updates are offered for it.
+async fn record_origin(state: &AppState, id: &str, p: &FromPreset) {
+    let source = p.source_id.as_deref().filter(|s| !s.is_empty());
+    let plan = match bundles::plan(
+        &state.db,
+        &state.config.data_dir,
+        source,
+        &p.name,
+        p.version.as_deref(),
+    )
+    .await
+    {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::warn!("new assistant: reading the preset {}: {e}", p.name);
+            return;
+        }
+    };
+    if let Err(e) = state
+        .db
+        .set_assistant_origin(id, source, &plan.name, &plan.version)
+        .await
+    {
+        tracing::warn!("new assistant: recording the preset: {e:#}");
+        return;
+    }
+    if let Err(e) = versions::record_base(&state.db, id, &plan).await {
+        tracing::warn!("new assistant: recording the base version: {e}");
+    }
 }
 
 /// Present-and-null clears a field; absent leaves it alone.
@@ -846,6 +928,189 @@ async fn bundle_install(
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => preset_err(e),
     }
+}
+// ── Versions, update, restore, delete ────────────────────────────────────
+
+async fn assistant_row(state: &AppState, id: &str) -> Result<Assistant, Response> {
+    match state.db.get_assistant(id).await {
+        Ok(Some(a)) => Ok(a),
+        Ok(None) => Err(err(StatusCode::NOT_FOUND, "no such assistant")),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+fn answer(r: Result<serde_json::Value, SkillError>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+/// `GET /api/assistants/{id}/versions`.
+async fn versions_view(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let a = match assistant_row(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    answer(versions::view(&state.db, &state.config.data_dir, &a).await)
+}
+
+#[derive(Deserialize)]
+struct VersionQuery {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// `GET /api/assistants/{id}/update-plan?version=`.
+async fn update_plan(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<VersionQuery>,
+) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match versions::update_plan(&state.db, &state.config.data_dir, &a, q.version.as_deref()).await {
+        Ok(plan) => Json(plan).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+/// `POST /api/assistants/{id}/update`.
+async fn apply_update(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<versions::UpdateInput>,
+) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    answer(versions::apply(&state, &preset_actor(&user), &a, &body).await)
+}
+
+/// `POST /api/assistants/{id}/backups/{backup}/restore`.
+async fn restore_backup(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path((id, backup)): Path<(String, String)>,
+) -> Response {
+    let a = match assistant_ref(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    answer(versions::restore(&state, &preset_actor(&user), &a, &backup).await)
+}
+
+#[derive(Deserialize)]
+struct UnpublishBody {
+    version: String,
+    source_id: String,
+}
+
+/// `POST /api/assistants/{id}/unpublish`: one version this server published
+/// for this assistant.
+async fn unpublish_version(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<UnpublishBody>,
+) -> Response {
+    let published = match state.db.assistant_publications(&id).await {
+        Ok(list) => list,
+        Err(e) => return internal(e),
+    };
+    let Some(p) = published.into_iter().find(|p| {
+        p.version == body.version
+            && p.target_source_id == body.source_id
+            && !p.target_source_id.is_empty()
+    }) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "this PeckBoard did not publish that version",
+        );
+    };
+    answer(
+        versions::unpublish(
+            &state.db,
+            &state.config.data_dir,
+            &preset_actor(&user),
+            &p.target_source_id,
+            crate::service::skills::Kind::Assistant,
+            &p.preset_name,
+            &p.version,
+        )
+        .await
+        .map(|()| serde_json::json!({ "unpublished": p.version })),
+    )
+}
+
+/// `GET /api/assistants/{id}/delete-plan`.
+async fn delete_plan(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let a = match assistant_row(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match versions::delete_plan(&state.db, &a).await {
+        Ok(plan) => Json(plan).into_response(),
+        Err(e) => preset_err(e),
+    }
+}
+
+/// `POST /api/assistants/{id}/delete`: [`remove`] with the choices of the
+/// delete dialog.
+async fn delete_with_options(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(options): Json<versions::DeleteOptions>,
+) -> Response {
+    let a = match assistant_row(&state, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if a.is_default {
+        return assistant_err(is_default_error(&a));
+    }
+    let actor = preset_actor(&user);
+    let leaving = match versions::before_delete(
+        &state.db,
+        &state.config.data_dir,
+        &actor,
+        &a,
+        &options,
+    )
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => return preset_err(e),
+    };
+    let response = remove(State(state.clone()), Path(id)).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    let removed = versions::after_delete(&state.db, &actor, &leaving.skills).await;
+    let moved = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_default();
+    if !removed.is_empty() || leaving.memory_item.is_some() {
+        state
+            .broadcaster
+            .broadcast(crate::ws::broadcaster::WsEvent {
+                event_type: crate::service::website::SKILLS_CHANGED_EVENT.into(),
+                session_id: String::new(),
+                data: serde_json::json!({}),
+            });
+    }
+    let mut out = moved;
+    out["removed_skills"] = removed.into();
+    out["memory_item"] = leaving.memory_item.into();
+    out["unpublished"] = leaving.unpublished.into();
+    Json(out).into_response()
 }
 #[cfg(test)]
 mod tests {

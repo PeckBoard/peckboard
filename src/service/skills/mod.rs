@@ -28,6 +28,9 @@ pub mod memory_items;
 pub mod presets;
 pub mod session;
 pub mod sources;
+pub mod versions;
+#[cfg(test)]
+mod versions_tests;
 pub mod web_login;
 
 use std::collections::{BTreeMap, HashMap};
@@ -1151,6 +1154,21 @@ pub async fn publish(
     id: &str,
     target_source_id: &str,
 ) -> SkillResult<serde_json::Value> {
+    publish_with_changes(db, data_dir, actor, kind, id, target_source_id, &[]).await
+}
+
+/// [`publish`] with a changelog (frontmatter `changes:`, see
+/// [`format::changelog`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_with_changes(
+    db: &Db,
+    data_dir: &Path,
+    actor: &Actor,
+    kind: Kind,
+    id: &str,
+    target_source_id: &str,
+    changes: &[String],
+) -> SkillResult<serde_json::Value> {
     let s = row_or_404(db, kind, id).await?;
     actor.require_editor(&s)?;
     let target = source_or_404(db, target_source_id).await?;
@@ -1178,12 +1196,15 @@ pub async fn publish(
     };
     // Body lines are reported as the user wrote them; frontmatter fields
     // (name, description, tags, groups) are line 0.
+    let document = sources::with_changes(&format::serialize_skill(&doc), changes);
+    format::changelog(&document).map_err(bad)?;
     let meta = format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         doc.name,
         doc.description,
         doc.tags.join(" "),
-        doc.groups.join(" ")
+        doc.groups.join(" "),
+        changes.join(" ")
     );
     let findings = guard::check_document(db, &meta, &doc.body).await;
     if !findings.is_empty() {
@@ -1207,8 +1228,9 @@ pub async fn publish(
                 .map(|g| cat.group_view(g))
                 .collect();
             let doc2 = doc.clone();
+            let text2 = document.clone();
             let committed = sources::team_write(db, data_dir, &target, move |repo| {
-                sources::write_skill(repo, &doc2)
+                sources::write_text(repo, &doc2, &text2)
                     .map_err(|e| anyhow::Error::new(ConflictErr(e.to_string())))?;
                 for g in &local_groups {
                     let path = repo.join("groups").join(format!("{}.json", g.slug));
@@ -1258,7 +1280,7 @@ pub async fn publish(
                 &identity,
                 &doc.name,
                 &doc.version,
-                &format::serialize_skill(&doc),
+                &document,
             )
             .await?;
             Ok(serde_json::json!({

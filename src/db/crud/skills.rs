@@ -548,6 +548,16 @@ impl Db {
         .await
     }
 
+    /// Every session's assignments, for "who else uses this skill".
+    pub async fn list_all_session_skills(&self) -> anyhow::Result<Vec<SessionSkillRow>> {
+        self.with_conn(move |conn| {
+            session_skills::table
+                .select(SessionSkillRow::as_select())
+                .load(conn)
+                .map_err(Into::into)
+        })
+        .await
+    }
     /// Replace a session's assignments with exactly `skill_ids` + `group_ids`
     /// (duplicates collapse), atomically. Unknown ids fail the FK check and
     /// roll the whole replacement back.

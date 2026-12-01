@@ -141,7 +141,7 @@ pub async fn combined(state: &AppState) -> Value {
     match state.db.held_website_actions().await {
         Ok(rows) => {
             for row in rows.iter().filter(|r| r.created_at >= oldest) {
-                items.push(json!({
+                let mut item = json!({
                     "type": "action",
                     "id": row.id,
                     "kind": row.kind,
@@ -149,7 +149,12 @@ pub async fn combined(state: &AppState) -> Value {
                     "site": row.site,
                     "browser": row.browser,
                     "created_at": row.created_at,
-                }));
+                });
+                let targets = super::exec::update_targets(state, &row.params).await;
+                if !targets.is_empty() {
+                    item["assistants"] = targets.into();
+                }
+                items.push(item);
             }
         }
         Err(e) => tracing::debug!("website requests: actions: {e:#}"),

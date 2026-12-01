@@ -897,6 +897,11 @@ mod tests {
                 "idx_website_actions_created",
                 "SELECT id FROM website_actions ORDER BY created_at DESC LIMIT 50",
             ),
+            (
+                "idx_assistant_snapshots_assistant",
+                "SELECT id FROM assistant_snapshots WHERE assistant_id = 'x' AND kind = 'backup' \
+                 ORDER BY created_at DESC",
+            ),
         ];
         assert_eq!(
             cases.len(),

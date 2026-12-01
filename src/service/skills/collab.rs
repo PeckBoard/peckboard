@@ -777,8 +777,21 @@ pub fn spawn_poller(db: Db, data_dir: PathBuf, broadcaster: Arc<Broadcaster>, pu
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let mut tick = tokio::time::interval(POLL_EVERY);
+        let mut round = 0u32;
         loop {
             tick.tick().await;
+            // Newer versions of presets assistants came from: half-hourly,
+            // and only asked, never installed.
+            if round.is_multiple_of(6) {
+                match super::versions::check_updates(&db, &data_dir).await {
+                    Ok(true) => {
+                        crate::routes::assistants::send_roster_changed(&db, &broadcaster).await;
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::debug!("assistant updates: {e}"),
+                }
+            }
+            round = round.wrapping_add(1);
             // With the live channel up, requests are pushed (and polled
             // seldom there).
             if !crate::service::website::runtime(&data_dir).connected()

@@ -165,9 +165,11 @@ async fn confirm(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
+    // The admin's choices, for an action with a dialog (assistant update).
+    answers: Option<Json<serde_json::Value>>,
 ) -> Result<Response, Response> {
     require_admin(&user)?;
-    let result = gate::confirm(&state, &id, &user.user_id)
+    let result = gate::confirm(&state, &id, &user.user_id, answers.map(|j| j.0))
         .await
         .map_err(gate_error)?;
     Ok(Json(result).into_response())

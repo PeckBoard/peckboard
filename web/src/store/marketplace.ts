@@ -68,6 +68,8 @@ export interface ActionItem {
   browser: string
   /** Unix seconds. */
   created_at: number
+  /** An assistant preset update: the assistants here it would change. */
+  assistants?: { id: string; name: string }[]
 }
 
 export type RequestItem = SignInItem | InstallItem | JoinItem | ActionItem
@@ -237,6 +239,8 @@ interface MarketplaceState {
       choices?: Record<string, 'keep' | 'take'>
       /** A memory item: the assistant whose notes it joins. */
       assistantId?: string
+      /** A held action: the choices made in its dialog. */
+      answers?: unknown
     },
   ) => Promise<DecideOutcome>
   loadActivity: () => Promise<void>
@@ -372,6 +376,7 @@ export const useMarketplaceStore = create<MarketplaceState>((set, get) => ({
         await send(
           `/api/hub-web/actions/${encodeURIComponent(r.id)}/${accept ? 'confirm' : 'decline'}`,
           'POST',
+          accept ? opts?.answers : undefined,
         ),
       )
       // A confirmed action that could not be done is no longer waiting

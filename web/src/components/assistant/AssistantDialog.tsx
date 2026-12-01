@@ -9,7 +9,9 @@ import {
 import { getSpeechEngine, type VoiceOption } from '../../voice/engine'
 import { isKokoroVoice, isServerVoice, isStudioVoice } from '../../voice/kokoro'
 import { foldAssistantName, isReservedAssistantName } from '../../voice/assistantName'
-import ConfirmDialog from '../ConfirmDialog'
+import AssistantDeleteDialog from './AssistantDeleteDialog'
+import AssistantVersionsTab from './AssistantVersionsTab'
+import type { DeleteOptions } from '../../store/assistantVersions'
 import FieldError from '../FieldError'
 import Modal from '../Modal'
 import { originLabel, presetTemplateKey } from '../../store/assistantPresets'
@@ -53,6 +55,12 @@ function nameProblem(raw: string, others: AssistantInfo[]): string {
  *  (to check whether it brings skills or memory). */
 export type PresetStart = Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'> &
   Partial<Pick<AssistantTemplate, 'origin' | 'source_id' | 'version'>>
+
+/** What the new assistant records so later versions can be offered. */
+function draftPreset(t: PresetStart): AssistantDraft['from_preset'] {
+  const ref = bundleRef(t)
+  return ref ? { source_id: ref.sourceId, name: ref.name, version: ref.version } : undefined
+}
 
 interface Props {
   /** The assistant to edit; `null` adds a new one. */
@@ -116,7 +124,14 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   const [previewError, setPreviewError] = useState('')
   const [voices, setVoices] = useState<VoiceOption[]>(() => getSpeechEngine().getVoices())
   // Edit mode only: the Skills and Memory tabs, and what they show.
-  const [tab, setTab] = useState<'general' | 'skills' | 'memory'>('general')
+  const [tab, setTab] = useState<'general' | 'skills' | 'memory' | 'versions'>('general')
+  // Adding: the preset the form was filled from.
+  const [fromPreset, setFromPreset] = useState(() =>
+    startFrom ? draftPreset(startFrom) : undefined,
+  )
+  // Bumped after publishing, so the Versions tab reads its list again.
+  const [publishedCount, setPublishedCount] = useState(0)
+  const hasUpdate = assistants.some((a) => a.id === assistant?.id && a.update_available)
   const [bundle, setBundle] = useState<AssistantSkills | null>(null)
   const [bundlePlan, setBundlePlan] = useState<BundlePlan | null>(null)
   const [checkingBundle, setCheckingBundle] = useState(false)
@@ -153,9 +168,10 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
 
   /** Fill the form from a gallery card or a preset picked in the browser.
    *  The assistant records the preset's slug (a built-in has only its id). */
-  const applyTemplate = (t: Pick<AssistantTemplate, 'id' | 'job' | 'color' | 'name' | 'slug'>) => {
+  const applyTemplate = (t: PresetStart) => {
     setPickedId(t.id)
     setTemplate(presetTemplateKey({ id: t.id, slug: t.slug ?? null }))
+    setFromPreset(draftPreset(t))
     setJob(t.job)
     setColor(t.color)
     // Keep a name the user already typed; suggest one otherwise, unless taken.
@@ -223,7 +239,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       job: job.trim(),
       voice: voice || null,
       color,
-      ...(assistant ? {} : { template }),
+      ...(assistant ? {} : { template, ...(fromPreset ? { from_preset: fromPreset } : {}) }),
       ...(makeDefault ? { is_default: true } : {}),
     }
     void saveAssistant(assistant?.id ?? null, draft).then((err) => {
@@ -238,15 +254,25 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
     })
   }
 
-  const remove = () => {
+  const remove = (options: DeleteOptions) => {
     if (!assistant) return
     setBusy(true)
     setDeleteError(null)
-    void deleteAssistant(assistant.id).then((err) => {
+    void deleteAssistant(assistant.id, options).then((err) => {
       setBusy(false)
       if (err) setDeleteError(err)
       else onClose()
     })
+  }
+
+  /** An update or a restore changed the saved job and skills: show them, so
+   *  saving the General tab cannot put the old job back. */
+  const afterVersionChange = () => {
+    void loadAssistants().then(() => {
+      const row = useVoiceStore.getState().assistants.find((a) => a.id === assistantId)
+      if (row) setJob(row.job)
+    })
+    loadBundle()
   }
 
   if (confirmDelete && assistant) {
@@ -260,16 +286,13 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       ? ` Its ${moved} ${tasks + updates === 1 ? 'moves' : 'move'} to ${defaultName}.`
       : ''
     return (
-      <ConfirmDialog
-        title={`Delete ${assistant.name}?`}
-        message={`${assistant.name}'s conversation, topics and memory are deleted with it.${moves} This can't be undone.`}
-        confirmLabel="Delete"
-        danger
+      <AssistantDeleteDialog
+        assistantId={assistant.id}
+        assistantName={row.name}
+        moves={moves}
         busy={busy}
-        busyLabel="Deleting…"
         error={deleteError}
-        testId="assistant-delete-confirm"
-        onConfirm={remove}
+        onDelete={remove}
         onCancel={() => setConfirmDelete(false)}
       />
     )
@@ -307,6 +330,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
               ['general', 'General', null],
               ['skills', 'Skills', bundle ? bundle.skills.length : null],
               ['memory', 'Memory', bundle ? bundle.memory.recent + bundle.memory.notes : null],
+              ['versions', 'Versions', hasUpdate ? 'New' : null],
             ] as const
           ).map(([key, label, count]) => (
             <button
@@ -584,7 +608,15 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       )}
       {assistant && tab !== 'general' && (
         <>
-          {bundleError ? (
+          {tab === 'versions' ? (
+            <AssistantVersionsTab
+              assistantId={assistant.id}
+              assistantName={assistant.name}
+              onChanged={afterVersionChange}
+              onPublish={() => setPublishing(true)}
+              reloadKey={publishedCount}
+            />
+          ) : bundleError ? (
             <p className="form-error" role="alert" data-testid="assistant-bundle-error">
               {bundleError}
             </p>
@@ -606,8 +638,23 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
             />
           )}
           <div className="form-actions">
-            <span className="form-actions-reason">Changes save as you go.</span>
-            {publishButton}
+            {tab === 'versions' ? (
+              !assistant.is_default && (
+                <button
+                  type="button"
+                  className="btn-danger assistant-dialog-delete"
+                  onClick={() => setConfirmDelete(true)}
+                  data-testid="assistant-versions-delete"
+                >
+                  Delete assistant…
+                </button>
+              )
+            ) : (
+              <>
+                <span className="form-actions-reason">Changes save as you go.</span>
+                {publishButton}
+              </>
+            )}
             <button
               type="button"
               className="btn-primary"
@@ -656,6 +703,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
           assistantId={assistant.id}
           assistantName={assistant.name}
           onClose={() => setPublishing(false)}
+          onPublished={() => setPublishedCount((n) => n + 1)}
         />
       )}
     </Modal>

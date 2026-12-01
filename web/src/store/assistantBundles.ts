@@ -42,6 +42,19 @@ export interface PublishPlan {
   public_source: { id: string; name: string } | null
   skills: PlanSkill[]
   memory: ExportNote[]
+  /** The choices of the last publish; `null` if it was never published. */
+  previous: PreviousPublish | null
+}
+
+export interface PreviousPublish {
+  version: string
+  scope: Exclude<Share, 'out'>
+  team_id: string | null
+  summary: string
+  skills: { id: string; scope: Share; team_id?: string | null }[]
+  memory: { scope: Share; team_id?: string | null }
+  /** Suggested "what changed" lines. */
+  changes: string[]
 }
 
 export interface PublishInput {
@@ -50,6 +63,8 @@ export interface PublishInput {
   summary: string
   skills: { id: string; scope: Share; team_id?: string }[]
   memory?: { scope: Share; team_id?: string; notes: MemoryNote[] }
+  /** What changed in this version, one line each. */
+  changes?: string[]
 }
 
 export interface PublishProblem {
@@ -120,6 +135,7 @@ export async function getPublishPlan(assistantId: string): Promise<PublishPlan> 
     public_source: body.public_source ?? null,
     skills: body.skills ?? [],
     memory: body.memory ?? [],
+    previous: body.previous ?? null,
   }
 }
 

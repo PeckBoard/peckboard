@@ -336,8 +336,13 @@ pub fn read_skill(repo: &Path, kind: Kind, name: &str, version: &str) -> anyhow:
 /// Write `doc` at `<kind dir>/<name>/<version>/<kind file>`. A version is
 /// immutable: an existing file with different content is refused.
 pub fn write_skill(repo: &Path, doc: &SkillDoc) -> anyhow::Result<PathBuf> {
+    write_text(repo, doc, &format::serialize_skill(doc))
+}
+
+/// [`write_skill`] with the document text as given (`doc` names where it
+/// goes), for a document that carries more than [`SkillDoc`] does.
+pub fn write_text(repo: &Path, doc: &SkillDoc, text: &str) -> anyhow::Result<PathBuf> {
     let path = skill_path(repo, doc.kind, &doc.name, &doc.version);
-    let text = format::serialize_skill(doc);
     if let Ok(existing) = std::fs::read_to_string(&path) {
         if existing == text {
             return Ok(path);
@@ -351,6 +356,54 @@ pub fn write_skill(repo: &Path, doc: &SkillDoc) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(path.parent().expect("skill dir"))?;
     std::fs::write(&path, text)?;
     Ok(path)
+}
+
+/// `text` (a serialized document) with the frontmatter list `changes:`
+/// added; unchanged when there are none.
+pub fn with_changes(text: &str, changes: &[String]) -> String {
+    if changes.is_empty() {
+        return text.to_string();
+    }
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return text.to_string();
+    };
+    let mut block = String::from("---\nchanges:\n");
+    for c in changes {
+        block.push_str(&format!("  - {}\n", format::yaml_scalar(c)));
+    }
+    block.push_str(rest);
+    block
+}
+
+/// A document's text as published, for what [`SkillDoc`] leaves out (its
+/// changelog). Team clones are read as last synced.
+pub async fn fetch_text(
+    db: &Db,
+    data_dir: &Path,
+    source: &SkillSourceRow,
+    kind: Kind,
+    name: &str,
+    version: &str,
+) -> anyhow::Result<String> {
+    if !format::valid_name(name) || semver::Version::parse(version).is_err() {
+        anyhow::bail!("invalid name or version");
+    }
+    if source.kind == "public" {
+        let url = format!(
+            "{}{}/{name}/{version}/{}",
+            base_url(&effective_url(source)),
+            kind.dir(),
+            kind.file()
+        );
+        return http_get_text(&url, MAX_SKILL_BYTES).await;
+    }
+    let repo = repo_dir(data_dir, &source.id);
+    if !repo.join(".git").exists() {
+        sync_team(db, data_dir, source).await?;
+    }
+    Ok(std::fs::read_to_string(skill_path(
+        &repo, kind, name, version,
+    ))?)
 }
 
 pub fn write_group(repo: &Path, group: &IndexGroup) -> anyhow::Result<()> {

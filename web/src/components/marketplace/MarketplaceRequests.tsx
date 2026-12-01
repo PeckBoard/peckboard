@@ -21,6 +21,7 @@ import {
 import { useVoiceStore, type AssistantInfo } from '../../store/voice'
 import { MkIcon } from './bits'
 import { ago, initials } from './shared'
+import AssistantUpdateDialog from '../assistant/AssistantUpdateDialog'
 import '../../styles/marketplace.css'
 
 type View = 'waiting' | 'history'
@@ -429,6 +430,11 @@ function RequestRow({ r }: { r: RequestItem }) {
   // A memory item's assistant: `null` = not picked yet (the default one).
   const [assistantId, setAssistantId] = useState<string | null>(null)
   const memoryTarget = useMemoryTarget(r.type === 'install' && r.kind === 'memory', assistantId)
+  // A held assistant update is reviewed in the update dialog before it runs.
+  const targets = r.type === 'action' ? (r.assistants ?? []) : []
+  const [targetId, setTargetId] = useState('')
+  const target = targets.find((t) => t.id === targetId) ?? targets[0]
+  const [reviewing, setReviewing] = useState(false)
   const id = idOf(r)
 
   const signInNode =
@@ -534,6 +540,23 @@ function RequestRow({ r }: { r: RequestItem }) {
                 )}
               </>
             )}
+            {targets.length > 1 && (
+              <label className="mk-detail-line">
+                Assistant to update{' '}
+                <select
+                  className="form-input mk-bundle-choice"
+                  value={target?.id}
+                  onChange={(e) => setTargetId(e.target.value)}
+                  data-testid={`request-update-target-${id}`}
+                >
+                  {targets.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             {d.detail}
           </div>
         )}
@@ -556,11 +579,11 @@ function RequestRow({ r }: { r: RequestItem }) {
         <button
           type="button"
           className={`btn-sm ${danger ? 'btn-danger' : 'btn-primary'}`}
-          onClick={() => void run(true)}
+          onClick={() => (target ? setReviewing(true) : void run(true))}
           disabled={busy !== null || leaving || !!d.blocked}
           data-testid={`request-accept-${id}`}
         >
-          {busy === 'accept' ? 'Working…' : d.accept}
+          {busy === 'accept' ? 'Working…' : target ? 'Review update…' : d.accept}
         </button>
       </div>
       {reading && r.type === 'install' && (
@@ -571,6 +594,29 @@ function RequestRow({ r }: { r: RequestItem }) {
           onInstall={() => void run(true)}
           onDecline={() => void run(false)}
           onClose={() => setReading(false)}
+        />
+      )}
+      {reviewing && target && (
+        <AssistantUpdateDialog
+          assistantId={target.id}
+          assistantName={target.name}
+          onClose={() => setReviewing(false)}
+          submit={async (input) => {
+            // Confirming the website's request applies these choices.
+            const out = await decide(r, true, {
+              answers: { ...input, assistant_id: target.id },
+            })
+            notify(
+              out.failed
+                ? { title: `Not done: ${out.message}`, tone: 'warn' }
+                : {
+                    title: 'Done. The website already shows it.',
+                    detail: out.message ?? undefined,
+                  },
+            )
+            return []
+          }}
+          onDone={() => setReviewing(false)}
         />
       )}
     </div>

@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import type { Event } from '../types/api'
 import { authedFetch } from './auth'
 import type { AssistantPreset } from './assistantPresets'
+import type { DeleteOptions } from './assistantVersions'
 import { useWsStore } from './ws'
 import {
   getSpeechEngine,
@@ -184,6 +185,8 @@ export interface AssistantInfo {
   scheduled_tasks?: number
   /** Its agent is running a turn right now. */
   working: boolean
+  /** A newer version of the preset it came from, as last seen. */
+  update_available?: string | null
 }
 
 /** A ready-made assistant in the "Add assistant" gallery: the built-ins
@@ -209,6 +212,8 @@ export interface AssistantDraft {
   voice: string | null
   color: string | null
   template?: string | null
+  /** The preset the form was filled from, so later versions are offered. */
+  from_preset?: { source_id: string | null; name: string; version: string | null }
   is_default?: boolean
 }
 
@@ -258,7 +263,7 @@ interface VoiceState {
   /** Delete an assistant and its conversation. Error message, or `null`.
    *  On success `notice` says which scheduled tasks and waiting updates moved
    *  to the default assistant, when any did. */
-  deleteAssistant: (id: string) => Promise<string | null>
+  deleteAssistant: (id: string, options?: DeleteOptions) => Promise<string | null>
   /** Room mode: every assistant is in the conversation. Whoever starts to
    *  answer (a scheduled task, a hand-off) takes the floor once it is free,
    *  and "everyone, …" asks each assistant in turn. Per browser. */
@@ -2081,7 +2086,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       }
     },
 
-    deleteAssistant: async (id) => {
+    deleteAssistant: async (id, options) => {
       try {
         const name = get().assistants.find((a) => a.id === id)?.name ?? 'The assistant'
         const wasActive = get().assistantId === id
@@ -2092,9 +2097,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
             return get().error ?? `Couldn't switch to ${fallback.name}, so nothing was deleted.`
           }
         }
-        const res = await authedFetch(`/api/assistants/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-        })
+        const url = `/api/assistants/${encodeURIComponent(id)}`
+        const res = options
+          ? await authedFetch(`${url}/delete`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(options),
+            })
+          : await authedFetch(url, { method: 'DELETE' })
         if (!res.ok) {
           const err = (await res.json().catch(() => null)) as { error?: string } | null
           return err?.error ?? `Couldn't delete the assistant (${res.status}).`
@@ -2107,6 +2117,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
                 moved_tasks?: number
                 moved_updates?: number
                 moved_to?: string
+                removed_skills?: string[]
+                memory_item?: string | null
               } | null)
         await get().loadAssistants()
         const what = describeMoved(moved?.moved_tasks ?? 0, moved?.moved_updates ?? 0)
@@ -2114,13 +2126,17 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           moved?.moved_to ||
           get().assistants.find((a) => a.is_default)?.name ||
           'the default assistant'
-        showNotice(
+        const said = [
           what
             ? `${name} was deleted. Its ${what} moved to ${to}.`
             : wasActive
               ? `${name} was deleted. Now talking to ${activeName()}.`
               : `${name} was deleted.`,
-        )
+        ]
+        const removed = moved?.removed_skills ?? []
+        if (removed.length > 0) said.push(`Removed ${removed.join(', ')}.`)
+        if (moved?.memory_item) said.push(`Its memory is kept as “${moved.memory_item}”.`)
+        showNotice(said.join(' '))
         return null
       } catch {
         return "Couldn't reach the server to delete the assistant."

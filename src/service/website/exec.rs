@@ -20,7 +20,7 @@ use super::{SKILLS_CHANGED_EVENT, TEAM_CHANGED_EVENT};
 use crate::db::models::SkillRow;
 use crate::routes::assistants;
 use crate::service::skills::format::Kind;
-use crate::service::skills::{self, Actor, SkillError, bundles, collab, presets};
+use crate::service::skills::{self, Actor, SkillError, bundles, collab, presets, versions};
 use crate::service::teams::{self, TeamError};
 use crate::state::AppState;
 
@@ -110,16 +110,18 @@ pub async fn direct(
     if action.kind() != token.kind() {
         return refused("not_allowed", "That action was not approved.");
     }
-    run(state, token.admin_id(), action).await
+    run(state, token.admin_id(), action, None).await
 }
 
-/// Run an action an admin confirmed inside PeckBoard.
+/// Run an action an admin confirmed inside PeckBoard. `answers`: what they
+/// chose in its dialog (an assistant update only).
 pub async fn confirmed(
     state: &Arc<AppState>,
     token: &AdminConfirmation,
     action: WebAction,
+    answers: Option<Value>,
 ) -> Outcome {
-    run(state, token.admin_id(), action).await
+    run(state, token.admin_id(), action, answers).await
 }
 
 /// A direct kind whose own rule still wants a confirmation: approving a join
@@ -140,7 +142,12 @@ pub async fn needs_confirmation(state: &AppState, action: &WebAction) -> bool {
         })
 }
 
-async fn run(state: &Arc<AppState>, admin_id: &str, action: WebAction) -> Outcome {
+async fn run(
+    state: &Arc<AppState>,
+    admin_id: &str,
+    action: WebAction,
+    answers: Option<Value>,
+) -> Outcome {
     let actor = Actor {
         user_id: Some(admin_id.to_string()),
         is_admin: true,
@@ -149,14 +156,31 @@ async fn run(state: &Arc<AppState>, admin_id: &str, action: WebAction) -> Outcom
     let dir = state.config.data_dir.as_path();
     match action {
         WebAction::Install(i) => install(state, &actor, &i, false).await,
-        WebAction::Update(i) => install(state, &actor, &i, true).await,
+        WebAction::Update(i) => update_item(state, &actor, &i, answers).await,
         WebAction::SetEnabled(p) => set_enabled(state, &actor, &p).await,
         WebAction::RemoveSkill(i) => remove_item(state, &actor, &i).await,
         WebAction::Publish(i) => publish(state, &actor, &i).await,
-        WebAction::Unpublish(_) => failed(
-            "invalid",
-            "Unpublishing from the website isn't supported yet.",
-        ),
+        WebAction::Unpublish(p) => {
+            match versions::unpublish_public(
+                db,
+                dir,
+                &actor,
+                p.item_kind,
+                &p.name,
+                p.version.as_deref(),
+            )
+            .await
+            {
+                Ok(gone) => {
+                    skills_done(
+                        state,
+                        format!("Unpublished {} {}.", p.name, gone.join(", ")),
+                    )
+                    .await
+                }
+                Err(e) => skill_failed(e),
+            }
+        }
         WebAction::RenameAssistant(p) => {
             let old = state.db.get_assistant(&p.assistant_id).await.ok().flatten();
             let mut out = update_assistant(state, &p.assistant_id, json!({ "name": p.name })).await;
@@ -264,6 +288,104 @@ async fn skills_done(state: &AppState, message: String) -> Outcome {
     done(message)
 }
 
+/// What an admin chose in the update dialog for a website `update`.
+#[derive(serde::Deserialize, Default)]
+struct UpdateAnswers {
+    /// Which assistant; `None` = every one from that preset.
+    #[serde(default)]
+    assistant_id: Option<String>,
+    #[serde(flatten)]
+    update: versions::UpdateInput,
+}
+
+/// The assistants here installed from the preset `name` of `source_id`.
+async fn from_preset(
+    state: &AppState,
+    source_id: &str,
+    name: &str,
+) -> anyhow::Result<Vec<crate::db::models::Assistant>> {
+    Ok(state
+        .db
+        .list_assistants()
+        .await?
+        .into_iter()
+        .filter(|a| {
+            a.origin_source_id.as_deref() == Some(source_id)
+                && a.origin_slug.as_deref() == Some(name)
+        })
+        .collect())
+}
+
+/// For a held action: the assistants an assistant-preset `update` would
+/// change (`[{id, name}]`), so it can be reviewed before confirming.
+pub async fn update_targets(state: &AppState, params: &str) -> Vec<Value> {
+    let Ok(WebAction::Update(item)) = serde_json::from_str::<WebAction>(params) else {
+        return Vec::new();
+    };
+    if item.item_kind != Kind::Assistant {
+        return Vec::new();
+    }
+    let Ok(source) = collab::public_source(&state.db).await else {
+        return Vec::new();
+    };
+    from_preset(state, &source.id, &item.name)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| json!({ "id": a.id, "name": a.name }))
+        .collect()
+}
+
+/// An `update`: assistants installed from that preset are updated (with
+/// the admin's choices, else the safe defaults); otherwise the installed
+/// item moves to the newest version.
+async fn update_item(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    item: &ItemRef,
+    answers: Option<Value>,
+) -> Outcome {
+    if item.item_kind != Kind::Assistant {
+        return install(state, actor, item, true).await;
+    }
+    let source = match collab::public_source(&state.db).await {
+        Ok(s) => s,
+        Err(e) => return skill_failed(e),
+    };
+    let answers: UpdateAnswers = match answers.map(serde_json::from_value).transpose() {
+        Ok(a) => a.unwrap_or_default(),
+        Err(e) => return failed("invalid", format!("unreadable choices: {e}")),
+    };
+    let targets: Vec<_> = match from_preset(state, &source.id, &item.name).await {
+        Ok(all) => all
+            .into_iter()
+            .filter(|a| answers.assistant_id.as_ref().is_none_or(|id| id == &a.id))
+            .collect(),
+        Err(e) => return db_failed(e),
+    };
+    if targets.is_empty() {
+        return install(state, actor, item, true).await;
+    }
+    let mut done_lines = Vec::new();
+    for a in targets {
+        let r = match crate::service::assistants::resolve(&state.db, Some(&a.id)).await {
+            Ok(Some(r)) if r.assistant().id == a.id => r,
+            Ok(_) => {
+                return failed("conflict", format!("{} has no conversation yet.", a.name));
+            }
+            Err(e) => return db_failed(e),
+        };
+        match versions::apply(state, actor, &r, &answers.update).await {
+            Ok(v) => done_lines.push(format!(
+                "{} is on {}.",
+                a.name,
+                v["version"].as_str().unwrap_or_default()
+            )),
+            Err(e) => return skill_failed(e),
+        }
+    }
+    done(done_lines.join(" "))
+}
 /// Install (or update) from this server's own public source.
 async fn install(state: &Arc<AppState>, actor: &Actor, item: &ItemRef, update: bool) -> Outcome {
     let source = match collab::public_source(&state.db).await {

@@ -661,6 +661,35 @@ impl HubClient {
         .map(|_| ())
     }
 
+    /// Unpublish `name@version` (`POST /api/yank`): it leaves the
+    /// marketplace and new installs; a server that pinned it can still
+    /// fetch it. A version that is already gone is not an error here.
+    pub async fn yank(&self, identity: &BoxIdentity, name: &str, version: &str) -> SkillResult<()> {
+        let public_key = STANDARD.encode(identity.public_key());
+        let on_http = |status: u16, text: &str| request_error(status, text, "unpublish");
+        let (nonce, _pow) = self.challenge(&public_key, &on_http).await?;
+        let signature = STANDARD.encode(identity.sign_skills_yank(&nonce, name, version));
+        let resp = self
+            .client
+            .post(format!("{}/api/yank", self.base))
+            .json(&serde_json::json!({
+                "name": name,
+                "version": version,
+                "public_key": public_key,
+                "nonce": nonce,
+                "signature": signature,
+            }))
+            .send()
+            .await
+            .map_err(unreachable)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(request_error(status, &text, "unpublish"));
+        }
+        Ok(())
+    }
+
     /// `POST /api/register` (idempotent) → `{key_id, handle, registered_at,
     /// banned}`: this install introduces itself to the hub.
     pub async fn register(&self, identity: &BoxIdentity) -> SkillResult<Value> {

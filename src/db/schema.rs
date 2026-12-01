@@ -683,6 +683,49 @@ diesel::table! {
     }
 }
 diesel::table! {
+    assistant_snapshots (id) {
+        id -> Text,
+        assistant_id -> Text,
+        kind -> Text,
+        base_id -> Nullable<Text>,
+        source_id -> Nullable<Text>,
+        slug -> Nullable<Text>,
+        version -> Nullable<Text>,
+        job -> Text,
+        reason -> Text,
+        created_at -> Text,
+    }
+}
+diesel::table! {
+    assistant_snapshot_skills (snapshot_id, name) {
+        snapshot_id -> Text,
+        name -> Text,
+        skill_id -> Nullable<Text>,
+        version -> Text,
+        from_preset -> Bool,
+        attached -> Bool,
+    }
+}
+diesel::table! {
+    assistant_snapshot_notes (snapshot_id, position) {
+        snapshot_id -> Text,
+        position -> Integer,
+        category -> Nullable<Text>,
+        content -> Text,
+        origin -> Nullable<Text>,
+    }
+}
+diesel::table! {
+    assistant_publications (assistant_id, preset_name, version, target_source_id) {
+        assistant_id -> Text,
+        preset_name -> Text,
+        version -> Text,
+        target_source_id -> Text,
+        published_at -> Text,
+        unpublished_at -> Nullable<Text>,
+    }
+}
+diesel::table! {
     assistant_memories (id) {
         id -> Text,
         voice_session_id -> Text,

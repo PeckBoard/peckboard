@@ -434,14 +434,14 @@ async fn website_requests_arrive_live_and_actions_are_gated() {
     let held = item_of(&state, "action").await.unwrap();
     assert_eq!(held["kind"], "delete_assistant");
     assert!(held["summary"].as_str().unwrap().contains("Dwight"));
-    gate::confirm(&state, held["id"].as_str().unwrap(), ADMIN)
+    gate::confirm(&state, held["id"].as_str().unwrap(), ADMIN, None)
         .await
         .unwrap();
     browser.wait_status(&site, &id, "done").await;
     assert!(name_of(&state, &helper.id).await.is_none());
     // Answered once only.
     assert!(
-        gate::confirm(&state, held["id"].as_str().unwrap(), ADMIN)
+        gate::confirm(&state, held["id"].as_str().unwrap(), ADMIN, None)
             .await
             .is_err()
     );

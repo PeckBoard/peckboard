@@ -1785,6 +1785,93 @@
   }
 }
 
+/* ─── Assistant versions: the tab and the update review ─── */
+.assistant-update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--accent-subtle);
+}
+.assistant-versions-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.assistant-versions-facts dt {
+  color: var(--text3);
+}
+.assistant-versions-facts dd {
+  margin: 0;
+}
+.assistant-version-num {
+  flex: none;
+  min-width: 48px;
+  font: 600 13px var(--font-mono, ui-monospace, monospace);
+}
+.assistant-update-item {
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.assistant-update-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+}
+.assistant-update-choice {
+  flex: none;
+  width: auto;
+  margin-left: auto;
+}
+.assistant-update-body {
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.assistant-update-diff.diff-body {
+  max-height: 220px;
+}
+.assistant-update-diff.diff-body div {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A version or publication row: number, notes, one tag or button. Short
+   enough to stay on one line on a phone, unlike the skill rows. */
+.assistant-version-row > .list-view-tag {
+  font-size: var(--text-xs);
+}
+@media (max-width: 480px) {
+  .assistant-row.assistant-version-row {
+    flex-wrap: nowrap;
+  }
+  .assistant-version-row .assistant-row-main {
+    flex-basis: auto;
+  }
+  .assistant-version-row > .list-view-tag {
+    margin-left: 0;
+  }
+}
+.assistant-update-notes.memory-export-list {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+@media (max-width: 480px) {
+  .assistant-versions-facts {
+    grid-template-columns: 1fr;
+  }
+  .assistant-versions-facts dd {
+    margin-bottom: var(--space-2);
+  }
+}
 /* ─── Assistant bundles: the publish wizard and the install confirmation ─── */
 .bundle-steps {
   display: flex;

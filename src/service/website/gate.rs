@@ -472,8 +472,14 @@ async fn held(state: &AppState, id: &str) -> Result<WebsiteActionRow, GateError>
     Ok(row)
 }
 
-/// An admin confirms a held action: run it.
-pub async fn confirm(state: &Arc<AppState>, id: &str, admin_id: &str) -> Result<Value, GateError> {
+/// An admin confirms a held action: run it. `answers`: their choices in
+/// its dialog, if it had one.
+pub async fn confirm(
+    state: &Arc<AppState>,
+    id: &str,
+    admin_id: &str,
+    answers: Option<Value>,
+) -> Result<Value, GateError> {
     let mut row = held(state, id).await?;
     // Ending the website session since then revokes what it asked for.
     state
@@ -485,7 +491,7 @@ pub async fn confirm(state: &Arc<AppState>, id: &str, admin_id: &str) -> Result<
     let action: WebAction = serde_json::from_str(&row.params)
         .map_err(|e| anyhow::anyhow!("stored action unreadable: {e}"))?;
     let token = AdminConfirmation::claim(state, &row.id, admin_id).await?;
-    let outcome = exec::confirmed(state, &token, action).await;
+    let outcome = exec::confirmed(state, &token, action, answers).await;
     let answer = finish(state, &mut row, outcome).await;
     runtime(&state.config.data_dir).send(ServerToHub::ActionResult {
         result: answer.clone(),
