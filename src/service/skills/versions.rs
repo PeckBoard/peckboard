@@ -159,7 +159,11 @@ async fn notes_of(db: &Db, a: &Assistant) -> anyhow::Result<Vec<SessionMemory>> 
     }
 }
 
-async fn edited_since(db: &Db, a: &Assistant, base: &Snapshot) -> anyhow::Result<Edited> {
+pub(crate) async fn edited_since(
+    db: &Db,
+    a: &Assistant,
+    base: &Snapshot,
+) -> anyhow::Result<Edited> {
     let skills = match a.session_id.as_deref() {
         Some(sid) => {
             let now: HashSet<String> = direct_skills(db, sid).await?.into_keys().collect();

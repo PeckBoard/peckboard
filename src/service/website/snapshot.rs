@@ -19,7 +19,7 @@ use peckboard_skill_format::live::{
 
 use super::runtime;
 use crate::service::skills::format::Kind;
-use crate::service::skills::{collab, sources};
+use crate::service::skills::{collab, sources, versions};
 use crate::service::teams;
 use crate::state::AppState;
 
@@ -159,6 +159,15 @@ async fn assistants(state: &AppState) -> anyhow::Result<Vec<DashAssistant>> {
             ),
             None => (None, None),
         };
+        // Edited since install or update: only an assistant from a preset
+        // with a recorded base can be.
+        let edited = match a.origin_slug {
+            Some(_) => match state.db.assistant_base(&a.id).await? {
+                Some(base) => versions::edited_since(&state.db, &a, &base).await?.any(),
+                None => false,
+            },
+            None => false,
+        };
         out.push(DashAssistant {
             id: a.id,
             name: short(&a.name, MAX_ASSISTANT_NAME_CHARS),
@@ -167,8 +176,7 @@ async fn assistants(state: &AppState) -> anyhow::Result<Vec<DashAssistant>> {
             is_default: a.is_default,
             origin,
             origin_version,
-            // No edit tracking yet: an assistant never reads as edited.
-            edited: false,
+            edited,
             update_available,
             skills,
             notes,
@@ -350,6 +358,35 @@ mod tests {
         assert_eq!(p.update_available.as_deref(), Some("1.2.0"));
         assert_eq!((p.skills, p.notes), (Some(0), Some(2)));
         assert!(!p.edited);
+        // Installed from the preset (base recorded), then the job is edited.
+        let plan = crate::service::skills::bundles::BundlePlan {
+            source_id: Some(sources::PUBLIC_SOURCE_ID.into()),
+            source_name: None,
+            name: "helper".into(),
+            version: "1.0.0".into(),
+            title: "Helper".into(),
+            description: String::new(),
+            assistant_name: "Pub".into(),
+            color: String::new(),
+            job: "Helps.".into(),
+            parts: Vec::new(),
+        };
+        crate::service::skills::versions::record_base(db, &public.id, &plan)
+            .await
+            .unwrap();
+        let p = assistants(&state).await.unwrap();
+        assert!(!p.iter().find(|a| a.id == public.id).unwrap().edited);
+        db.update_assistant(
+            &public.id,
+            crate::db::crud::assistants::AssistantPatch {
+                job: Some("Helps, and more.".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let p = assistants(&state).await.unwrap();
+        assert!(p.iter().find(|a| a.id == public.id).unwrap().edited);
         // A private preset's name means nothing on the website.
         let q = all.iter().find(|a| a.id == private.id).unwrap();
         assert_eq!(
