@@ -29,8 +29,6 @@
 //!   conversation yet
 //! - `PUT    /api/assistants/{id}/skills {skills: [id|name]}` → the same:
 //!   replace its skills (its skill groups stay)
-//!
-//! An assistant's voice session is made when it is created
 //! - Versions (`service::skills::versions`): `GET .../versions`,
 //!   `GET .../update-plan?version=`, `POST .../update`,
 //!   `POST .../backups/{backup}/restore`, `POST .../unpublish`,
@@ -40,6 +38,7 @@
 //! An assistant's voice session is made when it is created
 //! (`routes::voice::create_assistant_session`); when that is not possible
 //! yet (no folder), the first `POST /api/voice/session {"assistant": id}`
+//! makes it.
 
 use std::sync::Arc;
 
