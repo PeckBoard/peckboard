@@ -51,14 +51,24 @@ pub mod close {
 }
 
 // ---- Browser channel (`/web/live`) ----
-
 /// Caps on browser sockets: per web session (tabs), per pending login, per
-/// peer address, and in total. Past any of them the upgrade is refused
-/// (close 4429) and the page polls instead.
+/// client address, and in total. Past any of them the upgrade is refused
+/// (close 4429) and the page polls instead. The client address is the
+/// `X-Real-IP` header the proxy sets (it overwrites any client value), else
+/// the TCP peer; never `X-Forwarded-For`. It only counts sockets and
+/// failures; it never authorises anything. Generous because offices and
+/// CGNAT share one address.
 pub const MAX_SOCKETS_PER_SESSION: usize = 4;
 pub const MAX_SOCKETS_PER_LOGIN: usize = 2;
 pub const MAX_SOCKETS_PER_ADDRESS: usize = 64;
-pub const MAX_BROWSER_SOCKETS: usize = 5_000;
+/// Global cap on **all** live sockets of one hub process, browser and
+/// server channels together. Past it every new upgrade is refused (4429
+/// for a browser, 503 before the upgrade for a server, which then polls).
+pub const MAX_LIVE_SOCKETS: usize = 2_000;
+/// Largest message the hub reads from a browser socket. The page sends no
+/// data frames at all; this bounds what the hub buffers before it closes
+/// the socket (4400).
+pub const MAX_BROWSER_MESSAGE_BYTES: usize = 1024;
 /// The hub closes every browser socket after this long (close 4000); the
 /// page reconnects, which re-checks the session.
 pub const BROWSER_MAX_LIFETIME_SECS: u64 = 60 * 60;
@@ -193,6 +203,12 @@ pub const HANDSHAKE_MAX_SKEW_SECS: i64 = 60;
 /// How long the hub remembers a handshake nonce per key (twice the skew,
 /// so a nonce can never be reused while its time is still accepted).
 pub const NONCE_MEMORY_SECS: i64 = 2 * HANDSHAKE_MAX_SKEW_SECS;
+/// Failed `/api/live` handshakes (any 401/403) allowed per client address
+/// (see [`MAX_SOCKETS_PER_ADDRESS`] for what the address is) per
+/// [`FAILED_HANDSHAKE_WINDOW_SECS`]; past it the hub answers 429 before
+/// checking anything.
+pub const MAX_FAILED_HANDSHAKES_PER_ADDRESS: u32 = 20;
+pub const FAILED_HANDSHAKE_WINDOW_SECS: u64 = 10 * 60;
 /// Largest frame on the server channel, per direction (hub → server holds
 /// a signed action of up to `MAX_ACTION_PAYLOAD_BYTES`).
 pub const MAX_HUB_FRAME_BYTES: usize = 64 * 1024;

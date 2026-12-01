@@ -782,11 +782,11 @@ response carries:
 
 ```
 Content-Security-Policy: default-src 'none';
-  script-src 'sha256-<base64 hash of the script file>';
+  script-src https://<this host>/static/live.<hash>.js;
   style-src 'self';
   img-src 'self';
   connect-src 'self' wss://<this host>;
-  form-action 'self';
+  form-action 'self' <handoff targets>;
   base-uri 'none';
   object-src 'none';
   frame-ancestors 'none';
@@ -794,18 +794,22 @@ Content-Security-Policy: default-src 'none';
   trusted-types 'none'
 ```
 
-- The script is a static file at a content-hashed path
-  (`/web/app.<hash>.js`), loaded with `<script src=… integrity="sha256-…">`;
-  the CSP hash pins exactly that file. No inline script, no `eval`, no
-  `'unsafe-*'`.
+- The script is one static file at a content-hashed path
+  (`/static/live.<hash>.js`, `<hash>` from its SHA-256), loaded with
+  `<script src=… integrity="sha256-…">`. `script-src` names exactly that
+  URL (not `'self'`), so no other file on the host can run as script. A
+  URL source, not a `'sha256-…'` source: hash sources for external scripts
+  are not honoured by every browser (WebKit). No inline script, no `eval`,
+  no `'unsafe-*'`.
+- `form-action` lists `'self'` plus the `https://<host>/web/handoff`
+  targets on the other hosts in `PECKBOARD_HUB_HOSTS` (Handoff Between
+  Sites), nothing else; the handoff pages keep their own stricter rules.
 - Trusted Types with no policy (`trusted-types 'none'`): the script never
   turns a string into HTML. It changes text (`textContent`), attributes and
   classes of elements the server rendered, or navigates. Every value shown
   from a frame is text.
 - `connect-src` names `wss://<host>` explicitly (older WebKit does not treat
   `'self'` as covering WebSockets).
-- The handshake pages keep their own `form-action` rules (Handoff Between
-  Sites).
 - **Every response that carries user-supplied text** (pages, JSON, plain
   text, errors, frames' HTTP fallbacks) has `X-Content-Type-Options:
 nosniff` and a non-script `Content-Type` (`text/html; charset=utf-8`,
@@ -858,12 +862,20 @@ everything the socket gets, then each change.
 
 - The hub sends a WebSocket ping every 25 s and closes the socket (4408)
   after **2 missed pongs**. Browsers answer pings themselves.
-- Caps: 4 sockets per web session, 2 per pending login, 64 per peer
-  address, 5,000 in total. Past any of them the upgrade is refused (4429)
-  and the page polls. The peer address is the TCP peer the hub sees, never
-  `X-Forwarded-For`; behind a proxy that hides client addresses this cap
-  counts per proxy address, so it is set high and the per-session and
-  global caps do the real limiting.
+- Caps: 4 sockets per web session, 2 per pending login, 64 per client
+  address, and a **global cap of 2,000 live sockets** per hub process,
+  browser and server channels together (`live::MAX_LIVE_SOCKETS`). Past any
+  of them the upgrade is refused (4429) and the page polls.
+- The client address is the `X-Real-IP` header set by the proxy (NPM
+  overwrites any client-sent value), else the TCP peer. Never
+  `X-Forwarded-For`, and never used for anything but counting sockets and
+  failures (offices and CGNAT share an address, hence the generous cap).
+- The hub reads at most 1 KiB of a browser message
+  (`live::MAX_BROWSER_MESSAGE_BYTES`) before closing with 4400; any data
+  frame closes the socket anyway.
+- Sockets run as tasks on the hub's async runtime, never a thread per
+  socket, with small fixed send buffers (a socket whose buffer is full is
+  closed with 4000 and the page catches up from `/web/live/state`).
 - A socket lives at most 1 hour (4000: reconnect at once).
 - Close codes: 4000 reconnect now, 4400 a data frame from the page, 4401
   signed out (reload, don't reconnect), 4408 pongs missing, 4429 too many.
@@ -903,6 +915,10 @@ URL has one), and `path` the request path, `/api/live`.
 
 The hub, before upgrading:
 
+0. refuses with 429 `rate_limited`, before any other check, a client
+   address with 20 failed handshakes (any 401/403 below) in the last 10
+   minutes (`live::MAX_FAILED_HANDSHAKES_PER_ADDRESS`), and with 503 when
+   the global socket cap is reached (the server then polls);
 1. checks the time is within 60 s of its clock and the nonce is well formed
    (`live::check_handshake_fields`) → else 401 `stale_handshake` with
    `server_time`;
@@ -910,14 +926,17 @@ The hub, before upgrading:
    `PECKBOARD_HUB_HOSTS` when set) and the signed path is the request path
    → else 401 `bad_signature`;
 3. refuses a nonce in its replay cache for this key (kept 120 s) → 401
-   `nonce_invalid`; a verified nonce is added to the cache;
-4. verifies the signature → 401 `bad_signature`;
+   `nonce_invalid`;
+4. verifies the signature → 401 `bad_signature`; only a verified nonce is
+   added to the cache (an unverified one could otherwise be used to fill
+   it);
 5. requires a registered key (`POST /api/register` first) → 403
    `not_registered`; a banned key → 403 `banned`.
 
 No proof of work: registration already paid it. A replayed upgrade fails at
 3 within the time window and at 1 after it; a signature for one hub host or
-path is useless on another.
+path is useless on another. Once upgraded, frames are routed to and from
+the socket only by the key verified here, never by anything inside a frame.
 
 ### One Socket per Identity
 
@@ -1160,11 +1179,14 @@ every `action` the server:
    the team allows it, its own public source has the item);
 9. writes every action to its audit log (time, kind, parameters, site,
    browser, approval, signature result, outcome), shown in Settings →
-   Websites.
+   Websites, **and** shows a visible notification for every website action
+   (done, held or refused), not only the log entry.
 
-A verified action moves the approval's `last_used`. "Stop trusting
-websites" in Settings → Websites revokes every approval (and ends the
-website sessions with `DELETE /api/web/sessions`).
+A verified action moves the approval's `last_used`. "End all website
+sessions" in Settings → Websites takes effect immediately: it revokes every
+approval in the server's own records first (so the next action is refused
+at step 1 whatever the hub does), then ends the website sessions with
+`DELETE /api/web/sessions`.
 
 **What this protects against, and what not.** A hub that is broken into,
 or anyone who can inject frames, cannot make an action: it has no browser

@@ -383,6 +383,13 @@ pub fn normalize_works_with(items: &[String]) -> Result<Vec<String>, String> {
             ));
         }
         if !out.iter().any(|o| o == id) {
+            // Bail as soon as the list is too long, so a huge list never
+            // costs more than MAX_WORKS_WITH comparisons per entry.
+            if out.len() == MAX_WORKS_WITH {
+                return Err(format!(
+                    "works_with may name at most {MAX_WORKS_WITH} providers"
+                ));
+            }
             out.push(id.to_string());
         }
     }
@@ -391,11 +398,6 @@ pub fn normalize_works_with(items: &[String]) -> Result<Vec<String>, String> {
     }
     if out.len() > 1 && out.iter().any(|o| o == WORKS_WITH_ANY) {
         return Err("works_with: 'any' can't be combined with a provider".into());
-    }
-    if out.len() > MAX_WORKS_WITH {
-        return Err(format!(
-            "works_with may name at most {MAX_WORKS_WITH} providers"
-        ));
     }
     Ok(out)
 }
