@@ -391,8 +391,8 @@ says who the key belongs to. What keeps the owner in control:
 - the request is marked `source: "public"`, and a client must show it as
   coming from the public page, from someone who was **not** invited;
 - nothing is shared until an owner or admin signs the `add` record, with
-  `request_id`, exactly as for an invited server (only the requesting key is
-  added; the role is `member`);
+  `request_id`, exactly as for an invited server (only the requesting key can
+  be added; the hub does not fix the role, so a client should offer `member`);
 - both people can compare a code, computed on each side and never taken from
   the hub: the first 16 hex chars of
   `sha256("peckboard-team-public-request-v1\n" + team_id + "\n" + key)`
