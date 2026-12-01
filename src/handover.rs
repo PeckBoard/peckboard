@@ -703,13 +703,13 @@ async fn append_handover_start(
 /// auto-compaction path, which decides under the lock that the session is
 /// idle); pass `None` to take the lock here (the route and MCP paths).
 ///
-/// The doc turn is NEVER persisted to `queued_messages`. A provider that
-/// can't absorb a mid-stream send has no way to take it while its turn is
-/// running, so the dispatch is DEFERRED instead: the target and watermark
-/// are parked and [`handle_completion`] dispatches the doc turn when that
-/// live run reports in. Queueing it would strand it — the stale-completion
-/// guard there returns before both drain paths, so the doc turn would never
-/// run and `handover_to_model` would stay set forever.
+/// The doc turn is NEVER persisted to `queued_messages` and never injected
+/// into a live run. While the session is mid-turn (on any provider, the
+/// mid-stream ones included) the dispatch is DEFERRED: the target and
+/// watermark are parked and [`handle_completion`] dispatches the doc turn
+/// when that live run reports in. Queueing it would strand it or deliver it
+/// to the incoming model after the switch as an ordinary message; injecting
+/// it runs into the retire below, which re-queues it (see the `None` arm).
 ///
 /// Preconditions (enforced by the callers): for a model switch, `from` and
 /// `to` cross a continuity boundary and the session has real history to
@@ -754,7 +754,7 @@ pub async fn begin_handover(
     // plugins), and nothing would ever deliver it — `handle_completion`'s
     // stale-completion guard returns before both drain paths, so the
     // handover would stay parked forever. Dispatch under the lock when the
-    // session can take the turn; otherwise leave it to `handle_completion`.
+    // session is idle; otherwise leave it to `handle_completion`.
     let config = doc_turn_config(from_model);
     let message = doc_turn_message(from_model, to_model);
     // Tracks whether a doc turn was actually handed to `send_message_locked`
@@ -773,18 +773,26 @@ pub async fn begin_handover(
         }
         None => {
             let lock = state.session_manager.lock_session(session_id).await;
-            if state.session_manager.is_running(session_id).await
-                && !state
-                    .session_manager
-                    .supports_mid_stream_for_session(session_id, from_model)
-                    .await
-            {
+            if state.session_manager.is_running(session_id).await {
+                // Mid-turn: ALWAYS defer, whatever the provider. Injecting
+                // the doc prompt into the live run (as this branch once did
+                // for mid-stream providers) never works: the
+                // `shutdown_after_turn` below retires that run, so it never
+                // takes the prompt and `requeue_untaken` puts it on the
+                // durable queue as an ordinary message. The live run's
+                // completion (stale by the watermark) then dispatches the
+                // real doc turn here via `dispatch_deferred_doc_turn`, and
+                // after the handover finalizes the drain delivers the
+                // re-queued prompt to the NEW model — which writes a second
+                // document, nothing hands it over, and the worker sits idle
+                // (card blocked for no progress). Even a run that did take
+                // the prompt would report under its own, pre-watermark
+                // run id, and the doc turn would run twice.
                 tracing::info!(
                     session_id = %session_id,
                     from = %from_model,
                     to = %to_model,
-                    "Handover doc turn deferred — the live turn's provider can't take a \
-                     mid-stream send; it dispatches when that turn completes"
+                    "Handover doc turn deferred until the live turn completes"
                 );
                 Ok(())
             } else {
@@ -837,12 +845,12 @@ pub async fn begin_handover(
     //   provider's run map would still hold it and the incoming model's
     //   first message would be written to the stale child's stdin.
     //
-    // The shutdown request rides the same FIFO stdin channel as the doc
-    // turn just dispatched, so it cannot overtake it: the stream loop marks
-    // the doc turn active, then records the shutdown, then exits right
-    // after the doc turn's result. Default no-op for per-turn providers
-    // (mock/ollama/grok/cursor), which already deliver a completion after
-    // every turn.
+    // The run this retires is whichever one the session has: the doc turn
+    // just dispatched to an idle session, or — when the doc turn was
+    // deferred — the live turn, which then returns at its own `result` so
+    // its completion can dispatch the doc turn. Default no-op for per-turn
+    // providers (mock/ollama/grok/cursor), which already deliver a
+    // completion after every turn.
     crate::provider::manager::shutdown_after_turn_via_registry(
         &state.provider_registry,
         session_id,
@@ -1209,14 +1217,21 @@ pub async fn abort_handover(
     Ok(())
 }
 
-/// Startup reconciliation: abort every handover left parked by the last
+/// Startup reconciliation: settle every handover left parked by the last
 /// shutdown. A parked `handover_to_model` with no live run behind it (the
 /// process died — or was killed — between `begin_handover` parking the
 /// flag and the doc turn's completion landing) has no in-process listener
 /// left to ever call `finalize_handover`/`abort_handover` for it; unlike a
 /// synchronous dispatch failure, `begin_handover` itself is long gone by
-/// the time a fresh process boots. Every row this finds is therefore
-/// stuck — abort unconditionally. Returns the number reconciled.
+/// the time a fresh process boots. Every row this finds is therefore stuck.
+///
+/// When the doc turn had already finished cleanly ([`doc_turn_finished`]:
+/// the restart fell between its `result` and the listener handling its
+/// completion), the document is in the log and only the switch is missing,
+/// so the handover is FINISHED — a worker then resumes on the fresh context
+/// instead of on the full one it was compacting away from. Anything else
+/// (no doc turn yet, one cut off mid-stream, one that failed) is aborted,
+/// which keeps the model and conversation. Returns the number reconciled.
 pub async fn reconcile_parked_handovers(state: &Arc<AppState>) -> usize {
     let ids = match state.db.list_session_ids_with_parked_handover().await {
         Ok(ids) => ids,
@@ -1227,20 +1242,59 @@ pub async fn reconcile_parked_handovers(state: &Arc<AppState>) -> usize {
     };
     let mut reconciled = 0;
     for id in ids {
-        match abort_handover(
-            state,
-            &id,
-            Some("server restarted while the handover was in flight"),
-        )
-        .await
-        {
+        let finished = match state.db.events_tail(&id, 500).await {
+            Ok(events) => doc_turn_finished(&events),
+            Err(_) => false,
+        };
+        let result = if finished {
+            tracing::info!(
+                session_id = %id,
+                "Handover doc turn finished before the restart; finalizing it"
+            );
+            finalize_handover(state, &id).await
+        } else {
+            abort_handover(
+                state,
+                &id,
+                Some("server restarted while the handover was in flight"),
+            )
+            .await
+        };
+        match result {
             Ok(()) => reconciled += 1,
             Err(e) => {
-                tracing::warn!(session_id = %id, "Failed to abort parked handover at startup: {e}")
+                tracing::warn!(session_id = %id, "Failed to settle parked handover at startup: {e}")
             }
         }
     }
     reconciled
+}
+
+/// Did the parked handover's doc turn already finish cleanly? True when the
+/// latest `handover-start` is followed by the doc turn's own `agent-start`
+/// and then an `agent-end` with status `complete`, with no `handover` /
+/// `handover-aborted` closing it. Requiring the `agent-start` after the
+/// marker keeps a live turn's end (a marker written while that turn was
+/// still running) from being taken for the doc turn's.
+fn doc_turn_finished(events: &[Event]) -> bool {
+    let Some(start) = events.iter().rposition(|e| e.kind == "handover-start") else {
+        return false;
+    };
+    let tail = &events[start + 1..];
+    if tail
+        .iter()
+        .any(|e| e.kind == "handover" || e.kind == "handover-aborted")
+    {
+        return false;
+    }
+    let Some(turn_start) = tail.iter().position(|e| e.kind == "agent-start") else {
+        return false;
+    };
+    tail[turn_start + 1..]
+        .iter()
+        .find(|e| e.kind == "agent-end")
+        .and_then(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .is_some_and(|v| v.get("status").and_then(|s| s.as_str()) == Some("complete"))
 }
 /// Handover half of the completion listener (`main.rs`): decide whether an
 /// arriving [`ProcessCompletion`] belongs to an in-flight handover and, when
@@ -1364,9 +1418,10 @@ pub async fn handle_completion(
 
 /// Dispatch a handover doc turn that [`begin_handover`] had to defer.
 ///
-/// A provider that can't absorb a mid-stream send has no way to take the
-/// doc prompt while its turn is running, so `begin_handover` parks the
-/// handover and leaves the prompt undispatched rather than persisting it to
+/// A handover requested while the session is mid-turn (the
+/// `switch_session_model` compact path always is) can't send the doc prompt
+/// into that turn, so `begin_handover` parks the handover and leaves the
+/// prompt undispatched rather than injecting it or persisting it to
 /// `queued_messages`, where the stale-completion guard above would strand
 /// it forever. This is the other half: the live turn's completion is stale
 /// by construction — its run was dispatched before the watermark — so when
@@ -2389,5 +2444,166 @@ mod tests {
                 "session {id} should have no handover parked after reconciliation"
             );
         }
+    }
+
+    /// A mid-stream provider whose single run stays live until `running` is
+    /// cleared. It records every prompt it is handed with that dispatch's
+    /// run id, and emits nothing itself.
+    struct LiveTurnProvider {
+        running: std::sync::atomic::AtomicBool,
+        sent: std::sync::Mutex<Vec<(String, u64)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::agent::AgentProvider for LiveTurnProvider {
+        fn id(&self) -> &str {
+            "live"
+        }
+        async fn send_message(
+            &self,
+            ctx: crate::provider::agent::SendMessageContext,
+        ) -> anyhow::Result<()> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((ctx.message.text.clone(), ctx.run_id));
+            Ok(())
+        }
+        async fn cancel(&self, _session_id: &str) {}
+        async fn interrupt(&self, _session_id: &str) {}
+        async fn write_stdin(&self, _session_id: &str, _text: &str) -> bool {
+            true
+        }
+        async fn is_running(&self, _session_id: &str) -> bool {
+            self.running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn supports_mid_stream_injection(&self) -> bool {
+            true
+        }
+        async fn cleanup(&self) {}
+        async fn shutdown(&self) {}
+    }
+
+    /// Regression (worker 48a804b0): a compaction requested from INSIDE a
+    /// turn (`switch_session_model` with `compact: true`) on a mid-stream
+    /// provider injected the doc prompt into that live turn. The retire that
+    /// follows meant the turn never took it, so it was re-queued as an
+    /// ordinary message; the live turn's completion then dispatched the doc
+    /// turn a second time, and once the handover finalized the drain handed
+    /// the stale prompt to the new model, which wrote another document
+    /// instead of continuing the card. The doc prompt must go out exactly
+    /// once, only after the live turn has ended, and nothing may be left
+    /// queued behind the finished handover.
+    #[tokio::test]
+    async fn a_compaction_requested_mid_turn_sends_the_doc_prompt_once_after_the_turn() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let provider = Arc::new(LiveTurnProvider {
+            running: std::sync::atomic::AtomicBool::new(true),
+            sent: Default::default(),
+        });
+        state
+            .provider_registry
+            .register(
+                provider.clone(),
+                crate::provider::registry::ProviderInfo {
+                    id: "live".into(),
+                    display_name: "Live".into(),
+                    models: Vec::new(),
+                    effort_levels: Vec::new(),
+                    capabilities: Default::default(),
+                },
+            )
+            .await;
+        let ts = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "f1".into(),
+                name: "F".into(),
+                path: dir.path().to_string_lossy().into_owned(),
+                created_at: ts.clone(),
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .create_session(crate::db::models::NewSession {
+                id: "s1".into(),
+                name: "worker".into(),
+                folder_id: "f1".into(),
+                model: Some("live:small".into()),
+                created_at: ts.clone(),
+                last_activity: ts,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let live_run = crate::provider::agent::next_run_id();
+
+        // The tool call, mid-turn: same provider/account, so a compaction.
+        begin_handover(&state, "s1", "live:small", "live:big", None)
+            .await
+            .unwrap();
+        assert!(
+            provider.sent.lock().unwrap().is_empty(),
+            "the doc prompt must not be injected into the live turn"
+        );
+
+        // The live turn ends; its completion predates the watermark.
+        provider.running.store(false, Ordering::SeqCst);
+        let live_done = crate::provider::agent::ProcessCompletion {
+            session_id: "s1".into(),
+            completed: true,
+            error: None,
+            error_kind: None,
+            run_id: live_run,
+            turn_end_only: false,
+        };
+        assert!(handle_completion(&state, &live_done).await);
+        let doc_run = {
+            let sent = provider.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "the doc turn goes out once the turn ends");
+            assert!(sent[0].0.contains("COMPACTED"), "got: {}", sent[0].0);
+            sent[0].1
+        };
+
+        // The doc turn writes its document and completes.
+        for (kind, data) in [
+            ("agent-start", serde_json::json!({ "model": "small" })),
+            ("agent-text", serde_json::json!({ "text": "the doc" })),
+            ("agent-end", serde_json::json!({ "status": "complete" })),
+        ] {
+            state.db.append_event("s1", kind, data).await.unwrap();
+        }
+        let doc_done = crate::provider::agent::ProcessCompletion {
+            run_id: doc_run,
+            ..live_done
+        };
+        assert!(handle_completion(&state, &doc_done).await);
+
+        let session = state.db.get_session("s1").await.unwrap().unwrap();
+        assert_eq!(session.handover_to_model, None);
+        assert_eq!(session.model.as_deref(), Some("live:big"));
+        assert_eq!(session.pending_handover_doc.as_deref(), Some("the doc"));
+        assert_eq!(
+            provider.sent.lock().unwrap().len(),
+            1,
+            "nothing may reach the new model behind the finished handover"
+        );
+        assert!(
+            state.db.next_queued_message("s1").await.unwrap().is_none(),
+            "no doc prompt may be left queued"
+        );
+        let starts = state
+            .db
+            .events_tail("s1", 50)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "handover-start")
+            .count();
+        assert_eq!(starts, 1, "one doc turn, one marker");
     }
 }
