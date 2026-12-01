@@ -251,9 +251,11 @@ pub async fn add(
     get(db, v.id.as_deref().unwrap_or_default()).await
 }
 
-/// Share an item's newest version with a team source (or the public
-/// registry, which refuses memory items for now). The content guard runs
-/// first, as for a skill.
+/// Share a private item's newest version with a team source or the public
+/// registry. Only an item made on this PeckBoard can be shared: a team or
+/// public one stays with the people it was shared with. Every target gets
+/// the personal-details screen (`guard::check_notes`), then the content
+/// guard runs in `publish`, as for a skill.
 pub async fn share(
     db: &Db,
     data_dir: &Path,
@@ -261,6 +263,27 @@ pub async fn share(
     id: &str,
     target_source_id: &str,
 ) -> SkillResult<serde_json::Value> {
+    let item = get(db, id).await?;
+    if item.source_id.is_some() {
+        return Err(bad(
+            "Only a memory item made on this PeckBoard can be shared. This one came from a team or the public registry.",
+        ));
+    }
+    let texts: Vec<String> = item
+        .notes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| n.text)
+        .collect();
+    if guard::check_notes(db, &texts)
+        .await
+        .iter()
+        .any(|found| !found.is_empty())
+    {
+        return Err(bad(
+            "The content check found personal details in a note. Remove that note, then share again.",
+        ));
+    }
     super::publish(db, data_dir, actor, Kind::Memory, id, target_source_id).await
 }
 
