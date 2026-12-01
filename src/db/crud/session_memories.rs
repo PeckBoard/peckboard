@@ -183,7 +183,6 @@ impl Db {
             .await
     }
 
-    /// Rewrite one memory's content. A short-term note's clock restarts
     /// Add `notes` (`(category, text)`) to `session_id` as notes that never
     /// expire, each marked with `origin` (`memory:<name>@<version>`) and its
     /// category. A note whose text the pool already holds is skipped.
@@ -239,6 +238,7 @@ impl Db {
         .await
     }
 
+    /// Rewrite one memory's content. A short-term note's clock restarts
     /// (`lifetime_hours` from now); a note without expiry stays that way.
     /// `Ok(None)` when `id` is not a live memory of `session_id` — ids from
     /// other sessions are indistinguishable from unknown ones.
