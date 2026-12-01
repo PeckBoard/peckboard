@@ -633,7 +633,6 @@ async fn brings(state: &AppState, name: &str) -> String {
     format!(" It becomes a new assistant with: {}.", parts.join(", "))
 }
 
-/// What the action will do, in plain words, for the person confirming it.
 /// The full text a held action would write, for the Requests item: the new
 /// instructions of `edit_assistant_job`, the listing text of `edit_listing`.
 /// The admin confirms what they read in full, never a shortened summary.
@@ -650,6 +649,7 @@ pub fn details(params: &str) -> Option<Value> {
     }
 }
 
+/// What the action will do, in plain words, for the person confirming it.
 pub async fn summary(state: &AppState, action: &WebAction) -> String {
     match action {
         WebAction::Install(i) if i.item_kind == Kind::Assistant => {
