@@ -384,6 +384,8 @@ header. It must be `https://<a host in PECKBOARD_HUB_HOSTS>`; a missing or
 - `POST /web/logout`: this host only, plus the form's `csrf` token (403
   when it is wrong).
 - `POST /web/handoff`: another hub host, never this one.
+- `POST /web/install` and `POST /web/requests/<id>/cancel`: this host
+  only, plus the `csrf` token (see "Install Requests").
 
 With `PECKBOARD_HUB_HOSTS` unset (tests, local runs) the Origin's host must
 be the request's own host, over http or https.
@@ -458,3 +460,89 @@ Every page is sent with a strict `Content-Security-Policy` (`default-src
 `Referrer-Policy: same-origin` (stricter on the handoff routes) and
 `Cache-Control: no-store`. The hub never sends `Strict-Transport-Security`:
 the load balancer does.
+
+## Install Requests
+
+A visitor signed in on a hub site can ask their own PeckBoard to install a
+skill or an assistant preset. The site cannot reach that PeckBoard, so the
+hub only **queues a request** for the install key of the web session. The
+PeckBoard fetches its pending requests with signed calls, its admin
+confirms or declines each one **inside PeckBoard**, and the PeckBoard
+reports the outcome back. The hub never installs anything and never treats
+a request as approved: only the key's own signed report changes a request
+to `installed` or `declined`.
+
+A request is created only by a live web session (never by a signed call)
+and resolved only by the key it belongs to. A banned key has no web
+session and is refused by every signed route, so it can neither ask nor
+read.
+
+### Request States
+
+| State       | Meaning                                                          |
+| ----------- | ---------------------------------------------------------------- |
+| `pending`   | waiting for the user to confirm in their PeckBoard               |
+| `installed` | the PeckBoard reported it installed                              |
+| `declined`  | the PeckBoard reported the user declined it                      |
+| `cancelled` | the visitor cancelled it on the website                          |
+| `expired`   | it stayed `pending` for 7 days (it expired at creation + 7 days) |
+
+Limits: at most 50 `pending` requests per key (more are refused with a
+plain page, 409); at most one `pending` request per key and item (asking
+again returns the existing one). Rows that ended more than 30 days ago are
+purged as new requests are made.
+
+### Browser Routes
+
+All server-rendered, no JavaScript, the same layout and headers as the
+other pages. State-changing forms check `Origin` (this host only) and the
+form's `csrf` token (the same token as the sign-out form).
+
+- On `/s/<name>`, `/a/<name>` and each catalog row, for a listed item only
+  and only of the kind that page is about: signed in → an **Install to my
+  PeckBoard** button, a form `POST /web/install` with hidden fields `csrf`,
+  `kind` (`skill` | `assistant`) and `name`; when a request for that item
+  is already pending, "Waiting for you to confirm in your PeckBoard"
+  instead. Signed out → "Sign in with your PeckBoard to install this." with
+  the sign-in button (once above a catalog list, not on every row).
+- `POST /web/install`: wrong or missing Origin → 400; not signed in → 403
+  "Sign in first"; wrong or missing `csrf` → 403; unknown `kind` → 400; an
+  item that is not listed as that kind (unknown, yanked, removed, or the
+  other kind) → 404 "This cannot be installed"; 50 pending → 409. The
+  version asked for is the newest listed version at that moment.
+  Otherwise 303 to `/web/requests/<id>?r=…`:
+  - `r=sent`: a new request.
+  - `r=already`: a request for that item was already pending (the same id).
+  - `r=installed`: that version was already installed through a request;
+    no new request is made. A newer listed version, or an item whose last
+    request was declined, cancelled or expired, gets a new request.
+- `GET /web/requests/<id>`: one of the signed-in key's requests, with the
+  next step in plain words ("Open your PeckBoard → Settings → Websites. It
+  will ask you to confirm before anything is installed.") and Cancel while
+  pending. Another key's or an unknown id → 404.
+- `GET /web/requests` ("Your requests", linked from the header when signed
+  in): the key's requests on every site, newest first (at most 100), with
+  the state in words and a Cancel button on pending ones. Signed out: a
+  sentence and the sign-in button.
+- `POST /web/requests/<id>/cancel` (form `csrf`): wrong Origin → 400; wrong
+  token → 403; otherwise the request is cancelled if it is this key's and
+  pending, and the answer is 303 `/web/requests` either way.
+
+### Routes (Signed)
+
+The signed headers above; the `GET` signs the empty body.
+
+- `GET /api/web/install-requests` → 200
+  `{requests: [{id, kind, name, version, site, browser, created_at}]}`:
+  this key's `pending` requests, oldest first. `id` is 24 hex digits;
+  `kind` is `skill` or `assistant`; `version` is the version that was
+  listed when the visitor pressed Install; `site` is the hub host it was
+  pressed on (e.g. `skills.peckboard.com`); `browser` a label like
+  `Firefox on Linux`; `created_at` RFC 3339 UTC. Cheap enough to poll.
+- `POST /api/web/install-requests/<id>/result` with the JSON body
+  `{"result": "installed" | "declined"}` → 204. 400 `bad_request` for any
+  other body or value; 404 `not_found` when the id is not this key's or the
+  request is no longer `pending` (already reported, cancelled on the
+  website, or expired).
+
+Errors use the usual `{error, code}` body; a banned key gets `banned` 403.

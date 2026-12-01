@@ -90,6 +90,26 @@ CREATE TABLE IF NOT EXISTS mr_comments (
     at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mr_comments_mr ON mr_comments(mr_id);
+-- Install requests from the websites (`web::install`): a signed-in
+-- visitor asks for an item, the install key's PeckBoard picks it up and
+-- confirms or declines it there. At most one pending row per key + item.
+CREATE TABLE IF NOT EXISTS install_requests (
+    id TEXT PRIMARY KEY,
+    public_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    site TEXT NOT NULL,
+    browser TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    resolved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS install_requests_key ON install_requests(public_key, state, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS install_requests_one_pending
+    ON install_requests(public_key, kind, name) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS install_requests_state ON install_requests(state, created_at);
+CREATE INDEX IF NOT EXISTS install_requests_resolved ON install_requests(resolved_at);
 "#;
 
 /// Columns added after the first release (ALTER TABLE can't be

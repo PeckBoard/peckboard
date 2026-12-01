@@ -1,5 +1,6 @@
-//! Browser sign-in, the handoff between hub sites, and the read-only web
-//! pages (see `API.md`, "Website Sign-In" and "Web Pages").
+//! Browser sign-in, the handoff between hub sites, the read-only web
+//! pages and install requests (see `API.md`, "Website Sign-In", "Web
+//! Pages" and "Install Requests"; requests live in [`install`]).
 //!
 //! There are no accounts: a browser session belongs to an install key. The
 //! website cannot reach the user's PeckBoard (it sits on a home network),
@@ -43,6 +44,7 @@ use sha2::{Digest, Sha256};
 use crate::api::{ApiError, ApiResult, read_body, verify_signed};
 use crate::{Config, Hub, auth, rfc3339_at};
 
+pub mod install;
 pub mod pages;
 
 pub const SCHEMA: &str = r#"
@@ -115,6 +117,10 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/web/handoff/start", get(handoff_start))
         .route("/web/handoff/authorize", get(handoff_authorize))
         .route("/web/handoff", post(handoff_finish))
+        .route("/web/install", post(install::install))
+        .route("/web/requests", get(install::requests_page))
+        .route("/web/requests/{id}", get(install::request_page))
+        .route("/web/requests/{id}/cancel", post(install::cancel))
         .route_layer(axum::middleware::from_fn_with_state(
             hub.clone(),
             known_host,
@@ -123,6 +129,11 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/api/web/login/{code}/approve", post(approve))
         .route("/api/web/sessions", get(list_sessions).delete(revoke_all))
         .route("/api/web/sessions/{id}", delete(revoke))
+        .route("/api/web/install-requests", get(install::list_pending))
+        .route(
+            "/api/web/install-requests/{id}/result",
+            post(install::report_result),
+        )
         .merge(site)
 }
 

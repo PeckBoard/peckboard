@@ -45,7 +45,12 @@ elsewhere); the machine routes answer on any host. People sign in from
 their own PeckBoard (Settings → Websites) with a short code; no accounts.
 Cookies are host-only (`__Host-` names, never a `Domain`), so each site
 has its own session and a sign-in carries over through a one-click
-handoff. See "Registration", "Website Sign-In" and "Web Pages" in
+handoff. A signed-in visitor can press Install on a skill or a preset:
+the hub only queues the request (`POST /web/install`, "Your requests" at
+`/web/requests`); their PeckBoard reads it with
+`GET /api/web/install-requests`, asks its admin to confirm, and reports
+back with `POST /api/web/install-requests/<id>/result`. See
+"Registration", "Website Sign-In", "Web Pages" and "Install Requests" in
 `API.md`.
 
 Signatures are Ed25519 over the UTF-8 bytes of:

@@ -15,6 +15,7 @@ use peckboard_skill_format::format;
 use serde::Deserialize;
 
 use super::current_session;
+use super::install::{self, ItemKind};
 use crate::Hub;
 use crate::api::ApiResult;
 
@@ -102,6 +103,8 @@ pub struct SignedIn {
     pub handle: String,
     pub key_id: String,
     pub csrf: String,
+    /// The install key (not shown; for queries).
+    pub public_key: String,
 }
 
 /// What every page needs: which site it is and who is signed in.
@@ -157,6 +160,7 @@ pub fn ctx(hub: &Hub, headers: &HeaderMap, uri: &Uri, forced: Option<Site>) -> A
             handle: hub.store().handle(&s.public_key)?,
             key_id: crate::auth::key_id(&s.public_key),
             csrf: s.csrf(),
+            public_key: s.public_key.clone(),
         }),
         None => None,
     };
@@ -188,7 +192,7 @@ pub fn render(ctx: &Ctx, status: StatusCode, title: &str, body: &str, refresh: b
         .collect();
     let who = match &ctx.signed_in {
         Some(s) => format!(
-            r#"<span>Signed in as <strong>{}</strong> <small class="keyid">{}</small></span><form method="post" action="/web/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Sign out</button></form>"#,
+            r#"<a href="/web/requests">Your requests</a><span>Signed in as <strong>{}</strong> <small class="keyid">{}</small></span><form method="post" action="/web/logout"><input type="hidden" name="csrf" value="{}"><button type="submit">Sign out</button></form>"#,
             esc(&s.handle),
             esc(&s.key_id),
             esc(&s.csrf)
@@ -439,6 +443,7 @@ fn empty_note(search: &str, what: &str) -> String {
 
 fn skills_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
     let idx = hub.index()?;
+    let pending = install::pending_names(hub, ctx, ItemKind::Skill)?;
     let mut items = String::new();
     {
         let store = hub.store();
@@ -458,7 +463,7 @@ fn skills_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
                 .map(|t| format!("<li>{}</li>", esc(t)))
                 .collect();
             items.push_str(&format!(
-                r#"<li class="card"><h2><a href="/s/{name}">{name}</a></h2><p>{desc}</p><p class="meta">Version {ver} · shared by {author}</p>{tags}</li>"#,
+                r#"<li class="card"><h2><a href="/s/{name}">{name}</a></h2><p>{desc}</p><p class="meta">Version {ver} · shared by {author}</p>{tags}{install}</li>"#,
                 name = esc(&s.name),
                 desc = esc(&s.description),
                 ver = esc(s.latest.as_deref().unwrap_or("")),
@@ -468,6 +473,13 @@ fn skills_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
                 } else {
                     format!(r#"<ul class="tags" aria-label="Tags">{tags}</ul>"#)
                 },
+                install = install::install_block(
+                    ctx,
+                    ItemKind::Skill,
+                    &s.name,
+                    pending.contains(&s.name),
+                    true,
+                ),
             ));
         }
     }
@@ -477,14 +489,16 @@ fn skills_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
         format!(r#"<ul class="cards">{items}</ul>"#)
     };
     let body = format!(
-        r#"<h1>Skills</h1><p class="lead">Skills are written instructions that teach a PeckBoard agent how to do a job. People share them here; you add one from your PeckBoard.</p>{}{list}"#,
-        search_form(ctx, "Search skills", search)
+        r#"<h1>Skills</h1><p class="lead">Skills are written instructions that teach a PeckBoard agent how to do a job. People share them here; you add one from your PeckBoard.</p>{}{}{list}"#,
+        search_form(ctx, "Search skills", search),
+        install::signed_out_note(ctx),
     );
     Ok(render(ctx, StatusCode::OK, "Skills", &body, false))
 }
 
 fn presets_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
     let idx = hub.assistants_index()?;
+    let pending = install::pending_names(hub, ctx, ItemKind::Assistant)?;
     let mut items = String::new();
     for a in &idx.skills {
         if !matches(
@@ -507,12 +521,19 @@ fn presets_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
             )
         };
         items.push_str(&format!(
-            r#"<li class="card"><h2>{dot}<a href="/a/{name}">{title}</a></h2><p>{desc}</p>{suggested}<p class="meta">Shared by {author}</p></li>"#,
+            r#"<li class="card"><h2>{dot}<a href="/a/{name}">{title}</a></h2><p>{desc}</p>{suggested}<p class="meta">Shared by {author}</p>{install}</li>"#,
             dot = color_dot(&a.color),
             name = esc(&a.skill.name),
             title = esc(&a.title),
             desc = esc(&a.skill.description),
             author = esc(&a.author),
+            install = install::install_block(
+                ctx,
+                ItemKind::Assistant,
+                &a.skill.name,
+                pending.contains(&a.skill.name),
+                true,
+            ),
         ));
     }
     let list = if items.is_empty() {
@@ -521,8 +542,9 @@ fn presets_list(hub: &Hub, ctx: &Ctx, search: &str) -> ApiResult<Response> {
         format!(r#"<ul class="cards">{items}</ul>"#)
     };
     let body = format!(
-        r#"<h1>Assistants</h1><p class="lead">Ready-made voice assistants: each one has a job written out, so a new assistant knows what to do from the start.</p>{}{list}"#,
-        search_form(ctx, "Search assistants", search)
+        r#"<h1>Assistants</h1><p class="lead">Ready-made voice assistants: each one has a job written out, so a new assistant knows what to do from the start.</p>{}{}{list}"#,
+        search_form(ctx, "Search assistants", search),
+        install::signed_out_note(ctx),
     );
     Ok(render(ctx, StatusCode::OK, "Assistants", &body, false))
 }
@@ -573,12 +595,19 @@ pub async fn skill_page(
         .map(|v| format!("<li>{}</li>", esc(v)))
         .collect();
     let body = format!(
-        r#"<h1>{name}</h1><p class="lead">{desc}</p><p class="meta">Shared by {author}</p><h2>Versions</h2><ul class="versions">{versions}</ul><h2>Instructions (version {ver})</h2><pre class="body">{text}</pre>"#,
+        r#"<h1>{name}</h1><p class="lead">{desc}</p><p class="meta">Shared by {author}</p>{install}<h2>Versions</h2><ul class="versions">{versions}</ul><h2>Instructions (version {ver})</h2><pre class="body">{text}</pre>"#,
         name = esc(&entry.name),
         desc = esc(&entry.description),
         author = esc(&author_of(&hub, &name)?),
         ver = esc(&latest),
         text = esc(&doc.body),
+        install = install::install_block(
+            &ctx,
+            ItemKind::Skill,
+            &entry.name,
+            install::pending_names(&hub, &ctx, ItemKind::Skill)?.contains(&entry.name),
+            false,
+        ),
     );
     Ok(render(&ctx, StatusCode::OK, &entry.name, &body, false))
 }
@@ -608,13 +637,20 @@ pub async fn preset_page(
         )
     };
     let body = format!(
-        r#"<h1>{dot}{title}</h1><p class="lead">{desc}</p>{suggested}<p class="meta">Shared by {author} · version {ver}</p><h2>Its job</h2><pre class="body">{job}</pre>"#,
+        r#"<h1>{dot}{title}</h1><p class="lead">{desc}</p>{suggested}<p class="meta">Shared by {author} · version {ver}</p>{install}<h2>Its job</h2><pre class="body">{job}</pre>"#,
         dot = color_dot(&entry.color),
         title = esc(&entry.title),
         desc = esc(&entry.skill.description),
         author = esc(&entry.author),
         ver = esc(&latest),
         job = esc(&preset.job),
+        install = install::install_block(
+            &ctx,
+            ItemKind::Assistant,
+            &entry.skill.name,
+            install::pending_names(&hub, &ctx, ItemKind::Assistant)?.contains(&entry.skill.name),
+            false,
+        ),
     );
     Ok(render(&ctx, StatusCode::OK, &entry.title, &body, false))
 }
@@ -694,4 +730,14 @@ pre.body {
 }
 h1 { font-size: 1.6rem; overflow-wrap: anywhere; }
 .keyid { color: var(--muted); font: .8rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.install { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .75rem 0; }
+.install p { margin: 0; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+.state { font-weight: 600; }
+.state-pending { color: var(--warn); }
+.notice {
+  background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+  border-radius: 8px; padding: .25rem 1rem; margin: 1rem 0;
+}
+.notice p { overflow-wrap: anywhere; }
 "#;
