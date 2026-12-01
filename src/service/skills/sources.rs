@@ -791,6 +791,7 @@ mod tests {
                 assistant_name: "Dev".into(),
                 color: "#3b82f6".into(),
                 job: "Look after the code.".into(),
+                ..Default::default()
             }),
             ..Default::default()
         };

@@ -528,6 +528,12 @@ pub struct PresetBody {
     /// Chip colour, `#rrggbb`.
     pub color: String,
     pub job: String,
+    /// The parts it brings along, one `requires:` line each, kept as
+    /// written; read them with [`PresetBody::dependencies`]. Each carries
+    /// its own scope ([`DepSource`]), never wider than the preset's
+    /// ([`check_part_scopes`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
 }
 
 pub const MAX_PRESET_TITLE_CHARS: usize = 60;
@@ -546,6 +552,7 @@ pub fn parse_preset_body(body: &str) -> PresetBody {
         assistant_name: get("assistant_name"),
         color: get("color"),
         job: job.trim_start_matches(['\n', '\r']).to_string(),
+        requires: fm.get("requires").map(|v| v.as_list()).unwrap_or_default(),
     }
 }
 
@@ -557,6 +564,14 @@ pub fn serialize_preset_body(p: &PresetBody) -> String {
         yaml_scalar(&p.assistant_name)
     ));
     out.push_str(&format!("color: {}\n", yaml_scalar(&p.color)));
+    // Written only when there are parts, so a preset without any renders
+    // byte-identically to one written before dependencies existed.
+    if !p.requires.is_empty() {
+        out.push_str("requires:\n");
+        for line in &p.requires {
+            out.push_str(&format!("  - {}\n", yaml_scalar(line)));
+        }
+    }
     out.push_str("---\n");
     out.push_str(&p.job);
     if !p.job.ends_with('\n') {
@@ -603,6 +618,265 @@ pub fn validate_preset(p: &PresetBody) -> Result<(), String> {
         return Err(format!(
             "the job must be at most {MAX_PRESET_JOB_CHARS} characters"
         ));
+    }
+    p.dependencies()?;
+    Ok(())
+}
+
+/// What an assistant dependency is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepKind {
+    /// A skill, pinned to one version.
+    Skill,
+    /// A memory bundle: notes the new assistant starts with.
+    Memory,
+}
+
+impl DepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DepKind::Skill => "skill",
+            DepKind::Memory => "memory",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<DepKind> {
+        match s {
+            "skill" => Some(DepKind::Skill),
+            "memory" => Some(DepKind::Memory),
+            _ => None,
+        }
+    }
+}
+
+/// Where one part of a preset lives, which is also who can get it: every
+/// dependency carries its own scope, independent of the preset's. Written
+/// `hub`, `team:<team_id>` or `local`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum DepSource {
+    /// The public hub: the part is public already.
+    Hub,
+    /// That team's skill source. Stays there whatever the preset's own
+    /// scope (never uploaded to the hub); only members of the team get it.
+    Team(String),
+    /// This server's own source. Only in a private preset.
+    Local,
+}
+
+impl DepSource {
+    pub fn parse(s: &str) -> Option<DepSource> {
+        match s {
+            "hub" => Some(DepSource::Hub),
+            "local" => Some(DepSource::Local),
+            _ => s
+                .strip_prefix("team:")
+                .filter(|id| crate::actions::valid_team_id(id))
+                .map(|id| DepSource::Team(id.to_string())),
+        }
+    }
+
+    /// Who can get a part from this source.
+    pub fn scope(&self) -> Scope {
+        match self {
+            DepSource::Hub => Scope::Public,
+            DepSource::Team(id) => Scope::Team(id.clone()),
+            DepSource::Local => Scope::Private,
+        }
+    }
+}
+
+impl std::fmt::Display for DepSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DepSource::Hub => f.write_str("hub"),
+            DepSource::Team(id) => write!(f, "team:{id}"),
+            DepSource::Local => f.write_str("local"),
+        }
+    }
+}
+
+impl From<DepSource> for String {
+    fn from(s: DepSource) -> String {
+        s.to_string()
+    }
+}
+
+impl TryFrom<String> for DepSource {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        DepSource::parse(&s).ok_or_else(|| format!("unknown dependency source '{s}'"))
+    }
+}
+
+/// Who can find and install an item, given where it is stored: this
+/// server's own source, a team's source, or the public hub.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Scope {
+    Private,
+    Team(String),
+    Public,
+}
+
+/// One part an assistant preset brings along. In the preset body it is one
+/// `requires:` line, `<kind> <name> <version> <source>`, e.g.
+/// `skill home-scenes 1.0.2 hub` or `memory home-notes 1.1.0 team:<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresetDependency {
+    pub kind: DepKind,
+    pub name: String,
+    /// The exact version installed (semver, never a range).
+    pub version: String,
+    pub source: DepSource,
+}
+
+pub const MAX_PRESET_REQUIRES: usize = 16;
+
+/// What an installer that is not in the part's team is told.
+pub const NOT_INCLUDED_TEAM_ONLY: &str = "not included (team members only)";
+
+impl PresetDependency {
+    pub fn parse(line: &str) -> Result<PresetDependency, String> {
+        let bad = || {
+            format!(
+                "the dependency '{line}' must read <skill|memory> <name> <version> <hub|team:<id>|local>"
+            )
+        };
+        let mut it = line.split_whitespace();
+        let (Some(kind), Some(name), Some(version), Some(source), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(bad());
+        };
+        let kind = DepKind::parse(kind).ok_or_else(bad)?;
+        let name_ok = match kind {
+            DepKind::Skill => valid_skill_name(name),
+            DepKind::Memory => valid_name(name),
+        };
+        if !name_ok || semver::Version::parse(version).is_err() {
+            return Err(bad());
+        }
+        let source = DepSource::parse(source).ok_or_else(bad)?;
+        Ok(PresetDependency {
+            kind,
+            name: name.to_string(),
+            version: version.to_string(),
+            source,
+        })
+    }
+
+    /// The `requires:` line for this part.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.kind.as_str(),
+            self.name,
+            self.version,
+            self.source
+        )
+    }
+
+    /// Whether the installing server gets this part. `is_member` answers
+    /// from the server's own verified team list, never from the hub.
+    pub fn availability(&self, is_member: impl Fn(&str) -> bool) -> PartAvailability {
+        match &self.source {
+            DepSource::Team(id) if !is_member(id) => PartAvailability::TeamMembersOnly {
+                team_id: id.clone(),
+            },
+            _ => PartAvailability::Included,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartAvailability {
+    Included,
+    /// The preset installs without it, and the installer is told
+    /// [`NOT_INCLUDED_TEAM_ONLY`].
+    TeamMembersOnly {
+        team_id: String,
+    },
+}
+
+/// How a hub page shows a part only a team can get: the team's public
+/// listing name when it has one. Never the part's content, which the hub
+/// does not have.
+pub fn members_only_label(team_name: Option<&str>) -> String {
+    match team_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{n} members only"),
+        None => "Team members only".to_string(),
+    }
+}
+
+impl PresetBody {
+    /// The `requires:` lines, read. Fails on a malformed or repeated part,
+    /// or more than [`MAX_PRESET_REQUIRES`].
+    pub fn dependencies(&self) -> Result<Vec<PresetDependency>, String> {
+        if self.requires.len() > MAX_PRESET_REQUIRES {
+            return Err(format!(
+                "a preset can bring at most {MAX_PRESET_REQUIRES} skills and memories"
+            ));
+        }
+        let mut out: Vec<PresetDependency> = Vec::with_capacity(self.requires.len());
+        for line in &self.requires {
+            let d = PresetDependency::parse(line)?;
+            if out.iter().any(|o| o.kind == d.kind && o.name == d.name) {
+                return Err(format!(
+                    "the {} '{}' is listed twice",
+                    d.kind.as_str(),
+                    d.name
+                ));
+            }
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    /// The parts the hub resolves when the preset is published: only `hub`
+    /// ones. A team part is never resolved by the hub, so it never makes
+    /// the hub refuse a preset.
+    pub fn hub_dependencies(&self) -> Result<Vec<PresetDependency>, String> {
+        Ok(self
+            .dependencies()?
+            .into_iter()
+            .filter(|d| d.source == DepSource::Hub)
+            .collect())
+    }
+}
+
+/// Per-part scope: no part is shared more widely than the preset.
+/// - public preset: `hub` and `team:<any>` parts;
+/// - team preset: `hub` and its own `team:<id>` parts;
+/// - private preset: any, `local` included.
+///
+/// A `hub` part links something already public, so it widens nothing. A
+/// `local` part is never allowed in a shared preset: nothing off this server
+/// could get it. Runs where a preset is published or pushed to a source,
+/// with the scope of that source; [`validate_preset`] checks only the shape.
+pub fn check_part_scopes(p: &PresetBody, preset: &Scope) -> Result<(), String> {
+    for d in p.dependencies()? {
+        match (&d.source, preset) {
+            (DepSource::Hub, _)
+            | (DepSource::Team(_), Scope::Public | Scope::Private)
+            | (DepSource::Local, Scope::Private) => {}
+            (DepSource::Team(t), Scope::Team(own)) if t == own => {}
+            (DepSource::Team(_), Scope::Team(_)) => {
+                return Err(format!(
+                    "the {} '{}' belongs to another team: a team preset can only bring parts from its own team or the public hub",
+                    d.kind.as_str(),
+                    d.name
+                ));
+            }
+            (DepSource::Local, _) => {
+                return Err(format!(
+                    "the {} '{}' is only on this server: share it first, or leave it out",
+                    d.kind.as_str(),
+                    d.name
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -852,6 +1126,7 @@ mod tests {
             assistant_name: "Dev".into(),
             color: "#3b82f6".into(),
             job: "You look after the code.\n\n---\nSecond part: keep it short.\n".into(),
+            ..Default::default()
         };
         validate_preset(&body).unwrap();
         let doc = SkillDoc {
@@ -945,5 +1220,88 @@ mod tests {
         for c in Category::ALL {
             assert_eq!(Category::parse(c.as_str()), Some(c));
         }
+    }
+
+    #[test]
+    fn preset_parts_carry_their_own_scope() {
+        let team = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let body = PresetBody {
+            title: "Home".into(),
+            assistant_name: String::new(),
+            color: "#3b82f6".into(),
+            job: "Run the house.\n".into(),
+            requires: vec![
+                "skill home-scenes 1.0.2 hub".into(),
+                format!("memory home-notes 1.1.0 team:{team}"),
+            ],
+        };
+        validate_preset(&body).unwrap();
+        let text = serialize_preset_body(&body);
+        assert!(text.contains("requires:\n  - skill home-scenes 1.0.2 hub\n"));
+        assert_eq!(parse_preset_body(&text), body);
+        let deps = body.dependencies().unwrap();
+        assert_eq!(deps[1].source, DepSource::Team(team.into()));
+        assert_eq!(deps[1].line(), body.requires[1]);
+
+        // The hub resolves only hub parts; the team part never blocks it.
+        let hub = body.hub_dependencies().unwrap();
+        assert_eq!(hub.len(), 1);
+        assert_eq!(hub[0].name, "home-scenes");
+
+        // Who installs decides whether the team part comes along.
+        assert_eq!(
+            deps[1].availability(|t| t == team),
+            PartAvailability::Included
+        );
+        assert_eq!(
+            deps[1].availability(|_| false),
+            PartAvailability::TeamMembersOnly {
+                team_id: team.into()
+            }
+        );
+        assert_eq!(deps[0].availability(|_| false), PartAvailability::Included);
+        assert_eq!(
+            members_only_label(Some("Hardware Guild")),
+            "Hardware Guild members only"
+        );
+        assert_eq!(members_only_label(None), "Team members only");
+
+        // Never wider than the preset.
+        assert!(check_part_scopes(&body, &Scope::Public).is_ok());
+        assert!(check_part_scopes(&body, &Scope::Team(team.into())).is_ok());
+        assert!(check_part_scopes(&body, &Scope::Team(other.into())).is_err());
+        assert!(check_part_scopes(&body, &Scope::Private).is_ok());
+        let mut local = body.clone();
+        local.requires.push("skill house-rules 0.4.1 local".into());
+        assert!(check_part_scopes(&local, &Scope::Private).is_ok());
+        assert!(check_part_scopes(&local, &Scope::Public).is_err());
+        assert!(check_part_scopes(&local, &Scope::Team(team.into())).is_err());
+
+        // Malformed or repeated parts refuse the preset.
+        let bad = |line: &str| {
+            let mut b = body.clone();
+            b.requires.push(line.into());
+            validate_preset(&b).is_err()
+        };
+        assert!(bad("skill home-scenes 1.0.3 hub"));
+        assert!(bad("skill x ^1.0 hub"));
+        assert!(bad("skill x 1.0.0 team:nothex"));
+        assert!(bad("skill x 1.0.0 elsewhere"));
+        assert!(bad("robot x 1.0.0 hub"));
+        assert!(bad("memory a@b 1.0.0 hub"));
+        assert!(bad("skill x 1.0.0 hub extra"));
+        let mut many = body.clone();
+        many.requires = (0..=MAX_PRESET_REQUIRES)
+            .map(|i| format!("skill s{i} 1.0.0 hub"))
+            .collect();
+        assert!(validate_preset(&many).is_err());
+
+        // The JSON shape other code reads.
+        let json = serde_json::to_value(&deps[1]).unwrap();
+        assert_eq!(json["source"], format!("team:{team}"));
+        assert_eq!(json["kind"], "memory");
+        let back: PresetDependency = serde_json::from_value(json).unwrap();
+        assert_eq!(back, deps[1]);
     }
 }

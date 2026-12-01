@@ -150,12 +150,13 @@ apart, so an install that predates kinds never takes one for a skill.
 
 - **Publishing**: `POST /api/publish` with a document whose frontmatter has
   `kind: assistant`. Its body is a preset: a frontmatter block (`title`,
-  `assistant_name`, `color` as `#rrggbb`) followed by the job text. The
-  hub runs `validate_preset` from `peckboard-skill-format` on it
-  (`invalid_preset` 400 with the reason). A preset can't have a fork name
-  (`name@handle`) or `groups` (`bad_request` 400). The content guard runs
-  over the whole document, the title and job included. The response `url`
-  is the `ASSISTANT.md` route below.
+  `assistant_name`, `color` as `#rrggbb`, optional `requires`, see
+  Dependencies below) followed by the job text. The hub runs
+  `validate_preset` from `peckboard-skill-format` on it (`invalid_preset`
+  400 with the reason). A preset can't have a fork name (`name@handle`) or
+  `groups` (`bad_request` 400). The content guard runs over the whole
+  document, the title and job included. The response `url` is the
+  `ASSISTANT.md` route below.
 - **Kind is fixed per name** at its first publish: publishing a skill under
   a preset's name, or the reverse, is `kind_mismatch` 409.
 - `GET /assistants/index.json`: the `/index.json` shape (`schema`,
@@ -187,6 +188,63 @@ apart, so an install that predates kinds never takes one for a skill.
 - Forks and merge requests are skills-only for now: `POST /api/fork` of a
   preset is `unsupported_kind` 400 (so no merge request can target one).
   `GET /api/skills/<name>` and its history work for presets too.
+
+### Dependencies (Per-Part Scope)
+
+A preset may bring skills and memory along. Each part names its own
+source, which is also its scope; the preset's scope does not carry over to
+its parts. Rules and types: `peckboard-skill-format` (`PresetDependency`,
+`DepSource`, `check_part_scopes`, `PresetBody::hub_dependencies`,
+`PresetDependency::availability`, `members_only_label`).
+
+```yaml
+requires: # in the preset body's frontmatter; written only when non-empty
+  - skill home-scenes 1.0.2 hub
+  - memory home-notes 1.1.0 team:0123456789abcdef0123456789abcdef
+```
+
+- One line per part: `<skill|memory> <name> <version> <source>`. The version
+  is exact semver (no ranges). `source` is `hub`, `team:<team_id>` or
+  `local`. At most 16 parts; the same kind + name only once. A malformed
+  line refuses the preset (`validate_preset` → `invalid_preset` 400).
+- **Never wider than the preset** (`check_part_scopes`, run with the scope
+  of where the preset is going):
+
+  | Preset scope  | Parts it may have                      |
+  | ------------- | -------------------------------------- |
+  | public (hub)  | `hub`, `team:<any team>`               |
+  | team `<id>`   | `hub`, `team:<id>` (its own team only) |
+  | private/local | any, `local` included                  |
+
+  A `hub` part is a link to something already public, so it widens nothing.
+  `local` never leaves the server: the hub refuses a published preset with
+  one (`invalid_preset` 400), and a server checks the same before pushing to
+  a team source.
+
+- **A team part stays in that team's source.** It is never uploaded to the
+  hub, whatever the preset's scope. Publishing order: parts to their own
+  sources first, then the preset.
+- **What the hub resolves**: only `hub` parts. On publish each must name a
+  listed (not yanked or taken down) version of that kind, else
+  `unresolved_dependency` 400 with the line. The hub has no memory store
+  yet, so a `memory … hub` part is always `unresolved_dependency`. A
+  `team:` part is never resolved, fetched or stored by the hub, and never
+  makes it refuse a public preset.
+- **Listing**: `/assistants/index.json` entries gain `requires` (always an
+  array, `[]` when none) and the preset page lists every part, each as
+  `{kind, name, version, source}`. The document says them, so a part's name
+  and version are public; the publish UI must say so. A team part is shown
+  with `members_only_label`: "`<team name>` members only", using the team's
+  public listing name (`Listing`) if it has one, else "Team members only".
+  Its content is never shown; the hub doesn't have it.
+- **Install depends on who installs.** The server resolves each part itself,
+  never through the hub: `hub` parts from the hub, `team:` parts from its
+  own source for that team. `availability` asks the server's own verified
+  team list (never the hub). A server outside the team installs the preset
+  without that part and the confirm screen says "not included (team members
+  only)" (`NOT_INCLUDED_TEAM_ONLY`). A pinned version that is gone (yanked,
+  taken down) is likewise left out and named.
+- Old presets have no `requires:` line and render byte-identically.
 
 ## Teams (`team.peckboard.com`)
 

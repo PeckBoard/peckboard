@@ -293,6 +293,8 @@ impl PresetInput {
                 self.color.trim().to_string()
             },
             job: self.job.trim().to_string(),
+            // Picking parts is not in the form yet.
+            requires: Vec::new(),
         };
         format::validate_preset(&body).map_err(bad)?;
         Ok(format::serialize_preset_body(&body))
