@@ -278,7 +278,9 @@ async fn sign_in_round_trip_list_and_revoke() {
     );
     assert!(body.contains("Only approve a code that you see in your own browser."));
     assert!(body.contains(r#"<meta http-equiv="refresh" content="3">"#));
-    assert!(!body.contains("<script"));
+    // The only script is the hub's own, and none is inline.
+    assert_eq!(body.matches("<script").count(), 1);
+    assert!(body.contains(r#"<script src="/static/live."#), "{body}");
 
     // Lookup ignores case and the dash.
     let typed = code.replace('-', "").to_lowercase();
@@ -1110,9 +1112,16 @@ async fn host_picks_the_page_and_machine_routes_are_unchanged() {
 
     let (resp, body) = t.page("/", "assistant.example", &[]).await;
     let h = resp.headers();
-    assert_eq!(
-        h.get(header::CONTENT_SECURITY_POLICY).unwrap(),
-        "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    // The one script is pinned by its exact URL; nothing else may run.
+    let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(
+        csp.starts_with("default-src 'none'; script-src https://assistant.example/static/live."),
+        "{csp}"
+    );
+    assert!(!csp.contains("unsafe"), "{csp}");
+    assert!(
+        csp.contains("form-action 'self'; base-uri 'none';"),
+        "{csp}"
     );
     assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
     assert_eq!(h.get(header::REFERRER_POLICY).unwrap(), "same-origin");

@@ -31,6 +31,8 @@ use super::{
 };
 use crate::api::{ApiError, ApiResult, read_body, verify_signed};
 use crate::{Hub, rfc3339_at};
+use peckboard_skill_format::format::Kind;
+use peckboard_skill_format::live::{BrowserEvent, HubToServer, InstallRequestInfo, InstallState};
 
 /// Pending requests one install key may have at once.
 pub const MAX_PENDING_PER_KEY: i64 = 50;
@@ -376,29 +378,47 @@ pub async fn install(
         return Ok(too_many(&ctx));
     }
     let id = hex::encode(rand::random::<[u8; 12]>());
+    let site = if host.is_empty() {
+        "an unknown site".to_string()
+    } else {
+        host
+    };
+    let browser = request_browser(&headers);
     conn.execute(
         "INSERT INTO install_requests
            (id, public_key, kind, name, version, site, browser, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            id,
-            key,
-            kind.as_str(),
-            name,
-            version,
-            if host.is_empty() {
-                "an unknown site"
-            } else {
-                &host
-            },
-            request_browser(&headers),
-            now
-        ],
+        params![id, key, kind.as_str(), name, version, site, browser, now],
     )?;
     store.audit(
         "install_request",
         Some(&key),
         &format!("{} {name} {version}", kind.as_str()),
+    );
+    hub.live.push_key_browsers(
+        &key,
+        BrowserEvent::InstallRequest {
+            id: id.clone(),
+            state: InstallState::Pending,
+        },
+    );
+    // A hint: the server still reads its requests through the signed route.
+    hub.live.push_server(
+        &key,
+        &HubToServer::InstallRequest {
+            request: InstallRequestInfo {
+                id: id.clone(),
+                kind: match kind {
+                    ItemKind::Skill => Kind::Skill,
+                    ItemKind::Assistant => Kind::Assistant,
+                },
+                name: name.clone(),
+                version,
+                site,
+                browser,
+                created_at: rfc3339_at(now),
+            },
+        },
     );
     Ok(see_other(&format!("/web/requests/{id}?r=sent")))
 }
@@ -482,7 +502,9 @@ pub async fn request_page(
         String::new()
     };
     let body = format!(
-        r#"<h1>{title}</h1><div class="notice">{text}</div>{cancel}<p><a href="/web/requests">See all your requests</a></p>"#
+        r#"<h1>{title}</h1><div class="notice" data-live-topic="install_request" data-live-request="{id}" data-live-state="{state}">{text}</div>{cancel}<p><a href="/web/requests">See all your requests</a></p>"#,
+        id = esc(&r.id),
+        state = esc(&r.state)
     );
     Ok(render(&ctx, StatusCode::OK, title, &body, false))
 }
@@ -532,7 +554,9 @@ pub async fn requests_page(
                     (_, Some(t)) => format!(" · {}", esc(&date(t))),
                 };
                 format!(
-                    r#"<li class="card"><h2><a href="{href}">{name}</a></h2><p class="meta">{kind} · version {ver} · asked {asked} on {site} ({browser})</p><p class="state state-{state_class}">{words}{when}</p>{cancel}</li>"#,
+                    r#"<li class="card" data-live-topic="install_request" data-live-request="{id}" data-live-state="{state}"><h2><a href="{href}">{name}</a></h2><p class="meta">{kind} · version {ver} · asked {asked} on {site} ({browser})</p><p class="state state-{state_class}">{words}{when}</p>{cancel}</li>"#,
+                    id = esc(&r.id),
+                    state = esc(&r.state),
                     href = esc(&r.kind.page(&r.name)),
                     name = esc(&r.name),
                     kind = r.kind.label(),
@@ -582,11 +606,27 @@ pub async fn cancel(
     let now = now();
     let store = hub.store();
     expire_for_key(store.conn(), &session.public_key, now)?;
-    store.conn().execute(
+    let cancelled = store.conn().execute(
         "UPDATE install_requests SET state = 'cancelled', resolved_at = ?3
          WHERE id = ?1 AND public_key = ?2 AND state = 'pending'",
         params![id, session.public_key, now],
     )?;
+    if cancelled > 0 {
+        hub.live.push_server(
+            &session.public_key,
+            &HubToServer::InstallRequestClosed {
+                id: id.clone(),
+                state: InstallState::Cancelled,
+            },
+        );
+        hub.live.push_key_browsers(
+            &session.public_key,
+            BrowserEvent::InstallRequest {
+                id,
+                state: InstallState::Cancelled,
+            },
+        );
+    }
     // Whatever happened (already resolved, not ours), the list shows the
     // real state.
     Ok(see_other("/web/requests"))
@@ -673,6 +713,13 @@ pub async fn report_result(
         };
         store.record_install(kind, &name, &key)?;
     }
+    let state = if req.result == "installed" {
+        InstallState::Installed
+    } else {
+        InstallState::Declined
+    };
+    hub.live
+        .push_key_browsers(&key, BrowserEvent::InstallRequest { id, state });
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

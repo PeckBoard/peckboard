@@ -66,7 +66,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>, app: Router) {
     let acceptor = TlsAcceptor::from(cfg);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (tcp, _) = match listener.accept().await {
+        let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
                 warn!("accept: {e}");
@@ -94,8 +94,10 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>, app: Router) {
                 .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(15));
+            // The peer address counts live sockets when no proxy names one.
+            let app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
             let _ = builder
-                .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
+                .serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app))
                 .await;
         });
     }

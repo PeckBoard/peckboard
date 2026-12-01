@@ -43,9 +43,12 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, ApiResult, read_body, verify_signed};
 use crate::{Config, Hub, auth, rfc3339_at};
+use peckboard_skill_format::actions::BrowserKey;
+use peckboard_skill_format::live::{BrowserEvent, HubToServer, LoginState};
 
 pub mod dashboard;
 pub mod install;
+pub mod live;
 pub mod market;
 pub mod pages;
 pub mod teams;
@@ -129,9 +132,18 @@ pub fn routes(r: Router<Arc<Hub>>, hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/web/requests", get(install::requests_page))
         .route("/web/requests/{id}", get(install::request_page))
         .route("/web/requests/{id}/cancel", post(install::cancel))
+        .route("/web/live", get(live::socket))
+        .route("/web/live/state", get(live::state))
+        .route("/web/actions", post(live::post_action))
+        .route("/web/actions/{id}", get(live::action_status))
+        .route("/static/{file}", get(live::script))
         .route_layer(axum::middleware::from_fn_with_state(
             hub.clone(),
             known_host,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            hub.clone(),
+            live::page_security,
         ));
     r.route("/api/web/login/{code}", get(lookup))
         .route("/api/web/login/{code}/approve", post(approve))
@@ -472,12 +484,22 @@ async fn start_login(
     State(hub): State<Arc<Hub>>,
     headers: HeaderMap,
     uri: Uri,
+    body: Body,
 ) -> ApiResult<Response> {
     let host = pages::request_host(&headers, &uri);
     if !origin_ok(&hub.cfg, &headers, &host, OriginRule::AnyHub) {
         let ctx = pages::ctx(&hub, &headers, &uri, None)?;
         return Ok(pages::bad_origin(&ctx));
     }
+    // Both fields are optional: the browser key its script made, and the
+    // handle of the server to tell about this sign-in.
+    let body = read_body(body, MAX_FORM_BODY).await?;
+    let form = std::str::from_utf8(&body).unwrap_or("");
+    let key = browser_key(
+        &install::form_param(form, "browser_key_alg"),
+        install::form_param(form, "browser_key"),
+    );
+    let handle = install::form_param(form, "handle");
     let site = if host.is_empty() {
         "an unknown site".to_string()
     } else {
@@ -501,15 +523,18 @@ async fn start_login(
     for _ in 0..8 {
         let n = conn.execute(
             "INSERT OR IGNORE INTO web_logins
-               (code, secret_hash, site, browser, started_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+               (code, secret_hash, site, browser, started_at, expires_at,
+                browser_key_alg, browser_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 new_code(),
                 hash(&secret),
                 site,
                 browser,
                 now,
-                now + LOGIN_TTL
+                now + LOGIN_TTL,
+                key.as_ref().map(|k| k.alg.as_str()),
+                key.as_ref().map(|k| k.public_key.as_str()),
             ],
         )?;
         if n == 1 {
@@ -519,6 +544,38 @@ async fn start_login(
     }
     if !inserted {
         return Err(ApiError::internal(anyhow::anyhow!("no free sign-in code")));
+    }
+    // Tell the named server, if it is connected. No code goes with it: the
+    // user still types the one their own browser shows.
+    if !handle.is_empty() {
+        // Anyone can post this, so it costs a lookup or two, not one per
+        // connected server: the chosen handle, else a default one.
+        let chosen: Option<String> = conn
+            .query_row(
+                "SELECT public_key FROM publishers WHERE handle = ?1",
+                [&handle],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let server = chosen.or_else(|| {
+            hub.live
+                .online_keys()
+                .into_iter()
+                .find(|k| crate::store::default_handle(k) == handle)
+        });
+        // A key that chose another handle no longer answers to its default.
+        if let Some(server) = server
+            && store.handle(&server)? == handle
+        {
+            hub.live.push_login_pending(
+                &server,
+                &HubToServer::LoginPending {
+                    site: site.clone(),
+                    browser: browser.clone(),
+                    expires_at: rfc3339_at(now + LOGIN_TTL),
+                },
+            );
+        }
     }
     let mut resp = see_other("/web/login");
     resp.headers_mut().append(
@@ -577,16 +634,25 @@ async fn login_page(
         Some((code, site, browser, _, Some(key), session_expires)) => {
             let expires = session_expires.unwrap_or(now + SESSION_TTL);
             let tx = store.conn_mut().transaction()?;
-            tx.execute("DELETE FROM web_logins WHERE code = ?1", [&code])?;
             let token = create_session(&tx, &key, &site, &browser, now, expires)?;
+            // The browser key PeckBoard approved goes with the session.
+            tx.execute(
+                "UPDATE web_sessions SET approval_id =
+                   (SELECT approval_id FROM web_logins WHERE code = ?1)
+                 WHERE token_hash = ?2",
+                params![code, hash(&token)],
+            )?;
+            tx.execute("DELETE FROM web_logins WHERE code = ?1", [&code])?;
             tx.commit()?;
             signed_in_redirect(&hub.cfg, &token, expires - now)
         }
         Some((code, _, _, expires_at, None, _)) => {
+            let key = login_browser_key(store.conn(), &code)?;
             return Ok(pages::login_pending(
                 &ctx,
                 &display_code(&code),
                 expires_at - now,
+                key.as_ref().map(BrowserKey::fingerprint).as_deref(),
             ));
         }
     };
@@ -617,6 +683,7 @@ async fn logout(
         hub.store()
             .conn()
             .execute("DELETE FROM web_sessions WHERE id = ?1", [&session.id])?;
+        hub.live.close_session(&session.id);
     }
     let mut resp = see_other("/");
     resp.headers_mut().append(
@@ -834,6 +901,25 @@ fn pending(conn: &Connection, code: &str, now: i64) -> ApiResult<Pending> {
     .ok_or_else(gone)
 }
 
+/// The browser key a pending login carries, if its page made one.
+fn login_browser_key(conn: &Connection, code: &str) -> rusqlite::Result<Option<BrowserKey>> {
+    let (alg, public_key): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT browser_key_alg, browser_key FROM web_logins WHERE code = ?1",
+        [code],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(alg
+        .zip(public_key)
+        .and_then(|(alg, public_key)| browser_key(&alg, public_key)))
+}
+
+/// A well-formed browser key from its algorithm name and public half.
+fn browser_key(alg: &str, public_key: String) -> Option<BrowserKey> {
+    let alg = serde_json::from_value(serde_json::Value::String(alg.to_string())).ok()?;
+    let key = BrowserKey { alg, public_key };
+    key.validate().is_ok().then_some(key)
+}
+
 /// `GET /api/web/login/{code}` (signed): what the user is about to approve.
 async fn lookup(
     State(hub): State<Arc<Hub>>,
@@ -843,22 +929,28 @@ async fn lookup(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     verify_signed(&hub, &method, &uri, &headers, b"")?;
-    let p = pending(hub.store().conn(), &code, now())?;
+    let store = hub.store();
+    let p = pending(store.conn(), &code, now())?;
     if p.approved {
         return Err(ApiError::not_found("Sign-in code"));
     }
+    let browser_key = login_browser_key(store.conn(), &p.code)?;
+    let fingerprint = browser_key.as_ref().map(BrowserKey::fingerprint);
     Ok(Json(serde_json::json!({
         "code": display_code(&p.code),
         "site": p.site,
         "browser": p.browser,
         "started_at": rfc3339_at(p.started_at),
         "expires_at": rfc3339_at(p.expires_at),
+        "browser_key": browser_key,
+        "browser_key_fingerprint": fingerprint,
     }))
     .into_response())
 }
 
 /// `POST /api/web/login/{code}/approve` (signed): bind the login to the
-/// signing key. The browser claims the session on its next page load.
+/// signing key, and to the browser key whose fingerprint the user was shown.
+/// The browser claims the session on its next page load.
 async fn approve(
     State(hub): State<Arc<Hub>>,
     Path(code): Path<String>,
@@ -869,6 +961,14 @@ async fn approve(
 ) -> ApiResult<Response> {
     let body = read_body(body, MAX_SIGNED_BODY).await?;
     let key = verify_signed(&hub, &method, &uri, &headers, &body)?;
+    // `Some` only for a server that says which key it showed. One that
+    // does not (an older PeckBoard) signs the browser in without actions.
+    let shown: Option<Option<String>> = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("browser_key_fingerprint")
+                .map(|f| f.as_str().map(str::to_string))
+        });
     let now = now();
     let store = hub.store();
     let p = pending(store.conn(), &code, now)?;
@@ -878,23 +978,46 @@ async fn approve(
             "This code has already been approved.",
         ));
     }
+    let browser_key = login_browser_key(store.conn(), &p.code)?;
+    if let Some(shown) = &shown
+        && *shown != browser_key.as_ref().map(BrowserKey::fingerprint)
+    {
+        return Err(ApiError::conflict(
+            "key_mismatch",
+            "The browser's key is not the one that was shown. Look the code up again.",
+        ));
+    }
+    let approval_id = shown
+        .is_some()
+        .then(|| hex::encode(rand::random::<[u8; 12]>()));
+    // Stored only with a key: without one there is nothing to act with.
+    let bound = approval_id.clone().filter(|_| browser_key.is_some());
     let session_expires = now + SESSION_TTL;
     store.conn().execute(
-        "UPDATE web_logins SET approved_key = ?2, session_expires_at = ?3
+        "UPDATE web_logins SET approved_key = ?2, session_expires_at = ?3, approval_id = ?4
          WHERE code = ?1 AND approved_key IS NULL",
-        params![p.code, key, session_expires],
+        params![p.code, key, session_expires, bound],
     )?;
     store.audit(
         "web_login",
         Some(&key),
         &format!("{} ({})", p.site, p.browser),
     );
-    Ok(Json(serde_json::json!({
+    hub.live.push_login(
+        &p.code,
+        BrowserEvent::Login {
+            state: LoginState::Approved,
+        },
+    );
+    let mut answer = serde_json::json!({
         "expires_at": rfc3339_at(session_expires),
         "key_id": auth::key_id(&key),
         "handle": store.handle(&key)?,
-    }))
-    .into_response())
+    });
+    if let Some(id) = approval_id {
+        answer["approval_id"] = serde_json::Value::String(id);
+    }
+    Ok(Json(answer).into_response())
 }
 
 /// `GET /api/web/sessions` (signed): the signing key's browser sessions,
@@ -943,6 +1066,7 @@ async fn revoke(
     if n == 0 {
         return Err(ApiError::not_found("Session"));
     }
+    hub.live.close_session(&id);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -962,6 +1086,7 @@ async fn revoke_all(
     store
         .conn()
         .execute("DELETE FROM web_handoffs WHERE public_key = ?1", [&key])?;
+    hub.live.close_key(&key);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

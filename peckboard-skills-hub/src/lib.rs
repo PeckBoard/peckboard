@@ -6,6 +6,7 @@
 //! - [`auth`] — Ed25519 keys, single-use nonces, proof of work, signed headers.
 //! - [`git`] — one bare repo per skill and per fork (vendored libgit2).
 //! - [`store`] — SQLite (WAL) metadata, yank/takedown flags, MRs.
+//! - [`live`] — the live channels: the socket registry and `/api/live`.
 //! - [`admin`] — the server-side admin CLI (ban, takedown, import, list).
 //! - [`backup`] — nightly SQLite backups + repos tarballs.
 //! - [`tls`] — ACME (TLS-ALPN-01) TLS serving.
@@ -23,6 +24,7 @@ pub mod backup;
 pub mod collab;
 pub mod git;
 pub mod listing;
+pub mod live;
 pub mod store;
 pub mod teams;
 pub mod tls;
@@ -53,6 +55,8 @@ pub struct Config {
     /// `Secure` and the `__Host-` prefix. Never inferred from a request (the
     /// production hub is plain HTTP behind a TLS load balancer).
     pub insecure_cookies: bool,
+    /// Seconds between WebSocket pings (tests shorten it).
+    pub live_ping_secs: u64,
 }
 
 impl Config {
@@ -65,6 +69,7 @@ impl Config {
             publishes_per_day: DEFAULT_PUBLISHES_PER_DAY,
             hosts: Vec::new(),
             insecure_cookies: false,
+            live_ping_secs: peckboard_skill_format::live::PING_SECS,
         }
     }
 
@@ -83,13 +88,15 @@ pub fn repos_dir(data_dir: &std::path::Path) -> PathBuf {
 type IndexCache = Option<((i64, i64), store::RepoIndex)>;
 type AssistantCache = Option<((i64, i64), store::AssistantIndex)>;
 
-/// The running hub: config, the store, the repos and the in-memory nonce
-/// table.
+/// The running hub: config, the store, the repos, the in-memory nonce
+/// table and the live sockets.
 pub struct Hub {
     pub cfg: Config,
     pub store: Mutex<store::Store>,
     pub repos: git::Repos,
     pub nonces: Mutex<auth::Nonces>,
+    /// Open sockets, presence and pending action results (memory only).
+    pub live: live::Live,
     assistants_cache: Mutex<AssistantCache>,
     index_cache: Mutex<IndexCache>,
 }
@@ -108,6 +115,7 @@ impl Hub {
             store: Mutex::new(store),
             repos,
             nonces: Mutex::new(auth::Nonces::default()),
+            live: live::Live::default(),
             assistants_cache: Mutex::new(None),
             index_cache: Mutex::new(None),
         }))

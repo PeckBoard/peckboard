@@ -34,13 +34,20 @@ use super::pages::{self, Ctx, Nav, esc, render, render_wide, thousands};
 use crate::Hub;
 use crate::api::ApiResult;
 
-/// The server's presence and newest snapshot, for `key`'s own pages only.
-///
-/// Card B (live layer): return the in-memory state of the key's live
-/// socket here. `None` means "no live channel yet": the pages fall back to
-/// what the hub knows.
-pub fn snapshot(_hub: &Hub, _key: &str) -> Option<(ServerPresence, Option<DashboardSnapshot>)> {
-    None
+/// The server's presence and newest snapshot, for `key`'s own pages only,
+/// from its live socket (memory only). `None` when it has not connected
+/// since the hub started: the pages then fall back to what the hub knows.
+pub fn snapshot(hub: &Hub, key: &str) -> Option<(ServerPresence, Option<DashboardSnapshot>)> {
+    // A connected server that has sent none is asked for it.
+    hub.live.want_dashboard(key);
+    match hub.live.dashboard(key) {
+        live::BrowserEvent::Dashboard { server, snapshot }
+            if server.online || server.last_seen.is_some() =>
+        {
+            Some((server, snapshot))
+        }
+        _ => None,
+    }
 }
 
 /// Names on the signed-in server: from its snapshot when there is one,

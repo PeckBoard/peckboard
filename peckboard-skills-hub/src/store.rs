@@ -136,6 +136,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("team_join_requests", "source", "TEXT"),
     // The public name the requester saw (`source = public` only).
     ("team_join_requests", "team_name", "TEXT"),
+    // The key the sign-in page's script made, and the id of the approval
+    // PeckBoard bound it with (website actions).
+    ("web_logins", "browser_key_alg", "TEXT"),
+    ("web_logins", "browser_key", "TEXT"),
+    ("web_logins", "approval_id", "TEXT"),
+    ("web_sessions", "approval_id", "TEXT"),
 ];
 
 /// Indexes on added columns (created once the columns exist).

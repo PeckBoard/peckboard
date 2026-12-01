@@ -8,7 +8,9 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
+use peckboard_skill_format::live::JoinSource;
 use peckboard_team_format::{clean_name, public_request_code};
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 
 use super::install::{form_param, signed_out_block};
@@ -242,6 +244,22 @@ pub async fn join(
             return Ok(not_listed(&ctx));
         };
         let asked = listing::ask_to_join(&store, &public, &state, &session.public_key, &label)?;
+        if asked == Asked::Sent {
+            // Owners and admins who are connected hear of it at once.
+            let request: Option<String> = store
+                .conn()
+                .query_row(
+                    "SELECT id FROM team_join_requests
+                     WHERE team_id = ?1 AND public_key = ?2 AND source = ?3 AND state = 'pending'
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![state.id, session.public_key, listing::SOURCE_PUBLIC],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(request) = request {
+                crate::teams::push_join_request(&hub, &state, &request, JoinSource::Public);
+            }
+        }
         (public, asked)
     };
     let result = match asked {

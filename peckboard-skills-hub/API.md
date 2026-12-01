@@ -902,7 +902,7 @@ response carries:
 Content-Security-Policy: default-src 'none';
   script-src https://<this host>/static/live.<hash>.js;
   style-src 'self';
-  img-src 'self';
+  img-src 'self' data:;
   connect-src 'self' wss://<this host>;
   form-action 'self' <handoff targets>;
   base-uri 'none';
@@ -1007,6 +1007,43 @@ query string) → 200 `{"server_time": …, "events": [<event>, …]}`: the
 current state of everything the socket would push. Poll every 3 s on the
 sign-in page and every 10 s elsewhere. Pages without script keep their meta
 refresh.
+
+A `GET` from the page's own origin carries no `Origin`, so the poll refuses
+only a foreign `Origin` or a `Sec-Fetch-Site` other than `same-origin` /
+`none`; the socket needs the exact `Origin`.
+
+## Live Hooks
+
+What `/static/live.<hash>.js` reads. It only sets text, classes,
+attributes and `hidden` on these elements, reloads the page, or navigates;
+a page without script is complete as rendered. It opens a socket only when
+the page has `data-live-server`, `data-live-topic` or `data-live-action`.
+
+- `[data-live-config]` (hidden, rendered for a signed-in page by the script
+  block): `data-live-host`, `data-live-server-id` (`key_id`) and
+  `data-live-server-name`, used to sign actions.
+- `[data-live-server]`: the server's presence. Sets
+  `data-live-online="true|false"`, toggles class `on` on `.dot` / `.trust`
+  inside, and writes "Connected" / "Not connected" into `[data-live-text]`.
+- `[data-live-topic="login"]`: the code page. A `login` event that is not
+  `pending` loads `/web/login`.
+- `[data-live-topic="dashboard"]`: a dashboard page. When the snapshot's
+  content changes (or one arrives on a page showing
+  `data-live-hide-when-snapshot`) the page is reloaded: never while an
+  action is unanswered, a form is open or a field has focus, and at most
+  once per 10 s.
+- `[data-live-topic="install_request"][data-live-request=<id>]`: with
+  `data-live-state` (the request pages) a different state reloads; without
+  it (a status line) the state is written into `[data-live-text]` and the
+  classes `pend` / `ok` follow.
+- `[data-live-join=<request id>]`: hidden once that join request is
+  answered.
+- `form[data-live-action=<kind>]` with a `csrf` field, one field per
+  parameter named as in Website Actions (booleans `true`/`false`, numbers
+  in decimal) and `[data-live-action-status]` for the result ("Confirm on
+  <server>", "Done", …). The script signs and posts to `/web/actions`.
+- `form[action="/web/login"]`: the script adds `browser_key_alg` and
+  `browser_key` before it is submitted.
 
 ## Server Live Channel
 
@@ -1245,13 +1282,15 @@ PeckBoard like any change of what agents are told.
 
 1. The page builds the `ActionPayload`, signs it with its browser key and
    sends `POST /web/actions` (JSON `{csrf, signed: {payload, signature}}`,
-   `Origin` this host, a web session) → 202 `{id}`. Refusals: 400
-   `bad_request` (malformed; the hub parses the payload and runs
-   `validate()` for quick feedback); 403 signed out, bad `csrf`, or
-   `no_browser_key` (a session without an approved key); 409
-   `server_offline` when the key has no live socket (actions are never
-   queued, so none runs long after it was asked); 429 after 30 actions per
-   10 minutes per session.
+   `Origin` this host, a web session) → 202 `{id, class}` (`class`
+   `direct` or `confirm`, a hint for the page only). Refusals: 400
+   `bad_origin`, or `bad_request` (malformed; the hub parses the payload
+   and runs `validate()` for quick feedback); 403 `signed_out`,
+   `bad_csrf`, or `no_browser_key` (a session without an approved key);
+   409 `server_offline` when the key has no live socket (actions are never
+   queued, so none runs long after it was asked); 429 `rate_limited` after
+   30 actions per 10 minutes per session. A form post that is not JSON (no
+   script) gets a plain page saying actions need JavaScript.
 2. The hub sends `action` with an `ActionRequest`: `{id (24 hex),
 approval_id, site, browser, signed}`. It cannot change `signed`.
 3. The server answers `action_result` (`ActionResult`: `{id, status, code?,
@@ -1332,3 +1371,6 @@ PeckBoard.
   `browser_key_fingerprint`; `POST /api/web/login/<code>/approve` takes
   `{browser_key_fingerprint}` and returns `approval_id` (Binding at
   Sign-In).
+- A `POST …/approve` body without a `browser_key_fingerprint` key (an
+  older PeckBoard sends none) still signs the browser in, but binds no
+  browser key: that session has no website actions.

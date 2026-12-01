@@ -186,7 +186,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("bind {listen}"))?;
         info!(%listen, "serving plain HTTP");
-        tokio::spawn(async move { axum::serve(tcp, app).await.map_err(anyhow::Error::from) })
+        tokio::spawn(async move {
+            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            axum::serve(tcp, app).await.map_err(anyhow::Error::from)
+        })
     } else {
         let listen = args.listen.unwrap_or("[::]:443".parse()?);
         let tls_cfg = tls::acme(

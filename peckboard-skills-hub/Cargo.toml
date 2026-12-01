@@ -23,7 +23,7 @@ peckboard-skill-format = { path = "../peckboard-skill-format" }
 peckboard-team-format = { path = "../peckboard-team-format" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 
 # TLS 1.3 only, ring backend (pure static musl build, no cmake / aws-lc).
@@ -54,6 +54,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"

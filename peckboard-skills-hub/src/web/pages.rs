@@ -240,11 +240,16 @@ pub fn render_wide(ctx: &Ctx, status: StatusCode, title: &str, main: &str) -> Re
     layout(ctx, status, title, main, false)
 }
 
-/// Where card B's live script tag goes (before `</body>`). Pages stay
+/// The live script (see [`super::live`]), before `</body>`. Pages are
 /// complete without it; it only updates elements carrying `data-live-*`
-/// attributes. Empty until the live layer is in.
-pub fn page_scripts(_ctx: &Ctx) -> String {
-    String::new()
+/// attributes.
+pub fn page_scripts(ctx: &Ctx) -> String {
+    super::live::page_scripts(
+        &ctx.host,
+        ctx.signed_in
+            .as_ref()
+            .map(|s| (s.key_id.as_str(), s.handle.as_str())),
+    )
 }
 
 const LOGO: &str = r#"<span class="lg-mark" aria-hidden="true"></span>PeckBoard"#;
@@ -415,14 +420,20 @@ fn color_dot(color: &str) -> String {
 const START_FORM: &str =
     r#"<form method="post" action="/web/login"><button type="submit">Start again</button></form>"#;
 
-pub fn login_pending(ctx: &Ctx, code: &str, secs_left: i64) -> Response {
+pub fn login_pending(ctx: &Ctx, code: &str, secs_left: i64, key: Option<&str>) -> Response {
     let minutes = (secs_left.max(0) + 59) / 60;
+    let key = key.map_or(String::new(), |fingerprint| {
+        format!(
+            r#"<p class="muted">Browser key: <code>{}</code>. Your PeckBoard shows the same one.</p>"#,
+            esc(fingerprint)
+        )
+    });
     let body = format!(
-        r#"<h1>Sign in with your PeckBoard</h1>
+        r#"<div data-live-topic="login"><h1>Sign in with your PeckBoard</h1>
 <p class="code" aria-label="Your sign-in code">{code}</p>
-<ol class="steps"><li>Open your PeckBoard.</li><li>Go to <strong>Settings → Marketplace → Website account</strong>.</li><li>Type this code and press <strong>Approve</strong>.</li></ol>
+{key}<ol class="steps"><li>Open your PeckBoard.</li><li>Go to <strong>Settings → Marketplace → Website account</strong>.</li><li>Type this code and press <strong>Approve</strong>.</li></ol>
 <p class="warn">Only approve a code that you see in your own browser.</p>
-<p class="muted">This page checks again every few seconds. The code works for {minutes} more minute{s}.</p>"#,
+<p class="muted">This page checks again every few seconds. The code works for {minutes} more minute{s}.</p></div>"#,
         code = esc(code),
         s = if minutes == 1 { "" } else { "s" },
     );

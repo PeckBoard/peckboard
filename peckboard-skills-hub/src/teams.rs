@@ -28,6 +28,7 @@ use serde::Deserialize;
 
 use crate::api::{ApiError, ApiResult, read_body, verify_signed};
 use crate::{Hub, auth, listing, now_rfc3339};
+use peckboard_skill_format::live::{BrowserEvent, HubToServer, JoinSource, JoinState};
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS teams (
@@ -138,6 +139,36 @@ fn is_canonical_key(key: &str) -> bool {
     auth::parse_public_key(key).is_some_and(|(_, canonical)| canonical == key)
 }
 
+// ── live pushes ─────────────────────────────────────────────────────────
+
+/// Tell every connected owner and admin server of `team` about a new join
+/// request. A hint: they still read the request through the signed route.
+pub(crate) fn push_join_request(hub: &Hub, team: &Team, request_id: &str, source: JoinSource) {
+    for key in hub.live.online_keys() {
+        if matches!(team.role_of(&key), Some(Role::Owner | Role::Admin)) {
+            hub.live.push_server(
+                &key,
+                &HubToServer::JoinRequest {
+                    team_id: team.id.clone(),
+                    request_id: request_id.to_string(),
+                    source,
+                },
+            );
+        }
+    }
+}
+
+/// Tell the asking key's pages how its join request stands.
+fn push_join_state(hub: &Hub, requester: &str, team_id: &str, request_id: &str, state: JoinState) {
+    hub.live.push_key_browsers(
+        requester,
+        BrowserEvent::JoinRequest {
+            team_id: team_id.to_string(),
+            request_id: request_id.to_string(),
+            state,
+        },
+    );
+}
 fn not_member() -> ApiError {
     // Same answer whether the team exists or not: a non-member learns
     // nothing about which team ids are real.
@@ -537,6 +568,19 @@ async fn append(
         )?;
     }
     tx.commit()?;
+    // The server is in the team now: its own pages learn its requests ended.
+    if let Action::Add { key, .. } = &action {
+        let mut stmt = store.conn().prepare(
+            "SELECT id FROM team_join_requests
+             WHERE team_id = ?1 AND public_key = ?2 AND state = 'approved'",
+        )?;
+        let approved: Vec<String> = stmt
+            .query_map(params![id, key], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for request in approved {
+            push_join_state(&hub, key, &id, &request, JoinState::Approved);
+        }
+    }
     store.audit(
         "team-change",
         Some(&s.key),
@@ -796,6 +840,7 @@ async fn join(
         params![request_id, id, req.invite_id, s.key, label, req.proof, now_rfc3339()],
     )?;
     store.audit("team-join-request", Some(&s.key), &id);
+    push_join_request(&hub, &team, &request_id, JoinSource::Invite);
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -915,6 +960,7 @@ async fn withdraw_request(
     if changed == 0 {
         return Err(ApiError::not_found("Join request"));
     }
+    push_join_state(&hub, &key, &id, &request, JoinState::Rejected);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -938,6 +984,17 @@ async fn reject(
         return Err(ApiError::not_found("Join request"));
     }
     store.audit("team-join-reject", Some(&s.key), &id);
+    let requester: Option<String> = store
+        .conn()
+        .query_row(
+            "SELECT public_key FROM team_join_requests WHERE id = ?1",
+            [&request],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(requester) = requester {
+        push_join_state(&hub, &requester, &id, &request, JoinState::Rejected);
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

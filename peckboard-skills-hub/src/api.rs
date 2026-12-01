@@ -130,11 +130,13 @@ pub fn router(hub: Arc<Hub>) -> Router {
         )
         .route("/api/challenge", get(challenge))
         .route("/api/publish", post(publish))
-        .route("/api/yank", post(yank));
+        .route("/api/yank", post(yank))
+        .route("/api/live", get(crate::live::api_live));
     let r = crate::listing::routes(crate::teams::routes(crate::collab::routes(r)));
     crate::web::routes(r, &hub)
         // Bodies are read by hand so an oversized one gets a JSON error.
         .layer(DefaultBodyLimit::disable())
+        .layer(axum::middleware::map_response(crate::web::live::nosniff))
         .with_state(hub)
 }
 
