@@ -143,6 +143,24 @@ const RULES: &[Rule] = &[
         bind: Bind::NowOauth,
         hourly: true,
     },
+    // Neither website table has a parent row.
+    Rule {
+        key: "website_actions",
+        label: "Website activity older than 90 days",
+        table: "website_actions",
+        // Held ones expire after 7 days, so nothing this old is still open.
+        condition: "created_at < ?1 - 7776000",
+        bind: Bind::NowSecs,
+        hourly: false,
+    },
+    Rule {
+        key: "website_approvals",
+        label: "Website sign-ins that ended long ago",
+        table: "website_approvals",
+        condition: "expires_at < ?1 - 2592000 OR revoked_at < ?1 - 2592000",
+        bind: Bind::NowSecs,
+        hourly: false,
+    },
 ];
 
 /// A temp session with no tab is only an orphan once its creator has had
@@ -874,6 +892,10 @@ mod tests {
             (
                 "idx_voice_session_links_voice",
                 "SELECT target_session_id FROM voice_session_links WHERE voice_session_id = 'x'",
+            ),
+            (
+                "idx_website_actions_created",
+                "SELECT id FROM website_actions ORDER BY created_at DESC LIMIT 50",
             ),
         ];
         assert_eq!(

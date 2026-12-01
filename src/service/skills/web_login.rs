@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::hub::{self, HubClient};
 use super::{Actor, SkillError, SkillResult, bad, collab, sources};
 use crate::db::Db;
+use crate::service::website::{self, approvals};
 
 /// Characters in a sign-in code, without the dash.
 const CODE_LEN: usize = 8;
@@ -85,12 +86,24 @@ pub(super) fn reword(e: SkillError, not_found: &str) -> SkillError {
                  connection and try again.",
             )
         }
+        SkillError::Refused { code, .. } if code == "key_mismatch" => key_mismatch(),
         SkillError::Refused { code, .. } if code == "banned" => refused(
             403,
             "banned",
             "The PeckBoard websites have blocked this PeckBoard, so it can't sign in there.",
         ),
         other => other,
+    }
+}
+
+/// The browser key is not the one the admin compared.
+fn key_mismatch() -> SkillError {
+    SkillError::Refused {
+        status: 409,
+        code: "key_mismatch".into(),
+        message: "The browser key is not the one you checked. Look the code up again and compare \
+                  it with the sign-in page."
+            .into(),
     }
 }
 
@@ -105,7 +118,9 @@ fn pick(v: &Value, keys: &[&str]) -> Value {
 }
 
 /// Who is asking to sign in with `code`: `{code, site, browser, started_at,
-/// expires_at}`. Nothing is approved.
+/// expires_at, browser_key_fingerprint}`. Nothing is approved. The
+/// fingerprint is computed **here** from the key (never taken from the hub)
+/// and is `null` for a sign-in without a key (a browser without script).
 pub async fn lookup(db: &Db, data_dir: &Path, actor: &Actor, code: &str) -> SkillResult<Value> {
     actor.require_admin("Signing in to a website as this PeckBoard")?;
     let code = normalize_code(code)?;
@@ -119,13 +134,25 @@ pub async fn lookup(db: &Db, data_dir: &Path, actor: &Actor, code: &str) -> Skil
     if out["code"].is_null() {
         out["code"] = json!(code);
     }
+    out["browser_key_fingerprint"] = json!(approvals::browser_key(&v).map(|k| k.fingerprint()));
     Ok(out)
 }
 
 /// Approve `code`: the browser showing it is now signed in as this install.
 /// Registers this install first when it never has. `{expires_at, key_id,
 /// handle}`; `expires_at` is when that website session ends.
-pub async fn approve(db: &Db, data_dir: &Path, actor: &Actor, code: &str) -> SkillResult<Value> {
+///
+/// `fingerprint` is the browser-key fingerprint the admin was shown (from
+/// [`lookup`]), required when the sign-in has a key: it must still be that
+/// key. The key is then recorded here, and website actions are checked
+/// against that record only.
+pub async fn approve(
+    db: &Db,
+    data_dir: &Path,
+    actor: &Actor,
+    code: &str,
+    fingerprint: Option<&str>,
+) -> SkillResult<Value> {
     actor.require_admin("Signing in to a website as this PeckBoard")?;
     let code = normalize_code(code)?;
     let client = client(db).await?;
@@ -133,12 +160,59 @@ pub async fn approve(db: &Db, data_dir: &Path, actor: &Actor, code: &str) -> Ski
         register_with(db, &client, data_dir).await?;
     }
     let identity = hub::identity(db, data_dir).await?;
+    // Only a sign-in whose key the admin was shown is looked up again; one
+    // without a fingerprint is approved without a key (the hub refuses it
+    // when the pending sign-in has one).
+    let pending = match fingerprint {
+        Some(_) => Some(
+            client
+                .web_login(&identity, &code)
+                .await
+                .map_err(|e| reword(e, CODE_GONE))?,
+        ),
+        None => None,
+    };
+    let key = pending.as_ref().and_then(approvals::browser_key);
+    let shown = key.as_ref().map(|k| k.fingerprint());
+    if shown.as_deref() != fingerprint {
+        return Err(key_mismatch());
+    }
     let v = client
-        .approve_web_login(&identity, &code)
+        .approve_web_login(&identity, &code, shown.as_deref())
         .await
         .map_err(|e| reword(e, CODE_GONE))?;
     let out = pick(&v, &["expires_at", "key_id", "handle"]);
     refresh_local_identity(db, out["key_id"].as_str(), out["handle"].as_str()).await?;
+    let field = |k: &str| {
+        pending
+            .as_ref()
+            .and_then(|p| p[k].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (site, browser) = (field("site"), field("browser"));
+    if let (Some(key), Some(approval_id), Some(admin_id)) =
+        (&key, v["approval_id"].as_str(), actor.user_id.as_deref())
+    {
+        let expires_at = out["expires_at"]
+            .as_str()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.timestamp())
+            .ok_or_else(|| SkillError::Upstream("the website sent no session end".into()))?;
+        approvals::record(
+            db,
+            approvals::NewApproval {
+                approval_id,
+                key,
+                host: &site,
+                browser: &browser,
+                admin_id,
+                expires_at,
+            },
+        )
+        .await?;
+    }
+    website::runtime(data_dir).login_done(&site, &browser);
     Ok(out)
 }
 
@@ -182,15 +256,35 @@ pub async fn revoke(db: &Db, data_dir: &Path, actor: &Actor, id: &str) -> SkillR
     let id = session_id(id)?;
     let client = client(db).await?;
     let identity = hub::identity(db, data_dir).await?;
+    // Stop trusting that sign-in's browser key before the hub is told.
+    let list = client
+        .web_sessions(&identity)
+        .await
+        .map_err(|e| reword(e, "That website session has already ended."))?;
+    if let Some(s) = list["sessions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["id"] == id))
+    {
+        approvals::revoke_matching(
+            db,
+            s["site"].as_str().unwrap_or_default(),
+            s["browser"].as_str().unwrap_or_default(),
+        )
+        .await?;
+        website::runtime(data_dir).mark_dirty();
+    }
     client
         .revoke_web_session(&identity, id)
         .await
         .map_err(|e| reword(e, "That website session has already ended."))
 }
 
-/// End every website session of this install, on every site.
+/// End every website session of this install, on every site. Trust in every
+/// approved browser key ends first, so it holds even if the hub is down.
 pub async fn revoke_all(db: &Db, data_dir: &Path, actor: &Actor) -> SkillResult<()> {
     actor.require_admin("Ending website sessions")?;
+    approvals::revoke_all(db).await?;
+    website::runtime(data_dir).mark_dirty();
     let client = client(db).await?;
     let identity = hub::identity(db, data_dir).await?;
     client
@@ -217,6 +311,8 @@ async fn register_with(db: &Db, client: &HubClient, data_dir: &Path) -> SkillRes
     let record = pick(&out, &["key_id", "handle", "registered_at"]);
     db.set_plugin_setting(collab::SETTINGS_ID, IDENTITY_KEY, &record)
         .await?;
+    // Registered: the live channel may connect now.
+    website::runtime(data_dir).kick.notify_one();
     Ok(out)
 }
 
@@ -496,7 +592,7 @@ mod tests {
             user_id: Some("u2".into()),
             is_admin: false,
         };
-        let e = approve(&db, dir.path(), &user, "ABCD-1234")
+        let e = approve(&db, dir.path(), &user, "ABCD-1234", None)
             .await
             .unwrap_err();
         assert_eq!(e.status(), 403);
@@ -523,7 +619,9 @@ mod tests {
         assert_eq!(e.body()["error"], CODE_GONE);
 
         // The first approve registers this install first, and remembers it.
-        let ok = approve(&db, dir.path(), &admin, "ABCD-1234").await.unwrap();
+        let ok = approve(&db, dir.path(), &admin, "ABCD-1234", None)
+            .await
+            .unwrap();
         assert_eq!(ok["expires_at"], "2026-12-30T10:00:00Z");
         assert_eq!(ok["handle"], "k-1a2b3c4d");
         let me = identity(&db, &admin).await.unwrap();
@@ -531,7 +629,7 @@ mod tests {
         assert_eq!(me["key_id"], "1a2b3c4d5e6f7a8b");
         assert_eq!(me["registered_at"], "2026-11-30T09:00:00Z");
         // A second approve doesn't register again.
-        let e = approve(&db, dir.path(), &admin, "ABCD-1234")
+        let e = approve(&db, dir.path(), &admin, "ABCD-1234", None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -545,7 +643,9 @@ mod tests {
             st.approved = false;
             st.handle = Some("renamed-box".into());
         }
-        let ok = approve(&db, dir.path(), &admin, "ABCD-1234").await.unwrap();
+        let ok = approve(&db, dir.path(), &admin, "ABCD-1234", None)
+            .await
+            .unwrap();
         assert_eq!(ok["handle"], "renamed-box");
         let me = identity(&db, &admin).await.unwrap();
         assert_eq!(me["handle"], "renamed-box");
@@ -597,7 +697,10 @@ mod tests {
                 "POST /api/handle",
                 "POST /api/register",
                 "GET /api/web/sessions",
+                // Ending one session reads it first (which key to distrust).
+                "GET /api/web/sessions",
                 "DELETE /api/web/sessions/ws1",
+                "GET /api/web/sessions",
                 "GET /api/web/sessions",
                 "DELETE /api/web/sessions/ws1",
                 "DELETE /api/web/sessions",

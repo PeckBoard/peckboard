@@ -778,9 +778,12 @@ pub fn spawn_poller(db: Db, data_dir: PathBuf, broadcaster: Arc<Broadcaster>, pu
         let mut tick = tokio::time::interval(POLL_EVERY);
         loop {
             tick.tick().await;
-            if let Err(e) =
-                super::install_requests::check(&db, &data_dir, Some(&broadcaster), Some(&push))
-                    .await
+            // With the live channel up, requests are pushed (and polled
+            // seldom there).
+            if !crate::service::website::runtime(&data_dir).connected()
+                && let Err(e) =
+                    super::install_requests::check(&db, &data_dir, Some(&broadcaster), Some(&push))
+                        .await
             {
                 tracing::debug!("skills hub: install-request poll failed: {e}");
             }

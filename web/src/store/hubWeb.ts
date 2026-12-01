@@ -15,6 +15,9 @@ export interface WebLogin {
   browser: string
   started_at: string
   expires_at: string
+  /** Of the browser's signing key, computed by this server; `null` for a
+   *  browser without script (it can't act on the websites). */
+  browser_key_fingerprint?: string | null
 }
 
 export interface WebSession {
@@ -52,9 +55,12 @@ export async function checkCode(code: string): Promise<WebLogin> {
 
 export async function approveCode(
   code: string,
+  fingerprint: string | null,
 ): Promise<{ expires_at: string; key_id?: string | null; handle?: string | null }> {
   return readJson(
-    await send(`/api/hub-web/login/${encodeURIComponent(formatCode(code))}/approve`, 'POST'),
+    await send(`/api/hub-web/login/${encodeURIComponent(formatCode(code))}/approve`, 'POST', {
+      browser_key_fingerprint: fingerprint,
+    }),
   )
 }
 

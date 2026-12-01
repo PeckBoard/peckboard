@@ -96,10 +96,61 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     backfill_session_owners(conn)?;
     ensure_session_view_nodes_terminal_column(conn)?;
     ensure_dashboard_widgets_filters_column(conn)?;
+    ensure_website_tables(conn)?;
     ensure_lookup_indexes(conn)?;
     ensure_provider_limits_table(conn)?;
     ensure_project_status_log_table(conn)?;
     ensure_skills_kind_column(conn)?;
+    Ok(())
+}
+
+/// Heal DBs that predate `1796112376_website_actions`. Idempotent CREATE
+/// TABLE / INDEX IF NOT EXISTS; DDL mirrors the migration.
+fn ensure_website_tables(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    log_if_healing_table(conn, "website_approvals")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS website_approvals (
+            approval_id TEXT PRIMARY KEY NOT NULL,
+            browser_alg TEXT NOT NULL CHECK (browser_alg IN ('es256', 'ed25519')),
+            browser_key TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            host        TEXT NOT NULL,
+            browser     TEXT NOT NULL,
+            approved_by TEXT NOT NULL,
+            approved_at BIGINT NOT NULL,
+            last_used   BIGINT NOT NULL,
+            expires_at  BIGINT NOT NULL,
+            revoked_at  BIGINT
+        )",
+    )
+    .execute(conn)?;
+    log_if_healing_table(conn, "website_actions")?;
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS website_actions (
+            id          TEXT PRIMARY KEY NOT NULL,
+            action_id   TEXT NOT NULL,
+            approval_id TEXT NOT NULL,
+            site        TEXT NOT NULL,
+            browser     TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            params      TEXT NOT NULL,
+            nonce       TEXT,
+            signature   TEXT NOT NULL CHECK (signature IN ('ok', 'bad', 'unchecked')),
+            status      TEXT NOT NULL CHECK (status IN
+                            ('waiting_confirm', 'running', 'done', 'declined', 'refused', 'failed')),
+            code        TEXT,
+            message     TEXT,
+            created_at  BIGINT NOT NULL,
+            decided_at  BIGINT,
+            decided_by  TEXT
+        )",
+    )
+    .execute(conn)?;
+    sql_query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_website_actions_nonce \
+         ON website_actions (approval_id, nonce) WHERE nonce IS NOT NULL",
+    )
+    .execute(conn)?;
     Ok(())
 }
 
@@ -232,6 +283,12 @@ pub(crate) const LOOKUP_INDEXES: &[(&str, &str, &[&str], &str)] = &[
         "voice_session_links",
         &["voice_session_id"],
         "(voice_session_id)",
+    ),
+    (
+        "idx_website_actions_created",
+        "website_actions",
+        &["created_at"],
+        "(created_at)",
     ),
 ];
 

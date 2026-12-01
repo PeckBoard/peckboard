@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from '../harness'
+import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 
 /**
@@ -29,6 +30,16 @@ const KEY_ID = '1a2b3c4d5e6f7a8b'
 const HANDLE = 'k-1a2b3c4d'
 
 type Seen = { method: string; path: string; signed: boolean }
+
+// GOOD_CODE's sign-in has a browser key; the server computes its
+// fingerprint and sends it back with the approval.
+const BROWSER_KEY = `B${'A'.repeat(86)}`
+const FINGERPRINT = createHash('sha256')
+  .update(`peckboard-browser-key-v1\nes256\n${BROWSER_KEY}`)
+  .digest('hex')
+  .slice(0, 16)
+  .match(/.{4}/g)!
+  .join(' ')
 
 interface HubState {
   seen: Seen[]
@@ -91,22 +102,37 @@ function startHubStub(): Promise<Server> {
         browser: BROWSER,
         started_at: now.toISOString(),
         expires_at: new Date(now.getTime() + 600_000).toISOString(),
+        browser_key: code === norm(GOOD_CODE) ? { alg: 'es256', public_key: BROWSER_KEY } : null,
       })
     }
     if ((m = web[1].match(/^login\/([^/]+)\/approve$/)) && method === 'POST') {
       const code = norm(m[1])
-      if (hub.approved.has(code)) return json(res, 409, { error: 'used', code: 'already_used' })
-      hub.approved.add(code)
-      // One sign-in, one session per site the browser visits.
-      for (const site of [SITE, OTHER_SITE]) {
-        hub.sessions.unshift({
-          id: `ws-${code.toLowerCase()}-${site.split('.')[0]}`,
-          site,
-          browser: BROWSER,
-          created_at: now.toISOString(),
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        if (hub.approved.has(code)) return json(res, 409, { error: 'used', code: 'already_used' })
+        const shown = (JSON.parse(body || '{}') as { browser_key_fingerprint?: string | null })
+          .browser_key_fingerprint
+        if ((shown ?? null) !== (code === norm(GOOD_CODE) ? FINGERPRINT : null))
+          return json(res, 409, { error: 'other key', code: 'key_mismatch' })
+        hub.approved.add(code)
+        // One sign-in, one session per site the browser visits.
+        for (const site of [SITE, OTHER_SITE]) {
+          hub.sessions.unshift({
+            id: `ws-${code.toLowerCase()}-${site.split('.')[0]}`,
+            site,
+            browser: BROWSER,
+            created_at: now.toISOString(),
+          })
+        }
+        return json(res, 200, {
+          expires_at: later,
+          key_id: KEY_ID,
+          handle: HANDLE,
+          approval_id: 'a'.repeat(24),
         })
-      }
-      return json(res, 200, { expires_at: later, key_id: KEY_ID, handle: HANDLE })
+      })
+      return
     }
     if (web[1] === 'sessions' && method === 'GET') {
       return json(res, 200, {
@@ -219,6 +245,7 @@ test.describe('website sign-in', () => {
 
     await expect(page.getByTestId('websites-who-site')).toHaveText(SITE)
     await expect(page.getByTestId('websites-who-browser')).toHaveText(BROWSER)
+    await expect(page.getByTestId('websites-who-key')).toHaveText(FINGERPRINT)
     await expect(page.getByTestId('websites-approve-warning')).toContainText(
       'Only approve a code that you see in your own browser.',
     )

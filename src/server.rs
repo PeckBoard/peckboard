@@ -473,6 +473,13 @@ pub async fn run_server(
         );
     }
 
+    // The websites' live channel: only for a PeckBoard registered with
+    // them, so website requests and actions arrive at once. Skipped with
+    // PECKBOARD_NO_RESUME=1 like the pollers above.
+    if !no_resume {
+        crate::service::website::live::spawn(state.clone());
+    }
+
     // Teams: keep each team's membership up to date and notice join
     // requests (`team-update` WS event). Skipped with PECKBOARD_NO_RESUME=1
     // like the other schedulers; the Team page refreshes on demand.

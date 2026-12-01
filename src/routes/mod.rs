@@ -57,6 +57,7 @@ pub mod voice_actions;
 pub mod voice_lexicon;
 pub mod voice_prompt;
 pub mod voice_tts;
+pub mod website;
 pub mod workflows;
 
 use crate::frontend::static_handler;
@@ -137,6 +138,7 @@ pub fn api_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(assistants::router(state.clone()))
         .merge(memory_items::router(state.clone()))
         .merge(voice_prompt::router(state.clone()))
+        .merge(website::router(state.clone()))
         .merge(voice_lexicon::router(state.clone()))
         .merge(agent_vars::router(state.clone()))
         .merge(ssh_keys::router(state.clone()))

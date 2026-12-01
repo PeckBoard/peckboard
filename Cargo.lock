@@ -4605,6 +4605,7 @@ dependencies = [
  "diesel",
  "diesel_migrations",
  "dirs",
+ "ed25519-dalek 2.2.0",
  "extism",
  "flate2",
  "futures-util",

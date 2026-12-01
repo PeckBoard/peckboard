@@ -343,15 +343,30 @@ async fn hub_web_lookup(
         .map_err(api_err)
 }
 
+#[derive(Deserialize, Default)]
+struct ApproveBody {
+    /// The browser-key fingerprint the admin compared with the sign-in page.
+    #[serde(default)]
+    browser_key_fingerprint: Option<String>,
+}
+
 async fn hub_web_approve(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Path(code): Path<String>,
+    body: Option<Json<ApproveBody>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    web_login::approve(&state.db, &state.config.data_dir, &actor(&user), &code)
-        .await
-        .map(Json)
-        .map_err(api_err)
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    web_login::approve(
+        &state.db,
+        &state.config.data_dir,
+        &actor(&user),
+        &code,
+        body.browser_key_fingerprint.as_deref(),
+    )
+    .await
+    .map(Json)
+    .map_err(api_err)
 }
 
 async fn hub_web_sessions(

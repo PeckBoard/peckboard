@@ -796,6 +796,17 @@ and is required to be idempotent.
   `install_requests` ("seen before" for the push + the
   `hub-web-install-requests` WS event, and the Settings badge via
   `?cached=true`). Nothing installs without an admin pressing Install.
+- **Website actions and the live channel** (`src/service/website/`,
+  routes `src/routes/website.rs`): `gate::handle` is the only way a
+  website action runs. It checks this server's own approval record
+  (`website_approvals`), the browser key's signature, replay and the
+  trusted window, takes the class from `actions::CLASSIFICATION`, audits
+  every action (`website_actions`) and holds the rest for an admin.
+  `exec::run` is private: a direct run needs a `TrustedWebSession`, a held
+  one an `AdminConfirmation`. Never trust a hub frame's classification, and
+  never take text, a version or a source from it. `live` connects only for
+  a registered server and is off under `PECKBOARD_NO_RESUME`; the signed
+  GET polls stay as the fallback.
 
 ## Database Upkeep
 

@@ -302,7 +302,7 @@ async fn sign_in_on_web(app: &Router, server: &Server, hub_url: &str) -> String 
     let login = cookie(&cookies, "__Host-pb_login=");
     let (_, _, page) = web(app, "GET", "/web/login", Some(&login), None).await;
     let code = between(&page, r#"aria-label="Your sign-in code">"#, "</p>").to_string();
-    web_login::approve(&server.db, server.dir(), &admin, &code)
+    web_login::approve(&server.db, server.dir(), &admin, &code, None)
         .await
         .unwrap();
     let (_, cookies, _) = web(app, "GET", "/web/login", Some(&login), None).await;

@@ -205,7 +205,7 @@ export default function WebsitesSection() {
     setApproving(true)
     setCodeError(null)
     try {
-      const out = await approveCode(code)
+      const out = await approveCode(code, who.browser_key_fingerprint ?? null)
       setApproved(out)
       setWho(null)
       setCode('')
@@ -328,6 +328,17 @@ export default function WebsitesSection() {
               <span className="settings-label">Started</span>
               <span data-testid="websites-who-started">{formatWhen(who.started_at)}</span>
             </div>
+            {who.browser_key_fingerprint && (
+              <>
+                <div className="settings-row">
+                  <span className="settings-label">Browser key</span>
+                  <code data-testid="websites-who-key">{who.browser_key_fingerprint}</code>
+                </div>
+                <p className="form-hint">
+                  Check that the sign-in page shows the same key before you approve.
+                </p>
+              </>
+            )}
             <p className="form-error" role="note" data-testid="websites-approve-warning">
               Only approve a code that you see in your own browser. Approving lets that browser act
               as this PeckBoard on the websites.

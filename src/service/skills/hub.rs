@@ -569,17 +569,19 @@ impl HubClient {
         .await
     }
 
-    /// `POST /api/web/login/<code>/approve` → `{expires_at}`.
+    /// `POST /api/web/login/<code>/approve` → `{expires_at, approval_id}`.
+    /// `fingerprint` is the browser key the admin was shown.
     pub async fn approve_web_login(
         &self,
         identity: &BoxIdentity,
         code: &str,
+        fingerprint: Option<&str>,
     ) -> SkillResult<Value> {
         self.signed(
             identity,
             reqwest::Method::POST,
             &format!("/api/web/login/{code}/approve"),
-            None,
+            Some(&serde_json::json!({ "browser_key_fingerprint": fingerprint })),
             "approve the sign-in",
         )
         .await

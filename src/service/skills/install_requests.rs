@@ -394,6 +394,13 @@ pub async fn install(
     if reported {
         forget(db, &r.id, broadcaster).await?;
     }
+    if let Some(b) = broadcaster {
+        b.broadcast(WsEvent {
+            event_type: crate::service::website::SKILLS_CHANGED_EVENT.into(),
+            session_id: String::new(),
+            data: json!({}),
+        });
+    }
     Ok(json!({
         "kind": r.kind,
         "name": r.name,

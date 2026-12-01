@@ -844,6 +844,16 @@ pub async fn leave(db: &Db, data_dir: &Path, id: &str) -> TeamResult<TeamView> {
     append(db, data_dir, id, Action::Remove { key: me }, None).await
 }
 
+/// Make `key` an owner and step this server down to admin.
+pub async fn transfer(db: &Db, data_dir: &Path, id: &str, key: &str) -> TeamResult<TeamView> {
+    let me = key_text(&identity(db, data_dir).await?);
+    if key == me {
+        return Err(TeamError::bad_request("That is this server itself."));
+    }
+    set_role(db, data_dir, id, key, "owner").await?;
+    set_role(db, data_dir, id, &me, "admin").await
+}
+
 /// Drop a team this server is no longer in (or a join it is waiting on)
 /// from its list. A pending join request is also taken back at the team
 /// service, so it stops showing up for the people who could approve it
@@ -911,10 +921,26 @@ pub async fn create_invite(
     id: &str,
     days: Option<i64>,
 ) -> TeamResult<Value> {
-    require_manager(db, id).await?;
-    let identity = identity(db, data_dir).await?;
     let days = days.unwrap_or(DEFAULT_INVITE_DAYS);
     if !(1..=MAX_INVITE_DAYS).contains(&days) {
+        return Err(TeamError::bad_request(format!(
+            "An invite can stay valid for 1 to {MAX_INVITE_DAYS} days."
+        )));
+    }
+    create_invite_for(db, data_dir, id, chrono::Duration::days(days)).await
+}
+
+/// [`create_invite`] with the lifetime given exactly (at most
+/// [`MAX_INVITE_DAYS`]).
+pub async fn create_invite_for(
+    db: &Db,
+    data_dir: &Path,
+    id: &str,
+    ttl: chrono::Duration,
+) -> TeamResult<Value> {
+    require_manager(db, id).await?;
+    let identity = identity(db, data_dir).await?;
+    if ttl <= chrono::Duration::zero() || ttl > chrono::Duration::days(MAX_INVITE_DAYS) {
         return Err(TeamError::bad_request(format!(
             "An invite can stay valid for 1 to {MAX_INVITE_DAYS} days."
         )));
@@ -923,8 +949,7 @@ pub async fn create_invite(
         invite_id: format!("inv_{}", hex::encode(rand::random::<[u8; 8]>())),
         team_id: id.to_string(),
         secret: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()),
-        expires_at: (chrono::Utc::now() + chrono::Duration::days(days))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        expires_at: (chrono::Utc::now() + ttl).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         created_at: now(),
     };
     Hub::new()?
@@ -1169,6 +1194,24 @@ pub async fn approve_request(
     id: &str,
     request_id: &str,
 ) -> TeamResult<TeamView> {
+    approve_request_as(db, data_dir, id, request_id, "member").await
+}
+
+/// [`approve_request`] with the role the new member gets (`member` or
+/// `admin`, never `owner`).
+pub async fn approve_request_as(
+    db: &Db,
+    data_dir: &Path,
+    id: &str,
+    request_id: &str,
+    role: &str,
+) -> TeamResult<TeamView> {
+    let role = parse_role(role)?;
+    if role == Role::Owner {
+        return Err(TeamError::bad_request(
+            "A join request can't make someone an owner.",
+        ));
+    }
     let listed = list_requests(db, data_dir, id).await?;
     let request = listed["requests"]
         .as_array()
@@ -1193,7 +1236,7 @@ pub async fn approve_request(
     let label = request["label"].as_str().unwrap_or_default();
     let action = Action::Add {
         key: request["key"].as_str().unwrap_or_default().to_string(),
-        role: Role::Member,
+        role,
         label: clean_name(label, "The server name").unwrap_or_else(|_| "PeckBoard".into()),
     };
     let view = append(db, data_dir, id, action, Some(request_id)).await?;
@@ -1580,6 +1623,11 @@ pub fn spawn_poller(
                     event_type: "team-update".into(),
                     session_id: String::new(),
                     data: json!({ "waiting_requests": waiting }),
+                });
+                broadcaster.broadcast(crate::ws::broadcaster::WsEvent {
+                    event_type: crate::service::website::TEAM_CHANGED_EVENT.into(),
+                    session_id: String::new(),
+                    data: json!({}),
                 });
             }
         }

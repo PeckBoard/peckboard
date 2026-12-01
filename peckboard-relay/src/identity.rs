@@ -168,7 +168,20 @@ impl BoxIdentity {
             .starts_with(TEAM_LISTING_CONTEXT)
             .then(|| self.signing.sign(message.as_bytes()).to_bytes())
     }
+
+    /// Sign the handshake of the websites' live channel. `message` must
+    /// start with [`LIVE_HANDSHAKE_CONTEXT`] — `None` otherwise, like
+    /// [`BoxIdentity::sign_team_record`].
+    pub fn sign_live_handshake(&self, message: &str) -> Option<[u8; 64]> {
+        message
+            .starts_with(LIVE_HANDSHAKE_CONTEXT)
+            .then(|| self.signing.sign(message.as_bytes()).to_bytes())
+    }
 }
+
+/// First line of the websites' live-channel handshake
+/// (`peckboard-skill-format`, `live::LIVE_CONTEXT`).
+pub const LIVE_HANDSHAKE_CONTEXT: &str = "peckboard-live-v1\n";
 
 const SKILLS_PUBLISH_CONTEXT: &str = "peckboard-skills-publish-v1\n";
 

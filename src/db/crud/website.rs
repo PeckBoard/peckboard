@@ -1,0 +1,295 @@
+//! Website sign-in approvals and the website action audit log
+//! (`website_approvals`, `website_actions`). Rules live in
+//! `crate::service::website`; this is only storage.
+
+use diesel::prelude::*;
+use diesel::sql_types::{BigInt, Nullable, Text};
+
+use crate::db::Db;
+
+/// One approved sign-in with its browser key. Times are Unix seconds.
+#[derive(QueryableByName, Debug, Clone, PartialEq, Eq)]
+pub struct WebsiteApproval {
+    #[diesel(sql_type = Text)]
+    pub approval_id: String,
+    #[diesel(sql_type = Text)]
+    pub browser_alg: String,
+    #[diesel(sql_type = Text)]
+    pub browser_key: String,
+    #[diesel(sql_type = Text)]
+    pub fingerprint: String,
+    #[diesel(sql_type = Text)]
+    pub host: String,
+    #[diesel(sql_type = Text)]
+    pub browser: String,
+    #[diesel(sql_type = Text)]
+    pub approved_by: String,
+    #[diesel(sql_type = BigInt)]
+    pub approved_at: i64,
+    #[diesel(sql_type = BigInt)]
+    pub last_used: i64,
+    #[diesel(sql_type = BigInt)]
+    pub expires_at: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    pub revoked_at: Option<i64>,
+}
+
+const APPROVAL_COLUMNS: &str = "approval_id, browser_alg, browser_key, fingerprint, host, \
+     browser, approved_by, approved_at, last_used, expires_at, revoked_at";
+
+/// One line of the audit log.
+#[derive(QueryableByName, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WebsiteActionRow {
+    #[diesel(sql_type = Text)]
+    pub id: String,
+    #[diesel(sql_type = Text)]
+    pub action_id: String,
+    #[diesel(sql_type = Text)]
+    pub approval_id: String,
+    #[diesel(sql_type = Text)]
+    pub site: String,
+    #[diesel(sql_type = Text)]
+    pub browser: String,
+    #[diesel(sql_type = Text)]
+    pub kind: String,
+    #[diesel(sql_type = Text)]
+    pub params: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub nonce: Option<String>,
+    #[diesel(sql_type = Text)]
+    pub signature: String,
+    #[diesel(sql_type = Text)]
+    pub status: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub code: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub message: Option<String>,
+    #[diesel(sql_type = BigInt)]
+    pub created_at: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    pub decided_at: Option<i64>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub decided_by: Option<String>,
+}
+
+const ACTION_COLUMNS: &str = "id, action_id, approval_id, site, browser, kind, params, nonce, \
+     signature, status, code, message, created_at, decided_at, decided_by";
+
+impl Db {
+    /// Record an approval (replacing one with the same id).
+    pub async fn put_website_approval(&self, a: WebsiteApproval) -> anyhow::Result<()> {
+        self.with_conn(move |conn| {
+            diesel::sql_query(format!(
+                "INSERT OR REPLACE INTO website_approvals ({APPROVAL_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            ))
+            .bind::<Text, _>(a.approval_id)
+            .bind::<Text, _>(a.browser_alg)
+            .bind::<Text, _>(a.browser_key)
+            .bind::<Text, _>(a.fingerprint)
+            .bind::<Text, _>(a.host)
+            .bind::<Text, _>(a.browser)
+            .bind::<Text, _>(a.approved_by)
+            .bind::<BigInt, _>(a.approved_at)
+            .bind::<BigInt, _>(a.last_used)
+            .bind::<BigInt, _>(a.expires_at)
+            .bind::<Nullable<BigInt>, _>(a.revoked_at)
+            .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn website_approval(&self, id: &str) -> anyhow::Result<Option<WebsiteApproval>> {
+        let id = id.to_string();
+        self.read(move |conn| {
+            diesel::sql_query(format!(
+                "SELECT {APPROVAL_COLUMNS} FROM website_approvals WHERE approval_id = ?1"
+            ))
+            .bind::<Text, _>(id)
+            .load(conn)
+            .map(|rows: Vec<WebsiteApproval>| rows.into_iter().next())
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Move an approval's `last_used` (a verified action inside its window).
+    pub async fn touch_website_approval(&self, id: &str, at: i64) -> anyhow::Result<()> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            diesel::sql_query(
+                "UPDATE website_approvals SET last_used = ?2 \
+                 WHERE approval_id = ?1 AND revoked_at IS NULL",
+            )
+            .bind::<Text, _>(id)
+            .bind::<BigInt, _>(at)
+            .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Revoke every live approval, or only those of one `host` and browser
+    /// label (ending one website session). Returns how many were revoked.
+    pub async fn revoke_website_approvals(
+        &self,
+        only: Option<(String, String)>,
+        at: i64,
+    ) -> anyhow::Result<usize> {
+        self.with_conn(move |conn| {
+            let n = match only {
+                None => diesel::sql_query(
+                    "UPDATE website_approvals SET revoked_at = ?1 WHERE revoked_at IS NULL",
+                )
+                .bind::<BigInt, _>(at)
+                .execute(conn)?,
+                Some((host, browser)) => diesel::sql_query(
+                    "UPDATE website_approvals SET revoked_at = ?1 \
+                     WHERE revoked_at IS NULL AND host = ?2 AND browser = ?3",
+                )
+                .bind::<BigInt, _>(at)
+                .bind::<Text, _>(host)
+                .bind::<Text, _>(browser)
+                .execute(conn)?,
+            };
+            Ok(n)
+        })
+        .await
+    }
+
+    /// Append an audit row. `Ok(false)` when its `(approval_id, nonce)` was
+    /// already used: the unique index is the replay guard.
+    pub async fn insert_website_action(&self, r: WebsiteActionRow) -> anyhow::Result<bool> {
+        self.with_conn(move |conn| {
+            let n = diesel::sql_query(format!(
+                "INSERT OR IGNORE INTO website_actions ({ACTION_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+            ))
+            .bind::<Text, _>(r.id)
+            .bind::<Text, _>(r.action_id)
+            .bind::<Text, _>(r.approval_id)
+            .bind::<Text, _>(r.site)
+            .bind::<Text, _>(r.browser)
+            .bind::<Text, _>(r.kind)
+            .bind::<Text, _>(r.params)
+            .bind::<Nullable<Text>, _>(r.nonce)
+            .bind::<Text, _>(r.signature)
+            .bind::<Text, _>(r.status)
+            .bind::<Nullable<Text>, _>(r.code)
+            .bind::<Nullable<Text>, _>(r.message)
+            .bind::<BigInt, _>(r.created_at)
+            .bind::<Nullable<BigInt>, _>(r.decided_at)
+            .bind::<Nullable<Text>, _>(r.decided_by)
+            .execute(conn)?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    pub async fn website_action(&self, id: &str) -> anyhow::Result<Option<WebsiteActionRow>> {
+        let id = id.to_string();
+        self.read(move |conn| {
+            diesel::sql_query(format!(
+                "SELECT {ACTION_COLUMNS} FROM website_actions WHERE id = ?1"
+            ))
+            .bind::<Text, _>(id)
+            .load(conn)
+            .map(|rows: Vec<WebsiteActionRow>| rows.into_iter().next())
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Take a held action for deciding: only one caller wins, so it cannot
+    /// run twice.
+    pub async fn claim_website_action(&self, id: &str, user_id: &str) -> anyhow::Result<bool> {
+        let id = id.to_string();
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let n = diesel::sql_query(
+                "UPDATE website_actions SET status = 'running', decided_by = ?2 \
+                 WHERE id = ?1 AND status = 'waiting_confirm'",
+            )
+            .bind::<Text, _>(id)
+            .bind::<Text, _>(user_id)
+            .execute(conn)?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Record an action's outcome.
+    pub async fn finish_website_action(
+        &self,
+        id: &str,
+        status: &str,
+        code: Option<&str>,
+        message: Option<&str>,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        let id = id.to_string();
+        let status = status.to_string();
+        let code = code.map(str::to_string);
+        let message = message.map(str::to_string);
+        self.with_conn(move |conn| {
+            diesel::sql_query(
+                "UPDATE website_actions \
+                 SET status = ?2, code = ?3, message = ?4, decided_at = ?5 WHERE id = ?1",
+            )
+            .bind::<Text, _>(id)
+            .bind::<Text, _>(status)
+            .bind::<Nullable<Text>, _>(code)
+            .bind::<Nullable<Text>, _>(message)
+            .bind::<BigInt, _>(at)
+            .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The newest `limit` audit rows, newest first.
+    pub async fn list_website_actions(&self, limit: i64) -> anyhow::Result<Vec<WebsiteActionRow>> {
+        self.read(move |conn| {
+            diesel::sql_query(format!(
+                "SELECT {ACTION_COLUMNS} FROM website_actions \
+                 ORDER BY created_at DESC LIMIT ?1"
+            ))
+            .bind::<BigInt, _>(limit)
+            .load(conn)
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Actions held for a confirmation, oldest first.
+    pub async fn held_website_actions(&self) -> anyhow::Result<Vec<WebsiteActionRow>> {
+        self.read(move |conn| {
+            diesel::sql_query(format!(
+                "SELECT {ACTION_COLUMNS} FROM website_actions \
+                 WHERE status = 'waiting_confirm' ORDER BY created_at LIMIT 200"
+            ))
+            .load(conn)
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Actions decided at or after `since` (their results are re-sent when
+    /// the live channel reconnects).
+    pub async fn website_actions_decided_since(
+        &self,
+        since: i64,
+    ) -> anyhow::Result<Vec<WebsiteActionRow>> {
+        self.read(move |conn| {
+            diesel::sql_query(format!(
+                "SELECT {ACTION_COLUMNS} FROM website_actions \
+                 WHERE created_at >= ?1 - 3600 AND decided_at >= ?1 ORDER BY created_at LIMIT 100"
+            ))
+            .bind::<BigInt, _>(since)
+            .load(conn)
+            .map_err(Into::into)
+        })
+        .await
+    }
+}

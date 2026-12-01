@@ -57,6 +57,7 @@ mod users;
 mod voice_prompt_versions;
 mod voice_relay_queue;
 mod voice_topics;
+mod website;
 mod workflow_instructions;
 
 pub use account_refs::AccountModelRefs;
@@ -94,6 +95,7 @@ pub use usage::{UsageRollupRow, UsageWindow};
 pub use voice_topics::{
     MAX_OPEN_VOICE_TOPICS, MAX_VOICE_TOPIC_SUMMARY_CHARS, MAX_VOICE_TOPIC_TITLE_CHARS,
 };
+pub use website::{WebsiteActionRow, WebsiteApproval};
 
 /// Outcome of `Db::delete_folder_if_empty`. Avoids the older check-then-
 /// act pattern (`list_sessions_by_folder().await` + `delete_folder().await`)
