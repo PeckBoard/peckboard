@@ -135,8 +135,16 @@ pub fn api_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(voice::router(state.clone()))
         .merge(voice_actions::router(state.clone()))
         .merge(voice_tts::router(state.clone()))
-        .merge(assistants::router(state.clone()))
-        .merge(memory_items::router(state.clone()))
+        // What the website dashboard shows (assistants, skills, memory items,
+        // teams): a successful write through these routes re-sends it now.
+        .merge(crate::service::website::dirty_on_write(
+            assistants::router(state.clone()),
+            state.clone(),
+        ))
+        .merge(crate::service::website::dirty_on_write(
+            memory_items::router(state.clone()),
+            state.clone(),
+        ))
         .merge(voice_prompt::router(state.clone()))
         .merge(website::router(state.clone()))
         .merge(voice_lexicon::router(state.clone()))
@@ -152,8 +160,14 @@ pub fn api_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(ollama::router(state.clone()))
         .merge(plugins::router(state.clone()))
         .merge(backup::router(state.clone()))
-        .merge(skills::router(state.clone()))
-        .merge(teams::router(state.clone()))
+        .merge(crate::service::website::dirty_on_write(
+            skills::router(state.clone()),
+            state.clone(),
+        ))
+        .merge(crate::service::website::dirty_on_write(
+            teams::router(state.clone()),
+            state.clone(),
+        ))
         // Public, plugin-owned HTTP surface. Intentionally NOT behind the
         // `/api/*` auth middleware — the serving plugin owns its own auth.
         .merge(plugin_api::router(state.clone()))

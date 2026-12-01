@@ -808,7 +808,9 @@ and is required to be idempotent.
     proxy forwards client-supplied values).
   - The hub does **not** send HSTS; the load balancer does.
   - `PECKBOARD_HUB_HOSTS` is the allow-list of hostnames; pages on any
-    other host get 421. The machine routes answer on any host.
+    other host get 421. The other machine routes answer on any host, but
+    `/api/live` applies the same allow-list (its handshake signature is
+    bound to the hostname).
   - Every state-changing browser request checks `Origin` against that
     list (SameSite does not protect against sibling subdomains).
   - Signing in on one site carries to another through the handoff
@@ -847,12 +849,14 @@ and is required to be idempotent.
   takes effect at once; every website action shows a notification.
   **Which actions run directly is the one `CLASSIFICATION` table in
   `peckboard-skill-format/src/actions.rs`** (mirrored in `API.md`): direct =
-  `rename_assistant`, `approve_join`, `decline_join`, `invite`,
-  `edit_listing`; everything else (install, update, on/off, assistant job,
-  remove skill, delete assistant, remove member, leave team, publish,
-  unpublish, transfer) waits for an admin in Settings → Marketplace →
+  `rename_assistant`, `approve_join` (as `member` only: as `admin` it is
+  confirm, the one parameter rule, in `WebAction::class`), `decline_join`,
+  `invite`, `edit_listing`; everything else (install, update, on/off,
+  assistant job, remove skill, delete assistant, remove member, leave team,
+  publish, unpublish, transfer) waits for an admin in Settings → Marketplace →
   Requests, which shows the full text it would write. Change the table
-  there only; never decide a class by matching kind names elsewhere.
+  there only; never decide a class by matching kind names elsewhere, and
+  judge a concrete action with `WebAction::class`, not `kind().class()`.
 - **Install requests** (Install on a hub site → the hub queues it):
   `src/service/skills/install_requests.rs`, routes
   `/api/hub-web/install-requests*` (admin only), shown in Settings →

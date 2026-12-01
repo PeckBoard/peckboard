@@ -349,13 +349,18 @@ async fn delete_removes_only_unshared_skills_and_keeps_the_memory() {
         keep_memory: true,
         unpublish: false,
     };
-    let leaving = versions::before_delete(&state.db, dir.path(), &admin(), a.assistant(), &options)
+    let mut leaving = versions::before_delete(&state.db, &admin(), a.assistant(), &options)
         .await
         .unwrap();
+    // Nothing is created or yanked until the assistant is really gone.
+    assert!(
+        state.db.list_skills(Kind::Memory).await.unwrap().is_empty(),
+        "the memory item was made before the delete"
+    );
     let response =
         crate::routes::assistants::remove(State(state.clone()), AxumPath(row.id.clone())).await;
     assert!(response.status().is_success());
-    let removed = versions::after_delete(&state.db, &admin(), &leaving.skills).await;
+    let removed = versions::after_delete(&state.db, dir.path(), &admin(), &mut leaving).await;
     assert_eq!(removed, ["only-mine"]);
     assert!(
         state
@@ -377,4 +382,156 @@ async fn delete_removes_only_unshared_skills_and_keeps_the_memory() {
     let memory = state.db.find_skill(None, &kept).await.unwrap().unwrap();
     assert_eq!(memory.kind, "memory");
     assert!(state.db.get_assistant(&row.id).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_keeps_a_memory_item_the_user_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = server(dir.path()).await;
+    let memory = item(
+        &state,
+        Kind::Memory,
+        "home-memory",
+        notes(&["Lamp is sofa."]),
+    )
+    .await;
+    let preset_id = item(
+        &state,
+        Kind::Assistant,
+        "home",
+        preset("Run the house.", "1.0.0"),
+    )
+    .await;
+    let installed = bundles::install(
+        &state,
+        &admin(),
+        InstallInput {
+            name: "home".into(),
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let id = installed["assistant_id"].as_str().unwrap().to_string();
+    new_version(
+        &state,
+        Kind::Memory,
+        &memory,
+        "1.1.0",
+        notes(&["Lamp is sofa.", "Sunset first."]),
+    )
+    .await;
+    new_version(
+        &state,
+        Kind::Assistant,
+        &preset_id,
+        "1.1.0",
+        preset("Run the house.", "1.1.0"),
+    )
+    .await;
+    let a = assistant(&state, &id).await;
+    let out = versions::apply(&state, &admin(), &a, &UpdateInput::default())
+        .await
+        .unwrap();
+    // A memory item of its own, installed on top, with no category.
+    state
+        .db
+        .add_installed_memories(
+            a.session_id(),
+            &[(String::new(), "Bins go out on Monday.".to_string())],
+            "memory:street@1.0.0",
+        )
+        .await
+        .unwrap();
+
+    versions::restore(&state, &admin(), &a, out["backup_id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let have = contents(&state, &a).await;
+    // What the preset's update brought goes; what the user installed stays.
+    assert!(!have.contains(&"Sunset first.".to_string()), "{have:?}");
+    assert!(
+        have.contains(&"Bins go out on Monday.".to_string()),
+        "{have:?}"
+    );
+    let kept = state
+        .db
+        .list_session_memories(a.session_id())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "Bins go out on Monday.")
+        .unwrap();
+    assert_eq!(kept.category, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preset_name_is_never_shared_between_assistants() {
+    use crate::db::crud::assistant_versions::Publication;
+    use crate::db::crud::assistants::NewAssistant;
+    let db = crate::db::Db::in_memory().unwrap();
+    let make = |name: &'static str| NewAssistant {
+        name: name.into(),
+        job: "Help.".into(),
+        ..Default::default()
+    };
+    let first = db.create_assistant(make("Hanako")).await.unwrap();
+    let second = db.create_assistant(make("Taro")).await.unwrap();
+
+    // Names with no ASCII letter have no slug of their own: one each.
+    let one = bundles::preset_slug(&db, &first, "ひらがな").await.unwrap();
+    let two = bundles::preset_slug(&db, &second, "日本語").await.unwrap();
+    assert!(one.starts_with("assistant-") && two.starts_with("assistant-"));
+    assert_ne!(one, two);
+    assert_eq!(
+        one,
+        bundles::preset_slug(&db, &first, "ひらがな").await.unwrap(),
+        "stable per assistant"
+    );
+
+    // A slug nobody published under is the plain one; once `first`
+    // published under it, `second` gets its own.
+    assert_eq!(
+        bundles::preset_slug(&db, &second, "Helper").await.unwrap(),
+        "helper"
+    );
+    let published = |assistant: &str| Publication {
+        assistant_id: assistant.into(),
+        preset_name: "helper".into(),
+        version: "1.0.0".into(),
+        target_source_id: String::new(),
+        published_at: "2026-12-01T10:00:00Z".into(),
+        unpublished_at: None,
+    };
+    db.add_assistant_publication(published(&first.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        bundles::preset_slug(&db, &first, "Helper").await.unwrap(),
+        "helper"
+    );
+    let other = bundles::preset_slug(&db, &second, "Helper").await.unwrap();
+    assert!(other.starts_with("helper-") && other != "helper", "{other}");
+
+    // Unpublishing twice keeps the first time.
+    db.mark_assistant_unpublished("helper", "1.0.0", "")
+        .await
+        .unwrap();
+    let at = |db: &crate::db::Db| {
+        let id = first.id.clone();
+        let db = db.clone();
+        async move {
+            db.assistant_publications(&id).await.unwrap()[0]
+                .unpublished_at
+                .clone()
+        }
+    };
+    let first_time = at(&db).await;
+    assert!(first_time.is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    db.mark_assistant_unpublished("helper", "1.0.0", "")
+        .await
+        .unwrap();
+    assert_eq!(at(&db).await, first_time);
 }

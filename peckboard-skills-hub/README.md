@@ -43,7 +43,8 @@ presets, `team.peckboard.com` the publicly listed teams. Without
 picks one, for local runs). With it set, the pages answer only on those hosts
 (421 elsewhere), and a listed host with no site of its own
 (`memory.peckboard.com`) shows a neutral "Nothing to see here" page with links
-to the three sites and no sign-in; the machine routes answer on any host.
+to the three sites and no sign-in; the other machine routes answer on any host
+(`/api/live` applies the same allow-list: its signature is bound to the host).
 People sign in from
 their own PeckBoard (Settings → Marketplace → Website account) with a short
 code; no accounts.

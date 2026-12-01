@@ -145,6 +145,8 @@ pub const ASSISTANTS_CHANGED_EVENT: &str = "assistants-changed";
 /// `session_id`, like `views-changed`, so it reaches tabs that are not
 /// subscribed to any assistant's session.
 pub(crate) async fn notify_roster_changed(state: &AppState) {
+    // The website dashboard lists every assistant's name and job.
+    crate::service::website::runtime(&state.config.data_dir).mark_dirty();
     send_roster_changed(&state.db, &state.broadcaster).await;
 }
 
@@ -308,6 +310,9 @@ async fn create(
     Extension(user): Extension<AuthUser>,
     Json(body): Json<CreateBody>,
 ) -> Response {
+    if let Some(p) = &body.from_preset {
+        return create_from_preset(&state, &user, &body, p).await;
+    }
     let new = NewAssistant {
         name: body.name,
         job: body.job.unwrap_or_default(),
@@ -342,12 +347,6 @@ async fn create(
     if let Err(r) = refresh_prompts(&state).await {
         return r;
     }
-    if let Some(p) = &body.from_preset {
-        record_origin(&state, &created.id, p).await;
-        if let Ok(Some(row)) = state.db.get_assistant(&created.id).await {
-            created = row;
-        }
-    }
     let mut out = to_json(&state, &created).await;
     if let Some(w) = warning {
         out["warning"] = w.into();
@@ -355,36 +354,51 @@ async fn create(
     (StatusCode::CREATED, Json(out)).into_response()
 }
 
-/// Remember which preset version a hand-filled assistant came from. A
-/// failure only means no updates are offered for it.
-async fn record_origin(state: &AppState, id: &str, p: &FromPreset) {
-    let source = p.source_id.as_deref().filter(|s| !s.is_empty());
-    let plan = match bundles::plan(
-        &state.db,
-        &state.config.data_dir,
-        source,
-        &p.name,
-        p.version.as_deref(),
-    )
-    .await
-    {
-        Ok(plan) => plan,
-        Err(e) => {
-            tracing::warn!("new assistant: reading the preset {}: {e}", p.name);
-            return;
-        }
+/// An assistant started from a preset goes through [`bundles::install_with`],
+/// like every other install: the preset's skills and memory come with it, and
+/// the assistant and the preset it came from are written together. The form's
+/// own name, job, voice, colour and icon win over the preset's.
+async fn create_from_preset(
+    state: &Arc<AppState>,
+    user: &AuthUser,
+    body: &CreateBody,
+    p: &FromPreset,
+) -> Response {
+    let input = bundles::InstallInput {
+        source_id: p.source_id.clone().filter(|s| !s.is_empty()),
+        name: p.name.clone(),
+        version: p.version.clone(),
+        assistant_name: Some(body.name.clone()),
+        choices: Default::default(),
     };
-    if let Err(e) = state
-        .db
-        .set_assistant_origin(id, source, &plan.name, &plan.version)
-        .await
+    let overrides = bundles::Overrides {
+        job: body.job.clone(),
+        voice: body.voice.clone(),
+        color: body.color.clone(),
+        icon: body.icon.clone(),
+    };
+    let done = match bundles::install_with(state, &preset_actor(user), input, true, overrides).await
     {
-        tracing::warn!("new assistant: recording the preset: {e:#}");
-        return;
+        Ok(v) => v,
+        Err(e) => return preset_err(e),
+    };
+    let created = match done["assistant_id"].as_str() {
+        Some(id) => match state.db.get_assistant(id).await {
+            Ok(Some(a)) => a,
+            Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
+            Err(e) => return internal(e),
+        },
+        None => return internal("the install returned no assistant"),
+    };
+    let mut out = to_json(state, &created).await;
+    let warnings: Vec<&str> = done["warnings"]
+        .as_array()
+        .map(|w| w.iter().filter_map(|w| w.as_str()).collect())
+        .unwrap_or_default();
+    if !warnings.is_empty() {
+        out["warning"] = warnings.join(" ").into();
     }
-    if let Err(e) = versions::record_base(&state.db, id, &plan).await {
-        tracing::warn!("new assistant: recording the base version: {e}");
-    }
+    (StatusCode::CREATED, Json(out)).into_response()
 }
 
 /// Present-and-null clears a field; absent leaves it alone.
@@ -1074,15 +1088,7 @@ async fn delete_with_options(
         return assistant_err(is_default_error(&a));
     }
     let actor = preset_actor(&user);
-    let leaving = match versions::before_delete(
-        &state.db,
-        &state.config.data_dir,
-        &actor,
-        &a,
-        &options,
-    )
-    .await
-    {
+    let mut leaving = match versions::before_delete(&state.db, &actor, &a, &options).await {
         Ok(l) => l,
         Err(e) => return preset_err(e),
     };
@@ -1090,7 +1096,10 @@ async fn delete_with_options(
     if !response.status().is_success() {
         return response;
     }
-    let removed = versions::after_delete(&state.db, &actor, &leaving.skills).await;
+    // The assistant is gone: now what it leaves behind (the hub can't undo a
+    // yank, so nothing is yanked before this point).
+    let removed =
+        versions::after_delete(&state.db, &state.config.data_dir, &actor, &mut leaving).await;
     let moved = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .ok()
@@ -1109,6 +1118,7 @@ async fn delete_with_options(
     out["removed_skills"] = removed.into();
     out["memory_item"] = leaving.memory_item.into();
     out["unpublished"] = leaving.unpublished.into();
+    out["warnings"] = leaving.warnings.into();
     Json(out).into_response()
 }
 #[cfg(test)]

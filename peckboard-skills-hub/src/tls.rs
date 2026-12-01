@@ -18,8 +18,10 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
-/// Concurrent connections served at once.
-pub const MAX_CONNECTIONS: usize = 2048;
+/// Concurrent connections served at once: room for every live socket plus
+/// headroom, so ordinary requests still get through when the live sockets
+/// are at their cap. Stays far under the 8192 open-file limit.
+pub const MAX_CONNECTIONS: usize = peckboard_skill_format::live::MAX_LIVE_SOCKETS + 512;
 
 /// ACME-managed cert for `domain`, cached under `data_dir/acme` (0700).
 /// Spawns the renewal driver on the current runtime.
@@ -94,8 +96,12 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServerConfig>, app: Router) {
                 .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(15));
-            // The peer address counts live sockets when no proxy names one.
-            let app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+            // The peer address counts live sockets: nobody in front of this
+            // listener names a client, so a client-sent `X-Real-IP` is not
+            // believed (`DirectTls` tells `client_address`).
+            let app = app
+                .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+                .layer(axum::Extension(crate::live::DirectTls));
             let _ = builder
                 .serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app))
                 .await;

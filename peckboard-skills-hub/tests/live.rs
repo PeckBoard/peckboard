@@ -418,6 +418,10 @@ async fn the_server_handshake_refuses_forgery_staleness_and_replay() {
     let got = code(t.server_socket_with(&sk, &sk, now(), nonce).await);
     assert_eq!(got, (StatusCode::FORBIDDEN, "not_registered".into()));
     t.register(&sk).await;
+    // The refused nonce was not remembered (an unregistered key must not
+    // fill the cache): the same handshake now works.
+    let first = t.server_socket_with(&sk, &sk, now(), nonce).await;
+    assert!(first.is_ok(), "{:?}", first.err());
     let n2 = "10112233445566778899aabbccddeeff";
     let got = code(t.server_socket_with(&sk, &other, now(), n2).await);
     assert_eq!(got, (StatusCode::UNAUTHORIZED, "bad_signature".into()));
@@ -664,4 +668,106 @@ async fn pages_pin_the_script_and_nothing_else_is_script() {
         let (_, headers, _) = t.get(uri, "").await;
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
     }
+}
+
+#[tokio::test]
+async fn website_actions_show_in_the_activity_pane_with_escaped_server_text() {
+    let t = setup().await;
+    let sk = key(8);
+    let browser = t.sign_in(&sk, true).await;
+    let mut server = t.server_socket(&sk).await;
+    let (s, _, body) = t
+        .post(
+            "/web/actions",
+            "application/json",
+            &browser.session,
+            rename_action(&t, &sk, &browser.csrf),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, _, page) = t.get("/web/me/activity", &browser.session).await;
+    assert!(
+        page.contains("Asked to rename an assistant; sent, no answer yet"),
+        "{page}"
+    );
+    wait_for(&mut server, |v| v["type"] == "action").await;
+    say(
+        &mut server,
+        json!({"type": "action_result", "result": {
+            "id": id, "status": "failed", "code": "internal",
+            "message": "<script>alert(1)</script>",
+        }}),
+    )
+    .await;
+    // The frame is read by the socket task: poll the page for the change.
+    let mut page = String::new();
+    for _ in 0..50 {
+        page = t.get("/web/me/activity", &browser.session).await.2;
+        if page.contains("Could not rename an assistant") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(page.contains("Could not rename an assistant"), "{page}");
+    assert!(page.contains("&lt;script&gt;alert(1)"), "{page}");
+    assert!(!page.contains("<script>alert(1)"), "{page}");
+    assert!(!page.contains("sent, no answer yet"), "{page}");
+}
+
+#[tokio::test]
+async fn one_address_cannot_flood_sign_ins_or_page_sockets() {
+    let t = setup().await;
+    // 20 sign-ins per address per ten minutes (`live::MAX_LOGINS_PER_ADDRESS`),
+    // then 429; the codes already waiting are untouched.
+    for i in 0..20 {
+        let (s, _, b) = t
+            .post(
+                "/web/login",
+                "application/x-www-form-urlencoded",
+                "",
+                String::new(),
+            )
+            .await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "{i}: {b}");
+    }
+    let (s, _, b) = t
+        .post(
+            "/web/login",
+            "application/x-www-form-urlencoded",
+            "",
+            String::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert!(b.contains("rate_limited"), "{b}");
+
+    // 60 `/web/live` attempts per address per minute, then 429.
+    let origin = t.origin();
+    for _ in 0..60 {
+        let err = t.browser_socket(Some(&origin), None).await.err();
+        assert_eq!(err, Some(StatusCode::FORBIDDEN));
+    }
+    let err = t.browser_socket(Some(&origin), None).await.err();
+    assert_eq!(err, Some(StatusCode::TOO_MANY_REQUESTS));
+}
+
+#[tokio::test]
+async fn a_page_that_floods_pings_is_cut_off() {
+    use futures_util::SinkExt;
+    let t = setup().await;
+    let browser = t.sign_in(&key(9), false).await;
+    let origin = t.origin();
+    let mut ws = t
+        .browser_socket(Some(&origin), Some(&browser.session))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut ws).await["type"], "hello");
+    for _ in 0..40 {
+        let _ = ws.send(Message::Ping(Default::default())).await;
+    }
+    assert_eq!(close_code(&mut ws).await, wire::close::BAD_FRAME);
 }

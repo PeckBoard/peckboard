@@ -348,6 +348,8 @@ impl Drop for AbortOnDrop {
 async fn run_dashboard(state: Arc<AppState>, tx: mpsc::Sender<ServerToHub>, resend: Arc<Notify>) {
     let mut changes = runtime(&state.config.data_dir).changes();
     let mut sent_status: Option<ServerToHub> = None;
+    // Whether the empty dashboard already went out since the last real one.
+    let mut blanked = false;
     let mut sent: Option<DashboardSnapshot> = None;
     loop {
         if let Some((direct, status)) = status_frame(&state).await {
@@ -357,10 +359,13 @@ async fn run_dashboard(state: Arc<AppState>, tx: mpsc::Sender<ServerToHub>, rese
                 }
                 sent_status = Some(status);
             }
-            // With website actions off, the website gets no dashboard.
-            if !direct {
-                sent = None;
-            } else {
+            // The website gets a dashboard only with website actions on AND
+            // a website session open here. Without one (never signed in,
+            // ended, "End all") nothing is built, and a snapshot the hub
+            // still holds is replaced once by an empty one, so no
+            // assistant's job text stays there.
+            if direct && dashboard_wanted(&state).await {
+                blanked = false;
                 match snapshot::build(&state).await {
                     Ok(s) if sent.as_ref() != Some(&comparable(s.clone())) => {
                         sent = Some(comparable(s.clone()));
@@ -375,6 +380,17 @@ async fn run_dashboard(state: Arc<AppState>, tx: mpsc::Sender<ServerToHub>, rese
                     Ok(_) => {}
                     Err(e) => tracing::debug!("website live: dashboard: {e:#}"),
                 }
+            } else {
+                sent = None;
+                if !blanked {
+                    blanked = true;
+                    let blank = ServerToHub::Dashboard {
+                        snapshot: blank_snapshot(),
+                    };
+                    if tx.send(blank).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(live::DASHBOARD_MIN_INTERVAL_SECS)).await;
@@ -387,6 +403,33 @@ async fn run_dashboard(state: Arc<AppState>, tx: mpsc::Sender<ServerToHub>, rese
             () = resend.notified() => sent = None,
             () = tokio::time::sleep(DASH_RECHECK) => {}
         }
+    }
+}
+
+/// Whether a website session is open on this server: a sign-in an admin
+/// approved here that is neither ended nor past its hard end. Only then does
+/// the website get the dashboard (every assistant's job text among it).
+async fn dashboard_wanted(state: &AppState) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    state
+        .db
+        .live_website_approvals(now)
+        .await
+        .is_ok_and(|live| !live.is_empty())
+}
+
+/// What the hub is sent in place of a dashboard when no website session is
+/// open: it keeps only the newest snapshot, so this replaces one left from
+/// an earlier session.
+fn blank_snapshot() -> DashboardSnapshot {
+    DashboardSnapshot {
+        generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        server_label: String::new(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        items: Vec::new(),
+        assistants: Vec::new(),
+        teams: Vec::new(),
+        pending_confirmations: 0,
     }
 }
 
@@ -493,4 +536,48 @@ fn notify_login(state: &Arc<AppState>, login: &PendingLogin) {
             )
             .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::website::approvals;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use peckboard_skill_format::actions::{BrowserKey, BrowserKeyAlg};
+
+    #[tokio::test]
+    async fn the_dashboard_goes_out_only_while_a_website_session_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        // No sign-in yet: nothing to send a dashboard to.
+        assert!(!dashboard_wanted(&state).await);
+
+        let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let key = BrowserKey {
+            alg: BrowserKeyAlg::Es256,
+            public_key: URL_SAFE_NO_PAD.encode(sk.verifying_key().to_encoded_point(false)),
+        };
+        approvals::record(
+            &state.db,
+            approvals::NewApproval {
+                approval_id: &"a".repeat(24),
+                key: &key,
+                host: "skills.example",
+                browser: "Firefox",
+                admin_id: "u1",
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dashboard_wanted(&state).await);
+
+        // "End all website sessions".
+        approvals::revoke_all(&state.db).await.unwrap();
+        assert!(!dashboard_wanted(&state).await);
+        // What replaces a held snapshot is a valid, empty one.
+        let blank = blank_snapshot();
+        blank.validate().unwrap();
+        assert!(blank.assistants.is_empty() && blank.items.is_empty());
+    }
 }

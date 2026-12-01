@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -99,8 +99,9 @@ const SESSION_TTL: i64 = 30 * 24 * 3600;
 /// The handoff state cookie, and the one-time token it is checked against.
 const HANDOFF_STATE_TTL: i64 = 120;
 const HANDOFF_TOKEN_TTL: i64 = 60;
-/// Live pending logins kept at once; the oldest go first. Per-IP limits
-/// don't work behind the load balancer, so the table is bounded instead.
+/// Live pending logins kept at once. A full table refuses new sign-ins
+/// (429) instead of evicting others' codes; one address may start at most
+/// `live::MAX_LOGINS_PER_ADDRESS` per ten minutes.
 const MAX_PENDING: i64 = 10_000;
 const MAX_SESSIONS_PER_KEY: i64 = 20;
 /// `last_seen_at` is written at most this often (seconds), so page views
@@ -487,12 +488,25 @@ async fn start_login(
     State(hub): State<Arc<Hub>>,
     headers: HeaderMap,
     uri: Uri,
+    extensions: Extensions,
     body: Body,
 ) -> ApiResult<Response> {
     let host = pages::request_host(&headers, &uri);
     if !origin_ok(&hub.cfg, &headers, &host, OriginRule::AnyHub) {
         let ctx = pages::ctx(&hub, &headers, &uri, None)?;
         return Ok(pages::bad_origin(&ctx));
+    }
+    // A cap per address (counted like the live sockets: the proxy's
+    // `X-Real-IP`, else the peer), so one address cannot fill the table.
+    if !hub
+        .live
+        .login_start_allowed(&crate::live::client_address(&headers, &extensions))
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many sign-ins started from this address. Wait a few minutes.",
+        ));
     }
     // Both fields are optional: the browser key its script made, and the
     // handle of the server to tell about this sign-in.
@@ -516,11 +530,12 @@ async fn start_login(
     purge(conn, now)?;
     let live: i64 = conn.query_row("SELECT COUNT(*) FROM web_logins", [], |r| r.get(0))?;
     if live >= MAX_PENDING {
-        conn.execute(
-            "DELETE FROM web_logins WHERE code IN
-               (SELECT code FROM web_logins ORDER BY started_at, rowid LIMIT ?1)",
-            [live - MAX_PENDING + 1],
-        )?;
+        // Never push out other people's pending codes to make room.
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many sign-ins are waiting right now. Try again in a few minutes.",
+        ));
     }
     let mut inserted = false;
     for _ in 0..8 {

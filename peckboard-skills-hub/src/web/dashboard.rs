@@ -22,7 +22,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
-use peckboard_skill_format::actions::{ActionClass, ActionKind};
+use peckboard_skill_format::actions::{ActionClass, ActionKind, ActionStatus};
 use peckboard_skill_format::format::Kind;
 use peckboard_skill_format::live::{self, DashboardSnapshot, JoinSource, ServerPresence};
 use peckboard_team_format::public_request_code;
@@ -33,6 +33,7 @@ use super::market::{self, Item};
 use super::pages::{self, Ctx, Nav, esc, render, render_wide, thousands};
 use crate::Hub;
 use crate::api::ApiResult;
+use crate::live::ActivityEntry;
 
 /// The server's presence and newest snapshot, for `key`'s own pages only,
 /// from its live socket (memory only). `None` when it has not connected
@@ -245,7 +246,7 @@ fn gather(hub: &Hub, key: &str) -> ApiResult<Mine> {
         .into_iter()
         .filter(|i| owned.contains(&i.name))
         .collect();
-    let activity = {
+    let mut activity: Vec<Event> = {
         let store = hub.store();
         let mut st = store.conn().prepare(
             "SELECT kind, name, version, state, created_at, resolved_at FROM install_requests
@@ -280,6 +281,11 @@ fn gather(hub: &Hub, key: &str) -> ApiResult<Mine> {
         })?
         .collect::<Result<_, _>>()?
     };
+    // What the website asked the server to do (rename, a confirmed job
+    // change, …) is kept by the live channel as it passes through, newest
+    // mixed in with the install requests.
+    activity.extend(hub.live.activity(key).iter().map(action_event));
+    activity.sort_by_key(|e| std::cmp::Reverse(e.at));
     Ok(Mine {
         presence,
         snap,
@@ -288,6 +294,55 @@ fn gather(hub: &Hub, key: &str) -> ApiResult<Mine> {
         published,
         activity,
     })
+}
+
+/// What a kind of website action does, as a verb phrase for the feed.
+fn action_phrase(kind: ActionKind) -> &'static str {
+    match kind {
+        ActionKind::Install => "install an item",
+        ActionKind::Update => "update an item",
+        ActionKind::SetEnabled => "turn an item on or off",
+        ActionKind::RenameAssistant => "rename an assistant",
+        ActionKind::EditAssistantJob => "change an assistant's job",
+        ActionKind::ApproveJoin => "approve a join request",
+        ActionKind::DeclineJoin => "decline a join request",
+        ActionKind::Invite => "invite someone to a team",
+        ActionKind::EditListing => "edit a team's public listing",
+        ActionKind::RemoveSkill => "remove a skill",
+        ActionKind::DeleteAssistant => "delete an assistant",
+        ActionKind::RemoveMember => "remove a team member",
+        ActionKind::LeaveTeam => "leave a team",
+        ActionKind::Publish => "publish an item",
+        ActionKind::Unpublish => "unpublish an item",
+        ActionKind::Transfer => "transfer an item",
+    }
+}
+
+/// One website action as a feed line. The phrase is the hub's own; the
+/// server's message is attacker-controlled text and is escaped.
+fn action_event(e: &ActivityEntry) -> Event {
+    let what = action_phrase(e.kind);
+    let head = match e.status {
+        None => format!("Asked to {what}; sent, no answer yet"),
+        Some(ActionStatus::WaitingConfirm) => {
+            format!("Asked to {what}; waiting for you to confirm in PeckBoard")
+        }
+        Some(ActionStatus::Done) => format!("Done: {what}"),
+        Some(ActionStatus::Declined) => format!("Declined in PeckBoard: {what}"),
+        Some(ActionStatus::Refused) => format!("PeckBoard refused to {what}"),
+        Some(ActionStatus::Failed) => format!("Could not {what}"),
+    };
+    let detail = e
+        .message
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .or(e.code.as_deref())
+        .map(|m| format!(": {}", esc(m)))
+        .unwrap_or_default();
+    Event {
+        at: e.at,
+        html: format!("{}{detail}", esc(&head)),
+    }
 }
 
 /// The key's teams from the hub's own tables (no snapshot yet). Join

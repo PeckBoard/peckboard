@@ -30,7 +30,7 @@ use super::{
 };
 use crate::db::Db;
 use crate::db::crud::assistants::{AssistantError, MAX_ASSISTANT_NAME_CHARS, NewAssistant};
-use crate::db::models::{SkillRow, SkillSourceRow};
+use crate::db::models::{Assistant, SkillRow, SkillSourceRow};
 use crate::service::assistants::AssistantRef;
 use crate::state::AppState;
 
@@ -411,6 +411,40 @@ fn team_target(
     Ok((id.to_string(), source.clone()))
 }
 
+/// The name `a`'s preset is filed under: its name as a slug, so a rename or
+/// a republish keeps the same preset. A name with no ASCII letter or digit
+/// (`Ångström`, `日本語`) has no slug of its own and gets `assistant-<id>`; a
+/// slug another assistant already published under, or a preset of this
+/// server that is not this assistant's, gets `-<id>` added. Either way one
+/// assistant's publish never adds a version to another's preset.
+pub(super) async fn preset_slug(db: &Db, a: &Assistant, title: &str) -> SkillResult<String> {
+    let short: String =
+        a.id.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase();
+    let base = super::presets::slugify_or(title, "");
+    if base.is_empty() {
+        return Ok(format!("assistant-{short}"));
+    }
+    let publishers = db.assistants_publishing(&base).await?;
+    let mine = publishers.contains(&a.id);
+    let taken = if publishers.iter().any(|id| id != &a.id) {
+        true
+    } else if mine {
+        false
+    } else {
+        db.find_skill(None, &base)
+            .await?
+            .is_some_and(|row| row_kind(&row) == Kind::Assistant)
+    };
+    if !taken {
+        return Ok(base);
+    }
+    let stem: String = base.chars().take(47).collect();
+    Ok(format!("{}-{short}", stem.trim_end_matches('-')))
+}
 async fn plan_publish(
     db: &Db,
     data_dir: &Path,
@@ -617,7 +651,7 @@ async fn plan_publish(
     }
 
     let title: String = a.name.trim().to_string();
-    let slug = super::presets::slugify_or(&title, "assistant");
+    let slug = preset_slug(db, a, &title).await?;
     let changes: Vec<String> = input
         .changes
         .iter()
@@ -1240,8 +1274,16 @@ async fn preset_doc(
         .iter()
         .find(|s| s.name == name)
         .ok_or_else(|| missing(format!("'{name}' is not in {}", source.name)))?;
-    let version = match version.filter(|v| entry.versions.iter().any(|e| e == v)) {
-        Some(v) => v.to_string(),
+    // A version asked for that is no longer listed is an error, never the
+    // newest one in its place: what the user was shown is what is installed.
+    let version = match version.filter(|v| !v.is_empty()) {
+        Some(v) if entry.versions.iter().any(|e| e == v) => v.to_string(),
+        Some(v) => {
+            return Err(missing(format!(
+                "{name}@{v} is no longer listed in {}. Look at the preset again.",
+                source.name
+            )));
+        }
         None => entry
             .latest_version()
             .ok_or_else(|| SkillError::Upstream(format!("'{name}' lists no versions")))?,
@@ -1563,6 +1605,27 @@ pub async fn install(
     input: InstallInput,
     keep_unasked: bool,
 ) -> SkillResult<Value> {
+    install_with(state, actor, input, keep_unasked, Overrides::default()).await
+}
+
+/// What a form may change about the assistant a preset makes: the rest comes
+/// from the preset.
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    pub job: Option<String>,
+    pub voice: Option<String>,
+    pub color: Option<String>,
+    pub icon: Option<String>,
+}
+
+/// [`install`] with the form's own job, voice, colour and icon.
+pub async fn install_with(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    input: InstallInput,
+    keep_unasked: bool,
+    overrides: Overrides,
+) -> SkillResult<Value> {
     actor.require_admin("adding an assistant is")?;
     let db = &state.db;
     let data_dir = state.config.data_dir.clone();
@@ -1635,14 +1698,24 @@ pub async fn install(
         }
     }
 
+    // The origin goes in with the row: an assistant can't exist without
+    // it, so a failure leaves nothing for a retry to duplicate.
     let assistant = db
-        .create_assistant(NewAssistant {
-            name,
-            job: plan.job.clone(),
-            color: Some(plan.color.clone()),
-            template: Some(plan.name.clone()),
-            ..Default::default()
-        })
+        .create_assistant_from(
+            NewAssistant {
+                name,
+                job: overrides.job.unwrap_or_else(|| plan.job.clone()),
+                voice: overrides.voice,
+                color: overrides.color.or_else(|| Some(plan.color.clone())),
+                icon: overrides.icon,
+                template: Some(plan.name.clone()),
+            },
+            Some((
+                plan.source_id.clone(),
+                plan.name.clone(),
+                plan.version.clone(),
+            )),
+        )
         .await
         .map_err(assistant_refused)?;
     // Skills and memory live on its conversation, so it needs one now.
@@ -1697,13 +1770,6 @@ pub async fn install(
             None => skipped.push(json!({ "name": part.name, "note": part.note })),
         }
     }
-    db.set_assistant_origin(
-        &assistant.id,
-        plan.source_id.as_deref(),
-        &plan.name,
-        &plan.version,
-    )
-    .await?;
     // What it was installed from, for "edited here" and the next update.
     if let Err(e) = super::versions::record_base(db, &assistant.id, &plan).await {
         tracing::warn!("bundle install: recording the base version: {e}");

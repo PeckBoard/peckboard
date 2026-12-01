@@ -21,7 +21,7 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgr
 use axum::extract::{ConnectInfo, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use peckboard_skill_format::actions::{ActionRequest, ActionResult, ActionStatus};
+use peckboard_skill_format::actions::{ActionKind, ActionRequest, ActionResult, ActionStatus};
 use peckboard_skill_format::format::Kind;
 use peckboard_skill_format::live::{
     self as wire, BrowserEvent, DashboardSnapshot, HubToBrowser, HubToServer, ServerPresence,
@@ -50,6 +50,17 @@ const ACTION_KEEP_SECS: i64 = 60 * 60;
 const MAX_LOGIN_PUSHES: usize = 3;
 /// Bounds of the in-memory tables.
 const MAX_TRACKED: usize = 20_000;
+/// Website actions kept per server key, and for how long, and how many keys.
+const MAX_ACTIVITY_PER_KEY: usize = 50;
+const ACTIVITY_KEEP_SECS: i64 = 7 * 24 * 3600;
+const MAX_ACTIVITY_KEYS: usize = 5_000;
+/// `/web/live` connection attempts per address per window.
+const MAX_BROWSER_CONNECTS: usize = 60;
+const BROWSER_CONNECT_WINDOW_SECS: i64 = 60;
+/// Sign-ins one address may start per window (a sign-in lives 10 minutes),
+/// so one address cannot fill the pending-login table.
+pub(crate) const MAX_LOGINS_PER_ADDRESS: usize = 20;
+const LOGIN_START_WINDOW_SECS: i64 = 10 * 60;
 
 // ── frames to a socket task ─────────────────────────────────────────────
 
@@ -123,6 +134,21 @@ struct ActionRec {
     created: i64,
 }
 
+/// One website action as it passed through the hub, for the dashboard's
+/// Activity pane. Only the kind is the hub's own; `code` and `message` are
+/// the server's words (escape them).
+#[derive(Debug, Clone)]
+pub(crate) struct ActivityEntry {
+    pub id: String,
+    pub kind: ActionKind,
+    /// When it was sent, then when the newest answer came (Unix seconds).
+    pub at: i64,
+    /// `None`: sent, no answer yet.
+    pub status: Option<ActionStatus>,
+    pub code: Option<String>,
+    pub message: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     next_id: u64,
@@ -135,6 +161,12 @@ struct Inner {
     actions: HashMap<String, ActionRec>,
     action_times: HashMap<String, VecDeque<i64>>,
     login_pushes: HashMap<String, VecDeque<i64>>,
+    /// Per server key: its recent website actions, oldest first.
+    activity: HashMap<String, VecDeque<ActivityEntry>>,
+    /// `/web/live` connection attempts per address.
+    connects: HashMap<String, VecDeque<i64>>,
+    /// Sign-ins started per address.
+    login_starts: HashMap<String, VecDeque<i64>>,
 }
 
 /// Why an action could not be relayed.
@@ -157,6 +189,70 @@ fn now() -> i64 {
 fn trim(q: &mut VecDeque<i64>, now: i64, window: i64) {
     while q.front().is_some_and(|t| now - *t >= window) {
         q.pop_front();
+    }
+}
+
+/// Count one hit of `key` in `map`; false when it already has `max` within
+/// the last `window` seconds. The map is bounded: when full of live entries
+/// it starts over rather than grow.
+fn within_rate(
+    map: &mut HashMap<String, VecDeque<i64>>,
+    key: &str,
+    max: usize,
+    window: i64,
+) -> bool {
+    let t = now();
+    if map.len() >= MAX_TRACKED && !map.contains_key(key) {
+        map.retain(|_, q| {
+            trim(q, t, window);
+            !q.is_empty()
+        });
+        if map.len() >= MAX_TRACKED {
+            map.clear();
+        }
+    }
+    let q = map.entry(key.to_string()).or_default();
+    trim(q, t, window);
+    if q.len() >= max {
+        return false;
+    }
+    q.push_back(t);
+    true
+}
+
+/// A website action went out to `key`'s server.
+fn note_sent(inner: &mut Inner, key: &str, id: &str, kind: ActionKind, t: i64) {
+    if inner.activity.len() >= MAX_ACTIVITY_KEYS && !inner.activity.contains_key(key) {
+        inner.activity.clear();
+    }
+    let q = inner.activity.entry(key.to_string()).or_default();
+    while q.front().is_some_and(|e| t - e.at >= ACTIVITY_KEEP_SECS) {
+        q.pop_front();
+    }
+    if q.len() >= MAX_ACTIVITY_PER_KEY {
+        q.pop_front();
+    }
+    q.push_back(ActivityEntry {
+        id: id.to_string(),
+        kind,
+        at: t,
+        status: None,
+        code: None,
+        message: None,
+    });
+}
+
+/// `key`'s server answered action `result.id`.
+fn note_result(inner: &mut Inner, key: &str, result: &ActionResult) {
+    if let Some(e) = inner
+        .activity
+        .get_mut(key)
+        .and_then(|q| q.iter_mut().find(|e| e.id == result.id))
+    {
+        e.at = now();
+        e.status = Some(result.status);
+        e.code = result.code.clone();
+        e.message = result.message.clone();
     }
 }
 
@@ -267,16 +363,20 @@ impl Live {
             warn!("hub frame too large to send");
             return false;
         }
-        let mut inner = self.lock();
-        let Some(conn) = inner.servers.get(key) else {
-            return false;
-        };
-        if conn.tx.try_send(Out::Text(text.into())).is_ok() {
-            true
-        } else {
+        {
+            let mut inner = self.lock();
+            let Some(conn) = inner.servers.get(key) else {
+                return false;
+            };
+            if conn.tx.try_send(Out::Text(text.into())).is_ok() {
+                return true;
+            }
             inner.servers.remove(key);
-            false
         }
+        // Dropped here, so its socket task will not report it (its id is
+        // gone): tell the pages now that the server is offline.
+        self.push_key_browsers(key, self.dashboard(key));
+        false
     }
 
     /// `login_pending` to `key`'s server, at most a few per key per window.
@@ -418,6 +518,7 @@ impl Live {
         session_id: &str,
         key: &str,
         request: ActionRequest,
+        kind: ActionKind,
         install: Option<(Kind, String)>,
     ) -> Result<(), RelayError> {
         let id = request.id.clone();
@@ -459,9 +560,14 @@ impl Live {
                     created: t,
                 },
             );
+            note_sent(&mut inner, key, &id, kind, t);
         }
         if !self.push_server(key, &HubToServer::Action { request }) {
-            self.lock().actions.remove(&id);
+            let mut inner = self.lock();
+            inner.actions.remove(&id);
+            if let Some(q) = inner.activity.get_mut(key) {
+                q.retain(|e| e.id != id);
+            }
             return Err(RelayError::Offline);
         }
         Ok(())
@@ -500,10 +606,44 @@ impl Live {
             let install = (result.status == ActionStatus::Done)
                 .then(|| rec.install.clone())
                 .flatten();
-            (rec.session_id.clone(), install)
+            let out = (rec.session_id.clone(), install);
+            note_result(&mut inner, key, &result);
+            out
         };
         self.push_session(&session, BrowserEvent::Action { result });
         install
+    }
+    /// The recent website actions relayed to `key`'s server, newest first
+    /// (sent, waiting for confirmation, or answered): the dashboard's
+    /// Activity pane. Text in them came from the server.
+    pub(crate) fn activity(&self, key: &str) -> Vec<ActivityEntry> {
+        self.lock()
+            .activity
+            .get(key)
+            .map(|q| q.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Count one `/web/live` connection attempt from `address`. False when
+    /// it has made too many lately (the page then polls).
+    pub(crate) fn browser_connect_allowed(&self, address: &str) -> bool {
+        within_rate(
+            &mut self.lock().connects,
+            address,
+            MAX_BROWSER_CONNECTS,
+            BROWSER_CONNECT_WINDOW_SECS,
+        )
+    }
+
+    /// Count one new pending sign-in from `address`. False when it already
+    /// has [`MAX_LOGINS_PER_ADDRESS`] waiting.
+    pub(crate) fn login_start_allowed(&self, address: &str) -> bool {
+        within_rate(
+            &mut self.lock().login_starts,
+            address,
+            MAX_LOGINS_PER_ADDRESS,
+            LOGIN_START_WINDOW_SECS,
+        )
     }
 
     // ── handshake bookkeeping ───────────────────────────────────────────
@@ -614,19 +754,60 @@ fn touch(inner: &mut Inner, key: &str) {
 
 // ── shared by both channels ─────────────────────────────────────────────
 
-/// The client's address, for counting only: the proxy's `X-Real-IP`, else
-/// the TCP peer. Never `X-Forwarded-For`.
+/// Marker on connections that came straight to the hub's own TLS listener
+/// (`tls::serve`): no proxy sits in front, so no header names a client.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectTls;
+
+/// The client's address, for counting only: the TCP peer, or, behind the
+/// proxy (plain HTTP mode), the proxy's `X-Real-IP`. A direct TLS
+/// connection never believes `X-Real-IP` (the client could set it to
+/// anything). Never `X-Forwarded-For`.
 pub(crate) fn client_address(headers: &HeaderMap, extensions: &Extensions) -> String {
-    headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    let from_proxy = extensions
+        .get::<DirectTls>()
+        .is_none()
+        .then(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        })
+        .flatten();
+    from_proxy
         .or_else(|| {
             extensions
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|c| c.0.ip())
         })
         .map_or_else(|| "unknown".to_string(), |ip| ip.to_string())
+}
+/// Incoming frames of one socket per [`FRAME_WINDOW_SECS`]: a peer past
+/// `max` is flooding and gets closed.
+pub(crate) struct FrameRate {
+    start: i64,
+    n: u32,
+    max: u32,
+}
+
+impl FrameRate {
+    pub(crate) fn new(max: u32) -> Self {
+        FrameRate {
+            start: now(),
+            n: 0,
+            max,
+        }
+    }
+
+    /// Count one frame. True when the peer is over its rate.
+    pub(crate) fn hit(&mut self) -> bool {
+        let t = now();
+        if t - self.start >= FRAME_WINDOW_SECS {
+            (self.start, self.n) = (t, 0);
+        }
+        self.n += 1;
+        self.n > self.max
+    }
 }
 
 /// Bound a socket's buffers: there may be thousands of them.
@@ -730,13 +911,6 @@ fn authenticate(hub: &Hub, headers: &HeaderMap, uri: &Uri) -> Result<String, Res
     if !auth::verify(&vk, &message, signature) {
         return Err(bad_signature());
     }
-    if !hub.live.use_nonce(&canonical, nonce) {
-        return Err(refuse(
-            StatusCode::UNAUTHORIZED,
-            "nonce_invalid",
-            "That handshake was already used.",
-        ));
-    }
     let publisher = hub.store().publisher(&canonical).map_err(|e| {
         warn!("live handshake: {e:#}");
         refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Try again.")
@@ -751,6 +925,13 @@ fn authenticate(hub: &Hub, headers: &HeaderMap, uri: &Uri) -> Result<String, Res
             StatusCode::FORBIDDEN,
             "banned",
             "This publisher key has been banned from the public skills hub.",
+        )),
+        // Remembered only now: a key the hub does not know (or has banned)
+        // must not be able to fill the nonce cache.
+        Some(_) if !hub.live.use_nonce(&canonical, nonce) => Err(refuse(
+            StatusCode::UNAUTHORIZED,
+            "nonce_invalid",
+            "That handshake was already used.",
         )),
         Some(_) => Ok(canonical),
     }
@@ -936,5 +1117,53 @@ fn server_frame(hub: &Hub, key: &str, id: u64, frame: ServerToHub) {
                 hub.live.push_key_browsers(key, hub.live.dashboard(key));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_real_ip_is_believed_only_behind_the_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "203.0.113.9".parse().unwrap());
+        let mut ext = Extensions::new();
+        ext.insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 5))));
+        // Plain HTTP mode, behind the proxy.
+        assert_eq!(client_address(&headers, &ext), "203.0.113.9");
+        // The hub's own TLS listener: the header is whatever the client sent.
+        ext.insert(DirectTls);
+        assert_eq!(client_address(&headers, &ext), "10.0.0.1");
+    }
+
+    #[test]
+    fn a_flooding_peer_is_told_so_and_a_new_window_starts_clean() {
+        let mut rate = FrameRate::new(3);
+        assert!(!rate.hit() && !rate.hit() && !rate.hit());
+        assert!(rate.hit());
+        rate.start -= FRAME_WINDOW_SECS;
+        assert!(!rate.hit());
+    }
+
+    #[test]
+    fn a_dropped_server_tells_its_pages_it_is_offline() {
+        let live = Live::default();
+        let (tx, _rx) = mpsc::channel(1);
+        live.add_server("k", "1.2.3.4", tx);
+        let viewer = Viewer {
+            session: Some(("s".into(), "k".into())),
+            login: None,
+        };
+        let (_, mut page) = live.add_browser(viewer, "9.9.9.9").unwrap();
+        // Fill the one-frame queue, then the next push drops the server.
+        assert!(live.push_server("k", &HubToServer::WantDashboard));
+        assert!(!live.push_server("k", &HubToServer::WantDashboard));
+        assert!(!live.is_online("k"));
+        let Ok(Out::Text(text)) = page.try_recv() else {
+            panic!("the page was not told");
+        };
+        assert!(text.contains("\"online\":false"), "{}", &*text);
+        assert!(text.contains("\"online\":false"), "{}", &*text);
     }
 }

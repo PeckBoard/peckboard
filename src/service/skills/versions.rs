@@ -31,6 +31,8 @@ use crate::state::AppState;
 const MAX_BACKUPS: usize = 5;
 /// Versions listed on the Versions tab.
 const MAX_LISTED: usize = 20;
+/// Changelogs fetched at once for the Versions tab.
+const FETCH_AT_ONCE: usize = 5;
 
 // ── Latest versions ─────────────────────────────────────────────────────
 
@@ -235,6 +237,12 @@ fn snapshot_row(a: &Assistant, job: &str, reason: &str) -> SnapshotRow {
         created_at: chrono::Utc::now().to_rfc3339(),
         ..Default::default()
     }
+}
+
+/// `memory:<name>@<version>` → `<name>`: which memory part a note came from.
+fn memory_part_name(origin: &str) -> &str {
+    let rest = origin.strip_prefix("memory:").unwrap_or(origin);
+    rest.split('@').next().unwrap_or(rest)
 }
 
 fn snapshot_note(category: Option<String>, content: &str, origin: Option<String>) -> SnapshotNote {
@@ -468,29 +476,39 @@ pub async fn view(db: &Db, data_dir: &Path, a: &Assistant) -> SkillResult<Value>
                 });
                 match offered(db, data_dir, &origin).await {
                     Ok(list) => {
-                        for v in list.into_iter().take(MAX_LISTED) {
-                            let changes = match &origin.source {
-                                Some(source) => sources::fetch_text(
-                                    db,
-                                    data_dir,
-                                    source,
-                                    Kind::Assistant,
-                                    &origin.slug,
-                                    &v,
-                                )
-                                .await
-                                .ok()
-                                .and_then(|t| format::changelog(&t).ok())
-                                .unwrap_or_default(),
-                                None => Vec::new(),
-                            };
-                            versions.push(json!({
-                                "version": v,
-                                "changes": changes,
-                                "current": v == origin.version,
-                                "newer": newer(&v, &origin.version),
-                            }));
-                        }
+                        // The changelogs are separate fetches: a few at a time,
+                        // in the order listed.
+                        use futures_util::StreamExt as _;
+                        let origin = &origin;
+                        let rows: Vec<Value> =
+                            futures_util::stream::iter(list.into_iter().take(MAX_LISTED))
+                                .map(|v| async move {
+                                    let changes = match &origin.source {
+                                        Some(source) => sources::fetch_text(
+                                            db,
+                                            data_dir,
+                                            source,
+                                            Kind::Assistant,
+                                            &origin.slug,
+                                            &v,
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|t| format::changelog(&t).ok())
+                                        .unwrap_or_default(),
+                                        None => Vec::new(),
+                                    };
+                                    json!({
+                                        "version": v,
+                                        "changes": changes,
+                                        "current": v == origin.version,
+                                        "newer": newer(&v, &origin.version),
+                                    })
+                                })
+                                .buffered(FETCH_AT_ONCE)
+                                .collect()
+                                .await;
+                        versions.extend(rows);
                     }
                     Err(e) => error = Some(e.to_string()),
                 }
@@ -939,6 +957,7 @@ pub async fn restore(
         None => None,
     };
     backup(db, assistant, "Before restoring a backup").await?;
+    let current_base = db.assistant_base(&a.id).await?;
 
     let mut warnings = Vec::new();
     let skills = db.list_skills(Kind::Skill).await?;
@@ -985,11 +1004,26 @@ pub async fn restore(
     .await
     .map_err(|e| SkillError::BadRequest(e.to_string()))?;
 
+    // Notes a later update brought go. Only the preset's own memory parts
+    // count (their names are on record in the base copies, now and then): a
+    // memory item the user installed on top is a note they chose, and stays.
     let then: HashSet<&str> = snap.notes.iter().map(|n| n.content.as_str()).collect();
+    let own_parts: HashSet<&str> = current_base
+        .iter()
+        .chain(base.iter())
+        .flat_map(|b| b.notes.iter())
+        .filter_map(|n| n.origin.as_deref())
+        .map(memory_part_name)
+        .collect();
     let added_since: Vec<String> = notes_of(db, a)
         .await?
         .into_iter()
-        .filter(|m| m.origin.is_some() && !then.contains(m.content.as_str()))
+        .filter(|m| {
+            m.origin
+                .as_deref()
+                .is_some_and(|o| own_parts.contains(memory_part_name(o)))
+                && !then.contains(m.content.as_str())
+        })
         .map(|m| m.id)
         .collect();
     if !added_since.is_empty() {
@@ -1114,30 +1148,6 @@ async fn live_publications(
         .filter(|p| !p.target_source_id.is_empty() && p.unpublished_at.is_none())
         .collect())
 }
-
-/// Unpublish every published version of `a`. Returns how many.
-async fn unpublish_all(
-    db: &Db,
-    data_dir: &Path,
-    actor: &Actor,
-    a: &Assistant,
-) -> SkillResult<usize> {
-    let live = live_publications(db, a).await?;
-    for p in &live {
-        unpublish(
-            db,
-            data_dir,
-            actor,
-            &p.target_source_id,
-            Kind::Assistant,
-            &p.preset_name,
-            &p.version,
-        )
-        .await?;
-    }
-    Ok(live.len())
-}
-
 // ── Delete ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
@@ -1210,7 +1220,9 @@ pub struct DeleteOptions {
     pub unpublish: bool,
 }
 
-/// Done before the assistant goes: what it leaves behind.
+/// What deleting an assistant also does, collected while the assistant is
+/// still there ([`before_delete`]) and done once it is gone
+/// ([`after_delete`]).
 #[derive(Debug, Default)]
 pub struct Leaving {
     /// Skills to remove once its session no longer uses them.
@@ -1218,13 +1230,23 @@ pub struct Leaving {
     /// The private memory item its notes were saved as.
     pub memory_item: Option<String>,
     pub unpublished: usize,
+    /// What could not be done after the delete, in plain words.
+    pub warnings: Vec<String>,
+    /// Its notes, read before they go with the assistant.
+    notes: Vec<MemoryNote>,
+    /// Its name, for the memory item's description.
+    name: String,
+    /// The published versions to take out.
+    live: Vec<crate::db::crud::assistant_versions::Publication>,
 }
 
-/// Everything deleting must do while the assistant is still there. A failure
-/// here stops the delete, so nothing is lost.
+/// What deleting must read while the assistant is still there. It changes
+/// nothing: a failure here (or a delete that then fails) leaves the
+/// assistant, its notes and everything it published exactly as they were.
+/// Unpublishing a version at the hub can't be undone, so [`after_delete`]
+/// does it only once the assistant is gone.
 pub async fn before_delete(
     db: &Db,
-    data_dir: &Path,
     actor: &Actor,
     a: &Assistant,
     options: &DeleteOptions,
@@ -1235,7 +1257,10 @@ pub async fn before_delete(
             "the default assistant can't be deleted; make another one the default first",
         ));
     }
-    let mut out = Leaving::default();
+    let mut out = Leaving {
+        name: a.name.clone(),
+        ..Default::default()
+    };
     if options.remove_skills {
         out.skills = delete_plan(db, a).await?.skills_remove;
     }
@@ -1244,34 +1269,66 @@ pub async fn before_delete(
         && let Some(assistant) = crate::service::assistants::resolve(db, Some(&a.id)).await?
         && assistant.session_id() == sid
     {
-        let mut notes: Vec<MemoryNote> = memory_items::export_preview(db, &assistant)
+        out.notes = memory_items::export_preview(db, &assistant)
             .await?
             .into_iter()
             .map(|n| MemoryNote::new(&n.category, &n.text))
             .collect();
-        notes.truncate(format::MAX_MEMORY_NOTES);
-        if !notes.is_empty() {
-            let item = memory_items::create(
-                db,
-                actor,
-                memory_items::MemoryItemInput {
-                    name: String::new(),
-                    description: format!("{} memory", a.name),
-                    notes,
-                },
-            )
-            .await?;
-            out.memory_item = Some(item.name);
-        }
+        out.notes.truncate(format::MAX_MEMORY_NOTES);
     }
     if options.unpublish {
-        out.unpublished = unpublish_all(db, data_dir, actor, a).await?;
+        out.live = live_publications(db, a).await?;
     }
     Ok(out)
 }
 
-/// Remove the skills picked before the delete, if still unused.
-pub async fn after_delete(db: &Db, actor: &Actor, skills: &[DeleteSkill]) -> Vec<String> {
+/// After the assistant is gone: save its memory as an item, take its
+/// published versions out, remove the skills picked before the delete (if
+/// still unused). Returns the skills removed. A step that fails is a
+/// warning in `leaving`, not an error: the assistant is already deleted.
+pub async fn after_delete(
+    db: &Db,
+    data_dir: &Path,
+    actor: &Actor,
+    leaving: &mut Leaving,
+) -> Vec<String> {
+    if !leaving.notes.is_empty() {
+        let item = memory_items::create(
+            db,
+            actor,
+            memory_items::MemoryItemInput {
+                name: String::new(),
+                description: format!("{} memory", leaving.name),
+                notes: std::mem::take(&mut leaving.notes),
+            },
+        )
+        .await;
+        match item {
+            Ok(item) => leaving.memory_item = Some(item.name),
+            Err(e) => leaving
+                .warnings
+                .push(format!("Its memory could not be saved as an item: {e}")),
+        }
+    }
+    for p in std::mem::take(&mut leaving.live) {
+        match unpublish(
+            db,
+            data_dir,
+            actor,
+            &p.target_source_id,
+            Kind::Assistant,
+            &p.preset_name,
+            &p.version,
+        )
+        .await
+        {
+            Ok(()) => leaving.unpublished += 1,
+            Err(e) => leaving.warnings.push(format!(
+                "{}@{} could not be unpublished: {e}",
+                p.preset_name, p.version
+            )),
+        }
+    }
     let mut removed = Vec::new();
     let assigned = match db.list_all_session_skills().await {
         Ok(rows) => rows,
@@ -1280,7 +1337,7 @@ pub async fn after_delete(db: &Db, actor: &Actor, skills: &[DeleteSkill]) -> Vec
             return removed;
         }
     };
-    for s in skills {
+    for s in &leaving.skills {
         if assigned
             .iter()
             .any(|r| r.skill_id.as_deref() == Some(&s.id))

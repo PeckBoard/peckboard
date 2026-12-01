@@ -336,9 +336,9 @@ pub async fn update_targets(state: &AppState, params: &str) -> Vec<Value> {
         .collect()
 }
 
-/// An `update`: assistants installed from that preset are updated (with
-/// the admin's choices, else the safe defaults); otherwise the installed
-/// item moves to the newest version.
+/// An `update`: assistants installed from that preset move to the version
+/// the admin reviewed (with their choices); otherwise the installed item
+/// moves to the newest version.
 async fn update_item(
     state: &Arc<AppState>,
     actor: &Actor,
@@ -365,6 +365,14 @@ async fn update_item(
     };
     if targets.is_empty() {
         return install(state, actor, item, true).await;
+    }
+    // Apply exactly the version the admin reviewed in the update dialog,
+    // never whatever is newest by the time it runs.
+    if answers.update.version.as_deref().is_none_or(str::is_empty) {
+        return failed(
+            "invalid",
+            "Review the update first: choose the version shown in the request.",
+        );
     }
     let mut done_lines = Vec::new();
     for a in targets {

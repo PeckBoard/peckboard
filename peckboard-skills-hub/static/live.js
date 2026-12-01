@@ -240,15 +240,30 @@
     });
   }
 
-  function applyJoin(requestId, state) {
+  var JOIN_WORDS = {
+    approved: "An owner accepted your request.",
+    rejected: "An owner declined your request.",
+  };
+
+  function applyJoin(teamId, requestId, state) {
+    if (state === "pending") return;
     all("[data-live-join]").forEach(function (el) {
-      if (
-        el.getAttribute("data-live-join") === requestId &&
-        state !== "pending"
-      ) {
-        el.hidden = true;
-      }
+      if (el.getAttribute("data-live-join") === requestId) el.hidden = true;
     });
+    // The team page's waiting line (one per team: a key has one open request).
+    var changed = false;
+    all('[data-live-topic="join_request"][data-live-team]').forEach(
+      function (el) {
+        if (el.getAttribute("data-live-team") !== teamId) return;
+        if (JOIN_WORDS[state]) {
+          el.classList.remove("state-pending");
+          setText(el, JOIN_WORDS[state]);
+          changed = true;
+        }
+      },
+    );
+    // The rest of the page (the form, the member note) follows the answer.
+    if (changed) refresh();
   }
 
   function applyPresence(server) {
@@ -355,7 +370,7 @@
         applyInstall(event.id, event.state);
         break;
       case "join_request":
-        applyJoin(event.request_id, event.state);
+        applyJoin(event.team_id, event.request_id, event.state);
         break;
       case "dashboard":
         applyDashboard(event.server, event.snapshot);

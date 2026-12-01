@@ -386,6 +386,17 @@ impl Db {
     /// like one already in use ([`fold_name`]), a reserved word, and more
     /// than [`MAX_ASSISTANTS`].
     pub async fn create_assistant(&self, new: NewAssistant) -> Result<Assistant, AssistantError> {
+        self.create_assistant_from(new, None).await
+    }
+
+    /// [`Db::create_assistant`] that also records the preset it comes from
+    /// (`source_id`, slug, version) in the same transaction: a failure
+    /// leaves no assistant behind, so a retry cannot make a second one.
+    pub async fn create_assistant_from(
+        &self,
+        new: NewAssistant,
+        origin: Option<(Option<String>, String, String)>,
+    ) -> Result<Assistant, AssistantError> {
         let name = validate_name(&new.name)?;
         let job = validate_job(&new.job)?;
         self.with_conn(move |conn| {
@@ -412,9 +423,9 @@ impl Db {
                     position: all.iter().map(|a| a.position).max().unwrap_or(0) + 1,
                     created_at: at.clone(),
                     updated_at: at,
-                    origin_source_id: None,
-                    origin_slug: None,
-                    origin_version: None,
+                    origin_source_id: origin.as_ref().and_then(|o| o.0.clone()),
+                    origin_slug: origin.as_ref().map(|o| o.1.clone()),
+                    origin_version: origin.as_ref().map(|o| o.2.clone()),
                 };
                 diesel::insert_into(assistants::table)
                     .values(&row)

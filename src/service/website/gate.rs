@@ -44,12 +44,15 @@ impl TrustedWebSession {
     fn check(
         approval: &WebsiteApproval,
         settings: &WebsiteSettings,
-        kind: ActionKind,
+        action: &WebAction,
         now: i64,
     ) -> Option<Self> {
+        // The concrete action's class: approving a join as admin is
+        // confirmed even though the kind's row says direct.
+        let kind = action.kind();
         let open = window_open(approval, now)
             && settings.direct
-            && kind.class() == ActionClass::Direct
+            && action.class() == ActionClass::Direct
             && settings.allowed.contains(&kind);
         open.then(|| Self {
             admin_id: approval.approved_by.clone(),
@@ -236,6 +239,15 @@ impl Draft {
         }
     }
 
+    /// Label the row from **this server's** record of the sign-in. The
+    /// site and browser the hub put on the frame are only what it claims;
+    /// the approval is what an admin approved, and what "End this session"
+    /// and the activity list match on.
+    fn use_labels(&mut self, approval: &WebsiteApproval) {
+        self.row.site = approval.host.chars().take(253).collect();
+        self.row.browser = approval.browser.chars().take(64).collect();
+    }
+
     /// Audit a refusal, announce it and answer the hub. A frame whose
     /// signature did not verify is something a hub can send on its own, so
     /// those are audited and announced only within [`UNVERIFIED_PER_MINUTE`]:
@@ -280,6 +292,51 @@ fn unverified_allowed(now: i64) -> bool {
     true
 }
 
+/// Boot: an action row still `running` was cut off by a crash or restart
+/// (a row is `running` only while a process holds it). Mark it failed so
+/// nobody waits on it forever; the hub hears of it when it connects.
+pub async fn reconcile_interrupted(state: &AppState) {
+    let now = chrono::Utc::now().timestamp();
+    match state
+        .db
+        .fail_running_website_actions("interrupted", "interrupted (server restarted)", now)
+        .await
+    {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => tracing::warn!(
+            "website action: {} action(s) were interrupted by a restart and marked failed",
+            rows.len()
+        ),
+        Err(e) => tracing::warn!("website action: reconciling interrupted actions: {e:#}"),
+    }
+}
+
+/// Refuse the held actions nobody answered within [`HELD_FOR_SECS`], tell
+/// the admins' tabs and the hub. Cheap when nothing is stale.
+pub async fn expire_stale(state: &AppState) {
+    let now = chrono::Utc::now().timestamp();
+    match state
+        .db
+        .expire_held_website_actions(
+            now - HELD_FOR_SECS,
+            "expired",
+            "Nobody confirmed it in time.",
+            now,
+        )
+        .await
+    {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => {
+            for row in &rows {
+                announce(state, row, None).await;
+            }
+            send_results(&state.config.data_dir, &rows);
+            runtime(&state.config.data_dir).mark_dirty();
+        }
+        Err(e) => tracing::warn!("website action: expiring held actions: {e:#}"),
+    }
+}
+
 /// Tell the hub the outcome of rows decided outside a hub frame (a session
 /// ended, a held action expired), so the website stops showing them as
 /// waiting.
@@ -318,6 +375,7 @@ pub async fn handle(state: &Arc<AppState>, req: ActionRequest) -> Option<ActionR
     let Some(approval) = approval.filter(|a| a.revoked_at.is_none() && now < a.expires_at) else {
         return Some(draft.refuse(state, "not_allowed", signed_out).await);
     };
+    draft.use_labels(&approval);
     if !matches!(
         approvals::still_admin(&state.db, &approval).await,
         Ok(Some(_))
@@ -375,7 +433,6 @@ pub async fn handle(state: &Arc<AppState>, req: ActionRequest) -> Option<ActionR
     }
     // 4–7. Replay, class (ours), window and settings.
     let action = payload.action;
-    let kind = action.kind();
     let settings = match settings::load(&state.db).await {
         Ok(s) => s,
         Err(e) => {
@@ -387,7 +444,7 @@ pub async fn handle(state: &Arc<AppState>, req: ActionRequest) -> Option<ActionR
             );
         }
     };
-    let mut trusted = TrustedWebSession::check(&approval, &settings, kind, now);
+    let mut trusted = TrustedWebSession::check(&approval, &settings, &action, now);
     if trusted.is_some() && exec::needs_confirmation(state, &action).await {
         trusted = None;
     }
@@ -406,6 +463,8 @@ pub async fn handle(state: &Arc<AppState>, req: ActionRequest) -> Option<ActionR
         Ok(false) => {
             let mut replay = Draft::new(&req, now);
             replay.row.signature = "ok".into();
+            replay.row.site.clone_from(&row.site);
+            replay.row.browser.clone_from(&row.browser);
             replay.row.kind = row.kind;
             return Some(
                 replay
@@ -459,7 +518,7 @@ async fn finish(state: &AppState, row: &mut WebsiteActionRow, outcome: Outcome) 
     row.code = outcome.code.map(str::to_string);
     row.message = Some(one_line(&outcome.message));
     let now = chrono::Utc::now().timestamp();
-    if let Err(e) = state
+    let mut recorded = state
         .db
         .finish_website_action(
             &row.id,
@@ -468,9 +527,27 @@ async fn finish(state: &AppState, row: &mut WebsiteActionRow, outcome: Outcome) 
             row.message.as_deref(),
             now,
         )
-        .await
-    {
-        tracing::warn!("website action: recording the outcome failed: {e:#}");
+        .await;
+    if let Err(e) = &recorded {
+        // A row left `running` is never answered again: try once more, with
+        // the least that can be written.
+        tracing::warn!("website action: recording the outcome failed, retrying: {e:#}");
+        let (code, message) = ("internal", "The outcome could not be recorded.");
+        recorded = state
+            .db
+            .finish_website_action(&row.id, "failed", Some(code), Some(message), now)
+            .await;
+        if recorded.is_ok() {
+            row.status = "failed".into();
+            row.code = Some(code.into());
+            row.message = Some(message.into());
+        }
+    }
+    if let Err(e) = recorded {
+        tracing::error!(
+            "website action {}: the outcome could not be recorded, the row stays running: {e:#}",
+            row.id
+        );
     }
     announce(state, row, outcome.undo.clone()).await;
     runtime(&state.config.data_dir).mark_dirty();
@@ -653,31 +730,47 @@ mod tests {
 
     #[test]
     fn a_trusted_session_needs_the_window_the_setting_and_a_direct_kind() {
+        use peckboard_skill_format::actions::{
+            ApproveJoinParams, ItemRef, JoinRole, RenameAssistantParams,
+        };
         let now = 1_000_000;
         let on = WebsiteSettings::default();
-        let make = |a: &WebsiteApproval, s: &WebsiteSettings, k, t| {
-            TrustedWebSession::check(a, s, k, t).is_some()
+        let make = |a: &WebsiteApproval, s: &WebsiteSettings, act: &WebAction, t| {
+            TrustedWebSession::check(a, s, act, t).is_some()
+        };
+        let rename = WebAction::RenameAssistant(RenameAssistantParams {
+            assistant_id: "a1".into(),
+            name: "Kai".into(),
+        });
+        let install = WebAction::Install(ItemRef {
+            item_kind: peckboard_skill_format::format::Kind::Skill,
+            name: "tidy".into(),
+        });
+        let approve = |role| {
+            WebAction::ApproveJoin(ApproveJoinParams {
+                team_id: "0123456789abcdef0123456789abcdef".into(),
+                request_id: "r1".into(),
+                role,
+            })
         };
         let a = approval(now);
-        assert!(make(&a, &on, ActionKind::RenameAssistant, now + 60));
-        assert!(!make(&a, &on, ActionKind::Install, now + 60));
-        assert!(!make(&a, &on, ActionKind::RenameAssistant, now + 9 * 3600));
+        assert!(make(&a, &on, &rename, now + 60));
+        assert!(!make(&a, &on, &install, now + 60));
+        // Approving a join as admin waits for PeckBoard; as member it is direct.
+        assert!(make(&a, &on, &approve(JoinRole::Member), now + 60));
+        assert!(!make(&a, &on, &approve(JoinRole::Admin), now + 60));
+        assert!(!make(&a, &on, &rename, now + 9 * 3600));
         let mut busy = approval(now);
         busy.last_used = now + 11 * 3600;
-        assert!(!make(
-            &busy,
-            &on,
-            ActionKind::RenameAssistant,
-            now + 12 * 3600
-        ));
+        assert!(!make(&busy, &on, &rename, now + 12 * 3600));
         let off = WebsiteSettings {
             direct: false,
             ..on.clone()
         };
-        assert!(!make(&a, &off, ActionKind::RenameAssistant, now + 60));
+        assert!(!make(&a, &off, &rename, now + 60));
         let mut revoked = approval(now);
         revoked.revoked_at = Some(now);
-        assert!(!make(&revoked, &on, ActionKind::RenameAssistant, now + 60));
+        assert!(!make(&revoked, &on, &rename, now + 60));
     }
 
     #[test]
@@ -705,5 +798,160 @@ mod tests {
         assert!(verify_signature(&key, message, &sig));
         assert!(!verify_signature(&key, b"other", &sig));
         assert!(!verify_signature(&es, message, &sig));
+    }
+
+    fn held_row(id: &str, status: &str, created_at: i64) -> WebsiteActionRow {
+        WebsiteActionRow {
+            id: id.into(),
+            action_id: "1".repeat(24),
+            approval_id: "a".repeat(24),
+            site: "skills.example".into(),
+            browser: "Firefox".into(),
+            kind: "install".into(),
+            params: "{}".into(),
+            nonce: Some(id.into()),
+            signature: "ok".into(),
+            status: status.into(),
+            code: None,
+            message: None,
+            created_at,
+            decided_at: None,
+            decided_by: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_action_runs_once_under_any_approval_with_its_key_and_is_labelled_by_the_approval()
+     {
+        use p256::ecdsa::signature::Signer;
+        use peckboard_skill_format::actions::{ItemRef, SignedAction};
+        use peckboard_skill_format::format::Kind;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let ts = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .create_user(crate::db::models::NewUser {
+                id: "u1".into(),
+                username: "admin".into(),
+                email: None,
+                password_hash: "h".into(),
+                role: "admin".into(),
+                created_at: ts.clone(),
+                updated_at: ts,
+            })
+            .await
+            .unwrap();
+        let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let key = BrowserKey {
+            alg: BrowserKeyAlg::Es256,
+            public_key: URL_SAFE_NO_PAD.encode(sk.verifying_key().to_encoded_point(false)),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let record = async |id: &str| {
+            approvals::record(
+                &state.db,
+                approvals::NewApproval {
+                    approval_id: id,
+                    key: &key,
+                    host: "skills.example",
+                    browser: "Firefox on Linux",
+                    admin_id: "u1",
+                    expires_at: now + 3600,
+                },
+            )
+            .await
+        };
+        let (a, b) = ("a".repeat(24), "b".repeat(24));
+        record(&a).await.unwrap();
+        // A second live sign-in may not share the browser key.
+        assert!(record(&b).await.is_err());
+
+        let payload = json!({
+            "v": 1,
+            "server": own_key_id(&state).await.unwrap(),
+            "host": "skills.example",
+            "ts": now,
+            "nonce": "c".repeat(32),
+            "action": WebAction::Install(ItemRef {
+                item_kind: Kind::Skill,
+                name: "helper".into(),
+            }),
+        })
+        .to_string();
+        let signature: p256::ecdsa::Signature = sk.sign(payload.as_bytes());
+        let request = |id: &str, approval: &str| ActionRequest {
+            id: id.repeat(24),
+            approval_id: approval.into(),
+            // What the hub claims; the approval's own labels must win.
+            site: "evil.example".into(),
+            browser: "Evil".into(),
+            signed: SignedAction {
+                payload: payload.clone(),
+                signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            },
+        };
+
+        let first = handle(&state, request("1", &a)).await.unwrap();
+        assert_eq!(first.status, ActionStatus::WaitingConfirm, "{first:?}");
+        // The sign-in ends; the same browser key is approved again. The
+        // action was signed once and must not run a second time.
+        state.db.revoke_website_approvals(None, now).await.unwrap();
+        record(&b).await.unwrap();
+        let second = handle(&state, request("2", &b)).await.unwrap();
+        assert_eq!(second.status, ActionStatus::Refused);
+        assert_eq!(second.code.as_deref(), Some("replayed"));
+
+        let rows = state.db.list_website_actions(10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.site, "skills.example");
+            assert_eq!(row.browser, "Firefox on Linux");
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_fails_actions_left_running_and_expiry_refuses_stale_held_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let now = chrono::Utc::now().timestamp();
+        let old = now - HELD_FOR_SECS - 60;
+        for row in [
+            held_row("crashed", "running", now - 600),
+            held_row("stale", "waiting_confirm", old),
+            held_row("fresh", "waiting_confirm", now - 60),
+            held_row("newest", "waiting_confirm", now),
+        ] {
+            assert!(state.db.insert_website_action(row).await.unwrap());
+        }
+        // Newest first, so a long-stale tail never crowds out fresh rows.
+        let held = state.db.held_website_actions().await.unwrap();
+        let ids: Vec<&str> = held.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["newest", "fresh", "stale"]);
+
+        reconcile_interrupted(&state).await;
+        let crashed = state.db.website_action("crashed").await.unwrap().unwrap();
+        assert_eq!(crashed.status, "failed");
+        assert_eq!(
+            crashed.message.as_deref(),
+            Some("interrupted (server restarted)")
+        );
+        assert!(crashed.decided_at.is_some());
+
+        expire_stale(&state).await;
+        let stale = state.db.website_action("stale").await.unwrap().unwrap();
+        assert_eq!(
+            (stale.status.as_str(), stale.code.as_deref()),
+            ("refused", Some("expired"))
+        );
+        let ids: Vec<String> = state
+            .db
+            .held_website_actions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, ["newest", "fresh"]);
     }
 }

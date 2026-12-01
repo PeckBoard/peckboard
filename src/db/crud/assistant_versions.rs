@@ -277,8 +277,23 @@ impl Db {
         .await
     }
 
+    /// The assistants that ever published a preset under `preset_name`
+    /// (any version, any target, unpublished ones too).
+    pub async fn assistants_publishing(&self, preset_name: &str) -> anyhow::Result<Vec<String>> {
+        let name = preset_name.to_string();
+        self.read(move |conn| {
+            assistant_publications::table
+                .filter(assistant_publications::preset_name.eq(name))
+                .select(assistant_publications::assistant_id)
+                .distinct()
+                .load(conn)
+                .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Mark `name@version` at `target` unpublished, for every assistant that
-    /// recorded it.
+    /// recorded it. A row already marked keeps its first time.
     pub async fn mark_assistant_unpublished(
         &self,
         preset_name: &str,
@@ -296,7 +311,8 @@ impl Db {
                 assistant_publications::table
                     .filter(assistant_publications::preset_name.eq(name))
                     .filter(assistant_publications::version.eq(version))
-                    .filter(assistant_publications::target_source_id.eq(target)),
+                    .filter(assistant_publications::target_source_id.eq(target))
+                    .filter(assistant_publications::unpublished_at.is_null()),
             )
             .set(assistant_publications::unpublished_at.eq(Some(at)))
             .execute(conn)?;

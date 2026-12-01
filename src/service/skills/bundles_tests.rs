@@ -301,6 +301,25 @@ async fn a_public_bundle_installs_its_team_memory_for_members_only() {
         1
     );
 
+    // A version that is no longer listed is an error, never the newest one
+    // in its place; and nothing is added for it.
+    let before = member.db.list_assistants().await.unwrap().len();
+    let stale = bundles::install(
+        &member,
+        &admin(),
+        InstallInput {
+            source_id: Some("hub".into()),
+            name: "home".into(),
+            version: Some("9.9.9".into()),
+            assistant_name: Some("Stale".into()),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert!(stale.is_err(), "an unlisted version installed something");
+    assert_eq!(member.db.list_assistants().await.unwrap().len(), before);
+
     // Not a member: the assistant and the public skill, no memory.
     let (outsider, _) = server(dirs[2].path(), &hub_url, &repo, false).await;
     let plan = bundles::plan(

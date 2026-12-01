@@ -35,9 +35,14 @@ use sha2::{Digest, Sha256};
 
 use super::{LOGIN_COOKIE, OriginRule, current_session, get_cookie, hash, now, origin_ok, pages};
 use crate::api::{ApiError, ApiResult, read_body};
-use crate::live::{Out, RelayError, Slot, Viewer, client_address, limited, send, send_close};
+use crate::live::{
+    FrameRate, Out, RelayError, Slot, Viewer, client_address, limited, send, send_close,
+};
 use crate::{Config, Hub, auth};
 
+/// Frames (pings, pongs, anything) a page may send per window; it should
+/// send none but the pong to each ping.
+const MAX_BROWSER_FRAMES: u32 = 20;
 /// Most a `POST /web/actions` body may be (the signed payload, escaped).
 const MAX_ACTION_BODY: usize = 64 * 1024;
 /// Resolved install requests stay in the state this long, so a poll sees
@@ -334,6 +339,15 @@ pub async fn socket(
     if !origin_ok(&hub.cfg, &headers, &host, OriginRule::SameHost) {
         return Ok(forbidden("This socket is only for this site's pages.\n"));
     }
+    let address = client_address(&headers, &extensions);
+    if !hub.live.browser_connect_allowed(&address) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "Too many connections from this address. Wait a minute.\n",
+        )
+            .into_response());
+    }
     let Some(viewer) = viewer(&hub, &headers)? else {
         return Ok(forbidden("Sign in first.\n"));
     };
@@ -341,7 +355,6 @@ pub async fn socket(
         Ok(ws) => limited(ws, wire::MAX_BROWSER_MESSAGE_BYTES),
         Err(rejection) => return Ok(rejection.into_response()),
     };
-    let address = client_address(&headers, &extensions);
     let slot = hub.live.slot();
     Ok(ws.on_upgrade(move |socket| browser_socket(hub, viewer, address, slot, socket)))
 }
@@ -398,19 +411,28 @@ async fn browser_socket(
     let lifetime = tokio::time::sleep(Duration::from_secs(wire::BROWSER_MAX_LIFETIME_SECS));
     tokio::pin!(lifetime);
     let mut missed = 0;
+    let mut flood = FrameRate::new(MAX_BROWSER_FRAMES);
     let mut closing = None;
     while alive {
         tokio::select! {
-            message = socket.recv() => match message {
-                // Push only: any data frame from the page ends the socket,
-                // and so does one too large to read.
-                Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) | Some(Err(_)) => {
-                    closing = Some((close::BAD_FRAME, "push only"));
+            message = socket.recv() => {
+                // Even a ping or pong costs a wakeup: a page that floods them
+                // is cut off.
+                if flood.hit() {
+                    closing = Some((close::BAD_FRAME, "too many frames"));
                     break;
                 }
-                Some(Ok(Message::Pong(_))) => missed = 0,
-                Some(Ok(Message::Ping(_))) => {}
-                Some(Ok(Message::Close(_))) | None => break,
+                match message {
+                    // Push only: any data frame from the page ends the socket,
+                    // and so does one too large to read.
+                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) | Some(Err(_)) => {
+                        closing = Some((close::BAD_FRAME, "push only"));
+                        break;
+                    }
+                    Some(Ok(Message::Pong(_))) => missed = 0,
+                    Some(Ok(Message::Ping(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break,
+                }
             },
             out = rx.recv() => match out {
                 Some(Out::Text(text)) => alive = send(&mut socket, Message::Text(text)).await,
@@ -589,10 +611,13 @@ pub async fn post_action(
         browser,
         signed: req.signed,
     };
-    match hub
-        .live
-        .relay(&session.id, &session.public_key, request, install)
-    {
+    match hub.live.relay(
+        &session.id,
+        &session.public_key,
+        request,
+        payload.action.kind(),
+        install,
+    ) {
         Ok(()) => {}
         Err(RelayError::Offline) => {
             return Err(refused(

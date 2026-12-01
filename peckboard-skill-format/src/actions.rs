@@ -153,6 +153,10 @@ impl ActionKind {
 /// agent follows; an assistant's job likewise. Only a name, a team decision
 /// already bounded by a proof, an invite whose link never leaves PeckBoard,
 /// and the public listing text run directly.
+///
+/// One parameter rule sits beside the table, in [`WebAction::class`]:
+/// `approve_join` with `role: admin` is `Confirm`; with `role: member` it is
+/// the table's `Direct`.
 pub const CLASSIFICATION: [(ActionKind, ActionClass); 16] = [
     (ActionKind::RenameAssistant, ActionClass::Direct),
     (ActionKind::ApproveJoin, ActionClass::Direct),
@@ -294,9 +298,10 @@ pub enum WebAction {
     RenameAssistant(RenameAssistantParams),
     EditAssistantJob(EditAssistantJobParams),
     /// Sign the `add` record for a join request (owner/admin servers).
-    /// Direct only for an invited request whose proof the server checks
-    /// with its own invite secret; a public-page request (no proof, the
-    /// hub's word only) is always held for a confirmation in PeckBoard.
+    /// Direct only as `member` and only for an invited request whose proof
+    /// the server checks with its own invite secret; approving as `admin`
+    /// (see [`WebAction::class`]) and a public-page request (no proof, the
+    /// hub's word only) are always held for a confirmation in PeckBoard.
     ApproveJoin(ApproveJoinParams),
     DeclineJoin(JoinRequestRef),
     /// Create an invite. The link holds the invite secret and is shown only
@@ -338,8 +343,20 @@ impl WebAction {
         }
     }
 
+    /// The class of this action: its kind's row in [`CLASSIFICATION`], with
+    /// the one parameter rule that belongs to the table: approving a join
+    /// as `admin` is always confirmed in PeckBoard (an admin can remove
+    /// members and invite others, closer to `remove_member` than to a plain
+    /// approval; owner decision 2026-12-01). Use this, not `kind().class()`,
+    /// wherever a concrete action is judged.
     pub fn class(&self) -> ActionClass {
-        self.kind().class()
+        match self {
+            WebAction::ApproveJoin(ApproveJoinParams {
+                role: JoinRole::Admin,
+                ..
+            }) => ActionClass::Confirm,
+            _ => self.kind().class(),
+        }
     }
 
     /// Shape and size checks on the parameters. Passing them does not mean
@@ -877,6 +894,25 @@ mod tests {
                 "edit_listing"
             ]
         );
+    }
+
+    #[test]
+    fn approving_a_join_as_admin_is_always_confirmed() {
+        let approve = |role| {
+            WebAction::ApproveJoin(ApproveJoinParams {
+                team_id: TEAM.into(),
+                request_id: "r1".into(),
+                role,
+            })
+        };
+        assert_eq!(approve(JoinRole::Member).class(), ActionClass::Direct);
+        assert_eq!(approve(JoinRole::Admin).class(), ActionClass::Confirm);
+        // Every other action keeps its kind's row.
+        for a in every_action() {
+            if !matches!(a, WebAction::ApproveJoin(_)) {
+                assert_eq!(a.class(), a.kind().class(), "{a:?}");
+            }
+        }
     }
     #[test]
     fn the_wire_shape_is_strict() {

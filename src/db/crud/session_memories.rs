@@ -223,7 +223,8 @@ impl Db {
                         updated_at: at.clone(),
                         expires_at: None,
                         origin: Some(origin.clone()),
-                        category: Some(category),
+                        // No category stays NULL, not an empty string.
+                        category: Some(category).filter(|c| !c.is_empty()),
                     });
                 }
                 check_pool_limits(&pool)?;

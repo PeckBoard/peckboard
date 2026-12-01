@@ -66,7 +66,6 @@ impl Db {
         .await
     }
 
-    /// Delete a source; its skills, groups (and through them their versions,
     /// Link a source to a team (`None` unlinks). The unique index refuses a
     /// second source for one team.
     pub async fn set_skill_source_team(
@@ -84,6 +83,7 @@ impl Db {
         .await
     }
 
+    /// Delete a source; its skills, groups (and through them their versions,
     /// subscriptions and session assignments) cascade.
     pub async fn delete_skill_source(&self, id: &str) -> anyhow::Result<bool> {
         let id = id.to_string();

@@ -107,8 +107,12 @@ pub fn runtime(data_dir: &Path) -> Arc<Runtime> {
 }
 
 /// Send an event to every tab of every admin (all website matters are
-/// admin-only).
+/// admin-only). A skills or team change also marks the dashboard dirty, so
+/// the website shows it now and not at the next recheck.
 pub(crate) async fn to_admins(state: &AppState, event_type: &str, data: Value) {
+    if event_type == SKILLS_CHANGED_EVENT || event_type == TEAM_CHANGED_EVENT {
+        runtime(&state.config.data_dir).mark_dirty();
+    }
     let users = match state.db.list_users().await {
         Ok(users) => users,
         Err(e) => {
@@ -126,5 +130,78 @@ pub(crate) async fn to_admins(state: &AppState, event_type: &str, data: Value) {
                 data: data.clone(),
             },
         );
+    }
+}
+
+/// Wrap a router so a successful write through any of its routes marks the
+/// dashboard dirty (skills, teams, assistants, memory items): an app-side
+/// change then reaches the website at once and not at the next recheck.
+pub fn dirty_on_write(
+    router: axum::Router<Arc<AppState>>,
+    state: Arc<AppState>,
+) -> axum::Router<Arc<AppState>> {
+    router.route_layer(axum::middleware::from_fn_with_state(
+        state,
+        mark_dirty_after_write,
+    ))
+}
+
+async fn mark_dirty_after_write(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    let write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let response = next.run(req).await;
+    if write && response.status().is_success() {
+        runtime(&state.config.data_dir).mark_dirty();
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::{get, post};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_app_side_write_marks_the_dashboard_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let rt = runtime(&state.config.data_dir);
+        let mut seen = rt.changes();
+        seen.mark_unchanged();
+        let app = dirty_on_write(
+            axum::Router::new()
+                .route("/r", get(|| async { "read" }))
+                .route("/w", post(|| async { "write" })),
+            state.clone(),
+        )
+        .with_state(state.clone());
+        let call = |method: &str, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap()
+        };
+        // A read changes nothing.
+        app.clone().oneshot(call("GET", "/r")).await.unwrap();
+        assert!(!seen.has_changed().unwrap());
+        // A write does.
+        app.oneshot(call("POST", "/w")).await.unwrap();
+        assert!(seen.has_changed().unwrap());
+        // So does a skills or team event sent to the admins.
+        seen.mark_unchanged();
+        to_admins(&state, SKILLS_CHANGED_EVENT, serde_json::json!({})).await;
+        assert!(seen.has_changed().unwrap());
+        seen.mark_unchanged();
+        to_admins(&state, ACTION_EVENT, serde_json::json!({})).await;
+        assert!(!seen.has_changed().unwrap());
     }
 }

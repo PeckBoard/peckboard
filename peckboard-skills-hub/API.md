@@ -690,8 +690,11 @@ With `PECKBOARD_HUB_HOSTS` unset the same flow runs on one host: `from` and
 
 ### Limits
 
-At most 10,000 pending logins (the oldest go first) and 20 sessions per key
-(the oldest go first); expired logins, sessions and handoff tokens are
+At most 10,000 pending logins and 20 sessions per key (the oldest go first).
+When the 10,000 are full a new sign-in is refused with 429 `rate_limited`
+(other people's pending codes are never evicted), and one client address
+may start at most 20 sign-ins per 10 minutes (429, counted in memory);
+expired logins, sessions and handoff tokens are
 purged as new ones are made. The signed routes share the nonce and
 proof-of-work path of every signed request, which limits code guessing.
 
@@ -759,6 +762,11 @@ version, an update pill, Update / Rename / Versions / Edit job / Delete
 published. **Memory** lists installed memory items (Update, Remove).
 **Published** lists versions and installs, links the versions page, says a
 new version is finished in PeckBoard, and Unpublish.
+**Activity** merges, by time, the key's install requests with the website
+actions the hub relayed to its server (sent, waiting for confirmation, done,
+declined, refused, failed; the server's one-line message, escaped). The
+actions are kept in memory only: the newest 50 per server for 7 days, gone
+when the hub restarts.
 They show the key's own server only: from its newest dashboard snapshot
 (Server Live Channel) when there is one, else from what the hub knows
 (its teams in the hub's log copy, its published items, its install
@@ -1015,10 +1023,21 @@ everything the socket gets, then each change.
   address, and a **global cap of 2,000 live sockets** per hub process,
   browser and server channels together (`live::MAX_LIVE_SOCKETS`). Past any
   of them the upgrade is refused (4429) and the page polls.
-- The client address is the `X-Real-IP` header set by the proxy (NPM
-  overwrites any client-sent value), else the TCP peer. Never
-  `X-Forwarded-For`, and never used for anything but counting sockets and
-  failures (offices and CGNAT share an address, hence the generous cap).
+- The client address is the TCP peer when the hub itself terminates TLS
+  (nobody in front of it names a client, so a client-sent `X-Real-IP` is
+  not believed), and in plain HTTP mode (behind the proxy) the `X-Real-IP`
+  header set by the proxy (NPM overwrites any client-sent value). Never
+  `X-Forwarded-For`, and never used for anything but counting sockets,
+  connection attempts, sign-ins and failures (offices and CGNAT share an
+  address, hence the generous caps).
+- `GET /web/live` attempts: at most 60 per address per minute (429, the
+  page polls). A page that sends more than 20 frames (pings and pongs
+  included) in 10 s is closed with 4400.
+- When the hub's socket to a server is dropped without the server hanging
+  up (its send queue is full), the pages of that server get a `dashboard`
+  event with `online: false` at once.
+- The TLS listener accepts `MAX_LIVE_SOCKETS + 512` connections, so
+  ordinary requests still work with every live socket in use.
 - The hub reads at most 1 KiB of a browser message
   (`live::MAX_BROWSER_MESSAGE_BYTES`) before closing with 4400; any data
   frame closes the socket anyway.
@@ -1069,6 +1088,11 @@ the page has `data-live-server`, `data-live-topic` or `data-live-action`.
   classes `pend` / `ok` follow.
 - `[data-live-join=<request id>]`: hidden once that join request is
   answered.
+- `[data-live-topic="join_request"][data-live-team=<team id>]`: a team
+  page's waiting line. When this key's join request in that team is
+  `approved` / `rejected` the state is written into `[data-live-text]`,
+  class `state-pending` is removed and the page reloads (same rules as
+  the dashboard).
 - `form[data-live-action=<kind>]` with a `csrf` field, one field per
   parameter named as in Website Actions (booleans `true`/`false`, numbers
   in decimal) and `[data-live-action-status]` for the result ("Confirm on
@@ -1114,11 +1138,10 @@ The hub, before upgrading:
    → else 401 `bad_signature`;
 3. refuses a nonce in its replay cache for this key (kept 120 s) → 401
    `nonce_invalid`;
-4. verifies the signature → 401 `bad_signature`; only a verified nonce is
-   added to the cache (an unverified one could otherwise be used to fill
-   it);
+4. verifies the signature → 401 `bad_signature`;
 5. requires a registered key (`POST /api/register` first) → 403
-   `not_registered`; a banned key → 403 `banned`.
+   `not_registered`; a banned key → 403 `banned`; only then is the nonce
+   added to the cache (an unregistered key could otherwise fill it).
 
 No proof of work: registration already paid it. A replayed upgrade fails at
 3 within the time window and at 1 after it; a signature for one hub host or
@@ -1280,24 +1303,24 @@ Kinds, classes and parameter checks: `actions::WebAction`,
 JSON `{"kind": "<kind>", "params": {…}}`; unknown kinds or parameter fields
 are refused.
 
-| Kind                 | Class   | Params                                                                   |
-| -------------------- | ------- | ------------------------------------------------------------------------ |
-| `rename_assistant`   | direct  | `assistant_id`, `name` (1–24 chars; the name only)                       |
-| `approve_join`       | direct  | `team_id`, `request_id`, `role` (`member`/`admin`)                       |
-| `decline_join`       | direct  | `team_id`, `request_id`                                                  |
-| `invite`             | direct  | `team_id`, `expires_in_hours` (1–168)                                    |
-| `edit_listing`       | direct  | `team_id`, `listed`, `name`, `description`                               |
-| `install`            | confirm | `item_kind` (`skill`/`assistant`), `name`                                |
-| `update`             | confirm | `item_kind`, `name`                                                      |
-| `set_enabled`        | confirm | `name` (a skill), `enabled` (on and off)                                 |
-| `edit_assistant_job` | confirm | `assistant_id`, `job` (1–4000 chars)                                     |
-| `remove_skill`       | confirm | `item_kind`, `name`                                                      |
-| `delete_assistant`   | confirm | `assistant_id`                                                           |
-| `remove_member`      | confirm | `team_id`, `member_key`                                                  |
-| `leave_team`         | confirm | `team_id`                                                                |
-| `publish`            | confirm | `item_kind`, `name`                                                      |
-| `unpublish`          | confirm | `item_kind`, `name`, `version?` (none = all)                             |
-| `transfer`           | confirm | `team_id`, `member_key` (becomes owner; this server steps down to admin) |
+| Kind                 | Class    | Params                                                                   |
+| -------------------- | -------- | ------------------------------------------------------------------------ |
+| `rename_assistant`   | direct   | `assistant_id`, `name` (1–24 chars; the name only)                       |
+| `approve_join`       | direct\* | `team_id`, `request_id`, `role` (`member`/`admin`); \*`admin`: confirm   |
+| `decline_join`       | direct   | `team_id`, `request_id`                                                  |
+| `invite`             | direct   | `team_id`, `expires_in_hours` (1–168)                                    |
+| `edit_listing`       | direct   | `team_id`, `listed`, `name`, `description`                               |
+| `install`            | confirm  | `item_kind` (`skill`/`assistant`), `name`                                |
+| `update`             | confirm  | `item_kind`, `name`                                                      |
+| `set_enabled`        | confirm  | `name` (a skill), `enabled` (on and off)                                 |
+| `edit_assistant_job` | confirm  | `assistant_id`, `job` (1–4000 chars)                                     |
+| `remove_skill`       | confirm  | `item_kind`, `name`                                                      |
+| `delete_assistant`   | confirm  | `assistant_id`                                                           |
+| `remove_member`      | confirm  | `team_id`, `member_key`                                                  |
+| `leave_team`         | confirm  | `team_id`                                                                |
+| `publish`            | confirm  | `item_kind`, `name`                                                      |
+| `unpublish`          | confirm  | `item_kind`, `name`, `version?` (none = all)                             |
+| `transfer`           | confirm  | `team_id`, `member_key` (becomes owner; this server steps down to admin) |
 
 Why: a skill and an assistant's job are instructions an agent follows, so
 installing, updating, enabling one or changing a job is confirmed in
@@ -1310,11 +1333,13 @@ PeckBoard like any change of what agents are told.
   inside PeckBoard.
 - `edit_listing`: the server signs the listing and runs `Listing::check_new`
   (`peckboard-team-format`); the action only bounds the text size.
-- `approve_join` never grants `owner`. It runs directly only for a request
-  with `source: invite` whose `proof` the server checks against its own
-  invite secret (an invite this server made). A public-page request has no
-  proof, so the hub's word would be all that names the key: the server
-  always holds it for a confirmation in PeckBoard.
+- `approve_join` never grants `owner`. With `role: admin` it is always
+  **confirm** (`WebAction::class`; an admin can remove members and invite,
+  owner decision 2026-12-01). With `role: member` it runs directly only for
+  a request with `source: invite` whose `proof` the server checks against
+  its own invite secret (an invite this server made). A public-page request
+  has no proof, so the hub's word would be all that names the key: the
+  server always holds it for a confirmation in PeckBoard.
 
 ### Flow
 
@@ -1354,13 +1379,16 @@ every `action` the server:
    approval's browser key and algorithm → else `refused` `bad_signature`;
 3. only then opens the payload (`SignedAction::open`) and runs
    `ActionPayload::check`: `server` is its own `key_id`, `host` is the host
-   the key was approved on, `ts` within 120 s of its clock → else `refused`
-   (`invalid` / `expired`);
-4. refuses a `nonce` already seen for this approval in the last 240 s →
-   `refused` `replayed`;
-5. takes the class from `CLASSIFICATION` itself; nothing in a frame can
+4. refuses a `nonce` already seen for this browser key (under any of its
+   approvals, revoked ones included) in the last 240 s → `refused`
+   `replayed`; a new sign-in whose key another live approval already uses
+   is refused;
+5. takes the class from `CLASSIFICATION` itself (`WebAction::class`, which
+   adds the one parameter rule: `approve_join` as `admin` is confirm);
+   nothing in a frame can change it;
+6. takes the class from `CLASSIFICATION` itself; nothing in a frame can
    change it;
-6. runs a **direct** action at once only if website actions are on, the
+7. runs a **direct** action at once only if website actions are on, the
    kind is on its allow-list (Settings → Marketplace → Website account; all
    direct kinds by
    default), it passes the kind's own rule (e.g. `approve_join` needs a
@@ -1369,15 +1397,15 @@ every `action` the server:
    the last verified action (sliding), never more than 12 hours after the
    approval, for that browser session on that host. Otherwise it holds the
    action as `waiting_confirm`, like a confirm action;
-7. holds every **confirm** action for a confirmation inside PeckBoard,
+8. holds every **confirm** action for a confirmation inside PeckBoard,
    saying what it will do in plain words, the site and the browser;
-8. applies its usual checks (the item, assistant and team exist, its role in
+9. applies its usual checks (the item, assistant and team exist, its role in
    the team allows it, its own public source has the item);
-9. writes every action to its audit log (time, kind, parameters, site,
-   browser, approval, signature result, outcome), shown in Settings →
-   Marketplace → Website account, **and** shows a visible notification for
-   every website action
-   (done, held or refused), not only the log entry.
+10. writes every action to its audit log (time, kind, parameters, site,
+    browser, approval, signature result, outcome), shown in Settings →
+    Marketplace → Website account, **and** shows a visible notification for
+    every website action
+    (done, held or refused), not only the log entry.
 
 A verified action moves the approval's `last_used`. "End all website
 sessions" in Settings → Marketplace → Website account takes effect

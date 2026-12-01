@@ -175,6 +175,9 @@ pub fn spawn_watcher(state: Arc<AppState>) {
                 r = changes.changed() => { if r.is_err() { return; } }
                 () = tokio::time::sleep(RECHECK) => {}
             }
+            // Held rows nobody answered in a week are refused here, not
+            // only when someone happens to open one.
+            gate::expire_stale(&state).await;
             let now = combined(&state).await;
             if now != last {
                 super::to_admins(&state, REQUESTS_EVENT, now.clone()).await;

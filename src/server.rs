@@ -473,6 +473,10 @@ pub async fn run_server(
         );
     }
 
+    // A website action a crash left `running` can never finish: mark it
+    // failed. It only edits rows, so it runs under PECKBOARD_NO_RESUME too.
+    crate::service::website::gate::reconcile_interrupted(&state).await;
+
     // The websites' live channel: only for a PeckBoard registered with
     // them, so website requests and actions arrive at once. Skipped with
     // PECKBOARD_NO_RESUME=1 like the pollers above.

@@ -1626,6 +1626,7 @@ pub fn spawn_poller(
             };
             let waiting = waiting_requests(&db, &data_dir).await;
             if changed > 0 || waiting != last_waiting {
+                crate::service::website::runtime(&data_dir).mark_dirty();
                 last_waiting = waiting;
                 broadcaster.broadcast(crate::ws::broadcaster::WsEvent {
                     event_type: "team-update".into(),
