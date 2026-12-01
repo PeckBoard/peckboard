@@ -346,6 +346,30 @@ fn rename_action(t: &T, sk: &SigningKey, csrf: &str) -> String {
     .to_string()
 }
 
+
+/// A `POST /web/actions` body approving a join request as admin.
+fn admin_approve_action(sk: &SigningKey, csrf: &str) -> String {
+    let payload = json!({
+        "v": 1,
+        "server": auth::key_id(&pk(sk)),
+        "host": "127.0.0.1",
+        "ts": now(),
+        "nonce": "fedcba9876543210fedcba9876543210",
+        "action": {"kind": "approve_join", "params": {
+            "team_id": "0123456789abcdef0123456789abcdef",
+            "request_id": "r1",
+            "role": "admin",
+        }},
+    });
+    json!({
+        "csrf": csrf,
+        "signed": {
+            "payload": payload.to_string(),
+            "signature": URL_SAFE_NO_PAD.encode([1u8; 64]),
+        },
+    })
+    .to_string()
+}
 #[tokio::test]
 async fn the_browser_socket_needs_this_sites_origin_and_a_cookie() {
     let t = setup().await;
@@ -580,6 +604,18 @@ async fn an_action_goes_to_the_server_and_its_result_comes_back() {
             .unwrap()
             .starts_with("text/html")
     );
+
+    // An admin-role join approval is never relayed: it is made in PeckBoard.
+    let (s, _, body) = t
+        .post(
+            "/web/actions",
+            json_type,
+            &browser.session,
+            admin_approve_action(&sk, &browser.csrf),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("admin_in_peckboard"), "{body}");
 
     let (s, _, body) = t
         .post(

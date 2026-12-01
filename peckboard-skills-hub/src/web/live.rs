@@ -595,6 +595,18 @@ pub async fn post_action(
             "The action was made for another server or site.",
         ));
     }
+    // The website only ever offers member approvals. An admin approval is
+    // made in PeckBoard: servers before 0.1.181 would run one directly, so
+    // the hub never relays it, whatever page or script asked.
+    if let WebAction::ApproveJoin(p) = &payload.action
+        && p.role != peckboard_skill_format::actions::JoinRole::Member
+    {
+        return Err(refused(
+            StatusCode::FORBIDDEN,
+            "admin_in_peckboard",
+            "Approving someone as an admin is done in your PeckBoard, not on this website.",
+        ));
+    }
     let install: Option<(Kind, String)> = match &payload.action {
         WebAction::Install(item) => Some((item.item_kind, item.name.clone())),
         _ => None,
