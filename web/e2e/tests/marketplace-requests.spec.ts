@@ -1,5 +1,8 @@
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 /**
  * Settings → Marketplace → Requests: a request arrives while the page is
@@ -19,6 +22,8 @@ const STUB_PORT = Number(process.env.PECKBOARD_E2E_SKILLS_PORT ?? '4447')
 
 const SKILL = 'tidy-commits'
 const REQ = 'd4d4d4d4d4d4d4d4d4d4d4d4'
+/** A skill this server holds pinned to 1.0.0 while a preset brings 1.1.0. */
+const PIN_SKILL = 'pin-notes'
 
 const SKILL_MD = [
   '---',
@@ -41,13 +46,78 @@ const SKILLS_INDEX = {
       tags: [],
       groups: [],
       versions: ['1.0.0'],
-      latest: '1.0.0',
+    },
+    {
+      name: PIN_SKILL,
+      description: 'Keep notes pinned',
+      tags: [],
+      groups: [],
+      versions: ['1.1.0', '1.0.0'],
+      latest: '1.1.0',
     },
   ],
   groups: [],
 }
 
-const hub: { pending: { id: string; kind: 'skill'; name: string }[]; results: string[] } = {
+/** An assistant preset that brings PIN_SKILL at 1.1.0 from the hub. */
+const PRESET = 'desk-helper'
+const REQ_BUNDLE = 'e5e5e5e5e5e5e5e5e5e5e5e5'
+
+const ASSISTANTS_INDEX = {
+  schema: 1,
+  skills: [
+    {
+      name: PRESET,
+      description: 'Keeps the desk notes',
+      tags: [],
+      groups: [],
+      versions: ['1.0.0'],
+      latest: '1.0.0',
+      title: 'Desk Helper',
+      assistant_name: 'Desk',
+    },
+  ],
+  groups: [],
+}
+
+const PRESET_MD = [
+  '---',
+  `name: ${PRESET}`,
+  'description: Keeps the desk notes',
+  'version: 1.0.0',
+  'tags: []',
+  'groups: []',
+  'kind: assistant',
+  '---',
+  '---',
+  'title: Desk Helper',
+  'assistant_name: Desk',
+  'color: "#0ea5e9"',
+  'requires:',
+  `  - "skill ${PIN_SKILL} 1.1.0 hub"`,
+  '---',
+  'You keep the desk notes tidy.',
+  '',
+].join('\n')
+
+function pinSkillMd(version: string): string {
+  return [
+    '---',
+    `name: ${PIN_SKILL}`,
+    'description: Keep notes pinned',
+    `version: ${version}`,
+    'tags: []',
+    'groups: []',
+    '---',
+    `Pin the notes (${version}).`,
+    '',
+  ].join('\n')
+}
+
+const hub: {
+  pending: { id: string; kind: 'skill' | 'assistant'; name: string }[]
+  results: string[]
+} = {
   pending: [],
   results: [],
 }
@@ -68,11 +138,20 @@ function startHubStub(): Promise<Server> {
   const server = createServer((req, res) => {
     const url = (req.url ?? '/').split('?')[0]
     const method = req.method ?? 'GET'
-    if (url.endsWith('/assistants/index.json')) return json(res, 200, { schema: 1, skills: [] })
+    if (url.endsWith('/assistants/index.json')) return json(res, 200, ASSISTANTS_INDEX)
     if (url.endsWith('/index.json')) return json(res, 200, SKILLS_INDEX)
     if (url.endsWith(`/skills/${SKILL}/1.0.0/SKILL.md`)) {
       res.setHeader('Content-Type', 'text/markdown')
       return res.end(SKILL_MD)
+    }
+    const pin = url.match(new RegExp(`/skills/${PIN_SKILL}/(1\\.[01]\\.0)/SKILL\\.md$`))
+    if (pin) {
+      res.setHeader('Content-Type', 'text/markdown')
+      return res.end(pinSkillMd(pin[1]))
+    }
+    if (url.endsWith(`/assistants/${PRESET}/1.0.0/ASSISTANT.md`)) {
+      res.setHeader('Content-Type', 'text/markdown')
+      return res.end(PRESET_MD)
     }
     if (url.endsWith('/api/challenge'))
       return json(res, 200, { nonce: `n-${Date.now()}`, expires_in: 60, pow_difficulty: 0 })
@@ -213,5 +292,82 @@ test.describe('Marketplace requests inbox', () => {
     await expect(page).toHaveURL(/\/settings\/installed$/)
     await page.goto(`/settings/skills?subscribe=${SKILL}`)
     await expect(page.getByTestId('marketplace-browse')).toBeVisible()
+  })
+
+  test('an assistant request with a skill that differs: Take uses the version it brings', async ({
+    request,
+    page,
+  }) => {
+    hub.pending = []
+    hub.results = []
+    const auth = await login(request)
+    // The assistant's conversation needs a folder.
+    const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-requests-'))
+    const folder = await request.post('/api/folders', {
+      headers: auth,
+      data: { name: `requests-${path.basename(folderPath)}`, path: folderPath },
+    })
+    expect(folder.ok(), await folder.text()).toBeTruthy()
+    // Room for one more assistant: keep only the default one.
+    const voice = await request.post('/api/voice/session', {
+      headers: auth,
+      data: { model: 'mock:happy-path' },
+    })
+    expect(voice.ok(), await voice.text()).toBeTruthy()
+    const roster = async () =>
+      (
+        (await (await request.get('/api/assistants', { headers: auth })).json()) as {
+          assistants: { id: string; is_default: boolean }[]
+        }
+      ).assistants
+    for (const a of await roster()) {
+      if (!a.is_default) await request.delete(`/api/assistants/${a.id}`, { headers: auth })
+    }
+    // This server has the skill, pinned to an older version than the
+    // assistant asks for.
+    const skills = (await (await request.get('/api/skills', { headers: auth })).json()) as {
+      skills: { id: string; name: string; source_id: string | null }[]
+    }
+    for (const s of skills.skills.filter((s) => s.name === PIN_SKILL && s.source_id)) {
+      await request.delete(`/api/skills/${s.id}/subscription`, { headers: auth })
+    }
+    const listed = (await (await request.get('/api/skill-sources', { headers: auth })).json()) as
+      | { id: string; kind: string }[]
+      | { sources: { id: string; kind: string }[] }
+    const publicSource = (Array.isArray(listed) ? listed : listed.sources).find(
+      (s) => s.kind === 'public',
+    )!
+    const pinned = await request.post('/api/skills/subscribe', {
+      headers: auth,
+      data: { source_id: publicSource.id, name: PIN_SKILL, version: '1.0.0' },
+    })
+    expect(pinned.ok(), await pinned.text()).toBeTruthy()
+    const before = new Set((await roster()).map((a) => a.id))
+
+    await openRequests(page, auth)
+    hub.pending = [{ id: REQ_BUNDLE, kind: 'assistant', name: PRESET }]
+    const check = await request.get('/api/hub-web/install-requests', { headers: auth })
+    expect(check.ok(), await check.text()).toBeTruthy()
+
+    const row = page.getByTestId(`request-install-${REQ_BUNDLE}`)
+    await expect(row).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByTestId(`request-part-${REQ_BUNDLE}-${PIN_SKILL}`)).toContainText(
+      'you have v1.0.0',
+    )
+    const choice = page.getByTestId(`request-choice-${REQ_BUNDLE}-${PIN_SKILL}`)
+    await expect(choice).toHaveValue('keep')
+    await choice.selectOption('take')
+
+    await page.getByTestId(`request-accept-${REQ_BUNDLE}`).click()
+    await expect(row).toHaveCount(0, { timeout: 30_000 })
+    expect(hub.results).toEqual([`${REQ_BUNDLE}:installed`])
+
+    // A new assistant, using the version the request brought.
+    const added = (await roster()).filter((a) => !before.has(a.id))
+    expect(added, 'one assistant was added').toHaveLength(1)
+    const attached = (await (
+      await request.get(`/api/assistants/${added[0].id}/skills`, { headers: auth })
+    ).json()) as { resolved: { name: string; active_version: string }[] }
+    expect(attached.resolved.map((s) => [s.name, s.active_version])).toEqual([[PIN_SKILL, '1.1.0']])
   })
 })
