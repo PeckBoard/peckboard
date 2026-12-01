@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.1.181",
+    "date": "2026-12-02",
+    "highlights": [
+      "Approving someone as a team admin from the website now waits for you to confirm it in PeckBoard. Approving a plain member still happens straight away.",
+      "Changes you make in PeckBoard (assistants, skills, teams) now show on the website dashboard right away, and its Activity list shows what the website did.",
+      "Safer website sign-ins: a browser key can't be reused by a second sign-in, and floods of sign-in attempts are slowed down instead of pushing out real ones.",
+      "Assistant fixes: deleting an assistant, restoring a version and updating to an exact version now behave as expected."
+    ]
+  },
+  {
     "version": "0.1.180",
     "date": "2026-12-02",
     "highlights": [
