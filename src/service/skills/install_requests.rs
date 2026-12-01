@@ -72,10 +72,10 @@ pub struct InstallRequest {
 
 impl InstallRequest {
     fn kind(&self) -> Kind {
-        if self.kind == "assistant" {
-            Kind::Assistant
-        } else {
-            Kind::Skill
+        match self.kind.as_str() {
+            "assistant" => Kind::Assistant,
+            "memory" => Kind::Memory,
+            _ => Kind::Skill,
         }
     }
 }
@@ -102,7 +102,7 @@ fn checked(v: &Value) -> Option<InstallRequest> {
     let name = v.get("name")?.as_str()?;
     let version = v.get("version")?.as_str()?;
     let ok = valid_id(id)
-        && matches!(kind, "skill" | "assistant")
+        && matches!(kind, "skill" | "assistant" | "memory")
         && format::valid_name(name)
         && semver::Version::parse(version).is_ok();
     ok.then(|| InstallRequest {
@@ -439,6 +439,9 @@ pub struct BundleAnswers {
     pub choices: HashMap<String, String>,
     #[serde(default)]
     pub assistant_name: Option<String>,
+    /// A memory item: the assistant whose notes it joins.
+    #[serde(default)]
+    pub assistant_id: Option<String>,
 }
 
 /// [`install`] for any request, with the app at hand: an assistant that
@@ -496,6 +499,41 @@ pub async fn install_with_parts(
                 "bundle": out,
             }));
         }
+    }
+    // A memory item: installed into the gallery, then its notes go to the
+    // assistant the admin picked on the confirmation (if any).
+    if r.kind() == Kind::Memory
+        && let Some(aid) = answers
+            .assistant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+    {
+        // Checked first, so a stale pick installs nothing.
+        let assistant = crate::service::assistants::resolve(db, Some(aid))
+            .await?
+            .ok_or_else(|| {
+                bad("That assistant no longer exists or has no conversation yet. Pick another.")
+            })?;
+        let mut out = install(db, data_dir, actor, id, Some(&state.broadcaster)).await?;
+        let item_id = out["item_id"].as_str().unwrap_or_default().to_string();
+        match super::memory_items::install_into(db, &item_id, &assistant).await {
+            Ok(res) => {
+                out["memory"] = json!({
+                    "assistant_id": assistant.assistant().id,
+                    "assistant_name": assistant.assistant().name,
+                    "added": res.added,
+                    "skipped": res.skipped,
+                });
+            }
+            Err(e) => {
+                out["warning"] = json!(format!(
+                    "It was installed, but its notes were not added to {}: {e}",
+                    assistant.assistant().name
+                ));
+            }
+        }
+        return Ok(out);
     }
     install(db, data_dir, actor, id, Some(&state.broadcaster)).await
 }
@@ -632,6 +670,12 @@ mod tests {
             "created_at": "2026-12-01T10:00:00Z"})
     }
 
+    #[test]
+    fn a_memory_request_is_kept_as_a_memory_item() {
+        let r = checked(&req("aaaaaaaaaaaaaaaaaaaaaaa5", "memory", "house-rules")).unwrap();
+        assert_eq!(r.kind(), Kind::Memory);
+        assert!(checked(&req("aaaaaaaaaaaaaaaaaaaaaaa6", "plugin", "x")).is_none());
+    }
     fn skill_md() -> String {
         "---\nname: tidy-commits\ndescription: Keep commits small\nversion: 1.0.0\ntags: []\n\
          groups: []\n---\nWrite one change per commit.\n"

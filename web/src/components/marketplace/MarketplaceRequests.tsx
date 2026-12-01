@@ -18,6 +18,7 @@ import {
   type RequestType,
   type SignInItem,
 } from '../../store/marketplace'
+import { useVoiceStore, type AssistantInfo } from '../../store/voice'
 import { MkIcon } from './bits'
 import { ago, initials } from './shared'
 import '../../styles/marketplace.css'
@@ -140,6 +141,55 @@ function InstallParts({
         </div>
       ))}
     </div>
+  )
+}
+/** The assistants a memory item's notes can go to: those with a
+ *  conversation (notes live on it). Loads the roster on first use. */
+function useTargets(active: boolean): AssistantInfo[] {
+  const assistants = useVoiceStore((s) => s.assistants)
+  const loadAssistants = useVoiceStore((s) => s.loadAssistants)
+  useEffect(() => {
+    if (active && assistants.length === 0) void loadAssistants()
+  }, [active, assistants.length, loadAssistants])
+  return useMemo(() => assistants.filter((a) => a.session_id), [assistants])
+}
+
+/** The assistant id a memory request installs into: the pick, else the
+ *  default assistant; `''` = only into the gallery. */
+function useMemoryTarget(active: boolean, picked: string | null): string {
+  const targets = useTargets(active)
+  if (picked !== null) return picked
+  return (targets.find((a) => a.is_default) ?? targets[0])?.id ?? ''
+}
+
+function MemoryTarget({
+  id,
+  value,
+  onChange,
+}: {
+  id: string
+  value: string | null
+  onChange: (v: string) => void
+}) {
+  const targets = useTargets(true)
+  const current = useMemoryTarget(true, value)
+  return (
+    <label className="mk-detail-line mk-memory-target">
+      Add its notes to{' '}
+      <select
+        className="form-input mk-bundle-choice"
+        value={current}
+        onChange={(e) => onChange(e.target.value)}
+        data-testid={`request-memory-target-${id}`}
+      >
+        {targets.map((a) => (
+          <option key={a.id} value={a.id}>
+            {a.name}
+          </option>
+        ))}
+        <option value="">No assistant for now (keep it in Memory items)</option>
+      </select>
+    </label>
   )
 }
 
@@ -376,6 +426,9 @@ function RequestRow({ r }: { r: RequestItem }) {
   const [code, setCode] = useState('')
   const [fingerprint, setFingerprint] = useState<string | null | undefined>(undefined)
   const [choices, setChoices] = useState<Choices>({})
+  // A memory item's assistant: `null` = not picked yet (the default one).
+  const [assistantId, setAssistantId] = useState<string | null>(null)
+  const memoryTarget = useMemoryTarget(r.type === 'install' && r.kind === 'memory', assistantId)
   const id = idOf(r)
 
   const signInNode =
@@ -404,7 +457,13 @@ function RequestRow({ r }: { r: RequestItem }) {
                 .map((p) => [p.name, choices[p.name] ?? 'keep']),
             )
           : undefined
-      const out = await decide(r, accept, { code, fingerprint, choices: answers })
+      const out = await decide(r, accept, {
+        code,
+        fingerprint,
+        choices: answers,
+        assistantId:
+          r.type === 'install' && r.kind === 'memory' ? memoryTarget || undefined : undefined,
+      })
       setReading(false)
       if (out.failed) {
         notify({ title: `Not done: ${out.message}`, tone: 'warn' })
@@ -470,6 +529,9 @@ function RequestRow({ r }: { r: RequestItem }) {
                     Read it first
                   </button>
                 </p>
+                {r.kind === 'memory' && (
+                  <MemoryTarget id={id} value={assistantId} onChange={setAssistantId} />
+                )}
               </>
             )}
             {d.detail}

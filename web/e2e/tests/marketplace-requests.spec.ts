@@ -114,8 +114,43 @@ function pinSkillMd(version: string): string {
   ].join('\n')
 }
 
+/** A memory item a website asks to install; the admin picks the assistant. */
+const MEMORY = 'office-facts'
+const REQ_MEMORY = 'f6f6f6f6f6f6f6f6f6f6f6f6'
+const MEMORY_NOTE_A = 'The office printer is on the second floor.'
+const MEMORY_NOTE_B = 'Standups start at nine.'
+
+const MEMORY_INDEX = {
+  schema: 1,
+  skills: [
+    {
+      name: MEMORY,
+      description: 'How the office works',
+      tags: [],
+      groups: [],
+      versions: ['1.0.0'],
+      latest: '1.0.0',
+    },
+  ],
+  groups: [],
+}
+
+const MEMORY_MD = [
+  '---',
+  `name: ${MEMORY}`,
+  'description: How the office works',
+  'version: 1.0.0',
+  'tags: []',
+  'groups: []',
+  'kind: memory',
+  '---',
+  `- fact: ${MEMORY_NOTE_A}`,
+  `- preference: ${MEMORY_NOTE_B}`,
+  '',
+].join('\n')
+
 const hub: {
-  pending: { id: string; kind: 'skill' | 'assistant'; name: string }[]
+  pending: { id: string; kind: 'skill' | 'assistant' | 'memory'; name: string }[]
   results: string[]
 } = {
   pending: [],
@@ -137,6 +172,11 @@ function json(res: import('node:http').ServerResponse, status: number, body: unk
 function startHubStub(): Promise<Server> {
   const server = createServer((req, res) => {
     const url = (req.url ?? '/').split('?')[0]
+    if (url.endsWith('/memory/index.json')) return json(res, 200, MEMORY_INDEX)
+    if (url.endsWith(`/memory/${MEMORY}/1.0.0/MEMORY.md`)) {
+      res.setHeader('Content-Type', 'text/markdown')
+      return res.end(MEMORY_MD)
+    }
     const method = req.method ?? 'GET'
     if (url.endsWith('/assistants/index.json')) return json(res, 200, ASSISTANTS_INDEX)
     if (url.endsWith('/index.json')) return json(res, 200, SKILLS_INDEX)
@@ -369,5 +409,57 @@ test.describe('Marketplace requests inbox', () => {
       await request.get(`/api/assistants/${added[0].id}/skills`, { headers: auth })
     ).json()) as { resolved: { name: string; active_version: string }[] }
     expect(attached.resolved.map((s) => [s.name, s.active_version])).toEqual([[PIN_SKILL, '1.1.0']])
+  })
+
+  test('a memory request: its notes go to the assistant picked on the row', async ({
+    request,
+    page,
+  }) => {
+    hub.pending = []
+    hub.results = []
+    const auth = await login(request)
+    const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-requests-mem-'))
+    const folder = await request.post('/api/folders', {
+      headers: auth,
+      data: { name: `requests-mem-${path.basename(folderPath)}`, path: folderPath },
+    })
+    expect(folder.ok(), await folder.text()).toBeTruthy()
+    // The default assistant's conversation, where the notes go.
+    const voice = await request.post('/api/voice/session', {
+      headers: auth,
+      data: { model: 'mock:happy-path' },
+    })
+    expect(voice.ok(), await voice.text()).toBeTruthy()
+    const roster = (
+      (await (await request.get('/api/assistants', { headers: auth })).json()) as {
+        assistants: { id: string; name: string; is_default: boolean; session_id: string | null }[]
+      }
+    ).assistants
+    const target = roster.find((a) => a.is_default && a.session_id)!
+    expect(target, 'the default assistant has a conversation').toBeTruthy()
+
+    await openRequests(page, auth)
+    hub.pending = [{ id: REQ_MEMORY, kind: 'memory', name: MEMORY }]
+    const check = await request.get('/api/hub-web/install-requests', { headers: auth })
+    expect(check.ok(), await check.text()).toBeTruthy()
+
+    const row = page.getByTestId(`request-install-${REQ_MEMORY}`)
+    await expect(row).toBeVisible({ timeout: 15_000 })
+    await expect(row).toContainText('memory item')
+    const pick = page.getByTestId(`request-memory-target-${REQ_MEMORY}`)
+    await expect(pick).toHaveValue(target.id)
+
+    await page.getByTestId(`request-accept-${REQ_MEMORY}`).click()
+    await expect(row).toHaveCount(0, { timeout: 30_000 })
+    expect(hub.results).toEqual([`${REQ_MEMORY}:installed`])
+    await expect(page.getByTestId('marketplace-notice').last()).toContainText(
+      `2 notes added to ${target.name}`,
+    )
+    const notes = (await (
+      await request.get(`/api/sessions/${target.session_id}/memories`, { headers: auth })
+    ).json()) as { memories: { content: string }[] }
+    const texts = notes.memories.map((m) => m.content).join('\n')
+    expect(texts).toContain(MEMORY_NOTE_A)
+    expect(texts).toContain(MEMORY_NOTE_B)
   })
 })

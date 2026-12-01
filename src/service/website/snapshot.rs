@@ -117,22 +117,57 @@ async fn items(state: &AppState) -> anyhow::Result<Vec<DashItem>> {
 }
 
 async fn assistants(state: &AppState) -> anyhow::Result<Vec<DashAssistant>> {
-    Ok(state
-        .db
-        .list_assistants()
-        .await?
-        .into_iter()
-        .filter(|a| valid_ref_id(&a.id))
-        .take(MAX_DASH_ASSISTANTS)
-        .map(|a| DashAssistant {
+    let latest = latest_versions(state).await;
+    let public_id = collab::public_source(&state.db).await.ok().map(|s| s.id);
+    let mut out = Vec::new();
+    for a in state.db.list_assistants().await? {
+        if out.len() >= MAX_DASH_ASSISTANTS {
+            break;
+        }
+        if !valid_ref_id(&a.id) {
+            continue;
+        }
+        // Only a preset from the public source is named: a private or team
+        // preset's name means nothing on the website.
+        let from_public = a.origin_source_id.is_some() && a.origin_source_id == public_id;
+        let origin = a
+            .origin_slug
+            .clone()
+            .filter(|s| from_public && valid_skill_name(s));
+        let origin_version = origin
+            .as_ref()
+            .and(a.origin_version.as_deref())
+            .map(|v| short(v, 64));
+        let update_available = match (&origin, &origin_version) {
+            (Some(name), Some(have)) => latest
+                .get(&(Kind::Assistant.as_str(), name.clone()))
+                .filter(|l| newer(l, have))
+                .map(|l| short(l, 64)),
+            _ => None,
+        };
+        let (skills, notes) = match a.session_id.as_deref() {
+            Some(sid) => (
+                Some(state.db.list_session_skills(sid).await?.len() as u32),
+                Some(state.db.list_session_memories(sid).await?.len() as u32),
+            ),
+            None => (None, None),
+        };
+        out.push(DashAssistant {
             id: a.id,
             name: short(&a.name, MAX_ASSISTANT_NAME_CHARS),
             job: a.job.chars().take(MAX_ASSISTANT_JOB_CHARS).collect(),
             color: a.color.filter(|c| valid_color(c)).unwrap_or_default(),
             is_default: a.is_default,
-            ..Default::default()
-        })
-        .collect())
+            origin,
+            origin_version,
+            // No edit tracking yet: an assistant never reads as edited.
+            edited: false,
+            update_available,
+            skills,
+            notes,
+        });
+    }
+    Ok(out)
 }
 
 async fn listed(state: &AppState, team_id: &str) -> bool {
@@ -240,4 +275,81 @@ pub async fn build(state: &AppState) -> anyhow::Result<DashboardSnapshot> {
     };
     snapshot.validate().map_err(|e| anyhow::anyhow!(e))?;
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::crud::assistants::NewAssistant;
+    use crate::db::models::{NewFolder, NewSession};
+
+    #[tokio::test]
+    async fn an_assistant_from_a_public_preset_shows_its_origin_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let db = &state.db;
+        let ts = chrono::Utc::now().to_rfc3339();
+        db.create_folder(NewFolder {
+            id: "f1".into(),
+            name: "F".into(),
+            path: "/tmp/f".into(),
+            created_at: ts.clone(),
+        })
+        .await
+        .unwrap();
+        db.create_session(NewSession {
+            id: "s1".into(),
+            name: "s1".into(),
+            folder_id: "f1".into(),
+            created_at: ts.clone(),
+            last_activity: ts,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let new = |name: &str| NewAssistant {
+            name: name.into(),
+            job: "Helps.".into(),
+            ..Default::default()
+        };
+        let public = db.create_assistant(new("Pub")).await.unwrap();
+        let private = db.create_assistant(new("Priv")).await.unwrap();
+        db.set_assistant_origin(
+            &public.id,
+            Some(sources::PUBLIC_SOURCE_ID),
+            "helper",
+            "1.0.0",
+        )
+        .await
+        .unwrap();
+        db.set_assistant_origin(&private.id, None, "helper", "1.0.0")
+            .await
+            .unwrap();
+        db.set_assistant_session(&public.id, Some("s1"))
+            .await
+            .unwrap();
+        db.add_session_memory("s1", "one").await.unwrap();
+        db.add_session_memory("s1", "two").await.unwrap();
+        // The catalog as if just fetched from the hub.
+        let latest: Latest =
+            HashMap::from([((Kind::Assistant.as_str(), "helper".into()), "1.2.0".into())]);
+        *runtime(&state.config.data_dir).cache.latest.lock().unwrap() =
+            Some((Instant::now(), latest));
+
+        let all = assistants(&state).await.unwrap();
+        let p = all.iter().find(|a| a.id == public.id).unwrap();
+        assert_eq!(p.origin.as_deref(), Some("helper"));
+        assert_eq!(p.origin_version.as_deref(), Some("1.0.0"));
+        assert_eq!(p.update_available.as_deref(), Some("1.2.0"));
+        assert_eq!((p.skills, p.notes), (Some(0), Some(2)));
+        assert!(!p.edited);
+        // A private preset's name means nothing on the website.
+        let q = all.iter().find(|a| a.id == private.id).unwrap();
+        assert_eq!(
+            (q.origin.as_ref(), q.update_available.as_ref()),
+            (None, None)
+        );
+        assert_eq!(q.origin_version, None);
+        assert_eq!((q.skills, q.notes), (None, None));
+    }
 }

@@ -235,6 +235,8 @@ interface MarketplaceState {
       code?: string
       fingerprint?: string | null
       choices?: Record<string, 'keep' | 'take'>
+      /** A memory item: the assistant whose notes it joins. */
+      assistantId?: string
     },
   ) => Promise<DecideOutcome>
   loadActivity: () => Promise<void>
@@ -337,14 +339,31 @@ export const useMarketplaceStore = create<MarketplaceState>((set, get) => ({
     const key = requestKey(r)
     let outcome: DecideOutcome = { failed: false, message: null }
     if (r.type === 'install') {
-      await readJson(
+      const res = await readJson<
+        { warning?: string; memory?: { assistant_name?: string; added?: number } } | undefined
+      >(
         await send(
           `/api/hub-web/install-requests/${encodeURIComponent(r.id)}/${accept ? 'install' : 'decline'}`,
           'POST',
-          // A bundle's keep-or-take answers for the skills that differ.
-          accept && opts?.choices ? { choices: opts.choices } : undefined,
+          // A bundle's keep-or-take answers for the skills that differ; a
+          // memory item's assistant.
+          accept && (opts?.choices || opts?.assistantId)
+            ? {
+                ...(opts.choices ? { choices: opts.choices } : {}),
+                ...(opts.assistantId ? { assistant_id: opts.assistantId } : {}),
+              }
+            : undefined,
         ),
       )
+      if (res?.warning) {
+        outcome = { failed: false, message: res.warning }
+      } else if (res?.memory) {
+        const n = res.memory.added ?? 0
+        outcome = {
+          failed: false,
+          message: `${n} note${n === 1 ? '' : 's'} added to ${res.memory.assistant_name ?? 'the assistant'}.`,
+        }
+      }
     } else if (r.type === 'join') {
       if (accept) await approveRequest(r.team_id, r.request_id)
       else await rejectRequest(r.team_id, r.request_id)
