@@ -1267,7 +1267,9 @@ public_key} | null` and `browser_key_fingerprint`. PeckBoard shows the
 5. PeckBoard stores the approval: `approval_id`, the browser key, the hub
    host the login started on, when it was approved, when it was last used.
    This record, not anything the hub says later, is what actions are
-   checked against.
+   checked against. A new approval of a key that an earlier approval still
+   holds (the same browser signing in again) revokes the earlier one: one
+   browser key, one live approval. Nonces stay used across both.
 
 The approval belongs to the one session claimed from that login, on that
 host. A session carried to another site by the handoff has no browser key

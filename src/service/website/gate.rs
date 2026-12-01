@@ -864,8 +864,8 @@ mod tests {
         };
         let (a, b) = ("a".repeat(24), "b".repeat(24));
         record(&a).await.unwrap();
-        // A second live sign-in may not share the browser key.
-        assert!(record(&b).await.is_err());
+        // Recording the same approval again is accepted unchanged.
+        record(&a).await.unwrap();
 
         let payload = json!({
             "v": 1,
@@ -894,10 +894,12 @@ mod tests {
 
         let first = handle(&state, request("1", &a)).await.unwrap();
         assert_eq!(first.status, ActionStatus::WaitingConfirm, "{first:?}");
-        // The sign-in ends; the same browser key is approved again. The
-        // action was signed once and must not run a second time.
-        state.db.revoke_website_approvals(None, now).await.unwrap();
+        // The same browser signs in again (the site's script keeps its key):
+        // the new approval supersedes the old one, which is revoked, and the
+        // action signed once must not run a second time under the new one.
         record(&b).await.unwrap();
+        let old = state.db.website_approval(&a).await.unwrap().unwrap();
+        assert!(old.revoked_at.is_some(), "the old sign-in stays live");
         let second = handle(&state, request("2", &b)).await.unwrap();
         assert_eq!(second.status, ActionStatus::Refused);
         assert_eq!(second.code.as_deref(), Some("replayed"));

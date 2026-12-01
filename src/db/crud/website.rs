@@ -37,12 +37,6 @@ pub struct WebsiteApproval {
 const APPROVAL_COLUMNS: &str = "approval_id, browser_alg, browser_key, fingerprint, host, \
      browser, approved_by, approved_at, last_used, expires_at, revoked_at";
 
-#[derive(QueryableByName)]
-struct CountRow {
-    #[diesel(sql_type = BigInt)]
-    n: i64,
-}
-
 /// One line of the audit log.
 #[derive(QueryableByName, Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WebsiteActionRow {
@@ -86,53 +80,54 @@ impl Db {
     /// answering with a used id must not revive a revoked sign-in, swap its
     /// key or restart its hard cap. The same approval recorded again (same
     /// key, still live) is accepted unchanged.
+    ///
+    /// One browser key, one live approval: the site's script keeps its key
+    /// (IndexedDB), so signing in again from the same browser brings the same
+    /// key. The new approval supersedes the old one (revoked here), so the
+    /// windows never overlap; the replay guard (see `insert_website_action`)
+    /// follows the key across both.
     pub async fn put_website_approval(&self, a: WebsiteApproval) -> anyhow::Result<()> {
         self.with_conn(move |conn| {
-            // One browser key, one live approval: the replay guard (see
-            // `insert_website_action`) follows the key across approvals, and
-            // a key shared by two sign-ins would make their windows overlap.
-            let shared: Vec<CountRow> = diesel::sql_query(
-                "SELECT COUNT(*) AS n FROM website_approvals \
-                 WHERE fingerprint = ?1 AND approval_id != ?2 \
-                 AND revoked_at IS NULL AND expires_at > ?3",
-            )
-            .bind::<Text, _>(&a.fingerprint)
-            .bind::<Text, _>(&a.approval_id)
-            .bind::<BigInt, _>(a.approved_at)
-            .load(conn)?;
-            anyhow::ensure!(
-                shared.first().is_none_or(|c| c.n == 0),
-                "that browser key is already used by another sign-in; sign in again"
-            );
-            let n = diesel::sql_query(format!(
-                "INSERT INTO website_approvals ({APPROVAL_COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                 ON CONFLICT (approval_id) DO NOTHING"
-            ))
-            .bind::<Text, _>(&a.approval_id)
-            .bind::<Text, _>(&a.browser_alg)
-            .bind::<Text, _>(&a.browser_key)
-            .bind::<Text, _>(&a.fingerprint)
-            .bind::<Text, _>(&a.host)
-            .bind::<Text, _>(&a.browser)
-            .bind::<Text, _>(&a.approved_by)
-            .bind::<BigInt, _>(a.approved_at)
-            .bind::<BigInt, _>(a.last_used)
-            .bind::<BigInt, _>(a.expires_at)
-            .bind::<Nullable<BigInt>, _>(a.revoked_at)
-            .execute(conn)?;
-            if n == 1 {
-                return Ok(());
-            }
-            let existing: Vec<WebsiteApproval> = diesel::sql_query(format!(
-                "SELECT {APPROVAL_COLUMNS} FROM website_approvals WHERE approval_id = ?1"
-            ))
-            .bind::<Text, _>(&a.approval_id)
-            .load(conn)?;
-            match existing.first() {
-                Some(e) if e.revoked_at.is_none() && e.fingerprint == a.fingerprint => Ok(()),
-                _ => anyhow::bail!("that sign-in id was already used; sign in again"),
-            }
+            conn.transaction::<_, anyhow::Error, _>(|conn| {
+                let n = diesel::sql_query(format!(
+                    "INSERT INTO website_approvals ({APPROVAL_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                     ON CONFLICT (approval_id) DO NOTHING"
+                ))
+                .bind::<Text, _>(&a.approval_id)
+                .bind::<Text, _>(&a.browser_alg)
+                .bind::<Text, _>(&a.browser_key)
+                .bind::<Text, _>(&a.fingerprint)
+                .bind::<Text, _>(&a.host)
+                .bind::<Text, _>(&a.browser)
+                .bind::<Text, _>(&a.approved_by)
+                .bind::<BigInt, _>(a.approved_at)
+                .bind::<BigInt, _>(a.last_used)
+                .bind::<BigInt, _>(a.expires_at)
+                .bind::<Nullable<BigInt>, _>(a.revoked_at)
+                .execute(conn)?;
+                if n == 1 {
+                    diesel::sql_query(
+                        "UPDATE website_approvals SET revoked_at = ?3 \
+                         WHERE fingerprint = ?1 AND approval_id != ?2 \
+                         AND revoked_at IS NULL",
+                    )
+                    .bind::<Text, _>(&a.fingerprint)
+                    .bind::<Text, _>(&a.approval_id)
+                    .bind::<BigInt, _>(a.approved_at)
+                    .execute(conn)?;
+                    return Ok(());
+                }
+                let existing: Vec<WebsiteApproval> = diesel::sql_query(format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM website_approvals WHERE approval_id = ?1"
+                ))
+                .bind::<Text, _>(&a.approval_id)
+                .load(conn)?;
+                match existing.first() {
+                    Some(e) if e.revoked_at.is_none() && e.fingerprint == a.fingerprint => Ok(()),
+                    _ => anyhow::bail!("that sign-in id was already used; sign in again"),
+                }
+            })
         })
         .await
     }
