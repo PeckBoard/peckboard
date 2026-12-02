@@ -1600,6 +1600,21 @@ pub struct VoiceTopic {
 }
 
 // ── Assistants ────────────────────────────────────
+/// Network speaker configured by an admin. `address` is resolved and
+/// checked again on every connection, then pinned for the request.
+#[derive(Queryable, Selectable, Insertable, Serialize, Debug, Clone)]
+#[diesel(table_name = audio_outputs)]
+pub struct AudioOutput {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub address: String,
+    pub sample_rate: i32,
+    pub volume: f64,
+    pub allow_public_address: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
 
 /// One named voice assistant (`db::crud::assistants`). `job` is its role
 /// and instructions, added to the shared voice rules; `voice` is a TTS
@@ -1628,8 +1643,8 @@ pub struct Assistant {
     pub origin_slug: Option<String>,
     /// ...and the version installed.
     pub origin_version: Option<String>,
+    pub audio_output_id: Option<String>,
 }
-// ── Assistant Memories ───────────────────────────
 
 /// One entry of the voice Assistant's temporary memory
 /// (`service::assistant_memory`): a short fact recorded at a topic boundary.

@@ -381,7 +381,13 @@ const SUB_PAGES: PageDef[] = GROUPS.flatMap((g) => g.pages)
  * page titles/blurbs plus these rows; a section hit jumps to its page
  * and scrolls the section into view with a brief highlight.
  */
-const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords: string }[] = [
+const SECTION_INDEX: {
+  page: SubPage
+  section: string
+  anchor: string
+  keywords: string
+  adminOnly?: boolean
+}[] = [
   { page: 'account', section: 'User Info', anchor: 'user-info', keywords: 'username role' },
   { page: 'account', section: 'Password', anchor: 'password', keywords: 'change password' },
   {
@@ -429,6 +435,13 @@ const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords:
     section: 'Speech',
     anchor: 'voice-speech',
     keywords: 'voice assistant speak listen microphone rate pitch language tts stt',
+  },
+  {
+    page: 'assistant',
+    section: 'Speakers',
+    anchor: 'speakers',
+    keywords: 'network speaker audio output wav pcm volume',
+    adminOnly: true,
   },
   {
     page: 'assistant',
@@ -1009,7 +1022,8 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
   }, [flashAnchor])
 
   const q = query.trim().toLowerCase()
-  const sectionsFor = (page: SubPage) => SECTION_INDEX.filter((s) => s.page === page)
+  const sectionsFor = (page: SubPage) =>
+    SECTION_INDEX.filter((s) => s.page === page && (isAdmin || !s.adminOnly))
   const sectionMatches = (s: { section: string; keywords: string }) =>
     (s.section + ' ' + s.keywords).toLowerCase().includes(q)
   const pageMatches = (p: PageDef) =>

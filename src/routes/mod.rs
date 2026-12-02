@@ -5,6 +5,7 @@ pub mod askpass;
 pub mod assistant;
 pub mod assistants;
 pub mod attachments;
+pub mod audio_outputs;
 pub mod auth;
 pub mod background;
 pub mod backup;
@@ -139,6 +140,7 @@ pub fn api_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(voice::router(state.clone()))
         .merge(voice_actions::router(state.clone()))
         .merge(voice_tts::router(state.clone()))
+        .merge(audio_outputs::router(state.clone()))
         // What the website dashboard shows (assistants, skills, memory items,
         // teams): a successful write through these routes re-sends it now.
         .merge(crate::service::website::dirty_on_write(

@@ -98,6 +98,7 @@ impl McpToolRegistry {
             "assistant_topics" => self.handle_assistant_topics(args, ctx).await,
             "assistant_handoff" => self.handle_assistant_handoff(args, ctx).await,
             "assistant_list" => self.handle_assistant_list(ctx).await,
+            "audio_output_list" => self.handle_audio_output_list(ctx).await,
             "assistant_create" => self.handle_assistant_create(args, ctx).await,
             "assistant_update" => self.handle_assistant_update(args, ctx).await,
             "assistant_delete" => self.handle_assistant_delete(args, ctx).await,
@@ -664,7 +665,7 @@ mod tests {
         for t in handlers::HUB_TOOL_NAMES {
             assert!(names.contains(t), "{t}");
         }
-        assert_eq!(names.len(), 158);
+        assert_eq!(names.len(), 159);
     }
 
     #[test]

@@ -225,6 +225,7 @@ fn read_only_tool_names() -> &'static [&'static str] {
         "get_model_guidance",
         "list_sessions",
         "assistant_list",
+        "audio_output_list",
         "search_sessions",
         "list_worker_sessions",
         "read_worker_session",
@@ -2445,6 +2446,11 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                 }),
             },
             McpToolDef {
+                name: "audio_output_list".into(),
+                description: "Voice assistant only: list network speaker outputs available for assistant_create or assistant_update. Browser output is always available; name an output by id or name, or say browser to clear it.".into(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            },
+            McpToolDef {
                 name: "assistant_create".into(),
                 description: "Voice assistant only: create another named voice assistant with its own conversation and job. Assistants are not chat sessions: use this tool, never create_session. skills are installed skill names. preset is an installed assistant preset name; its bundle is installed through the normal preset flow.".into(),
                 input_schema: serde_json::json!({
@@ -2453,6 +2459,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         "name": { "type": "string", "description": "New assistant name." },
                         "job": { "type": "string", "description": "What this assistant handles." },
                         "colour": { "type": "string", "description": "Optional orb colour." },
+                        "audio_output": { "type": "string", "description": "Optional network speaker id or name from audio_output_list; browser keeps playback on this device." },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -2474,6 +2481,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         "name": { "type": "string", "description": "New assistant name." },
                         "job": { "type": "string", "description": "New job." },
                         "colour": { "type": "string", "description": "New orb colour." },
+                        "audio_output": { "type": "string", "description": "Network speaker id or name from audio_output_list, or browser to clear it." },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },

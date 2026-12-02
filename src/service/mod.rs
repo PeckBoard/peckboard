@@ -4,6 +4,7 @@ pub mod assistant_memory;
 pub mod assistant_mirror;
 pub mod assistant_settings;
 pub mod assistants;
+pub mod audio_outputs;
 pub mod backup;
 pub mod browser;
 pub mod browser_runs;

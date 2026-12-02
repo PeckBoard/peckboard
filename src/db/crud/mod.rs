@@ -7,6 +7,7 @@ mod announcements;
 mod assistant_memories;
 pub mod assistant_versions;
 pub mod assistants;
+mod audio_outputs;
 mod auth_sessions;
 mod card_sessions;
 mod cards;

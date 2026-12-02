@@ -700,6 +700,19 @@ diesel::table! {
     }
 }
 diesel::table! {
+    audio_outputs (id) {
+        id -> Text,
+        name -> Text,
+        kind -> Text,
+        address -> Text,
+        sample_rate -> Integer,
+        volume -> Double,
+        allow_public_address -> Bool,
+        created_at -> Text,
+        updated_at -> Text,
+    }
+}
+diesel::table! {
     assistants (id) {
         id -> Text,
         name -> Text,
@@ -716,6 +729,7 @@ diesel::table! {
         origin_source_id -> Nullable<Text>,
         origin_slug -> Nullable<Text>,
         origin_version -> Nullable<Text>,
+        audio_output_id -> Nullable<Text>,
     }
 }
 diesel::table! {
@@ -1239,6 +1253,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     tts_unknown_words,
     pending_actions,
     assistant_memories,
+    audio_outputs,
     assistants,
     voice_topics,
     voice_prompt_versions,

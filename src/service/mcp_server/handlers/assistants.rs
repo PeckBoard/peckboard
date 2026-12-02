@@ -21,9 +21,21 @@ impl McpToolRegistry {
                 "job": a.job,
                 "colour": a.color,
                 "is_default": a.is_default,
+                "audio_output_id": a.audio_output_id,
                 "session_id": a.session_id,
             })).collect::<Vec<_>>(),
         }))
+    }
+    /// `audio_output_list` — speaker choices for voice assistants.
+    pub(crate) async fn handle_audio_output_list(
+        &self,
+        ctx: &ToolCallContext,
+    ) -> anyhow::Result<Value> {
+        voice_session_user(ctx).await?;
+        let outputs = ctx.db.list_audio_outputs().await?;
+        Ok(json!({"audio_outputs": outputs.into_iter().map(|o| json!({
+            "id": o.id, "name": o.name, "kind": o.kind,
+        })).collect::<Vec<_>>() }))
     }
 
     /// `assistant_create` — validate a new assistant and return route work.
@@ -43,6 +55,9 @@ impl McpToolRegistry {
         let mut body = json!({ "name": name, "job": job });
         if let Some(colour) = optional_string(&args, "colour")? {
             body["color"] = colour.into();
+        }
+        if let Some(output) = requested_audio_output(&ctx.db, &args).await? {
+            body["audio_output_id"] = output;
         }
         if let Some(preset) = preset {
             body["from_preset"] = preset;
@@ -76,9 +91,12 @@ impl McpToolRegistry {
         if let Some(colour) = optional_string(&args, "colour")? {
             body.insert("color".into(), colour.into());
         }
+        if let Some(output) = requested_audio_output(&ctx.db, &args).await? {
+            body.insert("audio_output_id".into(), output);
+        }
         let skills = requested_skills(&ctx.db, &args).await?;
         if body.is_empty() && skills.is_none() {
-            anyhow::bail!("give at least one of name, job, colour, or skills");
+            anyhow::bail!("give at least one of name, job, colour, skills, or audio_output");
         }
         Ok(json!({
             "_assistant_action": {
@@ -206,4 +224,20 @@ pub(crate) async fn resolve_assistant(
         })
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no assistant has id or name \"{selector}\""))
+}
+
+async fn requested_audio_output(db: &crate::db::Db, args: &Value) -> anyhow::Result<Option<Value>> {
+    let Some(selector) = optional_string(args, "audio_output")? else {
+        return Ok(None);
+    };
+    if selector.eq_ignore_ascii_case("browser") {
+        return Ok(Some(Value::Null));
+    }
+    let output = db
+        .list_audio_outputs()
+        .await?
+        .into_iter()
+        .find(|output| output.id == selector || output.name.eq_ignore_ascii_case(&selector))
+        .ok_or_else(|| anyhow::anyhow!("no audio output has id or name \"{selector}\""))?;
+    Ok(Some(Value::String(output.id)))
 }

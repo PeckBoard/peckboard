@@ -1,0 +1,72 @@
+.speakers-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.speakers-heading h3 {
+  margin: 0;
+}
+.speakers-list {
+  margin-top: 12px;
+}
+.speaker-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.speaker-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.speaker-address,
+.speaker-status {
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.speaker-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.speaker-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  flex: none;
+}
+.speaker-dot.reachable {
+  background: var(--success, #25834c);
+}
+.speaker-dot.offline {
+  background: var(--danger, #c44444);
+}
+.speaker-volume {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.speakers-notice {
+  border-left: 3px solid var(--accent);
+  padding: 8px 12px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.speakers-notice p {
+  margin: 0 0 8px;
+}
+.speaker-help {
+  margin-top: 16px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.speaker-help summary {
+  cursor: pointer;
+  color: var(--text-primary);
+}
+.speaker-help code {
+  overflow-wrap: anywhere;
+}

@@ -19,6 +19,7 @@ import VoicePronunciations from './VoicePronunciations'
 import VoicePromptEditor from './VoicePromptEditor'
 import AssistantMemorySection from './AssistantMemorySection'
 import { useAssistantSettings } from '../store/assistantSettings'
+import SpeakersSection from './SpeakersSection'
 
 /** Recognition languages offered in the picker. The browser default (`''`)
  *  follows the page/OS language. */
@@ -322,6 +323,7 @@ export default function VoiceSettingsSection() {
         </div>
       </section>
 
+      <SpeakersSection />
       <SpeechServerSection />
 
       <section

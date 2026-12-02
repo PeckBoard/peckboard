@@ -25,6 +25,8 @@ import { getAssistantSkills, type AssistantSkills } from '../../store/memoryItem
 import { bundleRef, getBundlePlan, type BundlePlan } from '../../store/assistantBundles'
 import BundleInstallConfirm from './BundleInstallConfirm'
 import PublishAssistantWizard from './PublishAssistantWizard'
+import { useAuthStore } from '../../store/auth'
+import { useSpeakersStore } from '../../store/speakers'
 
 const MAX_NAME = 24
 const MAX_JOB = 4000
@@ -93,6 +95,33 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   const deleteAssistant = useVoiceStore((s) => s.deleteAssistant)
   const prefs = useVoiceStore((s) => s.prefs)
   const loadAssistants = useVoiceStore((s) => s.loadAssistants)
+  const admin = useAuthStore((s) => s.user?.role === 'admin')
+  const speakers = useSpeakersStore((s) => s.speakers)
+  const speakersLoaded = useSpeakersStore((s) => s.loaded)
+  const speakersError = useSpeakersStore((s) => s.error)
+  const loadSpeakers = useSpeakersStore((s) => s.load)
+  const [audioOutput, setAudioOutput] = useState(assistant?.audio_output_id ?? '')
+  const [speakersRefreshed, setSpeakersRefreshed] = useState(false)
+  // A deleted output becomes browser audio, including while this dialog is open.
+  const selectedOutput =
+    speakersRefreshed &&
+    speakersLoaded &&
+    !speakersError &&
+    !speakers.some((s) => s.id === audioOutput)
+      ? ''
+      : audioOutput
+  useEffect(() => {
+    if (!admin) return
+    let active = true
+    void loadSpeakers().then(() => {
+      if (active) setSpeakersRefreshed(true)
+    })
+    const timer = setInterval(() => void loadSpeakers(), 10000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [admin, loadSpeakers])
 
   const [name, setName] = useState(
     assistant?.name ??
@@ -238,6 +267,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       name: name.trim(),
       job: job.trim(),
       voice: voice || null,
+      ...(admin ? { audio_output_id: selectedOutput || null } : {}),
       color,
       ...(assistant ? {} : { template, ...(fromPreset ? { from_preset: fromPreset } : {}) }),
       ...(makeDefault ? { is_default: true } : {}),
@@ -545,6 +575,41 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
             <FieldError message={previewError} testId="assistant-voice-error" />
           </div>
 
+          {admin && (
+            <div className="form-field">
+              <label className="form-label" htmlFor="assistant-audio-output">
+                Audio output
+              </label>
+              <select
+                id="assistant-audio-output"
+                className="form-input"
+                value={selectedOutput}
+                onChange={(e) => setAudioOutput(e.target.value)}
+                data-testid="assistant-audio-output"
+              >
+                <option value="">Browser (this device)</option>
+                {speakers.map((speaker) => (
+                  <option key={speaker.id} value={speaker.id}>
+                    {speaker.name}
+                    {speaker.reachable === false ? ' — offline' : ''}
+                  </option>
+                ))}
+                {selectedOutput && !speakers.some((s) => s.id === selectedOutput) && (
+                  <option value={selectedOutput}>Saved speaker (unavailable)</option>
+                )}
+              </select>
+              <p className="form-hint">
+                Network speakers use Kokoro. If playback fails, this browser speaks instead. Manage
+                speakers in Settings → Assistant → Speakers.
+              </p>
+              {audioOutput && !selectedOutput && (
+                <p className="form-hint" role="status">
+                  Speaker removed — using browser audio.
+                </p>
+              )}
+              {speakersError && <FieldError message={speakersError} />}
+            </div>
+          )}
           <div className="form-field">
             <span className="form-label" id="assistant-color-label">
               Colour

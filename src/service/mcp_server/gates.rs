@@ -143,6 +143,7 @@ impl ToolGate {
                 | "assistant_handoff"
                 | "assistant_list"
                 | "assistant_create"
+                | "audio_output_list"
                 | "assistant_update"
                 | "assistant_delete"
         ) {
@@ -222,7 +223,11 @@ impl ToolGate {
         }
         if matches!(
             name,
-            "assistant_list" | "assistant_create" | "assistant_update" | "assistant_delete"
+            "assistant_list"
+                | "assistant_create"
+                | "assistant_update"
+                | "assistant_delete"
+                | "audio_output_list"
         ) && !self.voice
         {
             return Some(format!(

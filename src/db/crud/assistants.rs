@@ -317,6 +317,7 @@ fn ensure_default(conn: &mut SqliteConnection) -> anyhow::Result<()> {
             origin_source_id: None,
             origin_slug: None,
             origin_version: None,
+            audio_output_id: None,
         })
         .execute(conn)?;
     Ok(())
@@ -426,6 +427,7 @@ impl Db {
                     origin_source_id: origin.as_ref().and_then(|o| o.0.clone()),
                     origin_slug: origin.as_ref().map(|o| o.1.clone()),
                     origin_version: origin.as_ref().map(|o| o.2.clone()),
+                    audio_output_id: None,
                 };
                 diesel::insert_into(assistants::table)
                     .values(&row)
@@ -675,6 +677,7 @@ mod tests {
         let d = fresh.default_assistant().await.unwrap();
         assert_eq!(d.name, DEFAULT_ASSISTANT_NAME);
         assert_eq!(d.session_id, None);
+        assert_eq!(d.audio_output_id, None);
         assert_eq!(fresh.default_assistant().await.unwrap().id, d.id);
 
         let db = Db::in_memory().unwrap();
@@ -846,6 +849,7 @@ mod tests {
             origin_source_id: None,
             origin_slug: None,
             origin_version: None,
+            audio_output_id: None,
         };
         let rows = vec![old("old-team", "Team"), old("old-zoe", "Zoë")];
         db.with_conn(move |conn| {

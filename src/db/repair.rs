@@ -106,6 +106,7 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_assistant_origin_columns(conn)?;
     ensure_skills_enabled_column(conn)?;
     ensure_plugin_audit_count_columns(conn)?;
+    ensure_audio_outputs_schema(conn)?;
     Ok(())
 }
 
@@ -1038,7 +1039,47 @@ fn ensure_assistants_table(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     .execute(conn)?;
     Ok(())
 }
-
+/// Heal a missed audio-output migration. Existing assistants stay on browser audio.
+fn ensure_audio_outputs_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    sql_query(
+        "CREATE TABLE IF NOT EXISTS audio_outputs (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('http_wav', 'tcp_pcm')),
+        address TEXT NOT NULL,
+        sample_rate INTEGER NOT NULL DEFAULT 24000 CHECK (sample_rate IN (16000, 22050, 24000, 44100, 48000)),
+        volume REAL NOT NULL DEFAULT 1.0 CHECK (volume >= 0.0 AND volume <= 1.0),
+        allow_public_address BOOLEAN NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )",
+    )
+    .execute(conn)?;
+    let output_columns: Vec<PragmaColumn> =
+        sql_query("PRAGMA table_info(audio_outputs)").load(conn)?;
+    if !output_columns
+        .iter()
+        .any(|column| column.name == "sample_rate")
+    {
+        sql_query("ALTER TABLE audio_outputs ADD COLUMN sample_rate INTEGER NOT NULL DEFAULT 24000 CHECK (sample_rate IN (16000, 22050, 24000, 44100, 48000))").execute(conn)?;
+    }
+    if !output_columns.iter().any(|column| column.name == "volume") {
+        sql_query("ALTER TABLE audio_outputs ADD COLUMN volume REAL NOT NULL DEFAULT 1.0 CHECK (volume >= 0.0 AND volume <= 1.0)").execute(conn)?;
+    }
+    let columns: Vec<PragmaColumn> = sql_query("PRAGMA table_info(assistants)").load(conn)?;
+    if !columns
+        .iter()
+        .any(|column| column.name == "audio_output_id")
+    {
+        tracing::info!("Repairing schema: adding assistants.audio_output_id");
+        sql_query("ALTER TABLE assistants ADD COLUMN audio_output_id TEXT REFERENCES audio_outputs(id) ON DELETE SET NULL").execute(conn)?;
+    }
+    sql_query(
+        "CREATE INDEX IF NOT EXISTS idx_assistants_audio_output ON assistants(audio_output_id)",
+    )
+    .execute(conn)?;
+    Ok(())
+}
 /// Heal DBs that predate `1793463980_assistant_memories`. `CREATE TABLE IF
 /// NOT EXISTS` is idempotent so this is safe on a fully-migrated DB and only
 /// does work on one that lacks the table. DDL mirrors the migration.
@@ -2927,7 +2968,48 @@ fn ensure_mfa_tables(conn: &mut SqliteConnection) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use diesel::Connection;
+    use diesel::connection::SimpleConnection;
 
+    #[test]
+    fn audio_output_repair_keeps_existing_assistants_on_browser() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        sql_query("CREATE TABLE assistants (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
+            .execute(&mut conn)
+            .unwrap();
+        sql_query("INSERT INTO assistants (id, name) VALUES ('before', 'Assistant')")
+            .execute(&mut conn)
+            .unwrap();
+        ensure_audio_outputs_schema(&mut conn).unwrap();
+        ensure_audio_outputs_schema(&mut conn).unwrap();
+        let columns: Vec<PragmaColumn> = sql_query("PRAGMA table_info(assistants)")
+            .load(&mut conn)
+            .unwrap();
+        assert!(columns.iter().any(|c| c.name == "audio_output_id"));
+        let count: CountRow =
+            sql_query("SELECT COUNT(*) AS n FROM assistants WHERE audio_output_id IS NULL")
+                .get_result(&mut conn)
+                .unwrap();
+        assert_eq!(count.n, 1);
+    }
+
+    #[test]
+    fn audio_output_migration_preserves_nonempty_assistants() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE assistants (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);
+             INSERT INTO assistants (id, name) VALUES ('before', 'Assistant');",
+        )
+        .unwrap();
+        conn.batch_execute(include_str!(
+            "../../migrations/1796182987_audio_outputs/up.sql"
+        ))
+        .unwrap();
+        let count: CountRow =
+            sql_query("SELECT COUNT(*) AS n FROM assistants WHERE audio_output_id IS NULL")
+                .get_result(&mut conn)
+                .unwrap();
+        assert_eq!(count.n, 1);
+    }
     /// Simulate a DB created during the collision window: same tables
     /// as today but without the two project columns. ensure_schema
     /// must add them.

@@ -335,6 +335,36 @@ pub async fn emit_event(
         _ => data,
     };
 
+    // The persisted stream tells every browser which replies the server owns.
+    let mut data = data;
+    if matches!(
+        &event,
+        ProviderEvent::Started { .. } | ProviderEvent::Text { .. }
+    ) && let Ok(Some(assistant)) = db.assistant_for_session(session_id).await
+    {
+        let mut output = serde_json::json!(assistant.audio_output_id);
+        if matches!(&event, ProviderEvent::Text { .. })
+            && let Ok(Some(previous)) = db
+                .latest_event_of_kinds(
+                    session_id,
+                    &[
+                        "agent-text",
+                        "agent-start",
+                        "agent-end",
+                        "agent-crashed",
+                        "user",
+                        "interrupt",
+                    ],
+                )
+                .await
+            && matches!(previous.kind.as_str(), "agent-text" | "agent-start")
+            && let Ok(previous) = serde_json::from_str::<serde_json::Value>(&previous.data)
+            && let Some(pinned) = previous.get("audio_output_id")
+        {
+            output = pinned.clone();
+        }
+        data["audio_output_id"] = output;
+    }
     match db.append_event(session_id, &kind, data).await {
         Ok(db_event) => {
             let now = chrono::Utc::now().to_rfc3339();
@@ -474,6 +504,12 @@ pub async fn emit_event(
             // runs in a background task via `dispatch_notify`.
             match &event {
                 ProviderEvent::Completed { result_meta, .. } => {
+                    if let Err(error) =
+                        crate::service::audio_outputs::replies::complete(db, broadcaster, &db_event)
+                            .await
+                    {
+                        tracing::error!(session_id, %error, "speaker reply lifecycle failed");
+                    }
                     crate::plugin::notify::fire_session_agent_ended(
                         db,
                         session_id,

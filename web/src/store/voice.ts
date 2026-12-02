@@ -17,6 +17,7 @@ import {
   DEFAULT_KOKORO_VOICE,
   installKokoroEngine,
   isStudioVoice,
+  isServerVoice,
   MAX_STUDIO_TEXT_CHARS,
   useKokoroDevicePrefs,
 } from '../voice/kokoro'
@@ -61,6 +62,7 @@ import {
 import { mediaAudible, pauseAllMedia } from '../media/playback'
 import { setActiveAssistantId } from '../voice/activeAssistant'
 import { addressedAssistant, addressedEveryone } from '../voice/assistantName'
+import { claimSpeakerFallback, speakerNotice, type SpeakerResult } from '../voice/speakerOutput'
 
 /** How long a stream stalled inside a pronunciation hint is waited on
  *  before the tail is spoken anyway (with the hint's bare word). */
@@ -170,6 +172,8 @@ export interface AssistantInfo {
   color: string | null
   icon: string | null
   template: string | null
+  /** Network speaker id; null/absent keeps browser audio. */
+  audio_output_id?: string | null
   /** `null` until the assistant was first opened. */
   session_id: string | null
   is_default: boolean
@@ -214,6 +218,7 @@ export interface AssistantDraft {
   template?: string | null
   /** The preset the form was filled from, so later versions are offered. */
   from_preset?: { source_id: string | null; name: string; version: string | null }
+  audio_output_id?: string | null
   is_default?: boolean
 }
 
@@ -517,10 +522,20 @@ export function describeMoved(tasks: number, updates: number): string {
 }
 
 export const useVoiceStore = create<VoiceState>((set, get) => {
+  let speakerReply: string | null = null
+  const pendingSpeakerReplies = new Map<string, number>()
+  const ignoredSpeakerReplies = new Set<string>()
+  let browserFallback = false
+  let speakerRequest: AbortController | null = null
+  const activeSpeaker = () => {
+    const { assistants, assistantId } = get()
+    return assistants.find((a) => a.id === assistantId)?.audio_output_id
+  }
   /** The voice replies are spoken in: the active assistant's own voice,
    *  else this browser's chosen one. */
   const activeVoice = () => {
     const { assistants, assistantId, prefs } = get()
+    if (browserFallback) return isServerVoice(prefs.voiceURI) ? '' : prefs.voiceURI
     return assistants.find((a) => a.id === assistantId)?.voice || prefs.voiceURI
   }
   const refreshStatus = () => {
@@ -684,6 +699,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     }
     const next = speakQueue.shift()
     if (next === undefined) {
+      browserFallback = false
       if (ttsReported) reportActivity('tts_end')
       refreshStatus()
       return
@@ -731,6 +747,43 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       pitch: prefs.pitch,
       onEnd: () => {},
     })
+  }
+
+  const finishSpeakerReply = (result: SpeakerResult) => {
+    if (ignoredSpeakerReplies.has(result.reply_id)) return
+    // A client may join while synthesis is running, after streamed text.
+    // A fresh live outcome still permits it to compete for fallback.
+    const gen = pendingSpeakerReplies.get(result.reply_id) ?? speakGen
+    pendingSpeakerReplies.delete(result.reply_id)
+    if (gen !== speakGen || !get().panelOpen) return
+    speakingNow = false
+    currentUtterance = null
+    set({ speakingText: '' })
+    for (const clip of result.clips.slice(0, result.played_clips + (result.ambiguous_clips ?? 0)))
+      rememberSpoken(clip)
+    const notice = speakerNotice(result)
+    if (notice) showNotice(notice)
+    if (result.played) {
+      stopThinking('speaker reply delivered', false)
+      pump()
+      return
+    }
+    const controller = new AbortController()
+    speakerRequest = controller
+    void claimSpeakerFallback(result, controller.signal)
+      .then((remaining) => {
+        if (gen !== speakGen) return
+        browserFallback = remaining.length > 0
+        speakQueue.push(...remaining)
+        pump()
+      })
+      .catch(() => {
+        if (gen === speakGen && !controller.signal.aborted)
+          showNotice('Speaker unavailable — browser fallback could not be claimed')
+      })
+      .finally(() => {
+        if (speakerRequest === controller) speakerRequest = null
+      })
   }
 
   const enqueue = (chunks: string[]) => {
@@ -815,6 +868,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     stopThinking('new utterance')
     fillerUsed = false
     // Still speaking the last reply: that is feedback enough.
+    if (activeSpeaker()) return
     if (speakingNow || speakQueue.length > 0) return
     const { prefs } = get()
     const out = thinkingOut()
@@ -855,6 +909,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const cancelSpeech = (reason: string) => {
     speakGen++
     if (currentUtterance) rememberSpoken(currentUtterance)
+    speakerReply = null
+    for (const replyId of pendingSpeakerReplies.keys()) ignoredSpeakerReplies.add(replyId)
+    pendingSpeakerReplies.clear()
+    browserFallback = false
+    speakerRequest?.abort()
+    speakerRequest = null
     speakQueue = []
     speakBuffer = ''
     mergeBuffer = ''
@@ -1257,17 +1317,27 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         speakBuffer = ''
         mergeBuffer = ''
         turnFirstQueued = false
+        speakerReply = null
         refreshStatus()
         break
       }
       case 'agent-text': {
         // A built-in subagent's narration isn't the assistant talking.
         if (ev.data.parent_tool_use_id || ev.data.parentToolUseId) break
+        const chunk = typeof ev.data.text === 'string' ? ev.data.text : ''
+        const routed = Object.hasOwn(ev.data, 'audio_output_id')
+          ? Boolean(ev.data.audio_output_id)
+          : Boolean(activeSpeaker())
+        if (routed) {
+          speakerReply ??= ev.id
+          if (muteTurn) ignoredSpeakerReplies.add(speakerReply)
+          else pendingSpeakerReplies.set(speakerReply, speakGen)
+          break
+        }
         if (muteTurn) {
           voiceLog('not speaking: this turn was muted by a barge-in or Stop')
           break
         }
-        const chunk = typeof ev.data.text === 'string' ? ev.data.text : ''
         speakBuffer += chunk
         const { chunks, rest } = takeSpeakable(speakBuffer)
         speakBuffer = rest
@@ -1288,6 +1358,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         break
       }
       case 'agent-end': {
+        // Playback starts in the server lifecycle; await audio-output-result.
+        speakerReply = null
         if (!muteTurn) {
           flushBuffer()
           flushMerged()
@@ -1305,6 +1377,23 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (!speakingNow && speakQueue.length === 0)
           stopThinking('turn ended with no speech', false)
         refreshStatus()
+        break
+      }
+      case 'audio-output-start': {
+        const replyId = String(ev.data.reply_id)
+        if (ignoredSpeakerReplies.has(replyId) || muteTurn) break
+        pendingSpeakerReplies.set(replyId, speakGen)
+        const clips = Array.isArray(ev.data.clips) ? (ev.data.clips as string[]) : []
+        speakingNow = true
+        currentUtterance = clips.join(' ')
+        pauseAllMedia()
+        stopThinking('server sending reply to speaker')
+        set({ speakingText: stripPronunciationHints(currentUtterance) })
+        refreshStatus()
+        break
+      }
+      case 'audio-output-result': {
+        finishSpeakerReply(ev.data as unknown as SpeakerResult)
         break
       }
       case 'limit-parked': {
