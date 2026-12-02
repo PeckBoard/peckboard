@@ -211,6 +211,10 @@ export default defineConfig({
       // Wait for HTTPS too: an HTTP bind alone does not prove TLS startup succeeded.
       url: `https://127.0.0.1:${HTTPS_PORT}/api/health`,
       ignoreHTTPSErrors: true,
+      env: {
+        PECKBOARD_E2E_SPEAKER_TEST_FIXTURE:
+          process.env.PECKBOARD_E2E_REAL_SPEAKER_TTS === '1' ? '0' : '1',
+      },
       reuseExistingServer: false,
       timeout: 60_000,
       stdout: 'pipe',

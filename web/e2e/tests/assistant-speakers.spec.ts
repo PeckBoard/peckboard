@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { openVoicePanel, voiceTypeInput } from './voice-harness'
 
-// CRUD and UI matrix run without model downloads. The opt-in real-Kokoro case
-// also checks actual Test/reply WAV bytes and transport failure end to end.
-// Run it with PECKBOARD_E2E_REAL_SPEAKER_TTS=1 and prepared scratch-server TTS.
+// The normal matrix drives Test and reply transport with a local PCM fixture.
+// Run the Kokoro waveform check with PECKBOARD_E2E_REAL_SPEAKER_TTS=1 and prepared TTS.
+const realSpeakerTts = process.env.PECKBOARD_E2E_REAL_SPEAKER_TTS === '1'
 type Auth = {
   token: string
   headers: { Authorization: string }
@@ -232,6 +232,8 @@ let receiver: Server
 let port: number
 const received: Buffer[] = []
 const synthesisSpeeds: number[] = []
+const synthesisInputs: string[] = []
+const fixturePcm = Buffer.alloc(960, 1)
 let busyAfter = Number.POSITIVE_INFINITY
 let playAttempts = 0
 let releasePlayback: (() => void) | null = null
@@ -240,6 +242,7 @@ let failSynthesis = false
 test.beforeEach(() => {
   received.length = 0
   synthesisSpeeds.length = 0
+  synthesisInputs.length = 0
   busyAfter = Number.POSITIVE_INFINITY
   playAttempts = 0
   holdPlayback = false
@@ -254,13 +257,17 @@ test.beforeAll(async () => {
       const chunks: Buffer[] = []
       req.on('data', (chunk: Buffer) => chunks.push(chunk))
       req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString()) as { speed: number }
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as {
+          input: string
+          speed: number
+        }
+        synthesisInputs.push(body.input)
         synthesisSpeeds.push(body.speed)
         if (failSynthesis)
           res
             .writeHead(503, { 'Content-Type': 'application/json' })
             .end(JSON.stringify({ error: 'Synthesis unavailable' }))
-        else res.writeHead(200, { 'Content-Type': 'audio/pcm' }).end(Buffer.alloc(480, 1))
+        else res.writeHead(200, { 'Content-Type': 'audio/pcm' }).end(fixturePcm)
       })
       return
     }
@@ -324,13 +331,8 @@ for (const width of [1280, 380])
       const name = `Desk ${width} ${theme}`
       await page.setViewportSize({ width, height: 850 })
       const { legacyPosts } = await prime(page, auth.token, theme)
-      let testCount = 0
-      await page.route('**/api/audio-outputs/*/test', async (route) => {
-        expect(route.request().method()).toBe('POST')
-        testCount++
-        await route.fulfill({ json: { ok: true } })
-      })
       await page.goto('/settings/assistant')
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
       const section = page.getByTestId('speakers-section')
       await section.scrollIntoViewIfNeeded()
       await section.getByTestId('speaker-add').click()
@@ -342,22 +344,52 @@ for (const width of [1280, 380])
       await expect(dialog.getByLabel('Sample rate')).toHaveJSProperty('tagName', 'SELECT')
       await dialog.getByLabel('Sample rate').selectOption('16000')
       await dialog.getByLabel('Format').selectOption('http_wav')
+      await dialog.getByRole('slider', { name: /Volume/ }).fill('0.5')
       await dialog.getByRole('button', { name: 'Save speaker' }).click()
       await expect(dialog).toBeHidden()
       const list = await request.get('/api/audio-outputs', { headers: auth.headers })
       expect(list.ok()).toBeTruthy()
       const speaker = ((await list.json()).audio_outputs as Speaker[]).find((s) => s.name === name)!
-      expect(speaker).toBeTruthy()
+      expect(speaker).toMatchObject({ sample_rate: 24000, volume: 0.5 })
       try {
         const row = page.getByTestId(`speaker-row-${speaker.id}`)
         await expect(row).toContainText('Reachable')
-        await section.getByRole('button', { name: `Test ${name}`, exact: true }).click()
-        await expect(page.getByTestId('speaker-test-result')).toHaveText(`Test sent to ${name}.`)
-        expect(testCount).toBe(1)
+        const testSpeaker = section.getByRole('button', { name: `Test ${name}`, exact: true })
+        const testResult = page.getByTestId('speaker-test-result')
+        await testSpeaker.click()
+        await expect(testResult).toHaveText(`Test sent to ${name}.`, { timeout: 30_000 })
+        expect(playAttempts).toBe(1)
+        expect(received).toHaveLength(1)
+        const wav = received[0]
+        expect(wav.subarray(0, 4).toString()).toBe('RIFF')
+        expect(wav.subarray(8, 12).toString()).toBe('WAVE')
+        expect(wav.readUInt32LE(24)).toBe(24000)
+        if (!realSpeakerTts) {
+          expect(synthesisInputs).toEqual(['Hello from PeckBoard'])
+          expect(wav.length).toBe(44 + fixturePcm.length)
+          // The last sample is past the fade-in and reflects the saved 50% volume.
+          expect(wav.readInt16LE(wav.length - 2)).toBe(128)
+        }
         await section.screenshot({ path: testInfo.outputPath(`speakers-${width}-${theme}.png`) })
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
         ).toBe(true)
+        busyAfter = received.length
+        await testSpeaker.click()
+        await expect(testResult).toHaveText('speaker remained busy after retries', {
+          timeout: 30_000,
+        })
+        await expect(testSpeaker).toBeEnabled()
+        expect(playAttempts).toBe(4)
+        expect(received).toHaveLength(1)
+        if (!realSpeakerTts)
+          expect(synthesisInputs).toEqual(['Hello from PeckBoard', 'Hello from PeckBoard'])
+        expect(await spoken(page)).toEqual([])
+        await section.screenshot({
+          path: testInfo.outputPath(`speakers-busy-${width}-${theme}.png`),
+        })
+        busyAfter = Number.POSITIVE_INFINITY
+        received.length = 0
         await openVoicePanel(page)
         await editAssistant(page)
         await expect(page.getByTestId('assistant-audio-output')).toHaveJSProperty(
@@ -584,7 +616,7 @@ test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', asy
   request,
 }, testInfo) => {
   test.skip(
-    process.env.PECKBOARD_E2E_REAL_SPEAKER_TTS !== '1',
+    !realSpeakerTts,
     'Requires prepared Kokoro assets on isolated server; normal suite never downloads models',
   )
   test.setTimeout(120_000)

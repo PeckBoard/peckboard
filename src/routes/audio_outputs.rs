@@ -227,9 +227,12 @@ async fn test(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Res
         Ok(row) => row,
         Err(r) => return r,
     };
+    // The browser suite supplies deterministic PCM through the local VoiceStudio fixture.
+    let voice = (std::env::var("PECKBOARD_E2E_SPEAKER_TEST_FIXTURE").as_deref() == Ok("1"))
+        .then_some("studio:speaker-fixture");
     let wavs = match audio_outputs::synthesize_reply(
         &state,
-        None,
+        voice,
         None,
         &["Hello from PeckBoard".to_string()],
     )
