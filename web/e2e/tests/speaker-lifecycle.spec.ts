@@ -171,6 +171,7 @@ type SpeakerWindow = {
   __spoken: string[]
   __normalSpeakerPosts: number
   __queuedGo: number
+  __fastPlayback?: boolean
 }
 async function prime(page: Page, token: string) {
   await page.addInitScript((token) => {
@@ -185,8 +186,6 @@ async function prime(page: Page, token: string) {
       }),
     )
     const w = window as unknown as SpeakerWindow
-    // A huge fallback exercises 200,000 dequeues; keep voice tracing from dominating the test.
-    console.info = () => {}
     w.__spoken = []
     class Utterance {
       text: string
@@ -213,8 +212,10 @@ async function prime(page: Page, token: string) {
           if (u.text.trim()) w.__spoken.push(u.text)
           u.onstart?.()
           speechCount += 1
-          if (speechCount % 100 === 0) queueMicrotask(() => u.onend?.())
-          else u.onend?.()
+          if (w.__fastPlayback) {
+            if (speechCount % 100 === 0) queueMicrotask(() => u.onend?.())
+            else u.onend?.()
+          } else setTimeout(() => u.onend?.(), 5)
         },
         cancel: () => {},
         pause: () => {},
@@ -458,6 +459,9 @@ test('claimed fallback above Chromium argument limit preserves every clip', asyn
     await page.addInitScript(() => {
       const w = window as unknown as SpeakerWindow
       w.__queuedGo = 0
+      w.__fastPlayback = true
+      // Avoid 200,000 dequeue trace messages dominating this focused regression.
+      console.info = () => {}
       const nativePush = Array.prototype.push
       Array.prototype.push = function (...items) {
         if (this !== w.__spoken) for (const item of items) if (item === 'Go.') w.__queuedGo += 1
