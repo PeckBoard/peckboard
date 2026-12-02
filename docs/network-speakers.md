@@ -20,13 +20,21 @@ Configure `http://host:port/play` (`http_wav`). Firmware must:
 - Return **503** when busy and clip was **not** accepted. PeckBoard retries the
   clip twice after brief waits, then stops that reply's network playback.
 - Answer `GET /status` with `Content-Type: application/json` and
-  `{"ok":true,"ready":true}`. Return `ready:false`, `ok:false`, or 503
-  when unavailable. Keep status body under 16 KiB.
+  `{"ok":true,"volume":50}`, where `volume` is an integer from 0 to 100.
+  Return `{"ok":false,"volume":50}` or a non-2xx status when unavailable.
+  Keep status body at or below 16 KiB. Missing fields, malformed JSON, and
+  out-of-range volume make the speaker offline in PeckBoard.
 
-A plain WAV receiver may use another configured POST path. For compatibility,
-404/405 from `/status` means receiver is reachable; it does not prove audio plays.
-Redirects are refused. Connection timeout is 2 seconds; HTTP request timeout is
-8 seconds. A lost acknowledgment can leave playback outcome uncertain.
+`GET /status` is required for HTTP WAV speakers. Older receivers without it
+can still accept **Test** audio, but PeckBoard reports them offline until their
+firmware implements the live status contract. Redirects are refused. Connection
+timeout is 2 seconds; HTTP request timeout is 8 seconds. A lost acknowledgment
+can leave playback outcome uncertain.
+
+PeckBoard’s admin `GET /api/audio-outputs/{id}/status` returns
+`{"online":true,"volume":50}` for a valid HTTP status. Invalid firmware status
+returns `online:false`; TCP reachability omits `volume`. Firmware `volume` reports
+the device setting and does not change PeckBoard’s saved audio gain.
 
 ## Optional Raw TCP
 

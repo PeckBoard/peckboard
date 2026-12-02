@@ -259,7 +259,7 @@ test.beforeAll(async () => {
     }
     if (req.method === 'GET' && req.url === '/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, ready: true }))
+      res.end(JSON.stringify({ ok: true, volume: 50 }))
       return
     }
     if (req.method !== 'POST' || req.url !== '/play') {

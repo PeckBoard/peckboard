@@ -101,13 +101,20 @@ async fn connect(address: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
         .context("speaker connection failed")
 }
 
-/// Reachability probe. HTTP firmware answers GET /status; TCP accepts a
-/// connection. Destination is resolved, validated, and pinned each time.
-pub async fn status(output: &AudioOutput) -> anyhow::Result<()> {
+#[derive(serde::Deserialize)]
+struct HttpSpeakerStatus {
+    ok: bool,
+    volume: u8,
+}
+
+/// Reachability probe. HTTP firmware answers GET /status with an affirmative
+/// live status and its 0–100 volume; TCP accepts a connection. Destination is
+/// resolved, validated, and pinned each time.
+pub async fn status(output: &AudioOutput) -> anyhow::Result<Option<u8>> {
     let (mut url, address) = destination(output).await?;
     if output.kind == "tcp_pcm" {
         connect(address).await?;
-        return Ok(());
+        return Ok(None);
     }
     let host = url
         .host_str()
@@ -123,15 +130,17 @@ pub async fn status(output: &AudioOutput) -> anyhow::Result<()> {
         .resolve(&host, address)
         .build()?;
     let mut response = client.get(url).send().await?;
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-    ) {
-        // A plain WAV receiver may expose only its configured POST path.
-        return Ok(());
-    }
     if !response.status().is_success() {
         bail!("speaker status returned HTTP {}", response.status());
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case("application/json")) {
+        bail!("speaker status content type must be application/json");
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -140,20 +149,15 @@ pub async fn status(output: &AudioOutput) -> anyhow::Result<()> {
         }
         body.extend_from_slice(&chunk);
     }
-    if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
-        || response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|h| h.contains("application/json"))
-    {
-        let value: serde_json::Value =
-            serde_json::from_slice(&body).context("speaker status is not JSON")?;
-        if value["ok"] == false || value["ready"] == false {
-            bail!("speaker reports unavailable");
-        }
+    let status: HttpSpeakerStatus =
+        serde_json::from_slice(&body).context("speaker status must be JSON with ok and volume")?;
+    if !status.ok {
+        bail!("speaker reports unavailable");
     }
-    Ok(())
+    if status.volume > 100 {
+        bail!("speaker status volume must be between 0 and 100");
+    }
+    Ok(Some(status.volume))
 }
 
 fn pcm(wav: &[u8]) -> anyhow::Result<&[u8]> {
@@ -449,28 +453,114 @@ mod tests {
         stream.write_all(response.as_bytes()).await.unwrap();
         body
     }
-    #[tokio::test]
-    async fn plain_http_wav_receiver_needs_no_status_route() {
+    async fn http_status_response(
+        status_line: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> anyhow::Result<Option<u8>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let status_line = status_line.to_string();
+        let content_type = content_type.to_string();
+        let body = body.to_vec();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0u8; 1024];
             assert!(stream.read(&mut request).await.unwrap() > 0);
-            stream
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            let headers = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
         });
         let speaker = row(
             "http_wav",
             format!("http://127.0.0.1:{}/play", address.port()),
         );
-        status(&speaker).await.unwrap();
+        let result = status(&speaker).await;
         server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn http_status_accepts_required_contract() {
+        assert_eq!(
+            http_status_response("200 OK", "application/json", br#"{"ok":true,"volume":42}"#)
+                .await
+                .unwrap(),
+            Some(42)
+        );
+    }
+
+    #[tokio::test]
+    async fn http_status_rejects_malformed_contract() {
+        let error = http_status_response("200 OK", "text/plain", br#"{"ok":true,"volume":42}"#)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "speaker status content type must be application/json"
+        );
+
+        let error = http_status_response("200 OK", "application/json", b"online")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must be JSON with ok and volume")
+        );
+        let error = http_status_response("200 OK", "application/json", br#"{"ok":true}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must be JSON with ok and volume")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_status_rejects_false_ok() {
+        let error =
+            http_status_response("200 OK", "application/json", br#"{"ok":false,"volume":50}"#)
+                .await
+                .unwrap_err();
+        assert_eq!(error.to_string(), "speaker reports unavailable");
+    }
+
+    #[tokio::test]
+    async fn http_status_rejects_out_of_range_volume() {
+        let error =
+            http_status_response("200 OK", "application/json", br#"{"ok":true,"volume":101}"#)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "speaker status volume must be between 0 and 100"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_status_rejects_oversized_body() {
+        let error = http_status_response("200 OK", "application/json", &vec![b' '; 16 * 1024 + 1])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "speaker status response is too large");
+    }
+
+    #[tokio::test]
+    async fn http_status_requires_status_endpoint() {
+        let error = http_status_response("404 Not Found", "text/plain", b"")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "speaker status returned HTTP 404 Not Found"
+        );
     }
     #[test]
     fn speaker_rate_and_volume_change_pcm_and_wav_header() {

@@ -180,13 +180,15 @@ function SpeakerSettings() {
         </p>
         <p>
           HTTP WAV: accept a POST to <code>/play</code> with <code>Content-Type: audio/wav</code>,
-          play the WAV body, and return a successful HTTP response. TCP PCM: accept a TCP connection
-          with raw signed 16-bit little-endian mono PCM at the selected sample rate; the connection
-          closes after the reply.
+          queue the WAV body, and return 200. Answer <code>GET /status</code> with JSON{' '}
+          <code>{'{"ok":true,"volume":50}'}</code>, using an integer volume from 0 to 100. TCP PCM:
+          accept a TCP connection with raw signed 16-bit little-endian mono PCM at the selected
+          sample rate; the connection closes after the reply.
         </p>
         <p>
           Volume is applied to the audio before sending. Test plays a short sample. Reachable
-          reflects the latest connection check; it does not confirm the speaker is audible.
+          requires the live HTTP status contract or a successful TCP connection; it does not confirm
+          the speaker is audible.
         </p>
       </details>
       {editing && (

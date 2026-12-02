@@ -51,9 +51,11 @@ export const useSpeakersStore = create<SpeakersState>((set, get) => ({
       const speakers = await Promise.all(
         data.audio_outputs.map(async (speaker) => {
           try {
-            const status = await speakerRequest<{ online: boolean; error?: string }>(
-              '/' + encodeURIComponent(speaker.id) + '/status',
-            )
+            const status = await speakerRequest<{
+              online: boolean
+              volume?: number
+              error?: string
+            }>('/' + encodeURIComponent(speaker.id) + '/status')
             return { ...speaker, reachable: status.online, last_error: status.error ?? null }
           } catch {
             return { ...speaker, reachable: null, last_error: null }

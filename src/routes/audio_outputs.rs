@@ -216,7 +216,8 @@ async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
         Err(r) => return r,
     };
     match audio_outputs::status(&row).await {
-        Ok(()) => Json(json!({"online": true})).into_response(),
+        Ok(Some(volume)) => Json(json!({"online": true, "volume": volume})).into_response(),
+        Ok(None) => Json(json!({"online": true})).into_response(),
         Err(e) => Json(json!({"online": false, "error": e.to_string()})).into_response(),
     }
 }
@@ -226,9 +227,6 @@ async fn test(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Res
         Ok(row) => row,
         Err(r) => return r,
     };
-    if let Err(e) = audio_outputs::status(&row).await {
-        return Json(json!({"ok": false, "error": e.to_string()})).into_response();
-    }
     let wavs = match audio_outputs::synthesize_reply(
         &state,
         None,
