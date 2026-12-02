@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -15,7 +15,7 @@ pub struct Asset {
     pub sha256: Option<&'static str>,
 }
 
-pub const ORT_VERSION: &str = "1.28.2";
+pub const ORT_VERSION: &str = "1.32.0";
 
 pub const MODEL: Asset = Asset {
     url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
@@ -62,69 +62,50 @@ pub const MISAKI_FILES: [(&str, &str); 7] = {
     ]
 };
 
-/// The official ONNX Runtime CPU release for this host: archive, the
-/// library's file name inside it, and the name it is stored under.
+/// The official Microsoft NuGet CPU package contains all supported native
+/// libraries. GitHub's per-platform release archives are no longer published.
+/// The package is immutable at this version; its bytes and SHA-256 were
+/// checked against the NuGet flat-container download.
+pub const ORT_ARCHIVE: Asset = Asset {
+    url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.32.0/microsoft.ml.onnxruntime.1.32.0.nupkg",
+    size: 184_391_411,
+    sha256: Some("a9150bc2992cbbb6722070da9910e1ffa989a8bfc67bdd5bb8e745ca755641db"),
+};
+
+/// The exact native library path inside [`ORT_ARCHIVE`] for this host.
 pub struct OrtAsset {
     pub archive: Asset,
     pub entry: &'static str,
     pub lib_name: &'static str,
 }
 
-macro_rules! ort_url {
-    ($f:literal) => {
-        concat!(
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.28.2/",
-            $f
-        )
-    };
+pub fn ort_asset() -> Option<OrtAsset> {
+    ort_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-pub fn ort_asset() -> Option<OrtAsset> {
-    let (url, size, sha, entry, lib_name) = match (std::env::consts::OS, std::env::consts::ARCH) {
+fn ort_asset_for(os: &str, arch: &str) -> Option<OrtAsset> {
+    let (entry, lib_name) = match (os, arch) {
         ("linux", "x86_64") => (
-            ort_url!("onnxruntime-linux-x64-1.28.2.tgz"),
-            9_128_991,
-            "d7209b8751b27b862b0c76332c2e20e203396edb5dab700ecf4bb485cf147415",
-            "libonnxruntime.so.1.28.2",
+            "runtimes/linux-x64/native/libonnxruntime.so",
             "libonnxruntime.so",
         ),
         ("linux", "aarch64") => (
-            ort_url!("onnxruntime-linux-aarch64-1.28.2.tgz"),
-            8_119_456,
-            "f020b3d31106cc7db03889b4a5c21e7c38ce4a09ad26119c11d1ad6d3fa0ec04",
-            "libonnxruntime.so.1.28.2",
+            "runtimes/linux-arm64/native/libonnxruntime.so",
             "libonnxruntime.so",
         ),
         ("macos", "aarch64") => (
-            ort_url!("onnxruntime-osx-arm64-1.28.2.tgz"),
-            32_093_967,
-            "c4fceacfc53765d0869dc9180c31ec91054d149017a99d1e80ffe28dc79596de",
-            "libonnxruntime.1.28.2.dylib",
+            "runtimes/osx-arm64/native/libonnxruntime.dylib",
             "libonnxruntime.dylib",
         ),
-        ("windows", "x86_64") => (
-            ort_url!("onnxruntime-win-x64-1.28.2.zip"),
-            78_620_837,
-            "c4eedd29489d5feca21866d054638416f3655bf6b18851b3b6b85c8313e95c35",
-            "onnxruntime.dll",
-            "onnxruntime.dll",
-        ),
+        ("windows", "x86_64") => ("runtimes/win-x64/native/onnxruntime.dll", "onnxruntime.dll"),
         ("windows", "aarch64") => (
-            ort_url!("onnxruntime-win-arm64-1.28.2.zip"),
-            79_713_523,
-            "a3ab2265e52d157ef1c4f4f82f66fc582ce12a780510aac240690ce194b58510",
-            "onnxruntime.dll",
+            "runtimes/win-arm64/native/onnxruntime.dll",
             "onnxruntime.dll",
         ),
-        // ONNX Runtime no longer publishes macOS x86_64 builds.
         _ => return None,
     };
     Some(OrtAsset {
-        archive: Asset {
-            url,
-            size,
-            sha256: Some(sha),
-        },
+        archive: ORT_ARCHIVE,
         entry,
         lib_name,
     })
@@ -181,51 +162,30 @@ pub async fn fetch(
     Ok(())
 }
 
-/// Pull the ONNX Runtime library out of a downloaded release archive.
+/// Pull the ONNX Runtime library out of a downloaded archive.
 pub fn extract_lib(archive: &Path, entry: &str, dest: &Path) -> anyhow::Result<()> {
-    let part = part_path(dest);
-    let file = std::fs::File::open(archive)?;
-    let is_zip = archive.extension().is_some_and(|e| e == "zip");
-    let mut out = std::fs::File::create(&part)?;
-    let found = if is_zip {
-        let mut zip = zip::ZipArchive::new(file)?;
-        let suffix = format!("/lib/{entry}");
-        // zip 9 reports undecodable names as errors; such an entry can't be
-        // the one we want, so skip it.
-        let index = (0..zip.len()).find(|&i| {
-            zip.name_for_index(i)
-                .and_then(Result::ok)
-                .is_some_and(|n| n.ends_with(&suffix))
-        });
-        match index {
-            Some(i) => {
-                std::io::copy(&mut zip.by_index(i)?, &mut out)?;
-                true
-            }
-            None => false,
-        }
-    } else {
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        let mut found = false;
-        for e in tar.entries()? {
-            let mut e = e?;
-            let is_match = e.header().entry_type().is_file()
-                && e.path()?.file_name().is_some_and(|f| f == entry);
-            if is_match {
-                std::io::copy(&mut e, &mut out)?;
-                found = true;
-                break;
-            }
-        }
-        found
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    // zip 9 reports undecodable names as errors; those cannot match.
+    let index = (0..zip.len()).find(|&i| {
+        zip.name_for_index(i)
+            .and_then(Result::ok)
+            .is_some_and(|name| name == entry)
+    });
+    let Some(index) = index else {
+        bail!("{entry} not found in {}", archive.display());
     };
-    drop(out);
-    if !found {
+    let part = part_path(dest);
+    let result = (|| -> anyhow::Result<()> {
+        let mut out = std::fs::File::create(&part)?;
+        std::io::copy(&mut zip.by_index(index)?, &mut out)?;
+        drop(out);
+        std::fs::rename(&part, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&part);
-        return Err(anyhow!("{entry} not found in {}", archive.display()));
     }
-    std::fs::rename(&part, dest)?;
-    Ok(())
+    result
 }
 
 /// Extract `files` — `(path inside the archive, name to store it under)` —
@@ -305,5 +265,75 @@ mod tests {
         for name in misaki_rs::data::ALL_FILES {
             assert!(MISAKI_FILES.iter().any(|(_, n)| *n == name), "{name}");
         }
+    }
+
+    #[test]
+    fn ort_package_maps_all_supported_platforms() {
+        let cases = [
+            (
+                "linux",
+                "x86_64",
+                "runtimes/linux-x64/native/libonnxruntime.so",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "runtimes/linux-arm64/native/libonnxruntime.so",
+            ),
+            (
+                "macos",
+                "aarch64",
+                "runtimes/osx-arm64/native/libonnxruntime.dylib",
+            ),
+            (
+                "windows",
+                "x86_64",
+                "runtimes/win-x64/native/onnxruntime.dll",
+            ),
+            (
+                "windows",
+                "aarch64",
+                "runtimes/win-arm64/native/onnxruntime.dll",
+            ),
+        ];
+        for (os, arch, entry) in cases {
+            let asset = ort_asset_for(os, arch).unwrap();
+            assert_eq!(asset.entry, entry);
+            assert_eq!(asset.lib_name, entry.rsplit('/').next().unwrap());
+            assert_eq!(asset.archive.url, ORT_ARCHIVE.url);
+        }
+        assert!(ort_asset_for("macos", "x86_64").is_none());
+    }
+
+    #[test]
+    fn extracts_exact_native_library_path_from_zip() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.zip");
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("runtimes/linux-arm64/native/libonnxruntime.so", options)
+            .unwrap();
+        zip.write_all(b"wrong architecture").unwrap();
+        zip.start_file("runtimes/linux-x64/native/libonnxruntime.so", options)
+            .unwrap();
+        zip.write_all(b"right architecture").unwrap();
+        zip.finish().unwrap();
+        let dest = dir.path().join("libonnxruntime.so");
+        extract_lib(
+            &archive,
+            "runtimes/linux-x64/native/libonnxruntime.so",
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"right architecture");
+        let missing = extract_lib(
+            &archive,
+            "runtimes/osx-arm64/native/libonnxruntime.dylib",
+            &dest,
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("not found"));
     }
 }

@@ -286,12 +286,7 @@ impl TtsService {
             self.done.fetch_add(n, Ordering::Relaxed);
         };
         if need_lib {
-            let ext = if ort.archive.url.ends_with(".zip") {
-                "zip"
-            } else {
-                "tgz"
-            };
-            let archive = ort_dir.join(format!("archive.{ext}"));
+            let archive = ort_dir.join("archive.zip");
             download::fetch(&client, &ort.archive, &archive, &tick).await?;
             let (a, entry, dest) = (archive.clone(), ort.entry, lib.clone());
             tokio::task::spawn_blocking(move || download::extract_lib(&a, entry, &dest)).await??;
