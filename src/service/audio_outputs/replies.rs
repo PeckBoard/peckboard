@@ -29,6 +29,15 @@ impl Drop for SpeakerActivity {
     }
 }
 
+// Preserve captions/echo suppression and the existing wire shape for ordinary
+// replies. Each clip is at most 500 characters; large replies carry references
+// instead of duplicating an unbounded transcript in stored/live receipts.
+fn include_short_clips(data: &mut Value, clips: &[String]) {
+    if clips.len() <= super::MAX_CLIPS {
+        data["clips"] = json!(clips);
+    }
+}
+
 fn receipt_id(kind: &str, reply_id: &str) -> String {
     format!("{kind}:{reply_id}")
 }
@@ -41,6 +50,11 @@ async fn receipt(
     kind: &str,
     data: Value,
 ) -> anyhow::Result<Option<Event>> {
+    let data = data.to_string();
+    anyhow::ensure!(
+        data.len() <= crate::service::tool_images::MAX_WS_EVENT_DATA_BYTES,
+        "speaker receipt exceeds event payload budget"
+    );
     let id = receipt_id(kind, reply);
     let session = session.to_owned();
     let kind = kind.to_owned();
@@ -55,7 +69,7 @@ async fn receipt(
         .bind::<Text, _>(&session)
         .bind::<BigInt, _>(chrono::Utc::now().timestamp_millis())
         .bind::<Text, _>(&kind)
-        .bind::<Text, _>(data.to_string())
+        .bind::<Text, _>(&data)
         .execute(conn)?;
         if inserted == 0 { return Ok(None); }
         Ok(Some(events::table.find(id).select(Event::as_select()).first(conn)?))
@@ -77,21 +91,26 @@ impl ReplyClaim {
         reply: &str,
         clips: &[String],
     ) -> anyhow::Result<Option<Self>> {
-        Ok(receipt(
-            db,
-            session,
-            reply,
-            "audio-output-start",
-            json!({"reply_id": reply, "clips": clips}),
-        )
-        .await?
-        .map(|event| {
-            broadcast(broadcaster, &event);
-            Self {
-                session_id: session.to_owned(),
-                reply_id: reply.to_owned(),
-            }
-        }))
+        // Captions/echo suppression retain all speaker-bound text within the
+        // existing total budget. Larger replies show only a short preview.
+        let preview = if clips.iter().map(|clip| clip.chars().count()).sum::<usize>()
+            <= super::MAX_CLIPS * 500
+        {
+            clips.join(" ")
+        } else {
+            clips.first().cloned().unwrap_or_default()
+        };
+        let mut data = json!({"reply_id": reply, "clip_count": clips.len(), "preview": preview});
+        include_short_clips(&mut data, clips);
+        Ok(receipt(db, session, reply, "audio-output-start", data)
+            .await?
+            .map(|event| {
+                broadcast(broadcaster, &event);
+                Self {
+                    session_id: session.to_owned(),
+                    reply_id: reply.to_owned(),
+                }
+            }))
     }
 }
 
@@ -125,12 +144,70 @@ async fn reply_text(db: &Db, end: &Event) -> anyhow::Result<Vec<Event>> {
     .await
 }
 
+// Both live completion and fallback decode the same persisted source. Browser
+// copies may be truncated to fit WS frames; they cannot authorize speech.
+fn top_level_data(event: &Event) -> Option<Value> {
+    let data: Value = serde_json::from_str(&event.data).ok()?;
+    if data.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+        || data.get("parentToolUseId").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    Some(data)
+}
+
+async fn fallback_clips(
+    db: &Db,
+    session: &str,
+    reply: &str,
+    result: &Value,
+) -> anyhow::Result<Vec<String>> {
+    // Read receipts written before compact references were introduced too.
+    if let Some(legacy) = result.get("clips") {
+        return Ok(serde_json::from_value(legacy.clone())?);
+    }
+    let end = db
+        .get_event(
+            result["end_id"]
+                .as_str()
+                .context("missing speaker reply boundary")?,
+        )
+        .await?
+        .context("speaker reply boundary no longer exists")?;
+    anyhow::ensure!(
+        end.session_id == session && end.kind == "agent-end",
+        "invalid speaker reply boundary"
+    );
+    let source = reply_text(db, &end).await?;
+    let top: Vec<_> = source
+        .iter()
+        .filter_map(|event| top_level_data(event).map(|data| (event, data)))
+        .collect();
+    anyhow::ensure!(
+        top.first().is_some_and(|(event, _)| event.id == reply),
+        "speaker reply no longer exists"
+    );
+    let text: String = top
+        .iter()
+        .filter_map(|(_, data)| data["text"].as_str())
+        .collect();
+    let clips = clips(&text);
+    anyhow::ensure!(
+        result["clip_count"].as_u64() == Some(clips.len() as u64),
+        "speaker reply changed"
+    );
+    Ok(clips)
+}
 fn broadcast(broadcaster: &Broadcaster, event: &Event) {
+    let mut data = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+    if event.data.len() > crate::service::tool_images::MAX_WS_EVENT_DATA_BYTES {
+        crate::service::tool_images::cap_ws_event_data(&mut data);
+    }
     broadcaster.broadcast(WsEvent {
         event_type: "event".into(),
         session_id: event.session_id.clone(),
         data: json!({"id": event.id, "seq": event.seq, "ts": event.ts, "kind": event.kind,
-            "data": serde_json::from_str::<Value>(&event.data).unwrap_or_default()}),
+            "data": data}),
     });
 }
 
@@ -142,15 +219,7 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
     let text_events = reply_text(db, end).await?;
     let top: Vec<_> = text_events
         .iter()
-        .filter_map(|event| {
-            let data: Value = serde_json::from_str(&event.data).ok()?;
-            if data.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
-                || data.get("parentToolUseId").is_some_and(|v| !v.is_null())
-            {
-                return None;
-            }
-            Some((event, data))
-        })
+        .filter_map(|event| top_level_data(event).map(|data| (event, data)))
         .collect();
     let Some((first, first_data)) = top.first() else {
         return Ok(());
@@ -187,19 +256,25 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
             false,
             failure.acknowledged_clips,
             failure.ambiguous_clips,
-            Some(failure.error.to_string()),
+            Some(
+                crate::service::tool_images::truncate_with_marker(&failure.error.to_string(), 1024)
+                    .unwrap_or_else(|| failure.error.to_string()),
+            ),
         ),
     };
+    let mut data = json!({
+        "reply_id": claim.reply_id, "assistant_id": assistant.id, "end_id": end.id,
+        "clip_count": clips.len(), "played": played, "played_clips": played_clips,
+        "spoken_text": clips[..played_clips.saturating_add(ambiguous_clips).min(clips.len())].join(" "),
+        "ambiguous_clips": ambiguous_clips, "error": error,
+    });
+    include_short_clips(&mut data, &clips);
     if let Some(result) = receipt(
         db,
         &claim.session_id,
         &claim.reply_id,
         "audio-output-result",
-        json!({
-            "reply_id": claim.reply_id, "assistant_id": assistant.id,
-            "clips": clips, "played": played, "played_clips": played_clips,
-            "ambiguous_clips": ambiguous_clips, "error": error,
-        }),
+        data,
     )
     .await?
     {
@@ -220,11 +295,24 @@ async fn deliver(
         .await
         .and_then(|row| row.context("speaker no longer exists"))
         .map_err(super::PushFailure::unsent)?;
-    let wavs = super::synthesize_with_db(db, db.data_dir(), voice, None, clips)
-        .await
-        .map_err(|e| {
-            super::PushFailure::unsent(anyhow::anyhow!("Speech synthesis unavailable: {e}"))
-        })?;
+    // Keep the existing total text budget (32 maximum-sized clips), while
+    // allowing more than 32 short sentences. Oversized replies remain intact
+    // in the source events and take the single-owner browser fallback.
+    if clips.iter().map(|clip| clip.chars().count()).sum::<usize>() > super::MAX_CLIPS * 500 {
+        return Err(super::PushFailure::unsent(anyhow::anyhow!(
+            "Speech synthesis reply too long for speaker"
+        )));
+    }
+    let mut wavs = Vec::new();
+    for batch in clips.chunks(super::MAX_CLIPS) {
+        wavs.extend(
+            super::synthesize_with_db(db, db.data_dir(), voice, None, batch)
+                .await
+                .map_err(|e| {
+                    super::PushFailure::unsent(anyhow::anyhow!("Speech synthesis unavailable: {e}"))
+                })?,
+        );
+    }
     super::push_wavs(&output, &wavs).await
 }
 
@@ -241,9 +329,7 @@ pub async fn claim_fallback(db: &Db, session: &str, reply: &str) -> anyhow::Resu
         return Ok(None);
     }
     let result: Value = serde_json::from_str(&event.data)?;
-    let clips = result["clips"]
-        .as_array()
-        .context("invalid speaker result")?;
+    let clips = fallback_clips(db, session, reply, &result).await?;
     let sent = result["played_clips"].as_u64().unwrap_or(0) as usize;
     let ambiguous = result["ambiguous_clips"].as_u64().unwrap_or(0) as usize;
     let fallback_from = sent.saturating_add(ambiguous).min(clips.len());
@@ -316,3 +402,7 @@ fn clips(text: &str) -> Vec<String> {
     }
     result.into_iter().map(|s| s.trim().to_owned()).collect()
 }
+
+#[cfg(test)]
+#[path = "replies_tests.rs"]
+mod tests;

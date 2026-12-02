@@ -3,7 +3,10 @@ import { authedFetch } from '../store/auth'
 export interface SpeakerResult {
   reply_id: string
   assistant_id: string
-  clips: string[]
+  /** Short/legacy replies carry inline clips; large replies reference persisted text. */
+  clips?: string[]
+  clip_count?: number
+  spoken_text?: string
   played: boolean
   played_clips: number
   ambiguous_clips?: number
@@ -14,11 +17,14 @@ export interface SpeakerFallbackClaim {
   granted: boolean
   remaining: string[]
 }
+export function speakerClipCount(result: SpeakerResult): number {
+  return result.clip_count ?? result.clips?.length ?? 0
+}
 export function speakerNotice(result: SpeakerResult): string | null {
   if (result.played) return null
   if (
     (result.ambiguous_clips ?? 0) > 0 &&
-    result.played_clips + (result.ambiguous_clips ?? 0) >= result.clips.length
+    result.played_clips + (result.ambiguous_clips ?? 0) >= speakerClipCount(result)
   )
     return 'Speaker delivery uncertain — browser did not repeat audio'
   const reason = result.error || 'Speaker unavailable'

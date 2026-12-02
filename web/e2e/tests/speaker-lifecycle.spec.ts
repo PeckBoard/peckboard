@@ -8,6 +8,7 @@ import path from 'node:path'
 let receiver: Server
 let url = ''
 const pushes: Buffer[] = []
+const synthesized: string[] = []
 let failAfter = Infinity
 let failSynthesis = false
 let loseAckAt = Infinity
@@ -36,6 +37,7 @@ test.beforeAll(async () => {
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
     req.on('end', () => {
       if (req.url === '/v1/audio/speech') {
+        synthesized.push(JSON.parse(Buffer.concat(chunks).toString()).input)
         const finish = () => {
           if (failSynthesis) {
             res
@@ -52,7 +54,8 @@ test.beforeAll(async () => {
           return
         }
         if (pushes.length >= failAfter) {
-          res.writeHead(503).end()
+          // Non-503 errors cannot prove the receiver left this clip unplayed.
+          res.writeHead(500).end()
           return
         }
         pushes.push(Buffer.concat(chunks))
@@ -233,8 +236,12 @@ async function outcome(request: APIRequestContext, auth: Auth, text: string) {
   })
   const events = await response.json()
   return events.findLast(
-    (e: { kind: string; data: { clips?: string[] } }) =>
-      e.kind === 'audio-output-result' && e.data.clips?.join(' ').includes(text),
+    (e: { kind: string; data: { reply_id: string } }) =>
+      e.kind === 'audio-output-result' &&
+      events.some(
+        (source: { id: string; data: { text?: string } }) =>
+          source.id === e.data.reply_id && source.data.text?.includes(text),
+      ),
   )
 }
 
@@ -305,6 +312,7 @@ for (const failure of ['partial delivery', 'synthesis failure', 'lost ACK'] as c
       expect(remaining).toEqual(
         failure === 'synthesis failure' ? result.data.clips : ['Untouched fallback sentence.'],
       )
+      await expect.poll(async () => [...(await spoken(a)), ...(await spoken(b))]).toEqual(remaining)
       const aSpoken = await spoken(a)
       const bSpoken = await spoken(b)
       expect(aSpoken.length === 0 || bSpoken.length === 0).toBe(true)
@@ -352,3 +360,80 @@ test('client joining during server synthesis can own fallback', async ({ browser
     await page.close()
   }
 })
+
+for (const mode of ['speaker', 'synthesis failure', 'oversized'] as const) {
+  test(`bounded receipts preserve whole long reply: ${mode}`, async ({ browser, request }) => {
+    test.setTimeout(90_000)
+    const auth = await setup(request)
+    const a = await browser.newPage()
+    const b = await browser.newPage()
+    const liveReceipts: { kind: string; data: { reply_id: string }; bytes: number }[] = []
+    a.on('websocket', (socket) =>
+      socket.on('framereceived', ({ payload }) => {
+        const frame = JSON.parse(payload.toString())
+        if (frame.type === 'event' && frame.data?.kind?.startsWith('audio-output-'))
+          liveReceipts.push({ ...frame.data, bytes: Buffer.byteLength(JSON.stringify(frame.data)) })
+      }),
+    )
+    try {
+      await prime(a, auth.token)
+      await prime(b, auth.token)
+      const marker = `Long receipt ${mode}`
+      const text =
+        mode === 'oversized'
+          ? `${marker}. ${'é'.repeat(540_000)}. Final sentence.`
+          : Array.from({ length: 40 }, (_, i) => `${marker} sentence ${i}.`).join(' ')
+      const pushBefore = pushes.length
+      const synthBefore = synthesized.length
+      failSynthesis = mode === 'synthesis failure'
+      await send(request, auth, text)
+      await expect
+        .poll(async () => (await outcome(request, auth, marker))?.data.played, { timeout: 30_000 })
+        .toBe(mode === 'speaker')
+      const result = await outcome(request, auth, marker)
+      expect(result.data.clip_count).toBeGreaterThan(32)
+      expect(result.data.clips).toBeUndefined()
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(4096)
+      await expect
+        .poll(() => liveReceipts.filter((e) => e.data.reply_id === result.data.reply_id).length)
+        .toBe(2)
+      expect(liveReceipts.every((e) => e.bytes < 4096)).toBe(true)
+
+      if (mode === 'speaker') {
+        expect(synthesized.slice(synthBefore).join(' ')).toBe(text)
+        expect(pushes.length - pushBefore).toBe(40)
+        expect(await spoken(a)).toEqual([])
+        expect(await spoken(b)).toEqual([])
+      } else {
+        expect(pushes.length).toBe(pushBefore)
+        if (mode === 'oversized') expect(synthesized.length).toBe(synthBefore)
+        const spokenText = async () => {
+          const words = [...(await spoken(a)), ...(await spoken(b))]
+          return words.join('').replace(/\s/g, '')
+        }
+        // Compare bytes as a boolean to avoid dumping a megabyte on failure.
+        const expected = Buffer.from(text.replace(/\s/g, ''))
+        await expect
+          .poll(async () => Buffer.from(await spokenText()).equals(expected), { timeout: 30_000 })
+          .toBe(true)
+        expect((await spoken(a)).length === 0 || (await spoken(b)).length === 0).toBe(true)
+        const retry = await request.post('/api/voice/audio-outputs/fallback', {
+          headers: auth.headers,
+          data: { assistant_id: auth.assistant_id, reply_id: result.data.reply_id },
+        })
+        expect((await retry.json()).granted).toBe(false)
+      }
+      const delivered = pushes.length
+      await a.reload()
+      await b.reload()
+      await expect(a.getByTestId('assistant-page')).toBeVisible()
+      await expect(b.getByTestId('assistant-page')).toBeVisible()
+      expect(await spoken(a)).toEqual([])
+      expect(await spoken(b)).toEqual([])
+      expect(pushes.length).toBe(delivered)
+    } finally {
+      await a.close()
+      await b.close()
+    }
+  })
+}

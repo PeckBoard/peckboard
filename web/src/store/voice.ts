@@ -62,7 +62,12 @@ import {
 import { mediaAudible, pauseAllMedia } from '../media/playback'
 import { setActiveAssistantId } from '../voice/activeAssistant'
 import { addressedAssistant, addressedEveryone } from '../voice/assistantName'
-import { claimSpeakerFallback, speakerNotice, type SpeakerResult } from '../voice/speakerOutput'
+import {
+  claimSpeakerFallback,
+  speakerClipCount,
+  speakerNotice,
+  type SpeakerResult,
+} from '../voice/speakerOutput'
 
 /** How long a stream stalled inside a pronunciation hint is waited on
  *  before the tail is spoken anyway (with the hint's bare word). */
@@ -759,7 +764,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     speakingNow = false
     currentUtterance = null
     set({ speakingText: '' })
-    for (const clip of result.clips.slice(0, result.played_clips + (result.ambiguous_clips ?? 0)))
+    if (!result.clips && result.spoken_text) rememberSpoken(result.spoken_text)
+    for (const clip of (result.clips ?? []).slice(
+      0,
+      result.played_clips + (result.ambiguous_clips ?? 0),
+    ))
       rememberSpoken(clip)
     const notice = speakerNotice(result)
     if (result.played) {
@@ -768,7 +777,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       return
     }
     const fallbackFrom = result.played_clips + (result.ambiguous_clips ?? 0)
-    if (fallbackFrom >= result.clips.length) {
+    if (fallbackFrom >= speakerClipCount(result)) {
       if (notice) showNotice(notice)
       pump()
       return
@@ -1391,7 +1400,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         pendingSpeakerReplies.set(replyId, speakGen)
         const clips = Array.isArray(ev.data.clips) ? (ev.data.clips as string[]) : []
         speakingNow = true
-        currentUtterance = clips.join(' ')
+        currentUtterance =
+          clips.length > 0
+            ? clips.join(' ')
+            : typeof ev.data.preview === 'string'
+              ? ev.data.preview
+              : ''
         pauseAllMedia()
         stopThinking('server sending reply to speaker')
         set({ speakingText: stripPronunciationHints(currentUtterance) })
