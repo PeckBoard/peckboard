@@ -86,7 +86,9 @@ pub fn policy(tool: &str, args: &Value) -> ToolPolicy {
         "skill_set_enabled" => Some(ActionKind::SetEnabled.class()),
         "skill_publish" => Some(ActionKind::Publish.class()),
         "skills_hub" => match action {
-            "install" | "create_source" | "accept_request" => Some(ActionKind::Install.class()),
+            "install" | "create_source" | "accept_request" | "fork" => {
+                Some(ActionKind::Install.class())
+            }
             "delete" | "uninstall" | "delete_source" | "close_merge_request" => {
                 Some(ActionKind::RemoveSkill.class())
             }
@@ -643,6 +645,10 @@ mod tests {
         assert_eq!(
             policy("assistant_hub", &json!({"action": "preview"})),
             ToolPolicy::Free
+        );
+        assert_eq!(
+            policy("skills_hub", &json!({"action": "fork", "params": {}})),
+            ToolPolicy::Gated
         );
         assert_eq!(
             policy(

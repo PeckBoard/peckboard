@@ -45,16 +45,11 @@ fn array(description: &str) -> Value {
     json!({ "type": "array", "description": description })
 }
 
-fn action(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    let params_required = !required.is_empty();
-    let mut params = json!({
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false,
-    });
-    if params_required {
-        params["required"] = json!(required);
-    }
+fn action_from_schema(name: &str, description: &str, params: Value) -> Value {
+    let params_required = params
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| !required.is_empty());
     let mut branch = json!({
         "type": "object",
         "description": description,
@@ -69,6 +64,30 @@ fn action(name: &str, description: &str, properties: Value, required: &[&str]) -
         branch["required"] = json!(["action", "params"]);
     }
     branch
+}
+
+fn action(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let mut params = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false,
+    });
+    if !required.is_empty() {
+        params["required"] = json!(required);
+    }
+    action_from_schema(name, description, params)
+}
+
+fn legacy_action(name: &str, legacy_name: &str, definitions: &[McpToolDef]) -> Value {
+    let definition = definitions
+        .iter()
+        .find(|definition| definition.name == legacy_name)
+        .unwrap_or_else(|| panic!("missing legacy MCP schema for {legacy_name}"));
+    action_from_schema(
+        name,
+        &definition.description,
+        definition.input_schema.clone(),
+    )
 }
 
 fn grouped(name: &str, description: &str, actions: Vec<Value>) -> McpToolDef {
@@ -100,34 +119,127 @@ fn grouped(name: &str, description: &str, actions: Vec<Value>) -> McpToolDef {
 }
 
 pub(super) fn skills(actions: &[&str], description: &str) -> McpToolDef {
-    McpToolDef {
-        name: "skills_hub".into(),
-        description: description.into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "action": { "type": "string", "enum": actions },
-                "params": {
-                    "type": "object",
-                    "description": "Fields for the selected action; aliases use the same fields as the corresponding skill_* tool.",
-                    "properties": {
-                        "kind": {
+    let legacy = super::skills::tool_definitions();
+    let branches = actions
+        .iter()
+        .map(|name| match *name {
+            "list" => legacy_action(name, "skill_list", &legacy),
+            "browse" => {
+                let definition = legacy
+                    .iter()
+                    .find(|definition| definition.name == "skill_search")
+                    .expect("missing legacy MCP schema for skill_search");
+                let mut params = definition.input_schema.clone();
+                params["properties"]["kind"] = json!({
+                    "type": "string",
+                    "enum": ["skill", "assistant", "memory"],
+                    "description": "Catalog type; defaults to skill.",
+                });
+                action_from_schema(name, &definition.description, params)
+            }
+            "get" => legacy_action(name, "skill_get", &legacy),
+            "create" => legacy_action(name, "skill_create", &legacy),
+            "update" => legacy_action(name, "skill_update", &legacy),
+            "delete" => legacy_action(name, "skill_delete", &legacy),
+            "install" => legacy_action(name, "skill_subscribe", &legacy),
+            "uninstall" => legacy_action(name, "skill_unsubscribe", &legacy),
+            "set_version" => legacy_action(name, "skill_set_version", &legacy),
+            "set_enabled" => action(
+                name,
+                "Enable or disable an installed skill.",
+                json!({
+                    "skill": string("Installed skill id or name."),
+                    "enabled": boolean("Whether the skill is enabled."),
+                }),
+                &["skill", "enabled"],
+            ),
+            "publish" => legacy_action(name, "skill_publish", &legacy),
+            "requests" => action(
+                name,
+                "List pending marketplace install requests.",
+                json!({ "cached": boolean("Use cached request data when available.") }),
+                &[],
+            ),
+            "request" => action(
+                name,
+                "Read one marketplace install request.",
+                json!({ "request": string("Install request id.") }),
+                &["request"],
+            ),
+            "accept_request" => action(
+                name,
+                "Accept and install a marketplace request.",
+                json!({
+                    "request": string("Install request id."),
+                    "choices": {
+                        "type": "object",
+                        "description": "Skill name to keep or take for versions that differ.",
+                        "additionalProperties": {
                             "type": "string",
-                            "enum": ["skill", "assistant", "memory"],
-                            "description": "Catalog type for browse; defaults to skill.",
+                            "enum": ["keep", "take"],
                         },
-                        "q": string("Optional text search for browse."),
-                        "source_id": string("Optional local, team, or public source id."),
-                        "category": string("Optional marketplace category id."),
-                        "works_with": string("Optional works-with id; entries marked any also match."),
                     },
-                    "additionalProperties": true,
-                },
-            },
-            "required": ["action"],
-            "additionalProperties": false,
-        }),
-    }
+                    "assistant_name": string("Optional name for an assistant from the bundle."),
+                    "assistant_id": string("Optional assistant that receives a memory item."),
+                }),
+                &["request"],
+            ),
+            "decline_request" => action(
+                name,
+                "Decline a marketplace install request.",
+                json!({ "request": string("Install request id.") }),
+                &["request"],
+            ),
+            "sources" => legacy_action(name, "skill_source_list", &legacy),
+            "create_source" => action(
+                name,
+                "Create a public catalog or team Git skill source.",
+                json!({
+                    "kind": enum_string("Source kind.", &["public", "team"]),
+                    "name": string("Source name."),
+                    "url": string("Public index URL or team Git URL."),
+                    "branch": string("Optional Git branch; defaults to main."),
+                    "secret_ref": string("Optional ssh_key:<id> or env:<NAME> credential reference."),
+                }),
+                &["kind", "name", "url"],
+            ),
+            "delete_source" => action(
+                name,
+                "Delete a skill source and its installed entries.",
+                json!({ "source": string("Source id.") }),
+                &["source"],
+            ),
+            "set_source_team" => action(
+                name,
+                "Attach a skill source to a team, or clear its team.",
+                json!({
+                    "source": string("Source id."),
+                    "team_id": string("Team id; omit to clear the team."),
+                }),
+                &["source"],
+            ),
+            "sync_source" => legacy_action(name, "skill_source_sync", &legacy),
+            "fork" => legacy_action(name, "skill_fork", &legacy),
+            "sync_fork" => legacy_action(name, "skill_sync_fork", &legacy),
+            "history" => legacy_action(name, "skill_history", &legacy),
+            "diff" => legacy_action(name, "skill_diff", &legacy),
+            "merge_requests" => legacy_action(name, "skill_merge_request_list", &legacy),
+            "merge_request" => legacy_action(name, "skill_merge_request_get", &legacy),
+            "create_merge_request" => {
+                legacy_action(name, "skill_merge_request_create", &legacy)
+            }
+            "comment_merge_request" => {
+                legacy_action(name, "skill_merge_request_comment", &legacy)
+            }
+            "merge" => legacy_action(name, "skill_merge_request_merge", &legacy),
+            "close_merge_request" => {
+                legacy_action(name, "skill_merge_request_close", &legacy)
+            }
+            unknown => panic!("missing skills_hub schema for action {unknown}"),
+        })
+        .collect();
+
+    grouped("skills_hub", description, branches)
 }
 
 pub(super) fn assistant(description: &str) -> McpToolDef {
@@ -596,9 +708,26 @@ pub(super) fn team(description: &str) -> McpToolDef {
 mod tests {
     use super::*;
 
+    fn grouped_definition(name: &str) -> McpToolDef {
+        super::super::hub_parity::tool_definitions()
+            .into_iter()
+            .find(|definition| definition.name == name)
+            .unwrap()
+    }
+
+    fn branch<'a>(definition: &'a McpToolDef, action: &str) -> &'a Value {
+        definition.input_schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["properties"]["action"]["const"] == action)
+            .unwrap()
+    }
+
     #[test]
     fn grouped_schemas_expose_every_action_payload() {
         for definition in [
+            grouped_definition("skills_hub"),
             assistant("wait for the user"),
             memory("wait for the user"),
             team("wait for the user"),
@@ -606,6 +735,7 @@ mod tests {
             let branches = definition.input_schema["oneOf"].as_array().unwrap();
             assert!(!branches.is_empty(), "{}", definition.name);
             let expected = match definition.name.as_str() {
+                "skills_hub" => 30,
                 "assistant_hub" => 21,
                 "memory_hub" => 10,
                 "team_hub" => 22,
@@ -622,27 +752,83 @@ mod tests {
         }
 
         let assistant = assistant("wait for the user");
-        let delete = assistant.input_schema["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|branch| branch["properties"]["action"]["const"] == "delete_assistant")
-            .unwrap();
+        let delete = branch(&assistant, "delete_assistant");
         assert_eq!(
             delete["properties"]["params"]["required"],
             json!(["assistant", "keep_memory"])
         );
 
         let team = team("wait for the user");
-        let approve = team.input_schema["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|branch| branch["properties"]["action"]["const"] == "approve_request")
-            .unwrap();
+        let approve = branch(&team, "approve_request");
         assert_eq!(
             approve["properties"]["params"]["properties"]["role"]["enum"],
             json!(["member", "admin"])
+        );
+    }
+
+    #[test]
+    fn skills_schema_exposes_all_actions_and_required_fields() {
+        const ACTIONS: &[&str] = &[
+            "list",
+            "browse",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "install",
+            "uninstall",
+            "set_version",
+            "set_enabled",
+            "publish",
+            "requests",
+            "request",
+            "accept_request",
+            "decline_request",
+            "sources",
+            "create_source",
+            "delete_source",
+            "set_source_team",
+            "sync_source",
+            "fork",
+            "sync_fork",
+            "history",
+            "diff",
+            "merge_requests",
+            "merge_request",
+            "create_merge_request",
+            "comment_merge_request",
+            "merge",
+            "close_merge_request",
+        ];
+        let definition = grouped_definition("skills_hub");
+        let actual: Vec<&str> = definition.input_schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| branch["properties"]["action"]["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, ACTIONS);
+
+        for (name, required) in [
+            ("create", json!(["name", "body"])),
+            ("install", json!(["name"])),
+            ("set_enabled", json!(["skill", "enabled"])),
+            ("request", json!(["request"])),
+            ("create_source", json!(["kind", "name", "url"])),
+            ("diff", json!(["name", "from", "to"])),
+            ("comment_merge_request", json!(["id", "body"])),
+        ] {
+            let branch = branch(&definition, name);
+            assert_eq!(
+                branch["properties"]["params"]["required"], required,
+                "{name}"
+            );
+            assert_eq!(branch["required"], json!(["action", "params"]), "{name}");
+        }
+
+        assert_eq!(
+            branch(&definition, "browse")["properties"]["params"]["properties"]["kind"]["enum"],
+            json!(["skill", "assistant", "memory"])
         );
     }
 }
