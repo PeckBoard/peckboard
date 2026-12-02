@@ -198,7 +198,7 @@ export default defineConfig({
           {
             command: `${TEAM_HUB_BIN} --http-only --listen 127.0.0.1:${TEAM_HUB_PORT} --data-dir ${TEAM_HUB_DATA} --new-key-pow-bits 4 --domain team.test`,
             url: `${TEAM_HUB_URL}/`,
-            reuseExistingServer: !process.env.CI,
+            reuseExistingServer: false,
             timeout: 30_000,
             stdout: 'pipe' as const,
             stderr: 'pipe' as const,
@@ -232,7 +232,10 @@ export default defineConfig({
       // PECKBOARD_TEAM_HUB_URL points Settings → Marketplace → Teams at the local hub
       // (teams.spec.ts); harmless when no hub runs.
       command: `PECKBOARD_DATA_DIR=${DATA_DIR} PECKBOARD_BOOTSTRAP_USERNAME=${E2E_USER} PECKBOARD_BOOTSTRAP_PASSWORD=${E2E_PASS} PECKBOARD_PREINSTALL_PLUGINS=all PECKBOARD_CLAUDE_MODEL_DISCOVERY=0 PECKBOARD_TTS_DOWNLOAD=0 PECKBOARD_GITHUB_TOKEN=e2e-stub-token PECKBOARD_GITHUB_API_BASE=http://127.0.0.1:${GITHUB_STUB_PORT} PECKBOARD_SKILLS_INDEX_URL=http://127.0.0.1:${SKILLS_STUB_PORT}/index.json PECKBOARD_MIRROR_TEST_ENDPOINTS=1 PECKBOARD_ACME_TEST=1 PECKBOARD_DEV_RELAY_CERT=${RELAY_STATE_DIR}/dev-cert.der PECKBOARD_DEV_LINK_TTL_SECS=3600 PECKBOARD_TEAM_HUB_URL=${TEAM_HUB_URL} PECKBOARD_E2E_ROUTE_LOG=${ROUTE_LOG} ${SERVER_BIN} --port ${PORT} --https-port ${HTTPS_PORT} --host 127.0.0.1`,
-      reuseExistingServer: !process.env.CI,
+      // Wait for HTTPS too: an HTTP bind alone does not prove TLS startup succeeded.
+      url: `https://127.0.0.1:${HTTPS_PORT}/api/health`,
+      ignoreHTTPSErrors: true,
+      reuseExistingServer: false,
       timeout: 60_000,
       stdout: 'pipe',
       stderr: 'pipe',

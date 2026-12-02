@@ -157,6 +157,66 @@ pub fn seed_models() -> serde_json::Value {
             "display_name": "Mock: block",
             "capabilities": ["mock", "interactive"],
             "tier": 2
+        },
+        {
+            "id": "todo",
+            "display_name": "Mock: to-do list",
+            "capabilities": ["mock", "tools"],
+            "tier": 2
+        },
+        {
+            "id": "resume-error",
+            "display_name": "Mock: rejected conversation resume",
+            "capabilities": ["mock"],
+            "tier": 1
+        },
+        {
+            "id": "screenshot",
+            "display_name": "Mock: tool screenshot",
+            "capabilities": ["mock", "tools"],
+            "tier": 2
+        },
+        {
+            "id": "diff",
+            "display_name": "Mock: file diff",
+            "capabilities": ["mock", "tools"],
+            "tier": 2
+        },
+        {
+            "id": "thinking",
+            "display_name": "Mock: thinking",
+            "capabilities": ["mock", "reasoning"],
+            "tier": 2
+        },
+        {
+            "id": "auth-error",
+            "display_name": "Mock: authentication failure",
+            "capabilities": ["mock"],
+            "tier": 1
+        },
+        {
+            "id": "auth-error-once",
+            "display_name": "Mock: one-time authentication failure",
+            "capabilities": ["mock"],
+            "tier": 1
+        },
+        {
+            "id": "background",
+            "display_name": "Mock: background tasks",
+            "capabilities": ["mock", "tools"],
+            "tier": 2
+        },
+        {
+            "id": "context-overflow",
+            "display_name": "Mock: context overflow",
+            "capabilities": ["mock"],
+            "tier": 1
+        },
+        {
+            "id": "tasks",
+            "display_name": "Mock: task updates",
+            "capabilities": ["mock", "tools"],
+            "tier": 2
         }
     ])
 }

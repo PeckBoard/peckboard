@@ -57,15 +57,26 @@ static RECOVERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new
 /// replay snapshot this needs) and of the queue drain that delivers the
 /// replay.
 pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessCompletion) {
-    if completion.turn_end_only {
+    if completion.turn_end_only
+        || (!completion.completed && completion.error_kind != Some(CrashKind::ContextOverflow))
+    {
         return;
     }
-    let session_id = completion.session_id.as_str();
+
+    let lock = state
+        .session_manager
+        .lock_session(&completion.session_id)
+        .await;
+    let Some(replay) = state
+        .session_manager
+        .dispatched_turn_for_completion(&lock, completion.run_id)
+        .await
+    else {
+        return;
+    };
+    let session_id = lock.session_id();
     if completion.completed {
         RECOVERED.lock().await.remove(session_id);
-        return;
-    }
-    if completion.error_kind != Some(CrashKind::ContextOverflow) {
         return;
     }
 
@@ -97,7 +108,6 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
     }
 
     let model = session.model.clone().unwrap_or_else(|| "default".into());
-    let replay = state.session_manager.last_dispatched_turn(session_id).await;
     let events = match state.db.list_events_by_session(session_id, None).await {
         Ok(evs) => evs,
         Err(e) => {
@@ -108,13 +118,11 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
 
     // The failed message is replayed as the user's message, so leave it out
     // of the history: the model would otherwise read it twice.
-    let cut = replay.as_ref().and_then(|r| {
-        let want = r.text.trim();
-        events
-            .iter()
-            .rposition(|e| e.kind == "user" && handover::event_text(&e.data).trim() == want)
-            .or_else(|| events.iter().rposition(|e| e.kind == "user"))
-    });
+    let want = replay.text.trim();
+    let cut = events
+        .iter()
+        .rposition(|e| e.kind == "user" && handover::event_text(&e.data).trim() == want)
+        .or_else(|| events.iter().rposition(|e| e.kind == "user"));
     let history = match cut {
         Some(i) => &events[..i],
         None => &events[..],
@@ -177,7 +185,6 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
         "Context overflow: restarting the conversation fresh with the transcript carried over"
     );
 
-    let Some(replay) = replay else { return };
     // Queue rather than dispatch: the listener's drain runs next under the
     // session lock — the one path allowed to decide "is running → spawn" —
     // and injects the parked transcript at delivery.
@@ -242,15 +249,39 @@ async fn append_event(
 mod tests {
     use super::*;
 
-    fn completion(sid: &str, completed: bool, kind: Option<CrashKind>) -> ProcessCompletion {
+    fn completion(
+        sid: &str,
+        run_id: u64,
+        completed: bool,
+        kind: Option<CrashKind>,
+    ) -> ProcessCompletion {
         ProcessCompletion {
             session_id: sid.into(),
             completed,
             error: kind.map(|_| "Prompt is too long".to_string()),
             error_kind: kind,
-            run_id: 1,
+            run_id,
             turn_end_only: false,
         }
+    }
+
+    async fn dispatch(state: &Arc<AppState>, sid: &str) -> u64 {
+        let manager = &state.session_manager;
+        let lock = manager.lock_session(sid).await;
+        let session = state.db.get_session(sid).await.unwrap().unwrap();
+        let config =
+            crate::worker::orchestrator::queued_resume_config(state, &session, None, None).await;
+        manager
+            .send_message_locked(
+                &lock,
+                crate::provider::message::UserMessage::from_text("now the tests"),
+                &state.db,
+                &state.broadcaster,
+                config,
+            )
+            .await
+            .unwrap();
+        manager.last_dispatched_turn(sid).await.unwrap().run_id
     }
 
     async fn kinds(state: &AppState, sid: &str) -> Vec<String> {
@@ -271,6 +302,7 @@ mod tests {
     async fn overflow_resets_once_per_streak() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::auth::middleware::tests::test_state(dir.path());
+        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
         let ts = chrono::Utc::now().to_rfc3339();
         state
             .db
@@ -288,22 +320,11 @@ mod tests {
                 id: "ovf".into(),
                 name: "Chat".into(),
                 folder_id: "f1".into(),
-                model: Some("claude:opus".into()),
+                model: Some("mock:echo".into()),
                 created_at: ts.clone(),
                 last_activity: ts,
                 ..Default::default()
             })
-            .await
-            .unwrap();
-        state
-            .db
-            .update_session(
-                "ovf",
-                UpdateSession {
-                    conversation_id: Some(Some("conv-1".into())),
-                    ..Default::default()
-                },
-            )
             .await
             .unwrap();
         for (kind, text) in [
@@ -318,24 +339,64 @@ mod tests {
                 .unwrap();
         }
 
-        // Not an overflow: untouched.
-        handle_completion(
-            &state,
-            &completion("ovf", false, Some(CrashKind::RateLimit)),
-        )
-        .await;
-        let s = state.db.get_session("ovf").await.unwrap().unwrap();
-        assert_eq!(s.conversation_id.as_deref(), Some("conv-1"));
+        let stale_run = dispatch(&state, "ovf").await;
+        let run = dispatch(&state, "ovf").await;
+        let current = state.db.get_session("ovf").await.unwrap().unwrap();
+        assert!(current.conversation_id.is_some());
 
         handle_completion(
             &state,
-            &completion("ovf", false, Some(CrashKind::ContextOverflow)),
+            &completion("ovf", stale_run, false, Some(CrashKind::ContextOverflow)),
+        )
+        .await;
+        crate::provider::resume_recovery::handle_completion(
+            &state,
+            &completion("ovf", stale_run, false, Some(CrashKind::ResumeFailed)),
+        )
+        .await;
+        crate::provider::auth_recovery::handle_completion(
+            &state,
+            &completion("ovf", stale_run, false, Some(CrashKind::AuthExpired)),
+        )
+        .await;
+        crate::provider::auth_recovery::handle_completion(
+            &state,
+            &completion("ovf", stale_run, true, None),
+        )
+        .await;
+        let session = state.db.get_session("ovf").await.unwrap().unwrap();
+        assert_eq!(session.conversation_id, current.conversation_id);
+        assert!(session.pending_handover_doc.is_none());
+        assert!(
+            state
+                .db
+                .list_queued_messages("ovf")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .session_manager
+                .last_dispatched_turn("ovf")
+                .await
+                .unwrap()
+                .run_id,
+            run
+        );
+
+        handle_completion(
+            &state,
+            &completion("ovf", run, false, Some(CrashKind::ContextOverflow)),
         )
         .await;
         let s = state.db.get_session("ovf").await.unwrap().unwrap();
         assert_eq!(s.conversation_id, None);
         let doc = s.pending_handover_doc.expect("transcript parked");
         assert!(doc.contains("build the parser") && doc.contains("Parser built."));
+        let queued = state.db.list_queued_messages("ovf").await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "now the tests");
         assert_eq!(
             kinds(&state, "ovf")
                 .await
@@ -346,9 +407,32 @@ mod tests {
         );
 
         // Same streak: no second reset, just the notice.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::worker::orchestrator::drain_queue_for_session(&state, "ovf"),
+        )
+        .await
+        .expect("queue drain must not acquire the session lock twice")
+        .unwrap();
+        assert!(
+            state
+                .db
+                .list_queued_messages("ovf")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let next_run = state
+            .session_manager
+            .last_dispatched_turn("ovf")
+            .await
+            .unwrap()
+            .run_id;
+        assert_ne!(next_run, run);
+        handle_completion(&state, &completion("ovf", run, true, None)).await;
         handle_completion(
             &state,
-            &completion("ovf", false, Some(CrashKind::ContextOverflow)),
+            &completion("ovf", next_run, false, Some(CrashKind::ContextOverflow)),
         )
         .await;
         let k = kinds(&state, "ovf").await;
@@ -356,10 +440,12 @@ mod tests {
         assert!(k.iter().any(|k| k == OVERFLOW_STUCK_KIND));
 
         // A clean turn ends the streak; the next overflow recovers again.
-        handle_completion(&state, &completion("ovf", true, None)).await;
+        let clean_run = dispatch(&state, "ovf").await;
+        handle_completion(&state, &completion("ovf", clean_run, true, None)).await;
+        let after_clean = dispatch(&state, "ovf").await;
         handle_completion(
             &state,
-            &completion("ovf", false, Some(CrashKind::ContextOverflow)),
+            &completion("ovf", after_clean, false, Some(CrashKind::ContextOverflow)),
         )
         .await;
         assert_eq!(

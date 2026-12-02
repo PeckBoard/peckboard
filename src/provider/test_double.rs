@@ -173,6 +173,18 @@ impl AgentProvider for NoopProvider {
 pub fn mock_model_infos() -> Vec<ModelInfo> {
     vec![
         ModelInfo {
+            id: "block".into(),
+            display_name: "Mock: block".into(),
+            capabilities: vec!["mock".into()],
+            tier: 1,
+        },
+        ModelInfo {
+            id: "ask".into(),
+            display_name: "Mock: ask".into(),
+            capabilities: vec!["mock".into()],
+            tier: 1,
+        },
+        ModelInfo {
             id: "echo".into(),
             display_name: "Mock: echo".into(),
             capabilities: vec!["mock".into()],

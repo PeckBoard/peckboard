@@ -115,6 +115,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 /// into the extensions before this middleware reads it.
 fn admin_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/api/settings/model-availability",
+            put(set_model_availability),
+        )
+        .route(
+            "/api/models/availability-history",
+            get(get_availability_history),
+        )
         .route("/api/settings/approved-commands", get(list_approved))
         .route(
             "/api/settings/approved-commands/{program}",
@@ -210,6 +218,10 @@ fn admin_router() -> Router<Arc<AppState>> {
 /// pickers — they can't loosen a security boundary or execute anything.
 fn user_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/api/settings/model-availability",
+            get(get_model_availability),
+        )
         .route("/api/settings/caveman", get(get_caveman).put(set_caveman))
         .route(
             "/api/settings/focus-mode",
@@ -237,6 +249,44 @@ fn user_router() -> Router<Arc<AppState>> {
         )
 }
 
+async fn get_model_availability(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match crate::provider::availability::AvailabilitySettings::load(&state.db).await {
+        Ok(settings) => Ok(Json(settings)),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )),
+    }
+}
+
+async fn set_model_availability(
+    State(state): State<Arc<AppState>>,
+    Json(settings): Json<crate::provider::availability::AvailabilitySettings>,
+) -> impl IntoResponse {
+    settings.validate().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+    })?;
+    settings.save(&state.db).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+    })?;
+    Ok::<_, (StatusCode, Json<serde_json::Value>)>(StatusCode::NO_CONTENT)
+}
+
+async fn get_availability_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match crate::provider::rate_limits::RateLimits::history(&state.db).await {
+        Ok(history) => Ok(Json(serde_json::json!({"history": history}))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )),
+    }
+}
 /// GET /api/settings/caveman → `{"level":"off|lite|full"}` (default "off").
 async fn get_caveman(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let db = state.db.clone();
@@ -1204,28 +1254,27 @@ async fn delete_approved(
     }
 }
 
-/// Read the hidden provider ids from the plugin store.
-/// Returns an empty set on missing/parse error (nothing hidden by default).
-pub(crate) async fn hidden_providers_for_db(db: Db) -> HashSet<String> {
+/// Read hidden-provider settings for dispatch and availability decisions.
+pub(crate) async fn load_hidden_providers(db: Db) -> anyhow::Result<HashSet<String>> {
+    #[derive(serde::Deserialize)]
+    struct HiddenProviders {
+        ids: HashSet<String>,
+    }
+
     let raw = tokio::task::spawn_blocking(move || {
         db.plugin_store_get_blocking(SETTINGS_NS, SETTINGS_COLLECTION, HIDDEN_PROVIDERS_KEY)
+            .map_err(|e| anyhow::anyhow!("{e}"))
     })
-    .await;
+    .await??;
     match raw {
-        Ok(Ok(Some(json))) => serde_json::from_str::<serde_json::Value>(&json)
-            .ok()
-            .and_then(|v| {
-                v.get("ids").and_then(|ids| ids.as_array()).map(|arr| {
-                    arr.iter()
-                        .filter_map(|id| id.as_str().map(str::to_string))
-                        .collect()
-                })
-            })
-            .unwrap_or_default(),
-        _ => HashSet::new(),
+        Some(json) => Ok(serde_json::from_str::<HiddenProviders>(&json)?.ids),
+        None => Ok(HashSet::new()),
     }
 }
 
+pub(crate) async fn hidden_providers_for_db(db: Db) -> HashSet<String> {
+    load_hidden_providers(db).await.unwrap_or_default()
+}
 /// Returns the set of hidden provider ids. Empty → nothing hidden (default).
 pub async fn hidden_providers(state: &Arc<AppState>) -> HashSet<String> {
     hidden_providers_for_db(state.db.clone()).await

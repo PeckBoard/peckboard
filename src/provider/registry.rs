@@ -178,9 +178,9 @@ pub struct ProviderInfo {
 struct RegisteredProvider {
     info: ProviderInfo,
     provider: Arc<dyn AgentProvider>,
-    /// Left out of every catalog listing (see
-    /// [`ProviderRegistry::register_catalog_hidden`]).
+    /// Left out of every catalog listing (used for Mock's demo-only mode).
     catalog_hidden: bool,
+    supports_demo_model: bool,
 }
 
 /// Registry of all available AI providers and their models.
@@ -215,21 +215,18 @@ impl ProviderRegistry {
     /// Register a provider implementation along with its metadata.
     /// Overwrites if the same ID already exists.
     pub async fn register(&self, provider: Arc<dyn AgentProvider>, info: ProviderInfo) {
-        self.register_entry(provider, info, false).await;
+        self.register_entry(provider, info, false, false).await;
     }
 
-    /// Register a provider that dispatches but is left out of every catalog
-    /// listing (`/api/models`, `list_models`, plugin listings, auth status):
-    /// the Mock plugin's demo-only mode, which exists so [`DEMO_MODEL_ID`]
-    /// runs on installs where Mock is off. Fan-out paths (`list_providers`:
-    /// interrupt, cancel, `running_provider`) still see it. A later
-    /// [`register`](Self::register) of the same id makes it listed again.
-    pub async fn register_catalog_hidden(
+    /// The bundled Mock provider accepts the private [`DEMO_MODEL_ID`]
+    /// selector in both modes. In demo-only mode it is entirely unlisted.
+    pub(crate) async fn register_mock(
         &self,
         provider: Arc<dyn AgentProvider>,
         info: ProviderInfo,
+        demo_only: bool,
     ) {
-        self.register_entry(provider, info, true).await;
+        self.register_entry(provider, info, demo_only, true).await;
     }
 
     async fn register_entry(
@@ -237,6 +234,7 @@ impl ProviderRegistry {
         provider: Arc<dyn AgentProvider>,
         info: ProviderInfo,
         catalog_hidden: bool,
+        supports_demo_model: bool,
     ) {
         let mut providers = self.providers.lock().await;
         tracing::info!(
@@ -257,6 +255,7 @@ impl ProviderRegistry {
                 info,
                 provider,
                 catalog_hidden,
+                supports_demo_model,
             },
         );
     }
@@ -466,11 +465,18 @@ impl ProviderRegistry {
     /// Same locking discipline as `list_providers_with_models`: the
     /// registry lock is released before the async provider calls.
     pub async fn provider_auth_status(&self) -> std::collections::HashMap<String, Option<bool>> {
+        self.provider_auth_status_except(&Default::default()).await
+    }
+
+    pub(crate) async fn provider_auth_status_except(
+        &self,
+        exclude: &std::collections::HashSet<String>,
+    ) -> std::collections::HashMap<String, Option<bool>> {
         let entries: Vec<(String, Arc<dyn AgentProvider>)> = {
             let providers = self.providers.lock().await;
             providers
                 .values()
-                .filter(|r| !r.catalog_hidden)
+                .filter(|r| !r.catalog_hidden && !exclude.contains(&r.info.id))
                 .map(|r| (r.info.id.clone(), r.provider.clone()))
                 .collect()
         };
@@ -479,6 +485,37 @@ impl ProviderRegistry {
             out.insert(id, provider.auth_configured().await);
         }
         out
+    }
+
+    /// Return the listed dispatch catalog, cached metadata for excluded
+    /// providers, and whether the private demo selector is registered.
+    /// Excluded providers and the demo-only provider are never probed here.
+    pub(crate) async fn dispatch_catalog(
+        &self,
+        exclude: &std::collections::HashSet<String>,
+    ) -> (Vec<ProviderInfo>, Vec<ProviderInfo>, bool) {
+        let (entries, demo_registered) = {
+            let providers = self.providers.lock().await;
+            let entries: Vec<_> = providers
+                .values()
+                .map(|r| (r.info.clone(), r.provider.clone(), r.catalog_hidden))
+                .collect();
+            let demo_registered = providers.get("mock").is_some_and(|r| r.supports_demo_model);
+            (entries, demo_registered)
+        };
+        let mut available = Vec::new();
+        let mut excluded = Vec::new();
+        for (info, provider, catalog_hidden) in entries {
+            if exclude.contains(&info.id) {
+                let cached = self.last_good.lock().unwrap().get(&info.id).cloned();
+                let models = cached.unwrap_or_else(|| info.models.clone());
+                excluded.push(ProviderInfo { models, ..info });
+            } else if !catalog_hidden {
+                let models = self.effective_models(&info, &provider).await;
+                available.push(ProviderInfo { models, ..info });
+            }
+        }
+        (available, excluded, demo_registered)
     }
 
     /// Provider candidates for auto-model resolution: id, best-effort auth
@@ -701,54 +738,6 @@ impl ProviderRegistry {
         }
     }
 
-    /// The model a card's run dispatches on, given the card's `model` and
-    /// whether its auto-switch is on. `model` itself while its account has
-    /// quota ([`Self::rate_limits`]). With the account held and auto-switch
-    /// ON: the same base model on another available account of the same
-    /// provider, then another model of that provider
-    /// ([`Self::alternate_model`]), then another provider's pool model
-    /// ([`Self::review_model`]) — never a held account. `None` when the
-    /// account is held and auto-switch is OFF or nothing else is available:
-    /// the caller waits for the reset instead of switching.
-    pub async fn dispatchable_model(
-        &self,
-        model: &str,
-        autoswitch: bool,
-        hidden: &std::collections::HashSet<String>,
-    ) -> Option<String> {
-        let now = chrono::Utc::now();
-        if !self.rate_limits.is_limited(Some(model), now) {
-            return Some(model.to_string());
-        }
-        if !autoswitch {
-            return None;
-        }
-        let (provider_id, rest) = Self::parse_model_id(model, "claude");
-        if !hidden.contains(&provider_id) {
-            let entry = {
-                let providers = self.providers.lock().await;
-                providers
-                    .get(provider_id.as_str())
-                    .map(|r| (r.info.clone(), r.provider.clone()))
-            };
-            if let Some((info, provider)) = entry {
-                let models = self.effective_models(&info, &provider).await;
-                let other_account = models
-                    .iter()
-                    .map(|m| format!("{provider_id}:{}", m.id))
-                    .find(|id| {
-                        same_base_model(id, &rest) && !self.rate_limits.is_limited(Some(id), now)
-                    });
-                if let Some(id) = other_account {
-                    return Some(id);
-                }
-                if let Some(id) = self.alternate_model(&provider_id, None, model).await {
-                    return Some(id);
-                }
-            }
-        }
-        self.review_model(hidden, model, None, 0).await
-    }
     /// If no prefix, uses the default provider.
     pub fn parse_model_id(model_id: &str, default_provider: &str) -> (String, String) {
         match model_id.split_once(':') {

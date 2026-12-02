@@ -23,6 +23,13 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use diesel::prelude::*;
+use diesel::sqlite::SqliteConnection;
+
+use crate::db::events::insert_event_next_seq;
+use crate::db::models::{NewQueuedMessage, QueuedMessage, Session, UpdateSession};
+use crate::db::schema::{events, queued_messages, sessions};
+use crate::provider::availability::{FailoverPolicy, ModelRequirements, canonical};
 
 use crate::db::Db;
 use crate::db::models::Event;
@@ -43,43 +50,37 @@ pub const LIMIT_RESUMED_KIND: &str = "limit-resumed";
 /// Completion-listener entry point. Called for every settled turn, before
 /// auth recovery (which drops the replay snapshot this needs).
 pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessCompletion) {
-    if completion.turn_end_only || completion.error_kind != Some(CrashKind::RateLimit) {
+    let reason = completion.error.as_deref().unwrap_or("");
+    if completion.turn_end_only
+        || (completion.error_kind != Some(CrashKind::RateLimit)
+            && !crate::provider::rate_limits::is_capacity_failure(reason))
+    {
         return;
     }
-    let session_id = &completion.session_id;
+    let manager = &state.session_manager;
+    let lock = manager.lock_session(&completion.session_id).await;
+    let session_id = lock.session_id();
+    let Some(replay) = manager
+        .take_dispatched_turn_for_completion(&lock, completion.run_id)
+        .await
+    else {
+        return;
+    };
     let Ok(Some(session)) = state.db.get_session(session_id).await else {
         return;
     };
-    let replay = state.session_manager.last_dispatched_turn(session_id).await;
-    // The turn's own model id when there is one: it carries the account the
-    // turn actually ran on.
-    let model = replay
-        .as_ref()
-        .map(|t| t.model.clone())
-        .or_else(|| session.model.clone());
-    let reason = completion.error.as_deref().unwrap_or("");
+    let model = Some(replay.model.as_str());
     let until = state
         .provider_registry
         .rate_limits
-        .note(model.as_deref(), reason, Utc::now());
-    // The voice relay gate waits for exactly this hold: it can't look it up
-    // by `session.model`, which may name no model at all.
-    crate::service::voice_gate::note_limit_hold(
-        session_id,
-        model.as_deref(),
-        session.model.as_deref(),
-    );
+        .note_failure(&state.db, session_id, model, reason, Utc::now())
+        .await;
+    // The voice relay gate waits on the model that actually ran.
+    crate::service::voice_gate::note_limit_hold(session_id, model, session.model.as_deref());
 
     if session.is_worker || session.parent_session_id.is_some() {
         return;
     }
-    let Some(replay) = replay else {
-        tracing::warn!(
-            session_id = %session_id,
-            "Turn hit a usage limit but no dispatched turn was recorded; nothing to replay"
-        );
-        return;
-    };
     // A provider that keeps its child alive across the failed turn would
     // take the replay straight back into a process that already gave up.
     crate::provider::manager::terminate_after_turn_via_registry(
@@ -104,6 +105,13 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
         );
         return;
     }
+    if !is_voice {
+        match try_safe_failover(state, &session, &replay).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(session_id, "Automatic failover unavailable: {e}"),
+        }
+    }
     if let Err(e) = park_turn(state, session_id, &replay, until, reason).await {
         tracing::error!(session_id = %session_id, "Failed to park a turn after a usage limit: {e}");
         // Relays that would have waited in that turn go back to the gate.
@@ -118,8 +126,199 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
     );
 }
 
-/// Persist the turn in the durable queue so it survives a restart and is
-/// delivered by the ordinary drain once the park lifts.
+const MAX_FAILOVER_ATTEMPTS: u8 = 3;
+
+async fn try_safe_failover(
+    state: &Arc<AppState>,
+    session: &Session,
+    replay: &DispatchedTurn,
+) -> anyhow::Result<bool> {
+    let session_id = &session.id;
+    let review = session.expert_kind.as_deref() == Some(crate::service::doc_reviews::EXPERT_KIND);
+    if !review
+        && crate::provider::availability::AvailabilitySettings::load(&state.db)
+            .await?
+            .policy()
+            == FailoverPolicy::Disabled
+    {
+        return Ok(false);
+    }
+    let snapshot = state
+        .provider_registry
+        .availability_snapshot(&state.db)
+        .await?;
+    let policy = if review {
+        FailoverPolicy::Review
+    } else {
+        snapshot.settings.policy()
+    };
+    if policy == FailoverPolicy::Disabled {
+        return Ok(false);
+    }
+    let events = state.db.list_events_by_session(session_id, None).await?;
+    let unsafe_turn = events
+        .iter()
+        .filter(|ev| ev.seq > replay.after_seq)
+        .any(|ev| {
+            matches!(
+                ev.kind.as_str(),
+                "agent-tool-start"
+                    | "agent-tool-end"
+                    | "tool-start"
+                    | "tool-end"
+                    | "file-diff"
+                    | "file-shared"
+                    | "question"
+                    | "todo"
+            ) || (ev.kind == "agent-text"
+                && !crate::provider::rate_limits::is_limit_stop(&crate::handover::event_text(
+                    &ev.data,
+                )))
+        });
+    if unsafe_turn || replay.failover_attempts >= MAX_FAILOVER_ATTEMPTS {
+        let message = if unsafe_turn {
+            "This turn produced output or tool activity. Switch models with context to continue safely."
+        } else {
+            "This turn reached the automatic failover limit. Switch models with context to continue."
+        };
+        append_marker(
+            state,
+            session_id,
+            "model-unavailable",
+            serde_json::json!({
+                "model": replay.model, "manual_switch_required": true, "message": message,
+            }),
+        )
+        .await;
+        return Ok(true);
+    }
+
+    let requirements = ModelRequirements {
+        tools: replay.requires_tools,
+        images: replay.requires_images,
+        reasoning: replay.effort.is_some(),
+    };
+    let target = match snapshot.resolve_with_requirements(
+        &state.provider_registry,
+        &replay.model,
+        policy,
+        requirements,
+    ) {
+        Ok(target) if target != canonical(&replay.model) => target,
+        _ => return Ok(false),
+    };
+    let history: Vec<_> = events
+        .into_iter()
+        .filter(|ev| ev.seq <= replay.after_seq)
+        .collect();
+    let cut = history
+        .iter()
+        .rposition(|ev| {
+            ev.kind == "user" && crate::handover::event_text(&ev.data) == replay.input_text
+        })
+        .filter(|index| {
+            history[*index + 1..]
+                .iter()
+                .all(|event| event.kind != "handover")
+        })
+        .unwrap_or(history.len());
+    let transcript = crate::handover::trim_transcript_to_tokens(
+        &crate::handover::build_recovery_transcript(&history[..cut]),
+        crate::handover::context_window_for(&target) / 2,
+    );
+    let handover = serde_json::json!({
+        "from": replay.model, "to": target, "doc": transcript,
+        "compaction": false, "recovery": true, "automatic_failover": true,
+    });
+    let failover = serde_json::json!({
+        "from": replay.model, "to": target, "trigger": "failure_before_side_effects",
+    });
+    let mut retry = replay.clone();
+    retry.model = target.clone();
+    retry.text.clone_from(&replay.input_text);
+    retry.failover_attempts += 1;
+    let id = session_id.to_owned();
+    let (updated, handover, failover, row, parked) = state
+        .db
+        .with_conn(move |conn| {
+            conn.transaction(|conn| {
+                let updated = diesel::update(sessions::table.find(&id))
+                    .set((
+                        UpdateSession {
+                            model: Some(Some(target)),
+                            conversation_id: Some(None),
+                            pending_handover_doc: Some(
+                                (!transcript.is_empty()).then_some(transcript),
+                            ),
+                            context_reset_ts: Some(Some(Utc::now().timestamp_millis())),
+                            pending_plan_review: retry.pending_plan_review.then_some(true),
+                            ..Default::default()
+                        },
+                        retry
+                            .pending_doc_review
+                            .as_ref()
+                            .map(|id| sessions::pending_doc_review.eq(id)),
+                    ))
+                    .returning(Session::as_returning())
+                    .get_result(conn)?;
+                let handover = insert_event_next_seq(conn, &id, "handover", &handover.to_string())?;
+                let failover =
+                    insert_event_next_seq(conn, &id, "model-failover", &failover.to_string())?;
+                let (row, parked) = insert_parked_retry(
+                    conn,
+                    &id,
+                    &retry,
+                    Utc::now(),
+                    "retrying on an available equivalent model",
+                )?;
+                Ok((updated, handover, failover, row, parked))
+            })
+        })
+        .await?;
+    broadcast_session(&state.broadcaster, &updated);
+    broadcast_event(&state.broadcaster, &handover);
+    broadcast_event(&state.broadcaster, &failover);
+    broadcast_parked(state, row, &parked);
+    Ok(true)
+}
+
+/// Persist the retry and its identity together so the recovery switch can
+/// retire exactly this row, even if the process has restarted.
+fn insert_parked_retry(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    turn: &DispatchedTurn,
+    until: DateTime<Utc>,
+    reason: &str,
+) -> anyhow::Result<(QueuedMessage, Event)> {
+    let attachment_ids = if turn.attachment_ids.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&turn.attachment_ids)?)
+    };
+    let row = diesel::insert_into(queued_messages::table)
+        .values(NewQueuedMessage {
+            session_id: session_id.to_owned(),
+            text: turn.text.clone(),
+            queued_at: Utc::now().to_rfc3339(),
+            model: Some(turn.model.clone()),
+            effort: turn.effort.clone(),
+            attachment_ids,
+            user_event_appended: true,
+        })
+        .returning(QueuedMessage::as_returning())
+        .get_result(conn)?;
+    let data = serde_json::json!({
+        "model": turn.model,
+        "until": until.to_rfc3339(),
+        "reason": reason.trim(),
+        "queue_id": row.id,
+        "failover_attempts": turn.failover_attempts,
+    });
+    let parked = insert_event_next_seq(conn, session_id, LIMIT_PARKED_KIND, &data.to_string())?;
+    Ok((row, parked))
+}
+
 async fn park_turn(
     state: &Arc<AppState>,
     session_id: &str,
@@ -127,62 +326,56 @@ async fn park_turn(
     until: DateTime<Utc>,
     reason: &str,
 ) -> anyhow::Result<()> {
-    let attachment_ids = if turn.attachment_ids.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&turn.attachment_ids).ok()
-    };
-    let row = state
+    let id = session_id.to_owned();
+    let turn = turn.clone();
+    let reason = reason.to_owned();
+    let (row, parked) = state
         .db
-        .enqueue_message(crate::db::models::NewQueuedMessage {
-            session_id: session_id.to_string(),
-            text: turn.text.clone(),
-            queued_at: Utc::now().to_rfc3339(),
-            model: Some(turn.model.clone()),
-            effort: turn.effort.clone(),
-            attachment_ids,
-            // The transcript already shows this message where the user
-            // typed it; the drain must not append a second copy.
-            user_event_appended: true,
+        .with_conn(move |conn| {
+            conn.transaction(|conn| insert_parked_retry(conn, &id, &turn, until, &reason))
         })
         .await?;
-    state.broadcaster.broadcast(WsEvent {
-        event_type: "queue".into(),
-        session_id: session_id.to_string(),
-        data: serde_json::json!({ "action": "set", "id": row.id }),
-    });
-    append_marker(
-        state,
-        session_id,
-        LIMIT_PARKED_KIND,
-        serde_json::json!({
-            "model": turn.model,
-            "until": until.to_rfc3339(),
-            "reason": reason.trim(),
-        }),
-    )
-    .await;
+    broadcast_parked(state, row, &parked);
     Ok(())
 }
 
-async fn append_marker(
-    state: &Arc<AppState>,
-    session_id: &str,
-    kind: &str,
-    data: serde_json::Value,
-) {
-    match state.db.append_event(session_id, kind, data.clone()).await {
-        Ok(ev) => state.broadcaster.broadcast(WsEvent {
-            event_type: "event".into(),
-            session_id: session_id.to_string(),
-            data: serde_json::json!({
-                "id": ev.id,
-                "seq": ev.seq,
-                "ts": ev.ts,
-                "kind": ev.kind,
-                "data": data,
-            }),
+fn broadcast_parked(state: &AppState, row: QueuedMessage, parked: &Event) {
+    state.broadcaster.broadcast(WsEvent {
+        event_type: "queue".into(),
+        session_id: row.session_id,
+        data: serde_json::json!({ "action": "set", "id": row.id }),
+    });
+    broadcast_event(&state.broadcaster, parked);
+}
+
+pub(crate) fn broadcast_event(broadcaster: &crate::ws::broadcaster::Broadcaster, event: &Event) {
+    broadcaster.broadcast(WsEvent {
+        event_type: "event".into(),
+        session_id: event.session_id.clone(),
+        data: serde_json::json!({
+            "id": event.id,
+            "seq": event.seq,
+            "ts": event.ts,
+            "kind": event.kind,
+            "data": serde_json::from_str::<serde_json::Value>(&event.data).unwrap_or_default(),
         }),
+    });
+}
+
+pub(crate) fn broadcast_session(
+    broadcaster: &crate::ws::broadcaster::Broadcaster,
+    session: &Session,
+) {
+    broadcaster.broadcast(WsEvent {
+        event_type: "session-updated".into(),
+        session_id: session.id.clone(),
+        data: serde_json::to_value(session).unwrap_or_default(),
+    });
+}
+
+async fn append_marker(state: &AppState, session_id: &str, kind: &str, data: serde_json::Value) {
+    match state.db.append_event(session_id, kind, data).await {
+        Ok(ev) => broadcast_event(&state.broadcaster, &ev),
         Err(e) => tracing::warn!(
             session_id = %session_id,
             "Failed to append the {kind} marker: {e}"
@@ -190,6 +383,154 @@ async fn append_marker(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RetiredRetry {
+    removed_id: Option<i64>,
+    resumed: Option<Event>,
+}
+
+impl RetiredRetry {
+    pub(crate) fn broadcast(
+        self,
+        broadcaster: &crate::ws::broadcaster::Broadcaster,
+        session_id: &str,
+    ) {
+        if let Some(id) = self.removed_id {
+            broadcaster.broadcast(WsEvent {
+                event_type: "queue".into(),
+                session_id: session_id.to_owned(),
+                data: serde_json::json!({ "action": "cancelled", "id": id }),
+            });
+        }
+        if let Some(resumed) = self.resumed {
+            broadcast_event(broadcaster, &resumed);
+        }
+    }
+}
+
+/// Called inside the recovery switch's database transaction, under the session lock.
+pub(crate) fn retire_parked_retry(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+) -> anyhow::Result<RetiredRetry> {
+    let markers = events::table.filter(events::session_id.eq(session_id));
+    let Some(parked) = markers
+        .clone()
+        .filter(events::kind.eq(LIMIT_PARKED_KIND))
+        .order(events::seq.desc())
+        .select(Event::as_select())
+        .first(conn)
+        .optional()?
+    else {
+        return Ok(RetiredRetry::default());
+    };
+    let data: serde_json::Value = serde_json::from_str(&parked.data)?;
+    let Some(model) = data.get("model").and_then(|value| value.as_str()) else {
+        return Ok(RetiredRetry::default());
+    };
+    let resume: Option<Event> = markers
+        .filter(events::kind.eq(LIMIT_RESUMED_KIND))
+        .filter(events::seq.gt(parked.seq))
+        .order(events::seq.desc())
+        .select(Event::as_select())
+        .first(conn)
+        .optional()?;
+    if resume.as_ref().is_some_and(|event| {
+        serde_json::from_str::<serde_json::Value>(&event.data)
+            .is_ok_and(|data| data["trigger"] == "recovery")
+    }) {
+        return Ok(RetiredRetry::default());
+    }
+    let queue_id = match data.get("queue_id") {
+        Some(value) => Some(
+            value
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("invalid parked retry identity"))?,
+        ),
+        None => {
+            ensure_legacy_retry_is_gone(conn, session_id, model, &parked)?;
+            None
+        }
+    };
+    let mut retired = RetiredRetry::default();
+    if let Some(id) = queue_id {
+        let removed = diesel::delete(
+            queued_messages::table
+                .filter(queued_messages::session_id.eq(session_id))
+                .filter(queued_messages::id.eq(id)),
+        )
+        .execute(conn)?;
+        retired.removed_id = (removed != 0).then_some(id);
+    }
+    if resume.is_none() || retired.removed_id.is_some() {
+        retired.resumed = Some(insert_event_next_seq(
+            conn,
+            session_id,
+            LIMIT_RESUMED_KIND,
+            r#"{"trigger":"recovery"}"#,
+        )?);
+    }
+    Ok(retired)
+}
+
+/// Older parks lack a durable queue id. A row in their write window
+/// could be the retry or a separate message, so require explicit removal.
+fn ensure_legacy_retry_is_gone(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    model: &str,
+    parked: &Event,
+) -> anyhow::Result<()> {
+    let end_ts: Option<i64> = events::table
+        .filter(events::session_id.eq(session_id))
+        .filter(events::kind.eq("agent-end"))
+        .filter(events::seq.lt(parked.seq))
+        .order(events::seq.desc())
+        .select(events::ts)
+        .first(conn)
+        .optional()?;
+    let Some(end_ts) = end_ts else {
+        return Ok(());
+    };
+    let queued = queued_messages::table
+        .filter(queued_messages::session_id.eq(session_id))
+        .filter(queued_messages::model.eq(model))
+        .filter(queued_messages::user_event_appended.eq(true))
+        .select(QueuedMessage::as_select())
+        .load(conn)?;
+    let possible_retry = queued.iter().any(|row| {
+        DateTime::parse_from_rfc3339(&row.queued_at).map_or(true, |ts| {
+            (end_ts..=parked.ts).contains(&ts.timestamp_millis())
+        })
+    });
+    anyhow::ensure!(
+        !possible_retry,
+        "This parked retry has no recorded queue ID. Remove the retry from the queue before switching models."
+    );
+    Ok(())
+}
+
+pub(crate) async fn queued_failover_attempts(
+    db: &Db,
+    session_id: &str,
+    rows: &[QueuedMessage],
+) -> anyhow::Result<u8> {
+    let parked = db
+        .latest_event_of_kinds(session_id, &[LIMIT_PARKED_KIND])
+        .await?;
+    let Some(parked) = parked else { return Ok(0) };
+    let data: serde_json::Value = serde_json::from_str(&parked.data)?;
+    let Some(id) = data.get("queue_id").and_then(|v| v.as_i64()) else {
+        return Ok(0);
+    };
+    if !rows.iter().any(|row| row.id == id) {
+        return Ok(0);
+    }
+    Ok(data["failover_attempts"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(u64::from(MAX_FAILOVER_ATTEMPTS)) as u8)
+}
 /// The model a session's standing park names, or `None` when the session
 /// is not parked on a limit.
 async fn parked_model(db: &Db, session_id: &str) -> Option<String> {
@@ -272,14 +613,17 @@ pub async fn release_due(state: &Arc<AppState>) {
         .await
         .unwrap_or_default();
     for session_id in queued {
-        if parked_model(&state.db, &session_id).await.is_none() {
+        let Some(model) = parked_model(&state.db, &session_id).await else {
+            continue;
+        };
+        if state
+            .provider_registry
+            .rate_limits
+            .is_limited((!model.is_empty()).then_some(model.as_str()), Utc::now())
+        {
             continue;
         }
-        // `is_holding` lifts an expired park; the drain then delivers.
-        if is_holding(state, &session_id).await {
-            continue;
-        }
-        tracing::info!(session_id = %session_id, "Usage limit reset; replaying the parked turn");
+        // The drain checks and lifts the hold while holding SessionLock.
         if let Err(e) =
             crate::worker::orchestrator::drain_queue_for_session(state, &session_id).await
         {
@@ -291,6 +635,7 @@ pub async fn release_due(state: &Arc<AppState>) {
 /// Release one session on the user's say-so: drop the hold on its model and
 /// deliver the parked turn. Returns false when the session wasn't parked.
 pub async fn retry_now(state: &Arc<AppState>, session_id: &str) -> bool {
+    let lock = state.session_manager.lock_session(session_id).await;
     let Some(model) = parked_model(&state.db, session_id).await else {
         return false;
     };
@@ -304,6 +649,7 @@ pub async fn retry_now(state: &Arc<AppState>, session_id: &str) -> bool {
         serde_json::json!({ "trigger": "manual" }),
     )
     .await;
+    drop(lock);
     if let Err(e) = crate::worker::orchestrator::drain_queue_for_session(state, session_id).await {
         tracing::warn!(session_id = %session_id, "Manual limit retry: drain failed: {e}");
     }
@@ -439,5 +785,304 @@ mod tests {
             event("agent-text", r#"{"text":"Back at work."}"#),
             event("agent-end", r#"{"status":"complete"}"#),
         ]));
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+    use crate::provider::availability::AvailabilitySettings;
+
+    #[tokio::test]
+    async fn a_failed_turn_switches_with_context_only_before_tool_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        state
+            .provider_registry
+            .register(
+                Arc::new(crate::provider::test_double::NoopProvider::new()),
+                crate::provider::registry::ProviderInfo {
+                    id: "mock".into(),
+                    display_name: "Mock".into(),
+                    models: ["echo@a", "echo@b"]
+                        .into_iter()
+                        .map(|id| crate::provider::stream::ModelInfo {
+                            id: id.into(),
+                            display_name: id.into(),
+                            capabilities: vec!["tools".into()],
+                            tier: 1,
+                        })
+                        .collect(),
+                    effort_levels: vec![],
+                    capabilities: Default::default(),
+                },
+            )
+            .await;
+        AvailabilitySettings {
+            automatic_failover: true,
+            ..Default::default()
+        }
+        .save(&state.db)
+        .await
+        .unwrap();
+        let stamp = Utc::now().to_rfc3339();
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "f".into(),
+                name: "f".into(),
+                path: dir.path().to_string_lossy().into_owned(),
+                created_at: stamp.clone(),
+            })
+            .await
+            .unwrap();
+        state.provider_registry.rate_limits.note(
+            Some("mock:echo@a"),
+            "quota exhausted",
+            Utc::now(),
+        );
+        for (id, tools, attempts, review) in [
+            ("safe", false, 0, false),
+            ("unsafe", true, 0, false),
+            ("bounded", false, MAX_FAILOVER_ATTEMPTS, false),
+            ("review", false, 0, true),
+        ] {
+            state
+                .db
+                .create_session(crate::db::models::NewSession {
+                    id: id.into(),
+                    name: id.into(),
+                    folder_id: "f".into(),
+                    model: Some("mock:echo@a".into()),
+                    expert_kind: review
+                        .then(|| crate::service::doc_reviews::EXPERT_KIND.to_owned()),
+                    created_at: stamp.clone(),
+                    last_activity: stamp.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            state
+                .db
+                .append_event(
+                    id,
+                    "agent-text",
+                    serde_json::json!({"text":"Prior context"}),
+                )
+                .await
+                .unwrap();
+            state
+                .db
+                .append_event(id, "user", serde_json::json!({"text":"continue"}))
+                .await
+                .unwrap();
+            // Earlier successful turns have their own retry budgets.
+            for _ in 0..4 {
+                state
+                    .db
+                    .append_event(id, "model-failover", serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
+            let after_seq = state.db.latest_seq(id).await.unwrap().unwrap();
+            if tools {
+                state
+                    .db
+                    .append_event(
+                        id,
+                        "agent-tool-start",
+                        serde_json::json!({"name":"run_command"}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let turn = DispatchedTurn {
+                text: "continue".into(),
+                attachment_ids: vec![],
+                model: "mock:echo@a".into(),
+                effort: None,
+                after_seq,
+                run_id: 1,
+                requires_tools: false,
+                requires_images: false,
+                failover_attempts: attempts,
+                input_text: "continue".into(),
+                pending_plan_review: false,
+                pending_doc_review: None,
+            };
+            if review {
+                AvailabilitySettings::default()
+                    .save(&state.db)
+                    .await
+                    .unwrap();
+            }
+            let session = state.db.get_session(id).await.unwrap().unwrap();
+            assert!(try_safe_failover(&state, &session, &turn).await.unwrap());
+            let session = state.db.get_session(id).await.unwrap().unwrap();
+            let queue = state.db.list_queued_messages(id).await.unwrap();
+            if tools || attempts == MAX_FAILOVER_ATTEMPTS {
+                assert_eq!(session.model.as_deref(), Some("mock:echo@a"));
+                assert!(
+                    queue.is_empty(),
+                    "an effectful turn must not be replayed automatically"
+                );
+                assert!(
+                    state
+                        .db
+                        .latest_event_of_kinds(id, &["model-unavailable"])
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            } else {
+                assert_eq!(session.model.as_deref(), Some("mock:echo@b"));
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].model.as_deref(), Some("mock:echo@b"));
+                assert!(
+                    session
+                        .pending_handover_doc
+                        .unwrap()
+                        .contains("Prior context")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_retires_only_the_parked_retry_and_ignores_its_late_completion() {
+        use crate::provider::{message::UserMessage, stream::SpawnConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let db = &state.db;
+        let manager = &state.session_manager;
+        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
+
+        let stamp = Utc::now().to_rfc3339();
+        let id = "recover";
+        let old_model = "mock:echo@old";
+        let new_model = "mock:echo@new";
+        db.create_folder(crate::db::models::NewFolder {
+            id: "f".into(),
+            name: "f".into(),
+            path: dir.path().to_string_lossy().into_owned(),
+            created_at: stamp.clone(),
+        })
+        .await
+        .unwrap();
+        db.create_session(crate::db::models::NewSession {
+            id: id.into(),
+            name: id.into(),
+            folder_id: "f".into(),
+            model: Some(old_model.into()),
+            created_at: stamp.clone(),
+            last_activity: stamp.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let config = |model: &str| SpawnConfig {
+            model: model.into(),
+            effort: None,
+            working_dir: String::new(),
+            mcp_config_path: None,
+            env: Default::default(),
+            permission_mode: None,
+            timeout_ms: None,
+            metadata: serde_json::Value::Null,
+            system_prompt_suffix: None,
+            system_prompt_override: None,
+            extra_allowed_tools: vec![],
+            extra_disallowed_tools: vec![],
+            is_worker: false,
+            is_pre_hatcher: false,
+        };
+        let first = "Keep this context";
+        db.append_event(id, "user", serde_json::json!({ "text": first }))
+            .await
+            .unwrap();
+        let lock = manager.lock_session(id).await;
+        manager
+            .send_message_locked(
+                &lock,
+                UserMessage::from_text(first),
+                db,
+                &state.broadcaster,
+                config(old_model),
+            )
+            .await
+            .unwrap();
+        let old = manager.last_dispatched_turn(id).await.unwrap();
+        drop(lock);
+        let unrelated = db
+            .enqueue_message(NewQueuedMessage {
+                session_id: id.into(),
+                text: old.text.clone(),
+                queued_at: stamp,
+                model: Some(old_model.into()),
+                effort: None,
+                attachment_ids: None,
+                user_event_appended: true,
+            })
+            .await
+            .unwrap();
+        let late = ProcessCompletion {
+            session_id: id.into(),
+            completed: false,
+            error: Some("You've hit your weekly limit".into()),
+            error_kind: Some(CrashKind::RateLimit),
+            run_id: old.run_id,
+            turn_end_only: false,
+        };
+        handle_completion(&state, &late).await;
+        let queued = db.list_queued_messages(id).await.unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].id, unrelated.id);
+
+        let recovery = crate::handover::begin_recovery(&state, id, new_model, None)
+            .await
+            .unwrap();
+        assert!(recovery.pending_handover_doc.unwrap().contains(first));
+        state.provider_registry.rate_limits.clear(Some(old_model));
+        release_due(&state).await;
+        assert!(
+            !manager
+                .drain_queued(id, db, &state.broadcaster, config(new_model), dir.path())
+                .await
+                .unwrap()
+        );
+        let remaining = db.list_queued_messages(id).await.unwrap();
+        assert_eq!(
+            remaining.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [unrelated.id]
+        );
+
+        let lock = manager.lock_session(id).await;
+        manager
+            .send_message_locked(
+                &lock,
+                UserMessage::from_text("Continue"),
+                db,
+                &state.broadcaster,
+                config(new_model),
+            )
+            .await
+            .unwrap();
+        let current = manager.last_dispatched_turn(id).await.unwrap();
+        assert!(current.text.contains(first));
+        drop(lock);
+        handle_completion(&state, &late).await;
+        assert_eq!(
+            manager.last_dispatched_turn(id).await.unwrap().run_id,
+            current.run_id
+        );
+        assert_eq!(db.list_queued_messages(id).await.unwrap().len(), 1);
+        assert!(
+            !state
+                .provider_registry
+                .rate_limits
+                .is_limited(Some(old_model), Utc::now())
+        );
     }
 }

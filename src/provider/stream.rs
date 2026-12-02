@@ -112,12 +112,18 @@ impl CrashKind {
         ]) {
             return CrashKind::ContextOverflow;
         }
+        if crate::provider::rate_limits::is_capacity_failure(&text) {
+            return CrashKind::RateLimit;
+        }
         if has(&[
             "429",
             "rate limit",
             "rate_limit",
             "too many requests",
             "quota",
+            "insufficient credits",
+            "credit balance",
+            "credits exhausted",
             "usage limit",
             // Claude subscription caps: "You've hit your weekly limit",
             // "5-hour limit reached ∙ resets 3pm", "out of extra usage".
@@ -595,6 +601,12 @@ impl ModelInfo {
             .any(|c| c.eq_ignore_ascii_case("reasoning") || c.eq_ignore_ascii_case("thinking"))
     }
 
+    /// Whether discovery explicitly advertises tool calling.
+    pub(crate) fn supports_tools(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("tools"))
+    }
     /// Whether this model is known to accept image input, from capability
     /// tags. `Some(true)` when it advertises vision (`vision`, or Kimi's
     /// `image_in`); `Some(false)` when a capability probe succeeded and

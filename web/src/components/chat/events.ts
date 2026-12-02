@@ -279,6 +279,15 @@ export type DisplayItem =
       key: string
     }
   | {
+      type: 'model-unavailable'
+      model: string
+      message: string
+      retryAt: string | null
+      active: boolean
+      ts: number
+      key: string
+    }
+  | {
       /** `doc-review-revision`: the reviewed document moved to a new
        *  version. The review lane renders its own receipt from this. */
       type: 'doc-revision'
@@ -311,6 +320,8 @@ export function displayItemSearchText(item: DisplayItem): string {
     case 'status':
     case 'system':
       return item.text
+    case 'model-unavailable':
+      return `${item.model} ${item.message}`
     case 'limit-parked':
       return item.reason
     case 'doc-revision':
@@ -554,6 +565,7 @@ interface FoldState {
   livePreHatch: number[]
   /** Index of the `limit-parked` item no `limit-resumed` has lifted yet. */
   liveLimitPark: number | null
+  liveModelUnavailable: number | null
 }
 
 function newFoldState(): FoldState {
@@ -577,6 +589,7 @@ function newFoldState(): FoldState {
     questionItems: new Map(),
     livePreHatch: [],
     liveLimitPark: null,
+    liveModelUnavailable: null,
   }
 }
 
@@ -675,6 +688,22 @@ function stepLabel(step: unknown): string | null {
 }
 function foldEvent(st: FoldState, ev: Event): void {
   const items = st.items
+  if (
+    [
+      'agent-start',
+      'handover',
+      'model-switch',
+      'model-failover',
+      'limit-parked',
+      'model-unavailable',
+      'provider-unavailable',
+    ].includes(ev.kind)
+  ) {
+    const previous = st.liveModelUnavailable === null ? null : items[st.liveModelUnavailable]
+    if (previous?.type === 'model-unavailable')
+      items[st.liveModelUnavailable!] = { ...previous, active: false }
+    st.liveModelUnavailable = null
+  }
   switch (ev.kind) {
     case 'user': {
       flushAssistant(st)
@@ -948,6 +977,47 @@ function foldEvent(st: FoldState, ev: Event): void {
             ? 'Retrying the paused turn.'
             : 'Retrying the turn under a fresh agent process.'
       items.push({ type: 'system', text, key: ev.id, ts: ev.ts })
+      break
+    }
+    case 'model-unavailable':
+    case 'provider-unavailable': {
+      flushAssistant(st)
+      st.liveModelUnavailable = items.length
+      const reason = typeof ev.data.reason === 'string' ? ev.data.reason : ''
+      const message = typeof ev.data.message === 'string' ? ev.data.message : reason
+      const label =
+        ev.data.kind === 'quota'
+          ? 'Usage or credit limit reached. '
+          : ev.data.kind === 'capacity'
+            ? 'Provider is at capacity. '
+            : 'Model unavailable. '
+      items.push({
+        type: 'model-unavailable',
+        model: typeof ev.data.model === 'string' ? ev.data.model : '',
+        message: label + message,
+        retryAt: typeof ev.data.retry_at === 'string' ? ev.data.retry_at : null,
+        active: true,
+        ts: ev.ts,
+        key: ev.id,
+      })
+      break
+    }
+    case 'model-failover': {
+      flushAssistant(st)
+      deactivateLimitPark(st)
+      const reason =
+        ev.data.trigger === 'failure_before_side_effects'
+          ? ' The provider became unavailable before any tool work started.'
+          : ev.data.trigger === 'before_dispatch'
+            ? ' The selected model was unavailable before the turn started.'
+            : ''
+      items.push({
+        type: 'system',
+        text: `Automatically switched from ${String(ev.data.from ?? 'the unavailable model')} to ${String(ev.data.to ?? 'an available model')}.${reason}`,
+        testId: 'chat-model-failover',
+        ts: ev.ts,
+        key: ev.id,
+      })
       break
     }
     case 'limit-parked': {

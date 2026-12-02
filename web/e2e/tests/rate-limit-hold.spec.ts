@@ -13,6 +13,8 @@ import path from 'node:path'
 
 const E2E_USER = 'e2e-user'
 const E2E_PASS = 'e2e-password-1234'
+// Quota holds apply to a whole login, including mock scenarios on it.
+const RATE_LIMIT_MODEL = 'mock:rate-limit@worker-quota-test'
 
 async function authenticate(
   request: APIRequestContext,
@@ -96,7 +98,7 @@ test('usage-limit crash holds the card until the reset instead of blocking it', 
       folder_id: folder.id,
       worker_count: 1,
       workflow: 'task',
-      model: 'mock:rate-limit',
+      model: RATE_LIMIT_MODEL,
     },
   })
   expect(projectRes.ok(), `create project failed: ${await projectRes.text()}`).toBeTruthy()
@@ -149,5 +151,10 @@ test('usage-limit crash holds the card until the reset instead of blocking it', 
     await expect(card.getByTestId('card-blocked-chip')).toHaveCount(0)
   } finally {
     await request.delete(`/api/projects/${project.id}`, { headers: auth })
+    const cleared = await request.post('/api/provider-limits/clear', {
+      headers: auth,
+      data: { model: RATE_LIMIT_MODEL },
+    })
+    expect(cleared.ok(), `clear usage-limit hold failed: ${await cleared.text()}`).toBeTruthy()
   }
 })

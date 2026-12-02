@@ -472,19 +472,24 @@ pub(crate) fn list_models_impl(
             .build()
             .map_err(|e| format!("runtime: {e}"))?;
         rt.block_on(async move {
-            let hidden = crate::routes::settings::hidden_providers_for_db(db).await;
+            let availability = registry
+                .availability_snapshot(&db)
+                .await
+                .map_err(|e| e.to_string())?;
+            let hidden = &availability.hidden_providers;
             let providers = registry
-                .list_providers_with_models_union_except(&hidden)
+                .list_providers_with_models_union_except(hidden)
                 .await;
             let mut models = Vec::new();
             for p in &providers {
                 for m in &p.models {
-                    if !m.is_thinking() {
+                    let id = format!("{}:{}", p.id, m.id);
+                    if !m.is_thinking() || availability.check(&registry, &id).is_err() {
                         continue;
                     }
                     let (_, account_id) = crate::provider::registry::split_model_account(&m.id);
                     models.push(serde_json::json!({
-                        "id": format!("{}:{}", p.id, m.id),
+                        "id": id,
                         "display_name": m.display_name,
                         "provider": p.id,
                         "account_id": account_id,
@@ -8337,7 +8342,7 @@ mod tests {
             )
             .await;
 
-        let out = list_models_impl(&db, Some(registry));
+        let out = list_models_impl(&db, Some(registry.clone()));
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let models = v["models"].as_array().unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
@@ -8378,6 +8383,15 @@ mod tests {
             assert_eq!(m["thinking"], true);
         }
 
+        let settings = crate::provider::availability::AvailabilitySettings {
+            hidden_models: vec!["claude:claude-fable-5".into()],
+            disabled_accounts: vec!["claude@acc_1".into()],
+            ..Default::default()
+        };
+        settings.save(&db).await.unwrap();
+        let filtered: serde_json::Value =
+            serde_json::from_str(&list_models_impl(&db, Some(registry))).unwrap();
+        assert!(filtered["models"].as_array().unwrap().is_empty());
         // No registry bound → clean refusal, not a panic.
         let unbound = list_models_impl(&db, None);
         assert!(unbound.contains("error"), "{unbound}");

@@ -16,6 +16,7 @@ use peckboard::db::Db;
 use peckboard::db::models::{NewAuthSession, NewUser};
 use peckboard::plugin::builtin::BuiltinPluginRegistry;
 use peckboard::plugin::manager::PluginManager;
+use peckboard::provider::availability::UnavailableReason;
 use peckboard::provider::manager::SessionManager;
 use peckboard::provider::registry::{DEMO_MODEL_ID, ProviderRegistry};
 use peckboard::service::mcp_server::McpTokenRegistry;
@@ -160,6 +161,20 @@ async fn demo_project_runs_on_the_hidden_demo_model_with_mock_off() {
     let listed = state.provider_registry.list_providers_with_models().await;
     assert!(listed.iter().all(|p| p.id != "mock"));
     assert!(state.provider_registry.get_provider("mock").await.is_some());
+    let snapshot = state
+        .provider_registry
+        .availability_snapshot(&state.db)
+        .await
+        .unwrap();
+    for model in ["mock:echo", "mock:demo@other", "mock:unknown"] {
+        assert_eq!(
+            snapshot
+                .check(&state.provider_registry, model)
+                .unwrap_err()
+                .reason,
+            UnavailableReason::UnknownModel
+        );
+    }
 
     // A worker on mock:demo picks a card up and its scripted turn moves it
     // on (in progress → review) through the real finish_card tool.
@@ -184,4 +199,45 @@ async fn demo_project_runs_on_the_hidden_demo_model_with_mock_off() {
     let (status, body) = request(&state, &token, "GET").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_null());
+}
+
+#[tokio::test]
+async fn installed_mock_catalog_accepts_supported_scenarios() {
+    let (state, _) = build_state().await;
+    let registry = &state.provider_registry;
+    peckboard::plugin::crates::activate("mock", registry, &state.db, &state.plugins).await;
+
+    let listed = registry.list_all_models().await;
+    let snapshot = registry.availability_snapshot(&state.db).await.unwrap();
+    for (scenario, capability) in [
+        ("auth-error", "mock"),
+        ("auth-error-once", "mock"),
+        ("background", "tools"),
+        ("context-overflow", "mock"),
+        ("diff", "tools"),
+        ("resume-error", "mock"),
+        ("screenshot", "tools"),
+        ("tasks", "tools"),
+        ("thinking", "reasoning"),
+        ("todo", "tools"),
+    ] {
+        let model = format!("mock:{scenario}");
+        let info = listed
+            .iter()
+            .find(|(id, _)| id == &model)
+            .unwrap_or_else(|| panic!("{model} missing"));
+        assert!(
+            info.1.capabilities.iter().any(|tag| tag == capability),
+            "{model}"
+        );
+        snapshot.check(registry, &model).unwrap();
+    }
+    snapshot.check(registry, DEMO_MODEL_ID).unwrap();
+    assert!(listed.iter().all(|(id, _)| id != DEMO_MODEL_ID));
+    for model in ["mock:unknown", "mock:unknown@other", "mock:demo@other"] {
+        assert_eq!(
+            snapshot.check(registry, model).unwrap_err().reason,
+            UnavailableReason::UnknownModel
+        );
+    }
 }

@@ -2296,7 +2296,12 @@ mod tests {
             session_id: voice.id.clone(),
             completed: false,
             error: Some("You've hit your weekly limit".into()),
-            run_id: 1,
+            run_id: state
+                .session_manager
+                .last_dispatched_turn(&voice.id)
+                .await
+                .unwrap()
+                .run_id,
             error_kind: Some(crate::provider::stream::CrashKind::RateLimit),
             turn_end_only: false,
         };

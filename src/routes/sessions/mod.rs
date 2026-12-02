@@ -1083,7 +1083,7 @@ fn recovery_error(e: crate::handover::RecoveryError) -> (StatusCode, Json<serde_
     let status = match &e {
         NotFound => StatusCode::NOT_FOUND,
         SameContinuity | NoHistory | TooLarge { .. } => StatusCode::BAD_REQUEST,
-        Worker | HandoverInFlight | MidTurn => StatusCode::CONFLICT,
+        Worker | HandoverInFlight | MidTurn | Unavailable(_) => StatusCode::CONFLICT,
         Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(serde_json::json!({ "error": e.to_string() })))

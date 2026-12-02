@@ -170,6 +170,28 @@
   border-color: color-mix(in srgb, var(--warning) 40%, transparent);
 }
 
+.availability-switch {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.availability-rules {
+  margin: 8px 0;
+  max-width: 100%;
+}
+
+.availability-rules .list-view-item {
+  min-width: 0;
+}
+
+.availability-rules .list-view-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 /* Worktree merge notice: the way forward for an unmerged card worktree,
    sitting under the reason + git output in the same crash-row chrome. */
 .chat-worktree-actions {

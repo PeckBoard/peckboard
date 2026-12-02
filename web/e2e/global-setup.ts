@@ -71,8 +71,8 @@ export default async function globalSetup() {
     })
     console.log('[e2e] Marked first-run setup complete')
   } else {
-    console.warn(
-      '[e2e] Could not log in to approve staged plugins — their approval prompt will block clicks',
+    throw new Error(
+      `[e2e] Could not log in to the isolated test server at ${baseURL}; stopping before tests run.`,
     )
   }
 

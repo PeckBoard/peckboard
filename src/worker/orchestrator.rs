@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::db::models::{Card, NewSession, Project, Session, UpdateCard};
+use crate::provider::availability::{FailoverPolicy, ModelRequirements};
 use crate::provider::stream::SpawnConfig;
 use crate::service::mcp_server;
 use crate::state::AppState;
@@ -609,12 +610,13 @@ async fn reviewed_session_id(
         .map(|e| e.session_id)
 }
 
-/// Model for a card's review session. The review follows the card: the
-/// card's own model wins, else the project's reviewer model, the project
-/// model, then the model the implementer's session was on. It never moves
-/// to another model or provider on its own — only [`dispatch_model`] does,
-/// when that account is out of quota AND the card's auto-switch is on.
-async fn reviewer_model(state: &Arc<AppState>, project: &Project, card: &Card) -> Option<String> {
+/// Preferred review model before availability is checked: card, project
+/// reviewer, project model, then the implementer's most recent model.
+async fn preferred_reviewer_model(
+    state: &Arc<AppState>,
+    project: &Project,
+    card: &Card,
+) -> anyhow::Result<Option<String>> {
     let not_auto = |m: &String| !crate::provider::is_auto_model(m);
     let configured = card
         .model
@@ -622,50 +624,66 @@ async fn reviewer_model(state: &Arc<AppState>, project: &Project, card: &Card) -
         .filter(not_auto)
         .or_else(|| project.review_model.clone().filter(not_auto))
         .or_else(|| project.model.clone().filter(not_auto));
-    let model = match configured {
-        Some(m) => m,
-        None => {
-            let reviewed = reviewed_session_id(state, &card.id, None).await?;
-            state
-                .db
-                .get_session(&reviewed)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| s.model)
-                .filter(not_auto)?
-        }
-    };
-    Some(dispatch_model(state, card, model).await)
+    if configured.is_some() {
+        return Ok(configured);
+    }
+    if let Some(reviewed) = reviewed_session_id(state, &card.id, None).await
+        && let Some(session) = state.db.get_session(&reviewed).await?
+        && let Some(model) = session.model.filter(not_auto)
+    {
+        return Ok(Some(model));
+    }
+    effective_worker_model(
+        state,
+        None,
+        project
+            .review_effort
+            .as_deref()
+            .or(project.effort.as_deref())
+            .or(Some("medium")),
+    )
+    .await
 }
 
-/// The model a card's run dispatches on: `model` while its account has
-/// quota; with the account held, an available alternative only when the
-/// card's auto-switch is on (NULL inherits ON for workers) — see
-/// `ProviderRegistry::dispatchable_model`. Otherwise `model` unchanged, and
-/// the spawn's rate-limit check waits for the reset.
-async fn dispatch_model(state: &Arc<AppState>, card: &Card, model: String) -> String {
-    let autoswitch = crate::service::mcp_server::autoswitch_enabled(card.model_autoswitch, true);
-    let hidden = crate::routes::settings::hidden_providers_for_db(state.db.clone()).await;
-    match state
-        .provider_registry
-        .dispatchable_model(&model, autoswitch, &hidden)
-        .await
-    {
-        Some(pick) if pick != model => {
-            tracing::info!(
-                card_id = %card.id,
-                from = %model,
-                to = %pick,
-                "Card model's account is out of quota; auto-switching"
-            );
-            pick
-        }
-        _ => model,
+/// Resolve inherited defaults before creating a worker, so availability
+/// decisions apply to the concrete model the manager will receive.
+async fn effective_worker_model(
+    state: &Arc<AppState>,
+    model: Option<String>,
+    effort: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(model) = model.filter(|m| !crate::provider::is_auto_model(m)) {
+        return Ok(Some(model));
     }
+    if let Some(model) = crate::routes::settings::default_model_setting(state).await {
+        return Ok(Some(model));
+    }
+    let candidates = state
+        .provider_registry
+        .auto_model_candidates_for_db(&state.db)
+        .await?;
+    Ok(crate::provider::resolve_auto_model(&candidates, effort, true).ok())
 }
-/// Spawn a worker agent for a specific card.
-///
+
+/// Reviews must never run on an unavailable default, even when the card's
+/// cost-based auto-switch is off. The shared resolver preserves capability.
+#[cfg(test)]
+async fn reviewer_model(state: &Arc<AppState>, project: &Project, card: &Card) -> Option<String> {
+    let model = preferred_reviewer_model(state, project, card)
+        .await
+        .unwrap()?;
+    state
+        .provider_registry
+        .resolve_available_model(
+            &state.db,
+            &model,
+            crate::provider::availability::FailoverPolicy::Review,
+        )
+        .await
+        .ok()
+}
+
+/// Spawn or resume one worker after availability preflight.
 /// 1. Resolve the project folder.
 /// 2. Create a worker session (is_worker=true, project_id, card_id).
 /// 3. Issue an MCP bearer token scoped to the session/project.
@@ -738,285 +756,226 @@ async fn spawn_worker_for_card(
     };
     let effective_step = new_step.clone().unwrap_or_else(|| card.step.clone());
 
-    // 2. Reuse or create the worker session. If the card's previous worker
-    // session was working THIS step and its resume link is intact (the
-    // card never moved to a different real step since — detours through
-    // wont_do / the blocked flag don't sever it, see
-    // `sever_worker_resume_link` in db::crud::cards), resume that session:
-    // the provider restores the old conversation via its conversation_id,
-    // so the agent keeps its context instead of rediscovering the card
-    // from scratch. A move back to backlog DOES sever it (and ends the
-    // run): the card starts over in a fresh session, and the old one is
-    // sealed below if its mover didn't already.
-    // A session pinned to an out-of-quota account is never resumed or
-    // reused while the card's auto-switch is on: a fresh session picks an
-    // available model (`dispatch_model`). With auto-switch OFF it is kept,
-    // and the rate-limit hold below waits for the reset instead.
-    let limits = &state.provider_registry.rate_limits;
-    let now_utc = chrono::Utc::now();
-    let autoswitch_on = crate::service::mcp_server::autoswitch_enabled(card.model_autoswitch, true);
-    let stale_session =
-        |prev: &Session| autoswitch_on && limits.is_limited(prev.model.as_deref(), now_utc);
-    let resume_session = match card.last_worker_session_id.as_deref() {
-        Some(prev_sid) => state
-            .db
-            .get_session(prev_sid)
-            .await
-            .ok()
-            .flatten()
-            .filter(|prev| {
-                prev.is_worker
-                    && prev.card_id.as_deref() == Some(card.id.as_str())
-                    && prev.worker_step.as_deref() == Some(effective_step.as_str())
-                    // A sealed session is a dead end: never resumed.
-                    && prev.sealed_at.is_none()
-                    // A live conversation resumes via the provider; after an
-                    // auto-compaction the conversation_id is cleared but the
-                    // continuation doc is parked in pending_handover_doc —
-                    // the dispatch chokepoint injects it, so the resumed
-                    // chunk starts fresh WITH the preserved context.
-                    && (prev.conversation_id.is_some() || prev.pending_handover_doc.is_some())
-                    && !stale_session(prev)
-            }),
+    let is_review = effective_step == crate::workflow::REVIEW_STEP;
+    let previous = match card.last_worker_session_id.as_deref() {
+        Some(id) => state.db.get_session(id).await?.filter(|session| {
+            session.is_worker
+                && session.card_id.as_deref() == Some(card.id.as_str())
+                && session.worker_step.as_deref() == Some(effective_step.as_str())
+                && session.sealed_at.is_none()
+        }),
         None => None,
     };
-
-    // A previous session that was claimed but never actually dispatched
-    // (e.g. `send_message_locked` failed immediately -- dead model,
-    // deleted account, uninstalled provider) has neither a
-    // `conversation_id` nor a `pending_handover_doc`, so it fails the
-    // resume filter above and is otherwise abandoned: every 5s tick then
-    // mints a brand-new session row for the same card, forever. Reuse
-    // that dead row instead of minting another -- same identity, full
-    // (non-resume) prompt.
-    let reusable_dead_session = if resume_session.is_none() {
-        match card.last_worker_session_id.as_deref() {
-            Some(prev_sid) => state
-                .db
-                .get_session(prev_sid)
-                .await
-                .ok()
-                .flatten()
-                .filter(|prev| {
-                    prev.is_worker
-                        && prev.card_id.as_deref() == Some(card.id.as_str())
-                        && prev.worker_step.as_deref() == Some(effective_step.as_str())
-                        && prev.sealed_at.is_none()
-                        && prev.conversation_id.is_none()
-                        && prev.pending_handover_doc.is_none()
-                        && !stale_session(prev)
-                }),
-            None => None,
-        }
+    let configured_effort = if is_review {
+        project.review_effort.as_deref()
     } else {
-        None
-    };
-
-    // A worker pinned to an out-of-quota account waits for the reset
-    // instead of spawning a run that dies within a second. Judged on the
-    // model the run will really use: a review session is moved to the
-    // current reviewer pick below, so a hold on its old model must not make
-    // it wait, and a hold on the new pick must.
-    if let Some(prev) = resume_session.as_ref().or(reusable_dead_session.as_ref())
-        && let run_model = if effective_step == crate::workflow::REVIEW_STEP {
-            reviewer_model(state, project, card)
-                .await
-                .or_else(|| prev.model.clone())
-        } else {
-            prev.model.clone()
-        }
-        && let Some(hold) = limits.hold_for(run_model.as_deref(), now_utc)
-    {
-        tracing::debug!(
-            card_id = %card.id,
-            session_id = %prev.id,
-            until = %hold.until,
-            "Worker's account is rate-limited; deferring spawn"
-        );
-        defer_for_limit(state, &project.id, card, &hold);
-        return Ok(false);
+        card.effort.as_deref()
     }
+    .or(project.effort.as_deref());
 
-    let (session, is_resume, created_now) = match resume_session {
-        Some(prev) => {
-            tracing::debug!(
-                session_id = %prev.id,
-                card_id = %card.id,
-                project_id = %project.id,
-                step = %effective_step,
-                "Resuming previous worker session for card \"{}\"",
-                card.title
-            );
-            (prev, true, false)
-        }
-        None => match reusable_dead_session {
-            Some(prev) => {
-                tracing::info!(
-                    session_id = %prev.id,
-                    card_id = %card.id,
-                    project_id = %project.id,
-                    step = %effective_step,
-                    "Reusing never-dispatched worker session for card \"{}\"",
-                    card.title
-                );
-                (prev, false, false)
-            }
-            None => {
-                // The shared review step always gets a FRESH session (the
-                // resume filters above only match a session that was working
-                // this same step, so the implementer is never reused), on the
-                // project's reviewer model/effort and the `review` library
-                // prompt when one exists.
-                let is_review = effective_step == crate::workflow::REVIEW_STEP;
-                // Resolve the card's selected library prompt (if any) into a body
-                // and stamp both the body and the reference onto the fresh worker
-                // session. Card selection is applied here, at spawn. A stale name
-                // (prompt since deleted) shouldn't block the whole card, so log
-                // and fall through with no prompt rather than erroring out.
-                let prompt_name = if is_review {
-                    match state
-                        .db
-                        .get_system_prompt_by_name(crate::workflow::REVIEW_STEP)
-                        .await
+    // Final dispatch checks eligibility again under the session lock.
+    let availability = state
+        .provider_registry
+        .availability_snapshot(&state.db)
+        .await?;
+    let policy = if is_review {
+        FailoverPolicy::Review
+    } else if mcp_server::autoswitch_enabled(card.model_autoswitch, true) {
+        FailoverPolicy::EquivalentProviders
+    } else {
+        availability.settings.policy()
+    };
+    let preferred = if is_review {
+        preferred_reviewer_model(state, project, card).await?
+    } else {
+        effective_worker_model(
+            state,
+            previous
+                .as_ref()
+                .and_then(|session| session.model.clone())
+                .or_else(|| card.model.clone())
+                .or_else(|| project.model.clone()),
+            previous
+                .as_ref()
+                .and_then(|session| session.effort.as_deref())
+                .or(configured_effort)
+                .or(Some("medium")),
+        )
+        .await?
+    };
+    let resolved = preferred.as_deref().map(|model| {
+        availability.resolve_with_requirements(
+            &state.provider_registry,
+            model,
+            policy,
+            ModelRequirements {
+                tools: true,
+                reasoning: configured_effort.is_some()
+                    || previous
+                        .as_ref()
+                        .is_some_and(|session| session.effort.is_some()),
+                ..Default::default()
+            },
+        )
+    });
+    let resolved_model = match resolved {
+        Some(Ok(model)) => model,
+        unavailable => {
+            let reason = match unavailable {
+                Some(Err(error)) if error.retry_at.is_some() => {
+                    if let Some(hold) = state
+                        .provider_registry
+                        .rate_limits
+                        .hold_for(Some(&error.model), chrono::Utc::now())
                     {
-                        Ok(Some(p)) => Some(p.name),
-                        _ => None,
+                        defer_for_limit(state, &project.id, card, &hold);
                     }
-                } else {
-                    card.system_prompt_name.clone()
-                };
-                let (worker_system_prompt, worker_system_prompt_name) = match state
-                    .db
-                    .resolve_system_prompt(prompt_name.as_deref())
-                    .await
-                {
-                    Ok(Some((name, body))) => (Some(body), Some(name)),
-                    Ok(None) => (None, None),
-                    Err(e) => {
-                        tracing::warn!(
-                            card_id = %card.id,
-                            "Card system prompt could not be resolved, spawning worker without it: {e}"
-                        );
-                        (None, None)
-                    }
-                };
-                let (name, model, effort) = if is_review {
-                    (
-                        format!("review: {}", card.title),
-                        reviewer_model(state, project, card).await,
-                        project
-                            .review_effort
-                            .clone()
-                            .or_else(|| project.effort.clone()),
-                    )
-                } else {
-                    (
-                        format!("worker: {}", card.title),
-                        match card.model.clone().or_else(|| project.model.clone()) {
-                            Some(m) if !crate::provider::is_auto_model(&m) => {
-                                Some(dispatch_model(state, card, m).await)
-                            }
-                            other => other,
-                        },
-                        card.effort.clone().or_else(|| project.effort.clone()),
-                    )
-                };
-                // Every candidate account is out of quota (or the card is
-                // pinned to one): wait for the reset rather than mint a
-                // session that crashes on its first turn.
-                if let Some(hold) = limits.hold_for(model.as_deref(), now_utc) {
-                    tracing::debug!(
-                        card_id = %card.id,
-                        until = %hold.until,
-                        "Worker model's account is rate-limited; deferring spawn"
-                    );
-                    defer_for_limit(state, &project.id, card, &hold);
                     return Ok(false);
                 }
-                let session = state
-                    .db
-                    .create_session(NewSession {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name,
-                        folder_id: project.folder_id.clone(),
-                        model,
-                        // Default to medium effort when neither the card nor the
-                        // project sets one -- unset effort otherwise falls through
-                        // to the provider's own default (high thinking on capable
-                        // models), which measurably doubles worker output tokens.
-                        effort: effort.or_else(|| Some("medium".into())),
-                        is_worker: true,
-                        project_id: Some(project.id.clone()),
-                        card_id: Some(card.id.clone()),
-                        conversation_id: None,
-                        created_at: now.clone(),
-                        last_activity: now.clone(),
-                        worker_step: Some(effective_step.clone()),
-                        // Owner: workers have no authed user in scope; inherit the
-                        // sole-user fallback (multi-user installs stay NULL).
-                        // Carry the card's explicit auto-switch choice onto the
-                        // worker row. NULL inherits the worker default (ON), so we
-                        // only need to propagate a card-level override.
-                        model_autoswitch: card.model_autoswitch,
-                        system_prompt: worker_system_prompt,
-                        system_prompt_name: worker_system_prompt_name,
-                        user_id: state.db.resolve_spawned_session_owner(None).await,
+                Some(Err(error)) => error.message,
+                _ => "No available model is configured.".into(),
+            };
+            let role = if is_review { "review" } else { "worker" };
+            state
+                .db
+                .update_card(
+                    &card.id,
+                    UpdateCard {
+                        blocked: Some(true),
+                        block_reason: Some(Some(format!(
+                            "No available equivalent {role} model. {reason} Enable an account or choose an available model, then unblock this card."
+                        ))),
+                        updated_at: Some(now.clone()),
                         ..Default::default()
-                    })
-                    .await?;
-                tracing::info!(
-                    session_id = %session.id,
-                    card_id = %card.id,
-                    project_id = %project.id,
-                    "Created worker session for card \"{}\"",
-                    card.title
-                );
-                (session, false, true)
-            }
-        },
-    };
-    // A review session picked up again re-checks its model: the pick it
-    // was created with may be unusable (e.g. that account ran out of
-    // credits for the model, so every resume ends without progress), and
-    // `reviewer_model` is where that policy lives. Same mechanism as
-    // `switch_session_model`: write the row, the resume reads it. A move to
-    // another PROVIDER cannot resume the old conversation (its id means
-    // nothing to the new CLI), so the review restarts fresh: conversation
-    // cleared, full assignment prompt instead of the short resume one.
-    let (session, is_resume) = if !created_now && effective_step == crate::workflow::REVIEW_STEP {
-        match reviewer_model(state, project, card).await {
-            Some(pick) if session.model.as_deref() != Some(pick.as_str()) => {
-                let provider_of = |m: Option<&str>| {
-                    crate::provider::registry::ProviderRegistry::parse_model_id(
-                        m.unwrap_or("claude:default"),
-                        "claude",
-                    )
-                    .0
-                };
-                let new_provider =
-                    provider_of(session.model.as_deref()) != provider_of(Some(&pick));
-                tracing::info!(
-                    session_id = %session.id,
-                    card_id = %card.id,
-                    from = ?session.model,
-                    to = %pick,
-                    new_provider,
-                    "Moving review session to the current reviewer model"
-                );
-                let update = crate::db::models::UpdateSession {
-                    model: Some(Some(pick)),
-                    conversation_id: new_provider.then_some(None),
-                    ..Default::default()
-                };
-                match state.db.update_session(&session.id, update).await {
-                    Ok(Some(updated)) => (updated, is_resume && !new_provider),
-                    _ => (session, is_resume),
-                }
-            }
-            _ => (session, is_resume),
+                    },
+                )
+                .await?;
+            broadcast_card_update(state, &card.id, &project.id);
+            return Ok(false);
         }
+    };
+
+    // 2. Reuse a same-step worker even if it never got a conversation.
+    // Ordinary worker failover starts a fresh session when its pinned model
+    // becomes unavailable. A reviewer can reuse its session and switch to
+    // the current preferred model while preserving the card's review history.
+    let previous = previous.filter(|session| {
+        is_review
+            || session
+                .model
+                .as_deref()
+                .filter(|model| !crate::provider::is_auto_model(model))
+                .is_none_or(|model| {
+                    crate::provider::availability::canonical(model) == resolved_model
+                })
+    });
+    let (session, is_resume, created_now) = match previous {
+        Some(previous) => {
+            // A pending handover also carries context for a resumed worker.
+            let is_resume =
+                previous.conversation_id.is_some() || previous.pending_handover_doc.is_some();
+            tracing::debug!(session_id = %previous.id, card_id = %card.id, is_resume,
+                "Reusing previous worker session for card");
+            (previous, is_resume, false)
+        }
+        None => {
+            // A review gets its own session when the card first enters the step.
+            // Resolve the card's selected library prompt (if any) into a body
+            // and stamp both the body and the reference onto the fresh worker
+            // session. Card selection is applied here, at spawn. A stale name
+            // (prompt since deleted) shouldn't block the whole card, so log
+            // and fall through with no prompt rather than erroring out.
+            let prompt_name = if is_review {
+                match state
+                    .db
+                    .get_system_prompt_by_name(crate::workflow::REVIEW_STEP)
+                    .await
+                {
+                    Ok(Some(p)) => Some(p.name),
+                    _ => None,
+                }
+            } else {
+                card.system_prompt_name.clone()
+            };
+            let (worker_system_prompt, worker_system_prompt_name) = match state
+                .db
+                .resolve_system_prompt(prompt_name.as_deref())
+                .await
+            {
+                Ok(Some((name, body))) => (Some(body), Some(name)),
+                Ok(None) => (None, None),
+                Err(e) => {
+                    tracing::warn!(
+                        card_id = %card.id,
+                        "Card system prompt could not be resolved, spawning worker without it: {e}"
+                    );
+                    (None, None)
+                }
+            };
+            let role = if is_review { "review" } else { "worker" };
+            let session = state
+                .db
+                .create_session(NewSession {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: format!("{role}: {}", card.title),
+                    folder_id: project.folder_id.clone(),
+                    model: Some(resolved_model.clone()),
+                    // Default to medium effort when neither the card nor the
+                    // project sets one -- unset effort otherwise falls through
+                    // to the provider's own default (high thinking on capable
+                    // models), which measurably doubles worker output tokens.
+                    effort: Some(configured_effort.unwrap_or("medium").into()),
+                    is_worker: true,
+                    project_id: Some(project.id.clone()),
+                    card_id: Some(card.id.clone()),
+                    conversation_id: None,
+                    created_at: now.clone(),
+                    last_activity: now.clone(),
+                    worker_step: Some(effective_step.clone()),
+                    // Owner: workers have no authed user in scope; inherit the
+                    // sole-user fallback (multi-user installs stay NULL).
+                    // Carry the card's explicit auto-switch choice onto the
+                    // worker row. NULL inherits the worker default (ON), so we
+                    // only need to propagate a card-level override.
+                    model_autoswitch: card.model_autoswitch,
+                    system_prompt: worker_system_prompt,
+                    system_prompt_name: worker_system_prompt_name,
+                    user_id: state.db.resolve_spawned_session_owner(None).await,
+                    ..Default::default()
+                })
+                .await?;
+            tracing::info!(
+                session_id = %session.id,
+                card_id = %card.id,
+                project_id = %project.id,
+                "Created worker session for card \"{}\"",
+                card.title
+            );
+            (session, false, true)
+        }
+    };
+    // Review retries follow the current preference. Older worker rows may
+    // also have an unresolved model. Persist the concrete selection in both
+    // cases so the assignment and actual dispatch agree.
+    let (model_update, is_resume) = if session.model.as_deref() != Some(resolved_model.as_str()) {
+        let account_of = |model: &str| {
+            let (provider, rest) =
+                crate::provider::registry::ProviderRegistry::parse_model_id(model, "claude");
+            let (_, account) = crate::provider::registry::split_model_account(&rest);
+            (provider, account.map(str::to_owned))
+        };
+        let new_account = session.model.as_deref().is_none_or(|model| {
+            crate::provider::is_auto_model(model)
+                || account_of(model) != account_of(&resolved_model)
+        });
+        let update = crate::db::models::UpdateSession {
+            model: Some(Some(resolved_model.clone())),
+            conversation_id: new_account.then_some(None),
+            ..Default::default()
+        };
+        (Some(update), is_resume && !new_account)
     } else {
-        (session, is_resume)
+        (None, is_resume)
     };
     let session_id = session.id.clone();
 
@@ -1197,7 +1156,7 @@ async fn spawn_worker_for_card(
 
     // 6. Build spawn config and send message
     let config = SpawnConfig {
-        model: session.model.clone().unwrap_or_else(|| "default".into()),
+        model: resolved_model,
         effort: session.effort.clone(),
         working_dir: crate::worker::worktree::ensure_worktree(
             &folder.path,
@@ -1233,7 +1192,7 @@ async fn spawn_worker_for_card(
     // turn into the live agent — release the claim and let a later tick
     // retry once it winds down.
     let lock = state.session_manager.lock_session(&session_id).await;
-    if is_resume && state.session_manager.is_running(&session_id).await {
+    if !created_now && state.session_manager.is_running(&session_id).await {
         drop(lock);
         tracing::info!(
             session_id = %session_id,
@@ -1246,7 +1205,7 @@ async fn spawn_worker_for_card(
     // A worker that ended its turn waiting on its own background task isn't
     // stalled: the task's exit report wakes it. Resuming it now would only
     // re-prompt an agent with nothing to do yet.
-    if is_resume && state.background.has_running_for_session(&session_id) {
+    if !created_now && state.background.has_running_for_session(&session_id) {
         drop(lock);
         tracing::debug!(
             session_id = %session_id,
@@ -1255,6 +1214,20 @@ async fn spawn_worker_for_card(
         );
         release_claim("resume target has a running background task").await;
         return Ok(false);
+    }
+    if let Some(update) = model_update {
+        let updated = state
+            .db
+            .update_session(&session_id, update)
+            .await
+            .and_then(|session| {
+                session.ok_or_else(|| anyhow::anyhow!("worker session disappeared: {session_id}"))
+            });
+        if let Err(error) = updated {
+            drop(lock);
+            release_claim("worker model update failed").await;
+            return Err(error);
+        }
     }
     // Record this run in the card's history. Opened only now — every
     // early return above released the claim without running anything —
@@ -1274,7 +1247,7 @@ async fn spawn_worker_for_card(
             crate::db::crud::CardRunStart {
                 step: effective_step.clone(),
                 role: role.to_string(),
-                model: session.model.clone(),
+                model: Some(config.model.clone()),
             },
             &now,
         )
@@ -1925,6 +1898,7 @@ pub async fn drain_queue_for_session(
     state: &Arc<AppState>,
     session_id: &str,
 ) -> anyhow::Result<()> {
+    let lock = state.session_manager.lock_session(session_id).await;
     let session = match state.db.get_session(session_id).await? {
         Some(s) => s,
         None => return Ok(()),
@@ -1981,8 +1955,8 @@ pub async fn drain_queue_for_session(
     // when they enqueued, if any. The whole backlog drains as one turn,
     // so the newest row that set a model (and, separately, the newest
     // that set an effort) wins. Falls back to the session → card →
-    // project chain. The drain helper itself re-checks the queue under
-    // the per-session lock, so this peek does NOT consume.
+    // project chain. Keep the lock from this peek through dispatch so the
+    // selected config and the delivered queue refer to the same state.
     let queued_peek = state
         .db
         .list_queued_messages(session_id)
@@ -2004,8 +1978,8 @@ pub async fn drain_queue_for_session(
 
     state
         .session_manager
-        .drain_queued(
-            session_id,
+        .drain_queued_locked(
+            &lock,
             &state.db,
             &state.broadcaster,
             config,
@@ -2647,7 +2621,7 @@ mod crash_block_tests {
             worker_count: 1,
             status: "active".into(),
             workflow: "task".into(),
-            model: Some("mock:crash".into()),
+            model: Some("mock:echo".into()),
             effort: None,
             parallel_instructions: false,
             auto_notify_changes: true,
@@ -2996,6 +2970,7 @@ mod crash_block_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::auth::middleware::tests::test_state(dir.path());
         seed_project(&state.db, None).await;
+        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
         let ts = chrono::Utc::now().to_rfc3339();
         state
             .db
@@ -3067,6 +3042,7 @@ mod crash_block_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::auth::middleware::tests::test_state(dir.path());
         seed_project(&state.db, None).await;
+        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
         let ts = chrono::Utc::now().to_rfc3339();
         state
             .db
@@ -3234,7 +3210,7 @@ mod crash_block_tests {
         let model = |id: &str, tier: i32| ModelInfo {
             id: id.into(),
             display_name: id.into(),
-            capabilities: vec![],
+            capabilities: vec!["tools".into(), "reasoning".into()],
             tier,
         };
         for (id, models) in [
@@ -3264,6 +3240,16 @@ mod crash_block_tests {
                 )
                 .await;
         }
+        crate::provider::availability::AvailabilitySettings {
+            equivalence_groups: vec![vec![
+                "codex:gpt-5.6-sol".into(),
+                "claude:claude-opus-5-5".into(),
+            ]],
+            ..Default::default()
+        }
+        .save(&state.db)
+        .await
+        .unwrap();
     }
 
     async fn set_card_model(state: &AppState, model: &str, autoswitch: Option<bool>) {
@@ -3281,13 +3267,10 @@ mod crash_block_tests {
             .unwrap();
     }
 
-    /// The review runs on the card's model — no "different reviewer" pool
-    /// pick, no provider hop. A held account moves only with auto-switch
-    /// ON: same provider, other account first, then another provider;
-    /// never onto a held account. With auto-switch OFF the held model stays
-    /// (the spawn then waits for the reset).
+    /// Reviews try another account for the same model, then an equivalent,
+    /// regardless of the card's auto-switch preference.
     #[tokio::test]
-    async fn review_follows_the_card_model_and_autoswitch() {
+    async fn review_replaces_unavailable_models_even_when_autoswitch_is_off() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::auth::middleware::tests::test_state(dir.path());
         seed_project(&state.db, None).await;
@@ -3299,7 +3282,7 @@ mod crash_block_tests {
             let project = state.db.get_project("p1").await.unwrap().unwrap();
             reviewer_model(&state, &project, &card).await.unwrap()
         };
-        assert_eq!(project.model.as_deref(), Some("mock:crash"));
+        assert_eq!(project.model.as_deref(), Some("mock:echo"));
 
         set_card_model(&state, sol_c1, Some(false)).await;
         assert_eq!(pick(state.clone()).await, sol_c1);
@@ -3307,9 +3290,16 @@ mod crash_block_tests {
         let now = chrono::Utc::now();
         let limits = &state.provider_registry.rate_limits;
         limits.note(Some(sol_c1), "You've hit your weekly limit", now);
-        assert_eq!(pick(state.clone()).await, sol_c1, "auto-switch OFF holds");
+        assert_eq!(
+            pick(state.clone()).await,
+            "codex:gpt-5.6-sol@c2",
+            "reviews replace an unavailable model even with auto-switch off"
+        );
 
         set_card_model(&state, sol_c1, None).await;
+        assert_eq!(pick(state.clone()).await, "codex:gpt-5.6-sol@c2");
+
+        set_card_model(&state, sol_c1, Some(true)).await;
         assert_eq!(
             pick(state.clone()).await,
             "codex:gpt-5.6-sol@c2",
@@ -3318,6 +3308,155 @@ mod crash_block_tests {
 
         limits.note(Some("codex:gpt-5.6-sol@c2"), "usage limit", now);
         assert_eq!(pick(state.clone()).await, "claude:claude-opus-5-5@a1");
+
+        // No available equivalent must not turn into an automatic/default run.
+        state.provider_registry.unregister("codex").await;
+        state.provider_registry.unregister("claude").await;
+        limits.clear(None);
+        state
+            .db
+            .update_card(
+                "c1",
+                UpdateCard {
+                    step: Some(crate::workflow::REVIEW_STEP.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let card = state.db.get_card("c1").await.unwrap().unwrap();
+        assert!(reviewer_model(&state, &project, &card).await.is_none());
+        assert!(
+            !spawn_worker_for_card(&state, &project, &card)
+                .await
+                .unwrap()
+        );
+        let blocked = state.db.get_card("c1").await.unwrap().unwrap();
+        assert!(blocked.blocked);
+        assert!(
+            blocked
+                .block_reason
+                .as_deref()
+                .unwrap()
+                .contains("No available equivalent")
+        );
+        assert!(
+            state
+                .db
+                .list_worker_sessions_by_project("p1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_resolves_an_unavailable_inherited_default_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        seed_project(&state.db, None).await;
+        register_codex_and_claude(&state).await;
+        set_card_model(&state, "auto", Some(false)).await;
+        state
+            .db
+            .plugin_store_put_blocking(
+                crate::routes::settings::SETTINGS_NS,
+                crate::routes::settings::SETTINGS_COLLECTION,
+                crate::routes::settings::DEFAULT_MODEL_KEY,
+                r#"{"model":"codex:gpt-5.6-sol@c1"}"#,
+            )
+            .unwrap();
+        crate::provider::availability::AvailabilitySettings {
+            automatic_failover: true,
+            disabled_accounts: vec!["codex@c1".into()],
+            ..Default::default()
+        }
+        .save(&state.db)
+        .await
+        .unwrap();
+
+        let project = state.db.get_project("p1").await.unwrap().unwrap();
+        let card = state.db.get_card("c1").await.unwrap().unwrap();
+        assert!(
+            spawn_worker_for_card(&state, &project, &card)
+                .await
+                .unwrap()
+        );
+        let workers = state
+            .db
+            .list_worker_sessions_by_project("p1")
+            .await
+            .unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].model.as_deref(), Some("codex:gpt-5.6-sol@c2"));
+    }
+
+    #[tokio::test]
+    async fn worker_resume_checks_the_pinned_model_before_claiming() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        seed_project(&state.db, None).await;
+        register_codex_and_claude(&state).await;
+        set_card_model(&state, "codex:gpt-5.6-sol@c2", Some(false)).await;
+        let ts = chrono::Utc::now().to_rfc3339();
+        state
+            .db
+            .create_session(NewSession {
+                id: "paused-worker".into(),
+                name: "worker: Add auth".into(),
+                folder_id: "f1".into(),
+                model: Some("codex:gpt-5.6-sol@c1".into()),
+                is_worker: true,
+                project_id: Some("p1".into()),
+                card_id: Some("c1".into()),
+                conversation_id: Some("previous-account-thread".into()),
+                worker_step: Some("in_progress".into()),
+                created_at: ts.clone(),
+                last_activity: ts,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .update_card(
+                "c1",
+                UpdateCard {
+                    last_worker_session_id: Some(Some("paused-worker".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        crate::provider::availability::AvailabilitySettings {
+            hidden_models: vec!["codex:gpt-5.6-sol@c1".into()],
+            ..Default::default()
+        }
+        .save(&state.db)
+        .await
+        .unwrap();
+
+        let project = state.db.get_project("p1").await.unwrap().unwrap();
+        let card = state.db.get_card("c1").await.unwrap().unwrap();
+        assert!(
+            !spawn_worker_for_card(&state, &project, &card)
+                .await
+                .unwrap()
+        );
+        let blocked = state.db.get_card("c1").await.unwrap().unwrap();
+        assert!(blocked.blocked);
+        assert!(blocked.worker_session_id.is_none());
+        assert!(blocked.block_reason.unwrap().contains("model is hidden"));
+        let workers = state
+            .db
+            .list_worker_sessions_by_project("p1")
+            .await
+            .unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(
+            workers[0].conversation_id.as_deref(),
+            Some("previous-account-thread")
+        );
     }
 
     /// A worker whose session crashed on an out-of-quota account is not

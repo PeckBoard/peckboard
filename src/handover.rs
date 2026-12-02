@@ -58,6 +58,7 @@
 //! manual trigger, valid at any occupancy (it is what the UI's Compact
 //! choice calls).
 
+use crate::db::Db;
 use std::sync::Arc;
 
 use crate::db::models::{Event, UpdateSession};
@@ -383,6 +384,7 @@ pub enum RecoveryError {
     MidTurn,
     NoHistory,
     TooLarge { tokens: i64, window: i64 },
+    Unavailable(crate::provider::availability::ModelUnavailable),
     Internal(anyhow::Error),
 }
 
@@ -416,6 +418,7 @@ impl std::fmt::Display for RecoveryError {
                 f,
                 "transcript is ~{tokens} tokens, which exceeds the new model's ~{window}-token context window"
             ),
+            Self::Unavailable(error) => write!(f, "{error}"),
             Self::Internal(e) => write!(f, "{e}"),
         }
     }
@@ -538,6 +541,13 @@ pub async fn begin_recovery(
     to_model: &str,
     effort: Option<Option<String>>,
 ) -> Result<crate::db::models::Session, RecoveryError> {
+    let lock = state.session_manager.lock_session(session_id).await;
+    let session_id = lock.session_id();
+    if state.session_manager.is_running(session_id).await
+        && !state.session_manager.is_lingering(session_id).await
+    {
+        return Err(RecoveryError::MidTurn);
+    }
     let prepared = prepare_recovery(state, session_id, to_model, true).await?;
     if !prepared.preview.fits {
         return Err(RecoveryError::TooLarge {
@@ -546,6 +556,13 @@ pub async fn begin_recovery(
         });
     }
 
+    let target = state
+        .provider_registry
+        .eligible_model(&state.db, to_model)
+        .await
+        .map_err(RecoveryError::Unavailable)?
+        .into_model();
+    let to_model = target.as_str();
     // Kill the outgoing child now. There is no doc turn to wait for, and
     // a live child in the run map would swallow the incoming model's first
     // message on the old account's stdin (see begin_handover's shutdown
@@ -562,49 +579,60 @@ pub async fn begin_recovery(
         "tokens": prepared.preview.tokens,
         "est_cost_usd": prepared.preview.est_cost_usd,
     });
-    if let Ok(ev) = state
+    use crate::db::schema::sessions;
+    use crate::provider::limit_recovery;
+    use diesel::prelude::*;
+
+    let id = session_id.to_owned();
+    let handover_json = handover_data.to_string();
+    let update = UpdateSession {
+        model: Some(Some(to_model.to_string())),
+        effort,
+        conversation_id: Some(None),
+        handover_to_model: Some(None),
+        handover_run_id: Some(None),
+        pending_handover_doc: Some(Some(prepared.transcript)),
+        context_reset_ts: Some(Some(chrono::Utc::now().timestamp_millis())),
+        ..Default::default()
+    };
+    let (updated, retired, handover) = state
         .db
-        .append_event(session_id, "handover", handover_data.clone())
+        .with_conn(move |conn| {
+            conn.transaction(|conn| {
+                let updated = diesel::update(sessions::table.find(&id))
+                    .set(&update)
+                    .returning(crate::db::models::Session::as_returning())
+                    .get_result(conn)
+                    .optional()?;
+                let Some(updated) = updated else {
+                    return Ok((None, Default::default(), None));
+                };
+                let retired = limit_recovery::retire_parked_retry(conn, &id)?;
+                let handover = crate::db::events::insert_event_next_seq(
+                    conn,
+                    &id,
+                    "handover",
+                    &handover_json,
+                )?;
+                Ok((Some(updated), retired, Some(handover)))
+            })
+        })
         .await
-    {
-        state.broadcaster.broadcast(WsEvent {
-            event_type: "event".into(),
-            session_id: session_id.to_string(),
-            data: serde_json::json!({
-                "id": ev.id,
-                "seq": ev.seq,
-                "ts": ev.ts,
-                "kind": ev.kind,
-                "data": handover_data,
-            }),
-        });
+        .map_err(RecoveryError::from)?;
+    let updated = updated.ok_or(RecoveryError::NotFound)?;
+
+    // Invalidate the outgoing identity before admitting a drain or a late
+    // completion. Updating the model, removing the retry and recording the
+    // transcript above either all commit or all roll back.
+    state
+        .session_manager
+        .forget_dispatched_turn(session_id)
+        .await;
+    retired.broadcast(&state.broadcaster, session_id);
+    if let Some(handover) = handover {
+        limit_recovery::broadcast_event(&state.broadcaster, &handover);
     }
-
-    let updated = state
-        .db
-        .update_session(
-            session_id,
-            UpdateSession {
-                model: Some(Some(to_model.to_string())),
-                effort,
-                conversation_id: Some(None),
-                handover_to_model: Some(None),
-                handover_run_id: Some(None),
-                pending_handover_doc: Some(Some(prepared.transcript)),
-                context_reset_ts: Some(Some(chrono::Utc::now().timestamp_millis())),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(RecoveryError::from)?
-        .ok_or(RecoveryError::NotFound)?;
-
-    state.broadcaster.broadcast(WsEvent {
-        event_type: "session-updated".into(),
-        session_id: session_id.to_string(),
-        data: serde_json::to_value(&updated).unwrap_or(serde_json::Value::Null),
-    });
-
+    limit_recovery::broadcast_session(&state.broadcaster, &updated);
     tracing::info!(
         session_id = %session_id,
         from = %prepared.from_model,
@@ -615,6 +643,106 @@ pub async fn begin_recovery(
     Ok(updated)
 }
 
+/// Queue drains wait for the first explicit message after a manual recovery.
+pub(crate) async fn awaiting_recovery_continuation(
+    db: &Db,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    if !db
+        .get_session(session_id)
+        .await?
+        .is_some_and(|session| session.pending_handover_doc.is_some())
+    {
+        return Ok(false);
+    }
+    let Some(handover) = db.latest_event_of_kinds(session_id, &["handover"]).await? else {
+        return Ok(false);
+    };
+    let data: serde_json::Value = serde_json::from_str(&handover.data)?;
+    Ok(data["recovery"] == true && data["automatic_failover"] != true && data["overflow"] != true)
+}
+
+/// Apply a pre-dispatch replacement under the dispatch lock. A review may
+/// have prior turns to carry across a provider/account boundary.
+pub(crate) async fn apply_dispatch_failover(
+    db: &Db,
+    broadcaster: &crate::ws::broadcaster::Broadcaster,
+    lock: &crate::provider::manager::SessionLock,
+    from: &str,
+    to: &str,
+    input_text: &str,
+) -> anyhow::Result<crate::db::models::Session> {
+    use crate::db::events::insert_event_next_seq;
+    use crate::db::models::Session;
+    use crate::db::schema::sessions;
+    use crate::provider::limit_recovery;
+    use diesel::prelude::*;
+
+    let id = lock.session_id();
+    let crosses_boundary = needs_handover(from, to);
+    let mut update = UpdateSession {
+        model: Some(Some(to.to_owned())),
+        ..Default::default()
+    };
+    let mut handover = None;
+    if crosses_boundary {
+        let mut history = db.list_events_by_session(id, None).await?;
+        if let Some(last_user) = history.iter().rposition(|event| event.kind == "user")
+            && event_text(&history[last_user].data) == input_text
+            && history[last_user + 1..].iter().all(|event| {
+                !matches!(
+                    event.kind.as_str(),
+                    "agent-start" | "agent-end" | "agent-text"
+                )
+            })
+        {
+            history.truncate(last_user);
+        }
+        let transcript = trim_transcript_to_tokens(
+            &build_recovery_transcript(&history),
+            context_window_for(to) / 2,
+        );
+        update.conversation_id = Some(None);
+        if !transcript.is_empty() {
+            handover = Some(
+                serde_json::json!({
+                    "from": from, "to": to, "doc": transcript,
+                    "compaction": false, "recovery": true, "automatic_failover": true,
+                })
+                .to_string(),
+            );
+            update.pending_handover_doc = Some(Some(transcript));
+            update.context_reset_ts = Some(Some(chrono::Utc::now().timestamp_millis()));
+        }
+    }
+    let failover_data = serde_json::json!({
+        "from": from, "to": to, "trigger": "before_dispatch",
+    })
+    .to_string();
+    let id = id.to_owned();
+    let (session, handover, failover) = db
+        .with_conn(move |conn| {
+            conn.transaction(|conn| {
+                let session = diesel::update(sessions::table.find(&id))
+                    .set(update)
+                    .returning(Session::as_returning())
+                    .get_result(conn)?;
+                let handover = handover
+                    .as_deref()
+                    .map(|data| insert_event_next_seq(conn, &id, "handover", data))
+                    .transpose()?;
+                let failover = insert_event_next_seq(conn, &id, "model-failover", &failover_data)?;
+                Ok((session, handover, failover))
+            })
+        })
+        .await?;
+    if let Some(handover) = handover {
+        limit_recovery::broadcast_event(broadcaster, &handover);
+    }
+    limit_recovery::broadcast_event(broadcaster, &failover);
+    limit_recovery::broadcast_session(broadcaster, &session);
+    Ok(session)
+}
 /// Fallback doc when the outgoing model produced no usable text (e.g. its
 /// generation turn crashed). The switch still completes so the user isn't
 /// stranded on the old model.
@@ -2206,10 +2334,8 @@ mod tests {
             })
             .await
             .unwrap();
-        // A model with no registered provider: `send_message_locked` fails
-        // resolving it ("unknown agent provider") before any process is
-        // ever spawned — a stand-in for any synchronous dispatch failure
-        // (deleted account, uninstalled provider, missing folder).
+        // A model with no registered provider fails the availability check
+        // synchronously, before a process can start.
         state
             .db
             .create_session(crate::db::models::NewSession {
@@ -2227,10 +2353,9 @@ mod tests {
         let err = begin_handover(&state, "s1", "nosuchprovider:foo", "claude:opus", None)
             .await
             .expect_err("dispatch should fail — the provider isn't registered");
-        assert!(
-            err.to_string().contains("unknown agent provider"),
-            "got: {err}"
-        );
+        use crate::provider::availability::{ModelUnavailable, UnavailableReason};
+        let unavailable = err.downcast_ref::<ModelUnavailable>().unwrap();
+        assert_eq!(unavailable.reason, UnavailableReason::UnknownModel);
 
         let session = state.db.get_session("s1").await.unwrap().unwrap();
         assert_eq!(
@@ -2510,7 +2635,15 @@ mod tests {
                 crate::provider::registry::ProviderInfo {
                     id: "live".into(),
                     display_name: "Live".into(),
-                    models: Vec::new(),
+                    models: ["small", "big"]
+                        .into_iter()
+                        .map(|id| crate::provider::stream::ModelInfo {
+                            id: id.into(),
+                            display_name: id.into(),
+                            capabilities: Vec::new(),
+                            tier: 0,
+                        })
+                        .collect(),
                     effort_levels: Vec::new(),
                     capabilities: Default::default(),
                 },

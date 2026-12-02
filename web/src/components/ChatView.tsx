@@ -32,6 +32,7 @@ import {
   providerForModel,
   useResourcesStore,
   type ProviderInfo,
+  type ModelInfo,
 } from '../store/resources'
 import { useUsageStore } from '../store/usage'
 import { bareModelId, usageCost } from '../util/cost'
@@ -50,6 +51,7 @@ import SessionMemoryModal from './SessionMemoryModal'
 import SessionSkillsModal from './skills/SessionSkillsModal'
 import { MenuButton, type MenuItem } from './Dropdown'
 import ModelPicker from './ModelPicker'
+import UnavailableModelSwitch from './UnavailableModelSwitch'
 import TodoPanel from './TodoPanel'
 import {
   BackgroundTaskNotice,
@@ -315,11 +317,6 @@ function MessageAttachments({
   )
 }
 
-interface ModelInfo {
-  id: string
-  display_name: string
-}
-
 /**
  * Remediation shown under a turn that failed to authenticate.
  *
@@ -429,6 +426,7 @@ function LimitParkedRow({
           </button>
         )}
         {error && <span className="chat-handover-failed-reason">{error}</span>}
+        {item.active && <UnavailableModelSwitch sessionId={sessionId} model={item.model} />}
       </div>
     </div>
   )
@@ -836,6 +834,20 @@ export const ChatRow = memo(function ChatRow({
               )}
             </div>
           )}
+        </div>
+      )
+    case 'model-unavailable':
+      return (
+        <div className="chat-row chat-row-system">
+          <div
+            className="chat-handover-failed chat-limit-parked"
+            role="status"
+            data-testid="chat-model-unavailable"
+          >
+            <span>{item.message}</span>
+            {item.retryAt && <span>Retry after {new Date(item.retryAt).toLocaleString()}.</span>}
+            {item.active && <UnavailableModelSwitch sessionId={sessionId} model={item.model} />}
+          </div>
         </div>
       )
     case 'limit-parked':
@@ -1967,7 +1979,7 @@ export default function ChatView({
           data-testid="compact-model-select"
         >
           {options.map((m) => (
-            <option key={m.id} value={m.id}>
+            <option key={m.id} value={m.id} disabled={m.availability?.available === false}>
               {m.display_name}
               {m.id === current ? ' (current)' : ''}
             </option>
@@ -2268,6 +2280,9 @@ export default function ChatView({
         availableModels.length > 0
           ? availableModels.map((m) => ({
               label: m.display_name,
+              disabled: m.availability?.available === false,
+              hidden: m.availability?.reason === 'hidden_model',
+              description: m.availability?.message ?? undefined,
               searchText: m.id,
               active: m.id === sessionDetail?.model,
               onSelect: () => requestModelChange(m.id),

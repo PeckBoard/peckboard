@@ -32,7 +32,7 @@ fn now_millis() -> i64 {
 ///
 /// Returns the inserted row (read back by its uuid, so the read-back cannot
 /// pick up a different writer's row).
-fn insert_event_next_seq(
+pub(crate) fn insert_event_next_seq(
     conn: &mut SqliteConnection,
     session_id: &str,
     kind: &str,

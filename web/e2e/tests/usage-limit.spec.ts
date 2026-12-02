@@ -310,3 +310,96 @@ test('a card held back by a usage limit shows on the board, and Retry now starts
     .toBe(true)
   expect((await readProject()).project.limit_waits ?? []).toEqual([])
 })
+
+test('a review with a hidden default stops visibly before any agent is started', async ({
+  request,
+  page,
+}) => {
+  const { token, auth } = await authenticate(request)
+  const { folderId } = await seedSession(request, auth)
+  const projectRes = await request.post('/api/projects', {
+    headers: auth,
+    data: {
+      name: 'Unavailable reviewer',
+      folder_id: folderId,
+      worker_count: 1,
+      workflow: 'task',
+      model: 'mock:happy-path',
+    },
+  })
+  expect(projectRes.ok()).toBeTruthy()
+  const project = (await projectRes.json()) as { id: string }
+  createdProjects.push(project.id)
+  expect(
+    (
+      await request.patch(`/api/projects/${project.id}`, {
+        headers: auth,
+        data: { status: 'paused' },
+      })
+    ).ok(),
+  ).toBeTruthy()
+  const cardRes = await request.post(`/api/projects/${project.id}/cards`, {
+    headers: auth,
+    data: {
+      title: 'Review must use an available model',
+      description: '',
+      step: 'review',
+      priority: 1,
+      model: 'mock:happy-path',
+      model_autoswitch: false,
+    },
+  })
+  expect(cardRes.ok()).toBeTruthy()
+  const cardId = ((await cardRes.json()) as { id: string }).id
+  expect(
+    (
+      await request.put('/api/settings/providers/mock', {
+        headers: auth,
+        data: { hidden: true },
+      })
+    ).ok(),
+  ).toBeTruthy()
+  try {
+    expect(
+      (
+        await request.patch(`/api/projects/${project.id}`, {
+          headers: auth,
+          data: { status: 'active' },
+        })
+      ).ok(),
+    ).toBeTruthy()
+    await loadAppAt(page, token, `/projects/${project.id}`)
+    const readCard = async () => {
+      const res = await request.get(`/api/projects/${project.id}`, { headers: auth })
+      expect(res.ok()).toBeTruthy()
+      const body = (await res.json()) as {
+        cards: {
+          id: string
+          blocked: boolean
+          block_reason: string | null
+          worker_session_id: string | null
+          last_worker_session_id: string | null
+        }[]
+      }
+      return body.cards.find((card) => card.id === cardId)
+    }
+    await expect.poll(async () => (await readCard())?.blocked, { timeout: 30_000 }).toBe(true)
+    const card = await readCard()
+    expect(card?.block_reason).toContain('No available equivalent review model')
+    expect(card?.worker_session_id).toBeNull()
+    expect(card?.last_worker_session_id).toBeNull()
+    const row = page
+      .locator('.kanban-card')
+      .filter({ hasText: 'Review must use an available model' })
+    await expect(row.locator('[title^="No available equivalent review model"]')).toBeVisible()
+  } finally {
+    expect(
+      (
+        await request.put('/api/settings/providers/mock', {
+          headers: auth,
+          data: { hidden: false },
+        })
+      ).ok(),
+    ).toBeTruthy()
+  }
+})

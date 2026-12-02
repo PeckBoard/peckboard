@@ -16,7 +16,8 @@ use serde_json::Value;
 use super::super::McpToolRegistry;
 use super::super::context::ToolCallContext;
 use crate::handover::continuity_key;
-use crate::provider::registry::ProviderRegistry;
+use crate::provider::registry::{ProviderInfo, ProviderRegistry};
+use crate::provider::stream::ModelInfo;
 
 /// Max self-service switches recorded for one session. A money-loop-adjacent
 /// defense against a model flip-flopping between tiers indefinitely.
@@ -38,6 +39,14 @@ pub fn autoswitch_enabled(model_autoswitch: Option<bool>, is_worker: bool) -> bo
     model_autoswitch.unwrap_or(is_worker)
 }
 
+fn catalog_models(providers: Vec<ProviderInfo>) -> impl Iterator<Item = (String, ModelInfo)> {
+    providers.into_iter().flat_map(|provider| {
+        provider.models.into_iter().map(move |model| {
+            let id = format!("{}:{}", provider.id, model.id);
+            (id, model)
+        })
+    })
+}
 impl McpToolRegistry {
     pub(crate) async fn handle_get_model_guidance(
         &self,
@@ -61,8 +70,10 @@ impl McpToolRegistry {
         let current_full = full_model_id(&current_model);
         let (provider, account) = continuity_key(&current_model);
 
-        // Build the catalog once; map full id -> (display, tier).
-        let catalog = registry.list_all_models().await;
+        let (availability, providers) = registry.availability_with_catalog(&ctx.db).await?;
+        let catalog: Vec<_> = catalog_models(providers)
+            .filter(|(id, _)| availability.check(registry, id).is_ok())
+            .collect();
         let current_tier = catalog
             .iter()
             .find(|(id, _)| *id == current_full)
@@ -219,7 +230,9 @@ impl McpToolRegistry {
             );
         }
 
-        let catalog = registry.list_all_models().await;
+        let (availability, providers) = registry.availability_with_catalog(&ctx.db).await?;
+        availability.check(registry, &target_full)?;
+        let catalog: Vec<_> = catalog_models(providers).collect();
         let from_tier = catalog
             .iter()
             .find(|(id, _)| *id == current_full)
@@ -362,5 +375,142 @@ impl McpToolRegistry {
     async fn count_model_switches(&self, ctx: &ToolCallContext) -> anyhow::Result<usize> {
         let events = ctx.db.list_events_by_session(&ctx.session_id, None).await?;
         Ok(events.iter().filter(|e| e.kind == "model-switch").count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        Db,
+        models::{NewFolder, NewSession},
+    };
+    use crate::provider::agent::{AgentProvider, SendMessageContext};
+    use crate::provider::availability::AvailabilitySettings;
+    use crate::routes::settings::{SETTINGS_COLLECTION, SETTINGS_NS};
+    use crate::ws::broadcaster::Broadcaster;
+    use std::sync::Arc;
+
+    struct ExcludedProvider(&'static str);
+
+    #[async_trait::async_trait]
+    impl AgentProvider for ExcludedProvider {
+        fn id(&self) -> &str {
+            self.0
+        }
+
+        async fn dynamic_models(&self) -> Option<Vec<ModelInfo>> {
+            panic!("probed excluded provider {}", self.0);
+        }
+
+        async fn auth_configured(&self) -> Option<bool> {
+            panic!("checked authentication of excluded provider {}", self.0);
+        }
+
+        async fn send_message(&self, _: SendMessageContext) -> anyhow::Result<()> {
+            panic!("dispatched to excluded provider {}", self.0);
+        }
+
+        async fn cancel(&self, _: &str) {}
+        async fn interrupt(&self, _: &str) {}
+        async fn write_stdin(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        async fn is_running(&self, _: &str) -> bool {
+            false
+        }
+        async fn cleanup(&self) {}
+        async fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn model_controls_skip_hidden_and_disabled_provider_probes() {
+        let db = Arc::new(Db::in_memory().unwrap());
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::provider::test_double::register_mock_provider(&registry).await;
+        for id in ["hidden", "disabled"] {
+            registry
+                .register(
+                    Arc::new(ExcludedProvider(id)),
+                    ProviderInfo {
+                        id: id.into(),
+                        display_name: id.into(),
+                        models: vec![],
+                        effort_levels: vec![],
+                        capabilities: Default::default(),
+                    },
+                )
+                .await;
+        }
+        db.plugin_store_put_blocking(
+            SETTINGS_NS,
+            SETTINGS_COLLECTION,
+            "hidden_providers",
+            r#"{"ids":["hidden"]}"#,
+        )
+        .unwrap();
+        AvailabilitySettings {
+            disabled_providers: vec!["disabled".into()],
+            ..Default::default()
+        }
+        .save(&db)
+        .await
+        .unwrap();
+        let stamp = chrono::Utc::now().to_rfc3339();
+        db.create_folder(NewFolder {
+            id: "f".into(),
+            name: "f".into(),
+            path: "/tmp".into(),
+            created_at: stamp.clone(),
+        })
+        .await
+        .unwrap();
+        db.create_session(NewSession {
+            id: "s".into(),
+            name: "s".into(),
+            folder_id: "f".into(),
+            model: Some("mock:happy-path".into()),
+            model_autoswitch: Some(true),
+            created_at: stamp.clone(),
+            last_activity: stamp,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let ctx = ToolCallContext {
+            session_id: "s".into(),
+            project_id: None,
+            card_id: None,
+            db: db.clone(),
+            broadcaster: Broadcaster::new(),
+            provider_registry: Some(registry),
+            data_dir: None,
+            folder_id: "f".into(),
+            device_registry: None,
+            background: None,
+        };
+        let tools = McpToolRegistry::new();
+        let guidance = tools.handle_get_model_guidance(&ctx).await.unwrap();
+        assert_eq!(guidance["current_tier"], 3);
+        assert!(
+            guidance["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["model"] == "mock:echo")
+        );
+        let switch = tools
+            .handle_switch_session_model(
+                serde_json::json!({"model":"mock:echo","rationale":"Simple follow-up"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(switch["to"], "mock:echo");
+        assert_eq!(
+            db.get_session("s").await.unwrap().unwrap().model.as_deref(),
+            Some("mock:echo")
+        );
     }
 }

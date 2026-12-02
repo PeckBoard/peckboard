@@ -20,6 +20,12 @@ export interface WorkflowInfo {
 export interface ModelInfo {
   id: string
   display_name: string
+  availability?: {
+    available: boolean
+    reason: string | null
+    message: string | null
+    retry_at: string | null
+  }
   /** Capability tier within the provider (higher = more capable). Single-
    *  tier providers report 0. Only comparable within one provider+account. */
   tier?: number

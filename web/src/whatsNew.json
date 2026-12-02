@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.1.184",
+    "date": "2026-12-02",
+    "highlights": [
+      "Hide models or disable providers and accounts in Model availability settings.",
+      "Choose when Peckboard can retry on an available equivalent model.",
+      "Switch an unavailable chat to another model and keep the conversation context."
+    ]
+  },
+  {
     "version": "0.1.183",
     "date": "2026-12-02",
     "highlights": [

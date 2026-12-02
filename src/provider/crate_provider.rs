@@ -71,7 +71,7 @@ pub async fn register_crate_provider(
 
 /// Register the Mock crate in demo-only mode, for installs where the Mock
 /// plugin is off: it lists no models, is left out of every catalog
-/// ([`ProviderRegistry::register_catalog_hidden`]), and runs only
+/// ([`ProviderRegistry::register_mock`]), and runs only
 /// [`DEMO_MODEL_ID`](crate::provider::registry::DEMO_MODEL_ID) turns in a
 /// demo project. Installing Mock replaces it with the full provider.
 pub async fn register_demo_only_provider(
@@ -120,9 +120,9 @@ async fn register(
         effort_levels: reg.effort_levels.clone(),
         capabilities: effective_capabilities(&reg),
     };
-    if demo_only {
+    if reg.id == "mock" {
         provider_registry
-            .register_catalog_hidden(adapter, info)
+            .register_mock(adapter, info, demo_only)
             .await;
     } else {
         provider_registry.register(adapter, info).await;

@@ -47,6 +47,7 @@ import CustomWorkflowsSection from './CustomWorkflowsSection'
 import PluginSettingsForm from './PluginSettingsForm'
 import SystemPromptsSection from './SystemPromptsSection'
 import ModelPicker from './ModelPicker'
+import ModelAvailabilitySection from './ModelAvailabilitySection'
 import OllamaPullModel from './OllamaPullModel'
 import PluginsSection from './PluginsSection'
 import ChangePasswordModal from './ChangePasswordModal'
@@ -520,6 +521,13 @@ const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords:
     section: 'Agent Variables',
     anchor: 'agent-vars',
     keywords: 'shared key value tools',
+  },
+  {
+    page: 'providers',
+    section: 'Model availability & failover',
+    anchor: 'model-availability',
+    keywords:
+      'automatic switch credits quota capacity cooldown hidden disabled accounts equivalent models failures',
   },
   {
     page: 'providers',
@@ -1749,6 +1757,7 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
 
         {activeSubPage === 'providers' && (
           <>
+            <ModelAvailabilitySection isAdmin={isAdmin} />
             {isAdmin && (
               <section className="settings-section" data-settings-anchor="provider-setup">
                 <h3>Connect your AI</h3>

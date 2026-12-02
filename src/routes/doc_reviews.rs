@@ -1366,11 +1366,30 @@ mod tests {
             })
             .await
             .unwrap();
-        // Registered here (not per-test) so every `run_pass` dispatch in this
-        // module has a real provider behind it — a dispatch failure now
-        // errors the route (see `run_pass`), so tests that used to rely on
-        // dispatch silently failing need a working one.
-        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
+        use crate::provider::registry::{ProviderInfo, standard_effort_levels};
+        use crate::provider::stream::ModelInfo;
+        use crate::provider::test_double::{NoopProvider, mock_model_infos};
+
+        let mut models = mock_model_infos();
+        models.push(ModelInfo {
+            id: "doc-review".into(),
+            display_name: "Mock: document review".into(),
+            capabilities: vec!["mock".into(), "tools".into(), "interactive".into()],
+            tier: 3,
+        });
+        state
+            .provider_registry
+            .register(
+                Arc::new(NoopProvider::new()),
+                ProviderInfo {
+                    id: "mock".into(),
+                    display_name: "Mock".into(),
+                    models,
+                    effort_levels: standard_effort_levels(),
+                    capabilities: Default::default(),
+                },
+            )
+            .await;
         (state, token)
     }
 
@@ -2087,6 +2106,33 @@ mod tests {
             Some("mock:doc-review"),
             "the reviewing model is fixed for the life of the review session"
         );
+    }
+
+    #[tokio::test]
+    async fn review_uses_an_available_equivalent_with_automatic_failover_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (state, token) = fixture(dir.path(), workspace.path()).await;
+        let id = seed_review(&state, &token).await;
+        let settings = crate::provider::availability::AvailabilitySettings {
+            hidden_models: vec!["mock:echo".into()],
+            equivalence_groups: vec![vec!["mock:echo".into(), "mock:doc-review".into()]],
+            ..Default::default()
+        };
+        assert!(!settings.automatic_failover);
+        settings.save(&state.db).await.unwrap();
+        let response = run_pass(
+            &state,
+            &token,
+            &id,
+            Some(serde_json::json!({"model": "mock:echo", "message": "Review this document"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let sid = body["session_id"].as_str().unwrap();
+        let session = state.db.get_session(sid).await.unwrap().unwrap();
+        assert_eq!(session.model.as_deref(), Some("mock:doc-review"));
     }
 
     #[tokio::test]

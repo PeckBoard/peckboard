@@ -18,6 +18,30 @@ use crate::ws::broadcaster::{Broadcaster, WsEvent};
 
 /// Default provider id used when a model string has no `provider:` prefix.
 pub const DEFAULT_PROVIDER: &str = "claude";
+async fn broadcast_unavailable(
+    db: &Db,
+    broadcaster: &Broadcaster,
+    session_id: &str,
+    error: &crate::provider::availability::ModelUnavailable,
+    manual_switch_required: bool,
+) {
+    if let Ok(event) = db
+        .append_event(
+            session_id,
+            "model-unavailable",
+            serde_json::json!({
+                "model": error.model,
+                "reason": error.reason,
+                "message": error.message,
+                "retry_at": error.retry_at,
+                "manual_switch_required": manual_switch_required,
+            }),
+        )
+        .await
+    {
+        crate::provider::limit_recovery::broadcast_event(broadcaster, &event);
+    }
+}
 /// User-facing explanation for a refused dispatch into a sealed session.
 pub const SESSION_SEALED_MESSAGE: &str =
     "This session is sealed (its card moved on). Start a new session.";
@@ -134,6 +158,15 @@ pub struct DispatchedTurn {
     /// replay must land on the same account the turn was billed to.
     pub model: String,
     pub effort: Option<String>,
+    /// Last event before dispatch, used to prove a failed turn had no output/tools.
+    pub after_seq: i32,
+    pub run_id: u64,
+    pub requires_tools: bool,
+    pub requires_images: bool,
+    pub failover_attempts: u8,
+    pub input_text: String,
+    pub pending_plan_review: bool,
+    pub pending_doc_review: Option<String>,
 }
 
 /// Provider-agnostic dispatcher that owns the registry and routes session
@@ -290,6 +323,34 @@ impl SessionManager {
         self.last_dispatched.lock().await.get(session_id).cloned()
     }
 
+    /// Read the replay only if this completion belongs to the locked session's current turn.
+    pub(crate) async fn dispatched_turn_for_completion(
+        &self,
+        lock: &SessionLock,
+        run_id: u64,
+    ) -> Option<DispatchedTurn> {
+        self.last_dispatched
+            .lock()
+            .await
+            .get(lock.session_id())
+            .filter(|turn| turn.run_id == run_id)
+            .cloned()
+    }
+
+    /// Claim a completion's replay once, without dropping a newer turn's snapshot.
+    pub(crate) async fn take_dispatched_turn_for_completion(
+        &self,
+        lock: &SessionLock,
+        run_id: u64,
+    ) -> Option<DispatchedTurn> {
+        let mut turns = self.last_dispatched.lock().await;
+        let id = lock.session_id();
+        if turns.get(id).is_some_and(|turn| turn.run_id == run_id) {
+            turns.remove(id)
+        } else {
+            None
+        }
+    }
     /// Drop the replay snapshot for `session_id`. Called for every
     /// settled turn that isn't being replayed, so the map holds at most
     /// one entry per session with a turn in flight.
@@ -415,8 +476,21 @@ impl SessionManager {
         broadcaster: &Arc<Broadcaster>,
         config: SpawnConfig,
     ) -> anyhow::Result<()> {
+        self.send_message_locked_with_attempts(lock, message, db, broadcaster, config, 0)
+            .await
+    }
+
+    async fn send_message_locked_with_attempts(
+        &self,
+        lock: &SessionLock,
+        message: UserMessage,
+        db: &Db,
+        broadcaster: &Arc<Broadcaster>,
+        config: SpawnConfig,
+        failover_attempts: u8,
+    ) -> anyhow::Result<()> {
         let session_id = lock.session_id();
-        let session = db
+        let mut session = db
             .get_session(session_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("session not found: {}", session_id))?;
@@ -428,38 +502,12 @@ impl SessionManager {
             .into());
         }
 
-        // If a finalized handover/compaction left a doc waiting, prepend it
-        // If a finalized handover/compaction left a doc waiting, or a review
-        // switch / doc-review pass armed an injection, prepend it so the turn
-        // opens with that context. Done here — the single dispatch chokepoint
-        // — so the HTTP route, the queue drain, and the worker/repeating
-        // paths all inject consistently.
-        //
-        // PEEK, not take: everything below here can still fail (folder
-        // lookup, provider resolution, account env injection, spawn), and the
-        // handover doc is the only surviving copy of the pre-reset
-        // conversation. The columns are cleared at the very bottom, only once
-        // `provider.send_message` returned Ok — so a failed dispatch leaves
-        // them parked for the retry.
-        //
-        // The guard is a pure read of the already-loaded session row: skip
-        // the extra DB round-trip when nothing at all is armed.
-        let mut pending_used = crate::handover::PendingUsed::default();
-        let message = if session.pending_handover_doc.is_some()
-            || session.pending_plan_review
-            || session.pending_doc_review.is_some()
-        {
-            let (text, used) =
-                crate::handover::peek_pending_injection(db, session_id, &message.text).await;
-            pending_used = used;
-            UserMessage {
-                text,
-                attachments: message.attachments,
-                attachment_ids: message.attachment_ids,
-            }
-        } else {
-            message
-        };
+        let input_text = message.text.clone();
+        let requires_images = !message.attachment_ids.is_empty()
+            || message
+                .attachments
+                .iter()
+                .any(|a| a.mime_type.starts_with("image/"));
         let folder = db
             .get_folder(&session.folder_id)
             .await?
@@ -519,8 +567,7 @@ impl SessionManager {
             match configured {
                 Some(m) => m,
                 None => {
-                    let hidden = crate::routes::settings::hidden_providers_for_db(db.clone()).await;
-                    let candidates = self.registry.auto_model_candidates(&hidden).await;
+                    let candidates = self.registry.auto_model_candidates_for_db(db).await?;
                     crate::provider::resolve_auto_model(
                         &candidates,
                         resolved_effort.as_deref(),
@@ -531,23 +578,120 @@ impl SessionManager {
         } else {
             requested_model
         };
-        // The conversation this turn may resume. Two sources, both gated on
-        // `final_model` through [`ResumeHandle::for_model`] — an id whose
-        // owning provider/account isn't the one about to be spawned names a
-        // conversation the incoming CLI cannot see, and handing it over
-        // fails the spawn on every turn forever (see `provider::resume`).
+        // Every flow reaches this gate, including pinned models and resumes.
+        use crate::provider::availability::{FailoverPolicy, ModelRequirements};
+        let prior = db
+            .latest_event_of_kinds(
+                session_id,
+                &["agent-start", "agent-tool-start", "agent-text"],
+            )
+            .await?;
+        let snapshot = match self.registry.availability_snapshot(db).await {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                let error = crate::provider::availability::ModelUnavailable::settings_error(
+                    &final_model,
+                    err,
+                );
+                broadcast_unavailable(db, broadcaster, session_id, &error, prior.is_some()).await;
+                return Err(error.into());
+            }
+        };
+        let review =
+            session.expert_kind.as_deref() == Some(crate::service::doc_reviews::EXPERT_KIND);
+        let policy = if session.handover_to_model.is_some() {
+            FailoverPolicy::Disabled
+        } else if review
+            && (!self.is_running(session_id).await || self.is_lingering(session_id).await)
+        {
+            FailoverPolicy::Review
+        } else if !session.is_worker && prior.is_none() && session.conversation_id.is_none() {
+            snapshot.settings.policy()
+        } else {
+            FailoverPolicy::Disabled
+        };
+        // Interactive sends prepare an MCP config even for text-only turns.
+        // Require tools for workflows that depend on them. The resolver also
+        // preserves tools when the requested model advertises them.
+        let requires_tools = session.is_worker
+            || review
+            || matches!(
+                session.expert_kind.as_deref(),
+                Some(
+                    crate::service::mcp_server::PRE_HATCHER_EXPERT_KIND
+                        | crate::service::voice_relay::VOICE_EXPERT_KIND
+                )
+            );
+        let selected = snapshot.resolve_with_requirements(
+            &self.registry,
+            &final_model,
+            policy,
+            ModelRequirements {
+                tools: requires_tools,
+                images: requires_images,
+                reasoning: resolved_effort.is_some(),
+            },
+        );
+        let selected = match selected {
+            Ok(model) => model,
+            Err(error) => {
+                broadcast_unavailable(db, broadcaster, session_id, &error, prior.is_some()).await;
+                return Err(error.into());
+            }
+        };
+        if selected != crate::provider::availability::canonical(&final_model) {
+            if crate::handover::needs_handover(&final_model, &selected) {
+                self.cancel_and_wait(session_id).await;
+            }
+            session = crate::handover::apply_dispatch_failover(
+                db,
+                broadcaster,
+                lock,
+                &final_model,
+                &selected,
+                &input_text,
+            )
+            .await?;
+        }
+        // If a finalized handover/compaction left a doc waiting, or a review
+        // switch / doc-review pass armed an injection, prepend it so the turn
+        // opens with that context. Done here — the single dispatch chokepoint
+        // — so the HTTP route, the queue drain, and the worker/repeating
+        // paths all inject consistently.
+        //
+        // PEEK, not take: everything below here can still fail (folder
+        // lookup, provider resolution, account env injection, spawn), and the
+        // handover doc is the only surviving copy of the pre-reset
+        // conversation. The columns are cleared at the very bottom, only once
+        // `provider.send_message` returned Ok — so a failed dispatch leaves
+        // them parked for the retry.
+        //
+        // The guard is a pure read of the already-loaded session row: skip
+        // the extra DB round-trip when nothing at all is armed.
+        let mut pending_used = crate::handover::PendingUsed::default();
+        let message = if session.pending_handover_doc.is_some()
+            || session.pending_plan_review
+            || session.pending_doc_review.is_some()
+        {
+            let (text, used) =
+                crate::handover::peek_pending_injection(db, session_id, &message.text).await;
+            pending_used = used;
+            UserMessage {
+                text,
+                attachments: message.attachments,
+                attachment_ids: message.attachment_ids,
+            }
+        } else {
+            message
+        };
+        let final_model = selected;
+        // Resume only a conversation owned by the selected provider/account.
         let resume = self
             .resolve_resume_handle(db, session_id, &session, &final_model)
             .await;
 
         let (provider_id, _model_id) =
             ProviderRegistry::parse_model_id(&final_model, DEFAULT_PROVIDER);
-
-        let provider = self
-            .registry
-            .get_provider(&provider_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("unknown agent provider: {}", provider_id))?;
 
         // Interactive caveman mode: the global `caveman_mode` app setting
         // appends a terse output-style block to every non-worker session's
@@ -785,11 +929,29 @@ impl SessionManager {
 
         // Snapshot for auth-failure replay, taken before `message` and
         // `final_config` are consumed below. See [`DispatchedTurn`].
+        // Recheck immediately before the provider call: discovery, prompt
+        // preparation and account setup above may have taken time.
+        let eligible = match self.registry.eligible_model(db, &final_config.model).await {
+            Ok(eligible) => eligible,
+            Err(error) => {
+                broadcast_unavailable(db, broadcaster, session_id, &error, prior.is_some()).await;
+                return Err(error.into());
+            }
+        };
+        let run_id = crate::provider::agent::next_run_id();
         let replay = DispatchedTurn {
             text: message.text.clone(),
             attachment_ids: message.attachment_ids.clone(),
             model: final_config.model.clone(),
             effort: final_config.effort.clone(),
+            after_seq: db.latest_seq(session_id).await?.unwrap_or(0),
+            run_id,
+            requires_tools,
+            requires_images,
+            failover_attempts,
+            input_text,
+            pending_plan_review: session.pending_plan_review,
+            pending_doc_review: session.pending_doc_review.clone(),
         };
         let ctx = SendMessageContext {
             session_id: session_id.to_string(),
@@ -803,30 +965,89 @@ impl SessionManager {
             // `ProcessCompletion` it emits, which is how the completion
             // listener tells a handover's doc turn from a completion left
             // over from an older run (see `handover::begin_handover`).
-            run_id: crate::provider::agent::next_run_id(),
+            run_id,
             plugins: self.plugins.clone(),
         };
 
         // Before the send: a fast turn may end before it returns.
         let relays = crate::service::voice_gate::note_dispatch(session_id, &replay.text);
-        let result = provider.send_message(ctx).await;
-        if result.is_err() {
+        self.last_dispatched
+            .lock()
+            .await
+            .insert(session_id.to_string(), replay.clone());
+        if let Err(error) = self.send_eligible(eligible, ctx).await {
             crate::service::voice_gate::note_dispatch_failed(session_id, &relays);
+            self.last_dispatched.lock().await.remove(session_id);
+            let message = error.to_string();
+            let capacity = crate::provider::rate_limits::is_capacity_failure(&message);
+            if capacity
+                || crate::provider::stream::CrashKind::classify(&message)
+                    == crate::provider::stream::CrashKind::RateLimit
+            {
+                use crate::provider::availability::{ModelUnavailable, UnavailableReason};
+                let until = self
+                    .registry
+                    .rate_limits
+                    .note_failure(
+                        db,
+                        session_id,
+                        Some(&replay.model),
+                        &message,
+                        chrono::Utc::now(),
+                    )
+                    .await;
+                let unavailable = ModelUnavailable {
+                    model: replay.model,
+                    reason: if capacity {
+                        UnavailableReason::Capacity
+                    } else {
+                        UnavailableReason::RateLimit
+                    },
+                    message,
+                    retry_at: Some(until),
+                };
+                let has_history = prior.is_some()
+                    || db
+                        .latest_event_of_kinds(
+                            session_id,
+                            &["agent-start", "agent-tool-start", "agent-text"],
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                broadcast_unavailable(db, broadcaster, session_id, &unavailable, has_history).await;
+                return Err(unavailable.into());
+            }
+            return Err(error);
         }
-
         // The turn is away: only now is it safe to drop the one-shot
         // injection columns. Every `?` above returns without clearing, so a
         // dispatch that failed (missing folder, unknown provider, deleted
         // account, spawn error) leaves the handover doc, the plan review and
         // the doc review parked for the user's retry.
-        if result.is_ok() {
-            self.last_dispatched
-                .lock()
-                .await
-                .insert(session_id.to_string(), replay);
-            crate::handover::clear_pending_injections(db, session_id, &pending_used).await;
-        }
-        result
+        crate::handover::clear_pending_injections(db, session_id, &pending_used).await;
+        Ok(())
+    }
+
+    /// Only provider invocation in the dispatcher; its model comes from
+    /// the eligibility witness, never a caller-supplied unchecked string.
+    async fn send_eligible(
+        &self,
+        eligible: crate::provider::availability::EligibleModel,
+        mut ctx: SendMessageContext,
+    ) -> anyhow::Result<()> {
+        ctx.config.model = eligible.into_model();
+        let (provider_id, _) =
+            ProviderRegistry::parse_model_id(&ctx.config.model, DEFAULT_PROVIDER);
+        let provider = self
+            .registry
+            .get_provider(&provider_id)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("provider was removed before dispatch: {provider_id}")
+            })?;
+        provider.send_message(ctx).await
     }
 
     /// Warm the encrypted env var unlock cache at the dispatch chokepoint.
@@ -1158,6 +1379,19 @@ impl SessionManager {
         data_dir: &std::path::Path,
     ) -> anyhow::Result<bool> {
         let lock = self.lock_session(session_id).await;
+        self.drain_queued_locked(&lock, db, broadcaster, config, data_dir)
+            .await
+    }
+
+    pub(crate) async fn drain_queued_locked(
+        &self,
+        lock: &SessionLock,
+        db: &Db,
+        broadcaster: &Arc<Broadcaster>,
+        config: SpawnConfig,
+        data_dir: &std::path::Path,
+    ) -> anyhow::Result<bool> {
+        let session_id = lock.session_id();
         if let Ok(Some(s)) = db.get_session(session_id).await
             && s.sealed_at.is_some()
         {
@@ -1172,6 +1406,10 @@ impl SessionManager {
             return Ok(false);
         }
 
+        // A manual recovery waits for the user's explicit next message.
+        if crate::handover::awaiting_recovery_continuation(db, session_id).await? {
+            return Ok(false);
+        }
         // A lingering run (settled turn, child kept alive for background
         // work) takes the message as its next turn via injection.
         if self.is_running(session_id).await && !self.is_lingering(session_id).await {
@@ -1189,7 +1427,7 @@ impl SessionManager {
             queued_ids = ?queued_ids,
             "Draining queued messages as one agent run"
         );
-        self.deliver_queued_rows(&lock, queued, db, broadcaster, config, data_dir)
+        self.deliver_queued_rows(lock, queued, db, broadcaster, config, data_dir)
             .await?;
         // Delivered — only now drop exactly the delivered rows (anything
         // enqueued meanwhile stays) and announce each drain. A failed
@@ -1274,6 +1512,9 @@ impl SessionManager {
     ) -> anyhow::Result<()> {
         let session_id = lock.session_id().to_string();
 
+        let failover_attempts =
+            crate::provider::limit_recovery::queued_failover_attempts(db, &session_id, &queued)
+                .await?;
         let mut texts = Vec::with_capacity(queued.len());
         let mut attachment_ids: Vec<String> = Vec::new();
         for row in queued {
@@ -1351,7 +1592,7 @@ impl SessionManager {
             }
         }
 
-        self.send_message_locked(
+        self.send_message_locked_with_attempts(
             lock,
             UserMessage {
                 text: texts.join("\n\n"),
@@ -1361,6 +1602,7 @@ impl SessionManager {
             db,
             broadcaster,
             config,
+            failover_attempts,
         )
         .await
     }
@@ -2063,7 +2305,16 @@ mod tests {
             let info = crate::provider::registry::ProviderInfo {
                 id: stub.id.to_string(),
                 display_name: stub.id.to_string(),
-                models: Vec::new(),
+                models: if stub.id == "mock" {
+                    crate::provider::test_double::mock_model_infos()
+                } else {
+                    vec![crate::provider::stream::ModelInfo {
+                        id: "sonnet".into(),
+                        display_name: "Sonnet".into(),
+                        capabilities: vec![],
+                        tier: 2,
+                    }]
+                },
                 effort_levels: Vec::new(),
                 capabilities: Default::default(),
             };

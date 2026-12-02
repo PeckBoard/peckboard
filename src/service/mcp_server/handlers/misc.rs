@@ -470,14 +470,11 @@ impl McpToolRegistry {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("provider registry not available"))?;
 
-        // Resolve effective (settings-derived) model lists once, then
-        // derive both the flat list and per-provider counts from it.
-        // Hidden (disabled) providers are excluded before resolution so
-        // they are never probed for models.
-        let hidden =
-            crate::routes::settings::hidden_providers_for_db(ctx.db.as_ref().clone()).await;
-        let providers = registry.list_providers_with_models_except(&hidden).await;
-
+        let availability = registry.availability_snapshot(ctx.db.as_ref()).await?;
+        let providers = registry
+            .list_providers_with_models_except(&availability.hidden_providers)
+            .await;
+        let availability = &availability;
         let now = chrono::Utc::now();
         let models: Vec<Value> = providers
             .iter()
@@ -499,6 +496,9 @@ impl McpToolRegistry {
                         "thinking": model.is_thinking(),
                         "images_in": p.capabilities.model_images_in(model),
                         "limited_until": limited_until,
+                        "availability": crate::provider::availability::ModelAvailability::from(
+                            availability.check(registry, &id),
+                        ),
                     })
                 })
             })

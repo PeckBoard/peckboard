@@ -58,7 +58,18 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
     if completion.turn_end_only || completion.error_kind != Some(CrashKind::ResumeFailed) {
         return;
     }
-    let session_id = &completion.session_id;
+    let lock = state
+        .session_manager
+        .lock_session(&completion.session_id)
+        .await;
+    let Some(replay) = state
+        .session_manager
+        .dispatched_turn_for_completion(&lock, completion.run_id)
+        .await
+    else {
+        return;
+    };
+    let session_id = lock.session_id();
     let reason = completion.error.clone().unwrap_or_default();
 
     let Ok(Some(session)) = state.db.get_session(session_id).await else {
@@ -110,14 +121,12 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
         "Provider refused to resume this session's conversation; starting cold: {reason}"
     );
 
-    let replay = state.session_manager.last_dispatched_turn(session_id).await;
     if session.is_worker {
         // The orchestrator owns a worker's prompt and re-dispatches the
         // card on its next tick — which now spawns cold, because the id is
         // gone. Nothing to replay here.
         return;
     }
-    let Some(replay) = replay else { return };
 
     let budget_free = {
         let mut replayed = REPLAYED.lock().await;

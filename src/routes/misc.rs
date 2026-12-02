@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::auth::middleware::require_auth;
-use crate::routes::settings::hidden_providers;
+use crate::routes::settings::load_hidden_providers;
 use crate::state::AppState;
 
 /// State machine for the macOS `caffeinate` keep-awake feature.
@@ -70,48 +70,76 @@ where
 
 /// GET /api/models — list all available models across providers
 async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Resolve providers with their effective (settings-derived) model
-    // lists once, then derive the flat list from the same snapshot so a
-    // provider's `dynamic_models` is only computed a single time per call.
-    // Hidden (disabled) providers are excluded up front so they are never
-    // probed for models at all.
-    let hidden = hidden_providers(&state).await;
+    use crate::provider::availability::{
+        AvailabilitySettings, AvailabilitySnapshot, ModelAvailability,
+    };
+    let settings = match AvailabilitySettings::load(&state.db).await {
+        Ok(settings) => settings,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let hidden = match load_hidden_providers(state.db.clone()).await {
+        Ok(hidden) => hidden,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    // Keep disabled entries visible with a reason. Hidden providers still
+    // avoid discovery and stay absent, as before.
     let providers = state
         .provider_registry
         .list_providers_with_models_except(&hidden)
         .await;
-    let auth = state.provider_registry.provider_auth_status().await;
-
-    Json(serde_json::json!({
-        "providers": providers.iter().map(|p| serde_json::json!({
-            "id": p.id,
-            "display_name": p.display_name,
-            "models": p.models.iter().map(|m| serde_json::json!({
-                "id": format!("{}:{}", p.id, m.id),
-                "display_name": m.display_name,
-                "capabilities": m.capabilities,
-                "tier": m.tier,
-                "thinking": m.is_thinking(),
-                "images_in": p.capabilities.model_images_in(m),
-            })).collect::<Vec<_>>(),
-            "effort_levels": p.effort_levels.iter().map(|e| serde_json::json!({
-                "id": e.id,
-                "label": e.label,
-            })).collect::<Vec<_>>(),
-            "capabilities": p.capabilities,
-            // Best-effort auth hint for the picker: false = no account and
-            // no host credential detected; null = unknown/not applicable.
-            "configured": auth.get(&p.id).copied().flatten(),
-        })).collect::<Vec<_>>(),
-        "models": providers.iter().flat_map(|p| p.models.iter().map(move |m| serde_json::json!({
-            "id": format!("{}:{}", p.id, m.id),
-            "display_name": m.display_name,
-            "capabilities": m.capabilities,
-            "tier": m.tier,
-            "thinking": m.is_thinking(),
-            "images_in": p.capabilities.model_images_in(m),
-        }))).collect::<Vec<_>>(),
-    }))
+    let auth = state
+        .provider_registry
+        .provider_auth_status_except(&hidden)
+        .await;
+    let models = providers
+        .iter()
+        .flat_map(|p| p.models.iter().map(move |m| format!("{}:{}", p.id, m.id)))
+        .collect();
+    let snapshot = AvailabilitySnapshot {
+        settings,
+        hidden_providers: hidden,
+        models,
+        auth,
+        capabilities: Default::default(),
+    };
+    let model_json = |p: &crate::provider::registry::ProviderInfo,
+                      m: &crate::provider::stream::ModelInfo| {
+        let id = format!("{}:{}", p.id, m.id);
+        let availability = ModelAvailability::from(snapshot.check(&state.provider_registry, &id));
+        serde_json::json!({
+            "id": id, "display_name": m.display_name, "capabilities": m.capabilities,
+            "tier": m.tier, "thinking": m.is_thinking(), "images_in": p.capabilities.model_images_in(m),
+            "availability": availability,
+        })
+    };
+    let rows: Vec<_> = providers
+        .iter()
+        .map(|p| {
+            let models: Vec<_> = p.models.iter().map(|m| model_json(p, m)).collect();
+            serde_json::json!({
+                "id": p.id, "display_name": p.display_name, "models": models,
+                "effort_levels": p.effort_levels, "capabilities": p.capabilities,
+                "configured": snapshot.auth.get(&p.id).copied().flatten(),
+            })
+        })
+        .collect();
+    let flat: Vec<_> = providers
+        .iter()
+        .flat_map(|p| p.models.iter().map(|m| model_json(p, m)))
+        .collect();
+    Json(serde_json::json!({"providers": rows, "models": flat})).into_response()
 }
 
 /// GET /api/priorities — list card priority levels

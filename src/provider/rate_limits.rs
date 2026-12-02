@@ -19,7 +19,7 @@
 //! [`CrashKind::RateLimit`]: crate::provider::stream::CrashKind::RateLimit
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use diesel::prelude::*;
@@ -28,13 +28,40 @@ use crate::db::Db;
 use crate::provider::registry::{ProviderRegistry, split_model_account};
 use crate::provider::stream::CrashKind;
 
-/// Hold when the error names no reset time. Short: a bare 429 or
-/// "overloaded" usually clears in minutes, and a still-exhausted quota
-/// just fails once more and records itself again.
-const FALLBACK_HOLD_MINUTES: i64 = 15;
+/// Unknown quota resets wait thirty minutes; capacity starts at five.
+const FALLBACK_HOLD_MINUTES: i64 = 30;
+pub const FAILURE_EVENT_KIND: &str = "provider-unavailable";
 /// Never hold longer than this, whatever the error claims. A weekly cap
 /// can name a reset up to a week out.
 const MAX_HOLD_DAYS: i64 = 8;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FailureRecord {
+    pub session_id: String,
+    pub model: String,
+    pub kind: String,
+    pub reason: String,
+    pub occurred_at: DateTime<Utc>,
+    pub retry_at: DateTime<Utc>,
+    pub attempt: u32,
+}
+
+/// Capacity is temporary service saturation, not subscription quota.
+pub fn is_capacity_failure(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "overloaded",
+        "at capacity",
+        "capacity exceeded",
+        "capacity_exceeded",
+        "insufficient capacity",
+        "server busy",
+        "service unavailable",
+        "529",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 /// One account (or account + model) that is out of quota.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -48,7 +75,8 @@ pub struct Hold {
 
 #[derive(Default)]
 pub struct RateLimits {
-    holds: Mutex<HashMap<String, Hold>>,
+    holds: Arc<Mutex<HashMap<String, Hold>>>,
+    attempts: Mutex<HashMap<String, (u32, DateTime<Utc>)>>,
     /// Set once at boot by [`RateLimits::load`]; `None` in unit tests,
     /// where holds live in memory only.
     db: Mutex<Option<Db>>,
@@ -103,6 +131,12 @@ impl RateLimits {
     pub async fn load(&self, db: &Db) {
         *self.db.lock().unwrap() = Some(db.clone());
         let now = Utc::now();
+        if let Ok(history) = Self::history(db).await {
+            let mut attempts = self.attempts.lock().unwrap();
+            for row in history.iter().rev() {
+                attempts.insert(hold_key(Some(&row.model)), (row.attempt, row.occurred_at));
+            }
+        }
         let cutoff = now.to_rfc3339();
         let rows = db
             .with_conn(move |conn| {
@@ -143,18 +177,21 @@ impl RateLimits {
         }
     }
 
-    /// Write (`Some`) or delete (`None`) one stored hold, off the caller's
-    /// thread. A lost write only costs one failed turn after a restart.
-    fn persist(&self, key: String, hold: Option<Hold>) {
+    /// Reconcile the stored hold for `key` off the caller's thread.
+    fn persist(&self, key: String) {
         let Some(db) = self.db.lock().unwrap().clone() else {
             return;
         };
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let holds = Arc::clone(&self.holds);
         rt.spawn(async move {
             let res = db
                 .with_conn(move |conn| {
+                    // Snapshot the hold after acquiring the database writer lock.
+                    // A delayed task then writes the current state for this key.
+                    let hold = holds.lock().unwrap().get(&key).cloned();
                     match hold {
                         Some(h) => diesel::sql_query(
                             "INSERT OR REPLACE INTO provider_limits \
@@ -183,17 +220,116 @@ impl RateLimits {
     /// Record that `model_id` hit a limit, with the reset time read from
     /// `reason`. Returns when the hold ends.
     pub fn note(&self, model_id: Option<&str>, reason: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-        let until = reset_at(reason, now);
         let key = hold_key(model_id);
+        let attempt = {
+            let mut attempts = self.attempts.lock().unwrap();
+            let prior = attempts
+                .get(&key)
+                .filter(|(_, at)| *at > now - Duration::days(7));
+            let count = prior.map_or(1, |(count, _)| count.saturating_add(1));
+            attempts.insert(key.clone(), (count, now));
+            count
+        };
+        let initial = if is_capacity_failure(reason) {
+            5
+        } else {
+            FALLBACK_HOLD_MINUTES
+        };
+        let fallback = initial * (1_i64 << attempt.saturating_sub(1).min(3));
+        let until = parsed_reset(reason, now)
+            .filter(|t| *t > now)
+            .unwrap_or(now + Duration::minutes(fallback));
         tracing::warn!(account = %key, until = %until, "Provider account rate-limited; holding dispatch");
         let hold = Hold {
             model: model_id.unwrap_or("").to_string(),
             until,
             reason: reason.trim().chars().take(300).collect(),
         };
-        self.holds.lock().unwrap().insert(key.clone(), hold.clone());
-        self.persist(key, Some(hold));
+        self.holds.lock().unwrap().insert(key.clone(), hold);
+        self.persist(key);
         until
+    }
+
+    /// Record the failure on its session, retaining seven days of provider
+    /// failure history separately from the active hold's lifetime.
+    pub async fn note_failure(
+        &self,
+        db: &Db,
+        session_id: &str,
+        model: Option<&str>,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        let until = self.note(model, reason, now);
+        let attempt = self
+            .attempts
+            .lock()
+            .unwrap()
+            .get(&hold_key(model))
+            .map_or(1, |(n, _)| *n);
+        let failure = FailureRecord {
+            session_id: session_id.to_string(),
+            model: model.unwrap_or("").to_string(),
+            kind: if is_capacity_failure(reason) {
+                "capacity"
+            } else {
+                "quota"
+            }
+            .into(),
+            reason: reason.trim().chars().take(300).collect(),
+            occurred_at: now,
+            retry_at: until,
+            attempt,
+        };
+        if let Err(e) = db
+            .append_event(session_id, FAILURE_EVENT_KIND, serde_json::json!(failure))
+            .await
+        {
+            tracing::warn!("Could not record provider failure history: {e}");
+        }
+        let cutoff = (now - Duration::days(7)).timestamp_millis();
+        if let Err(e) = db
+            .with_conn(move |conn| {
+                // Event appends allocate MAX(seq) + 1 per session. Keep its tail
+                // until a later event takes over as the high-water mark.
+                diesel::sql_query(
+                    "DELETE FROM events AS expired
+                     WHERE expired.kind = ?1 AND expired.ts < ?2
+                     AND EXISTS (
+                         SELECT 1 FROM events AS later
+                         WHERE later.session_id = expired.session_id AND later.seq > expired.seq
+                     )",
+                )
+                .bind::<diesel::sql_types::Text, _>(FAILURE_EVENT_KIND)
+                .bind::<diesel::sql_types::BigInt, _>(cutoff)
+                .execute(conn)?;
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!("Could not prune provider failure history: {e}");
+        }
+        until
+    }
+
+    pub async fn history(db: &Db) -> anyhow::Result<Vec<FailureRecord>> {
+        let cutoff = (Utc::now() - Duration::days(7)).timestamp_millis();
+        let rows: Vec<String> = db
+            .read(move |conn| {
+                use crate::db::schema::events;
+                Ok(events::table
+                    .filter(events::kind.eq(FAILURE_EVENT_KIND))
+                    .filter(events::ts.ge(cutoff))
+                    .order(events::ts.desc())
+                    .select(events::data)
+                    .limit(2000)
+                    .load(conn)?)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .collect())
     }
 
     /// The hold that stops `model_id` at `now`, if any: one on the model
@@ -217,7 +353,7 @@ impl RateLimits {
             }
         }
         for key in expired {
-            self.persist(key, None);
+            self.persist(key);
         }
         found
     }
@@ -269,7 +405,7 @@ impl RateLimits {
         };
         let n = removed.len();
         for key in removed {
-            self.persist(key, None);
+            self.persist(key);
         }
         n
     }
@@ -451,15 +587,36 @@ impl Zone {
 /// Claude's "resets 3pm" / "resets Oct 24, 9am", each in the zone the
 /// message names (see [`Zone`]).
 pub fn reset_at(reason: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+    parsed_reset(reason, now)
+        .filter(|t| *t > now)
+        .map(|t| t.min(now + Duration::days(MAX_HOLD_DAYS)))
+        .unwrap_or(now + Duration::minutes(FALLBACK_HOLD_MINUTES))
+}
+
+fn parsed_reset(reason: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("reset") || lower.contains("retry") {
+        let iso = regex::Regex::new(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})",
+        )
+        .ok()?;
+        if let Some(found) = iso.find(reason)
+            && let Ok(time) = DateTime::parse_from_rfc3339(found.as_str())
+        {
+            return Some(time.with_timezone(&Utc));
+        }
+        let retry = regex::Regex::new(r"(?i)retry[-_]after[:= ]+(\d+)\b").ok()?;
+        if let Some(captures) = retry.captures(reason)
+            && let Ok(seconds) = captures[1].parse::<i64>()
+        {
+            return now.checked_add_signed(Duration::try_seconds(seconds)?);
+        }
+    }
     let zone = Zone::of(reason);
-    let parsed = absolute_reset(reason, &zone)
+    absolute_reset(reason, &zone)
         .or_else(|| dated_reset(reason, now, &zone))
         .or_else(|| clock_reset(reason, now, &zone))
-        .or_else(|| relative_reset(reason, now));
-    match parsed {
-        Some(t) if t > now => t.min(now + Duration::days(MAX_HOLD_DAYS)),
-        _ => now + Duration::minutes(FALLBACK_HOLD_MINUTES),
-    }
+        .or_else(|| relative_reset(reason, now))
 }
 
 fn absolute_reset(reason: &str, zone: &Zone) -> Option<DateTime<Utc>> {
@@ -523,20 +680,20 @@ fn clock_reset(reason: &str, now: DateTime<Utc>, zone: &Zone) -> Option<DateTime
 
 fn relative_reset(reason: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let re = regex::Regex::new(
-        r"(?i)(?:resets?|try again) in (\d+)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b",
+        r"(?i)(?:(?:resets?|try again) in|retry after) (\d+)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b",
     )
     .ok()?;
     let c = re.captures(reason)?;
     let n: i64 = c[1].parse().ok()?;
     let unit = c[2].to_ascii_lowercase();
     let d = if unit.starts_with('s') {
-        Duration::seconds(n)
+        Duration::try_seconds(n)?
     } else if unit.starts_with('h') {
-        Duration::hours(n)
+        Duration::try_hours(n)?
     } else {
-        Duration::minutes(n)
+        Duration::try_minutes(n)?
     };
-    Some(now + d)
+    now.checked_add_signed(d)
 }
 
 #[cfg(test)]
@@ -716,5 +873,254 @@ mod tests {
         assert!(limits.is_limited(Some("default"), now));
         assert!(limits.is_limited(Some("claude:claude-opus-5-5"), now));
         assert!(!limits.is_limited(Some("claude:claude-opus-5-5@acc_x"), now));
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn quota_capacity_backoff_is_bounded_and_explicit_reset_wins() {
+        let limits = RateLimits::default();
+        let now = Utc::now();
+        assert_eq!(
+            limits.note(Some("codex:m@a"), "quota exhausted", now),
+            now + Duration::minutes(30)
+        );
+        assert_eq!(
+            limits.note(Some("codex:m@b"), "server at capacity", now),
+            now + Duration::minutes(5)
+        );
+        assert_eq!(
+            limits.note(Some("codex:m@b"), "server at capacity", now),
+            now + Duration::minutes(10)
+        );
+        for _ in 0..10 {
+            limits.note(Some("codex:m@b"), "server at capacity", now);
+        }
+        assert_eq!(
+            limits.limited_until(Some("codex:m@b"), now),
+            Some(now + Duration::minutes(40))
+        );
+        assert_eq!(
+            limits.note(Some("codex:m@b"), "rate limit resets in 2 hours", now),
+            now + Duration::hours(2)
+        );
+        assert_eq!(
+            limits.note(
+                Some("codex:m@a"),
+                "quota exhausted",
+                now + Duration::days(8)
+            ),
+            now + Duration::days(8) + Duration::minutes(30)
+        );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    async fn history_db(session_ids: &[&str]) -> Db {
+        let db = Db::in_memory().unwrap();
+        let stamp = Utc::now().to_rfc3339();
+        db.create_folder(crate::db::models::NewFolder {
+            id: "history-folder".into(),
+            name: "history".into(),
+            path: "/tmp".into(),
+            created_at: stamp.clone(),
+        })
+        .await
+        .unwrap();
+        for &id in session_ids {
+            db.create_session(crate::db::models::NewSession {
+                id: id.into(),
+                name: id.into(),
+                folder_id: "history-folder".into(),
+                created_at: stamp.clone(),
+                last_activity: stamp.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn history_survives_expiry_and_restores_backoff() {
+        let db = history_db(&["history-session"]).await;
+        let now = Utc::now();
+        let limits = RateLimits::default();
+        limits.load(&db).await;
+        let until = limits
+            .note_failure(
+                &db,
+                "history-session",
+                Some("codex:m@a"),
+                "server at capacity",
+                now,
+            )
+            .await;
+        assert!(!limits.is_limited(Some("codex:m@a"), until + Duration::seconds(1)));
+        let history = RateLimits::history(&db).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].kind, "capacity");
+        let restored = RateLimits::default();
+        restored.load(&db).await;
+        assert_eq!(
+            restored.note(Some("codex:m@a"), "server at capacity", now),
+            now + Duration::minutes(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn history_pruning_preserves_event_sequence_high_water_mark() {
+        use crate::db::schema::events;
+
+        let db = history_db(&["idle", "active"]).await;
+        let now = Utc::now();
+        let unrelated = db
+            .append_event("idle", "user-message", serde_json::json!({}))
+            .await
+            .unwrap();
+        let expired = serde_json::json!(FailureRecord {
+            session_id: "idle".into(),
+            model: "codex:m".into(),
+            kind: "quota".into(),
+            reason: "429".into(),
+            occurred_at: now - Duration::days(8),
+            retry_at: now - Duration::days(8) + Duration::minutes(30),
+            attempt: 1,
+        });
+        db.append_event("idle", FAILURE_EVENT_KIND, expired.clone())
+            .await
+            .unwrap();
+        let tail = db
+            .append_event("idle", FAILURE_EVENT_KIND, expired)
+            .await
+            .unwrap();
+        db.with_conn(move |conn| {
+            diesel::update(events::table.filter(events::session_id.eq("idle")))
+                .set(events::ts.eq((now - Duration::days(8)).timestamp_millis()))
+                .execute(conn)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        RateLimits::default()
+            .note_failure(&db, "active", Some("codex:m"), "429", now)
+            .await;
+
+        let next = db
+            .append_event("idle", "user-message", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, tail.seq + 1);
+        let retained = db.events_since("idle", 0).await.unwrap();
+        let ids: Vec<_> = retained.iter().map(|event| event.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [unrelated.id.as_str(), tail.id.as_str(), next.id.as_str()]
+        );
+        let history = RateLimits::history(&db).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].session_id, "active");
+    }
+
+    #[test]
+    fn delayed_writes_cannot_resurrect_or_discard_holds() {
+        fn drain(runtime: &tokio::runtime::Runtime) {
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while runtime.metrics().num_alive_tasks() > 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("hold persistence task should finish");
+            });
+        }
+
+        let delayed = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let immediate = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let db = Db::in_memory().unwrap();
+        let limits = RateLimits::default();
+        immediate.block_on(limits.load(&db));
+        let now = Utc::now();
+        let model = Some("codex:m@a");
+        let restored_hold = || {
+            let restored = RateLimits::default();
+            immediate.block_on(restored.load(&db));
+            restored.hold_for(model, now).map(|hold| hold.reason)
+        };
+
+        // Each current-thread runtime only polls its writes when drained.
+        {
+            let _runtime = delayed.enter();
+            limits.note(model, "old hold", now);
+        }
+        {
+            let _runtime = immediate.enter();
+            limits.clear(model);
+        }
+        drain(&immediate);
+        drain(&delayed);
+        let after_clear = restored_hold();
+
+        {
+            let _runtime = immediate.enter();
+            limits.note(model, "another hold", now);
+        }
+        drain(&immediate);
+        {
+            let _runtime = delayed.enter();
+            limits.clear(model);
+        }
+        {
+            let _runtime = immediate.enter();
+            limits.note(model, "new hold", now);
+        }
+        drain(&immediate);
+        drain(&delayed);
+        assert_eq!(
+            (after_clear, restored_hold()),
+            (None, Some("new hold".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod provider_reset_tests {
+    use super::*;
+    #[test]
+    fn explicit_provider_reset_is_not_shortened_by_fallback_backoff() {
+        let limits = RateLimits::default();
+        let now = Utc::now();
+        let reset = now + Duration::days(30);
+        assert_eq!(
+            limits.note(
+                Some("codex:m@a"),
+                &format!("quota reset_at {}", reset.to_rfc3339()),
+                now
+            ),
+            reset
+        );
+        assert_eq!(
+            limits.note(Some("codex:m@b"), "429 Retry-After: 120", now),
+            now + Duration::seconds(120)
+        );
+        assert_eq!(
+            limits.note(Some("codex:m@c"), "429 retry after 30 minutes", now),
+            now + Duration::minutes(30)
+        );
     }
 }

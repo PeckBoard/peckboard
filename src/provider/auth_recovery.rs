@@ -40,7 +40,7 @@ use tokio::sync::Mutex;
 use crate::db::Db;
 use crate::db::models::Event;
 use crate::provider::agent::ProcessCompletion;
-use crate::provider::manager::DispatchedTurn;
+use crate::provider::manager::{DispatchedTurn, SessionLock};
 use crate::provider::stream::CrashKind;
 use crate::state::AppState;
 use crate::ws::broadcaster::WsEvent;
@@ -75,18 +75,24 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
     if completion.turn_end_only {
         return;
     }
-    let session_id = &completion.session_id;
-    if completion.error_kind != Some(CrashKind::AuthExpired) {
-        state
-            .session_manager
-            .forget_dispatched_turn(session_id)
-            .await;
+    let lock = state
+        .session_manager
+        .lock_session(&completion.session_id)
+        .await;
+    let Some(replay) = state
+        .session_manager
+        .take_dispatched_turn_for_completion(&lock, completion.run_id)
+        .await
+    else {
         return;
+    };
+    if completion.error_kind == Some(CrashKind::AuthExpired) {
+        handle_auth_failure(state, lock, replay).await;
     }
-    handle_auth_failure(state, session_id).await;
 }
 
-async fn handle_auth_failure(state: &Arc<AppState>, session_id: &str) {
+async fn handle_auth_failure(state: &Arc<AppState>, lock: SessionLock, replay: DispatchedTurn) {
+    let session_id = lock.session_id();
     let Ok(Some(session)) = state.db.get_session(session_id).await else {
         return;
     };
@@ -101,12 +107,6 @@ async fn handle_auth_failure(state: &Arc<AppState>, session_id: &str) {
     )
     .await;
 
-    let replay = state.session_manager.last_dispatched_turn(session_id).await;
-    state
-        .session_manager
-        .forget_dispatched_turn(session_id)
-        .await;
-
     if session.is_worker {
         // The orchestrator owns a worker's prompt: it re-dispatches the
         // card on its next tick (that IS the automatic restart, and it now
@@ -120,14 +120,6 @@ async fn handle_auth_failure(state: &Arc<AppState>, session_id: &str) {
         );
         return;
     }
-
-    let Some(replay) = replay else {
-        tracing::warn!(
-            session_id = %session_id,
-            "Turn failed to authenticate but no dispatched turn was recorded; nothing to replay"
-        );
-        return;
-    };
 
     if let Err(e) = park_turn(state, session_id, &replay).await {
         tracing::error!(
@@ -155,7 +147,10 @@ async fn handle_auth_failure(state: &Arc<AppState>, session_id: &str) {
     if budget_free {
         // Released in the same listener pass, so the drain that runs right
         // after this delivers the replay into a freshly spawned child.
-        release_session(state, session_id, "auto-retry").await;
+        record_auth_resume(state, session_id, "auto-retry").await;
+        let session_id = session_id.to_owned();
+        drop(lock);
+        crate::subagent::on_auth_released(state, &session_id).await;
     }
 }
 
@@ -244,6 +239,12 @@ pub async fn is_parked(db: &Db, session_id: &str) -> bool {
 /// caller decides whether the drain runs now (a release triggered outside
 /// the completion listener) or on the pass already underway.
 pub async fn release_session(state: &Arc<AppState>, session_id: &str, trigger: &str) {
+    record_auth_resume(state, session_id, trigger).await;
+    // A subagent already reported CRASHED for this failure is alive again.
+    crate::subagent::on_auth_released(state, session_id).await;
+}
+
+async fn record_auth_resume(state: &Arc<AppState>, session_id: &str, trigger: &str) {
     append_marker(
         state,
         session_id,
@@ -251,8 +252,6 @@ pub async fn release_session(state: &Arc<AppState>, session_id: &str, trigger: &
         serde_json::json!({ "trigger": trigger }),
     )
     .await;
-    // A subagent already reported CRASHED for this failure is alive again.
-    crate::subagent::on_auth_released(state, session_id).await;
 }
 
 /// Release one session on the user's say-so and deliver its parked turn.

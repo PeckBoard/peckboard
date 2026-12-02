@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod auth_recovery;
+pub mod availability;
 pub mod base_prompt;
 pub mod context_recovery;
 pub mod login_stash {

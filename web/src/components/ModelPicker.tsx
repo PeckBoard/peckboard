@@ -78,32 +78,44 @@ export default function ModelPicker({
   // row, so arrow-key navigation and Enter work uniformly over it. Without
   // one there is no empty row — the picker only offers real models.
   const items = useMemo<MenuItem[]>(() => {
-    const defaultRow = defaultLabel === undefined ? [] : [{ id: '', display_name: defaultLabel }]
-    const rows: MenuItem[] = [...defaultRow, ...models].map((m) => {
-      // Model ids are `provider:model`; group rows under their provider
-      // section. Ids without a known provider prefix (a reuse like
-      // SystemPromptPicker, or the empty default row) stay ungrouped.
-      const providerId = m.id.includes(':') ? m.id.split(':')[0] : undefined
-      const provider = providerId ? providers.find((p) => p.id === providerId) : undefined
-      const unconfigured = provider?.configured === false
-      return {
-        label: m.display_name,
-        // The raw id carries the provider and account, so typing "cursor" or an
-        // account name narrows the list even though neither is in the label.
-        searchText: m.id,
-        active: m.id === value,
-        onSelect: () => onChange(m.id),
-        testId: testId ? `${testId}-option-${m.id || 'default'}` : undefined,
-        group: provider
-          ? {
-              id: provider.id,
-              label: provider.display_name,
-              tag: unconfigured ? 'not configured' : undefined,
-            }
-          : undefined,
-        dimmed: unconfigured,
-      }
-    })
+    const defaultRow: ModelInfo[] =
+      defaultLabel === undefined ? [] : [{ id: '', display_name: defaultLabel }]
+    const rows: MenuItem[] = [...defaultRow, ...models]
+      .filter((m) => m.availability?.reason !== 'hidden_model')
+      .map((m) => {
+        const providerId = m.id.includes(':') ? m.id.split(':')[0] : undefined
+        const provider = providerId ? providers.find((p) => p.id === providerId) : undefined
+        const unconfigured = provider?.configured === false
+        return {
+          label: m.display_name,
+          // The raw id carries the provider and account, so typing "cursor" or an
+          // account name narrows the list even though neither is in the label.
+          searchText: m.id,
+          active: m.id === value,
+          onSelect: () => onChange(m.id),
+          testId: testId ? `${testId}-option-${m.id || 'default'}` : undefined,
+          disabled: m.availability?.available === false,
+          description:
+            m.availability?.available === false
+              ? [
+                  m.availability.message ?? 'Unavailable',
+                  m.availability.retry_at
+                    ? `Retry after ${new Date(m.availability.retry_at).toLocaleString()}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              : undefined,
+          group: provider
+            ? {
+                id: provider.id,
+                label: provider.display_name,
+                tag: unconfigured ? 'not configured' : undefined,
+              }
+            : undefined,
+          dimmed: unconfigured,
+        }
+      })
     // Nothing but the default option means the catalogue never arrived; say
     // so rather than leaving the user staring at a one-row list.
     if (models.length === 0 && emptyHint) rows.push({ label: emptyHint, disabled: true })

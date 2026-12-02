@@ -81,8 +81,11 @@ async fn resolve_effective_model(
     if let Some(configured) = crate::routes::settings::default_model_setting(state).await {
         return configured;
     }
-    let hidden = crate::routes::settings::hidden_providers(state).await;
-    let candidates = state.provider_registry.auto_model_candidates(&hidden).await;
+    let candidates = state
+        .provider_registry
+        .auto_model_candidates_for_db(&state.db)
+        .await
+        .unwrap_or_default();
     match crate::provider::resolve_auto_model(&candidates, resolved_effort, false) {
         Ok(m) => m,
         Err(_) => resolved_model.to_string(),
@@ -1304,6 +1307,30 @@ mod resolve_effective_model_tests {
 
         let effective = resolve_effective_model(&state, "default", None).await;
         assert_eq!(effective, "default");
+    }
+
+    #[tokio::test]
+    async fn auto_prehatch_target_excludes_hidden_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        register_ollama(&state).await;
+        let hidden_models = mock_model_infos()
+            .into_iter()
+            .filter(|model| model.id != "echo")
+            .map(|model| format!("ollama:{}", model.id))
+            .collect();
+        crate::provider::availability::AvailabilitySettings {
+            hidden_models,
+            ..Default::default()
+        }
+        .save(&state.db)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            resolve_effective_model(&state, "auto", None).await,
+            "ollama:echo"
+        );
     }
 
     #[test]
