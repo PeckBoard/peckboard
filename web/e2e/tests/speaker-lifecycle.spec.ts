@@ -191,6 +191,7 @@ async function prime(page: Page, token: string) {
       }
     }
     Object.defineProperty(window, 'SpeechSynthesisUtterance', { value: Utterance })
+    let speechCount = 0
     Object.defineProperty(window, 'speechSynthesis', {
       value: {
         getVoices: () => [
@@ -205,7 +206,9 @@ async function prime(page: Page, token: string) {
         speak: (u: Utterance) => {
           if (u.text.trim()) w.__spoken.push(u.text)
           u.onstart?.()
-          setTimeout(() => u.onend?.(), 5)
+          speechCount += 1
+          if (speechCount % 100 === 0) queueMicrotask(() => u.onend?.())
+          else u.onend?.()
         },
         cancel: () => {},
         pause: () => {},
@@ -437,3 +440,54 @@ for (const mode of ['speaker', 'synthesis failure', 'oversized'] as const) {
     }
   })
 }
+
+test('claimed fallback above Chromium argument limit preserves every clip', async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(240_000)
+  const auth = await setup(request)
+  const page = await browser.newPage()
+  try {
+    await prime(page, auth.token)
+    failSynthesis = true
+    const clipCount = 200_000
+    const text = Array.from({ length: clipCount }, () => 'Go.').join(' ')
+    expect(Buffer.byteLength(text)).toBe(799_999)
+    const fallbackResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/api/voice/audio-outputs/fallback') &&
+        response.request().method() === 'POST',
+      { timeout: 120_000 },
+    )
+    await send(request, auth, text)
+    await expect
+      .poll(async () => (await outcome(request, auth, 'Go.'))?.data.played, { timeout: 30_000 })
+      .toBe(false)
+    const result = await outcome(request, auth, 'Go.')
+    expect(result.data.clip_count).toBe(clipCount)
+    expect(result.data.clips).toBeUndefined()
+    const claimed = await fallbackResponse
+    expect(claimed.ok()).toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as SpeakerWindow).__spoken.length), {
+        timeout: 120_000,
+      })
+      .toBe(clipCount)
+    expect(
+      await page.evaluate(() =>
+        (window as unknown as SpeakerWindow).__spoken.every((clip) => clip === 'Go.'),
+      ),
+    ).toBe(true)
+    await expect(page.getByTestId('voice-notice')).toContainText(
+      /Speech synthesis unavailable.*used browser voice/,
+    )
+    const retry = await request.post('/api/voice/audio-outputs/fallback', {
+      headers: auth.headers,
+      data: { assistant_id: auth.assistant_id, reply_id: result.data.reply_id },
+    })
+    expect((await retry.json()).granted).toBe(false)
+  } finally {
+    await page.close()
+  }
+})

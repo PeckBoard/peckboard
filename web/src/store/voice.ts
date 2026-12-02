@@ -359,6 +359,18 @@ const engine = () => getSpeechEngine()
 // Speech output.
 /** Chunks waiting to be spoken. */
 let speakQueue: string[] = []
+let speakQueueHead = 0
+const queuedSpeechCount = () => speakQueue.length - speakQueueHead
+const takeNextSpeech = () => {
+  const next = speakQueue[speakQueueHead]
+  if (next === undefined) {
+    speakQueue = []
+    speakQueueHead = 0
+  } else {
+    speakQueueHead += 1
+  }
+  return next
+}
 /** Streamed text not yet cut into a speakable chunk. */
 let speakBuffer = ''
 /** Speech-server voices speak a reply as two clips: its first sentence at
@@ -701,15 +713,15 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const pump = () => {
     clearHoldTimer()
     if (speakingNow || fillerNow) return
-    if (speakQueue.length > 0 && userCapturing()) {
+    if (queuedSpeechCount() > 0 && userCapturing()) {
       // Never start speaking over the user; resume once they're done (or
       // their hypothesis goes stale without a final result).
-      voiceLog(`holding ${speakQueue.length} chunk(s) of speech: the user is talking`)
+      voiceLog(`holding ${queuedSpeechCount()} chunk(s) of speech: the user is talking`)
       holdTimer = setTimeout(pump, STALE_INTERIM_MS)
       refreshStatus()
       return
     }
-    const next = speakQueue.shift()
+    const next = takeNextSpeech()
     if (next === undefined) {
       browserFallback = false
       if (ttsReported) reportActivity('tts_end')
@@ -722,7 +734,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     currentUtterance = next
     refreshStatus()
     const { prefs } = get()
-    voiceLog('dequeue for speech:', JSON.stringify(next), `(${speakQueue.length} more queued)`)
+    voiceLog('dequeue for speech:', JSON.stringify(next), `(${queuedSpeechCount()} more queued)`)
     pauseAllMedia()
     engine().speak(next, {
       voiceURI: activeVoice(),
@@ -751,7 +763,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
   /** Let a fetching engine (Kokoro) start on the next chunk early. */
   const prefetchNext = () => {
-    const head = speakQueue[0]
+    const head = speakQueue[speakQueueHead]
     if (!(speakingNow || fillerNow) || head === undefined) return
     const { prefs } = get()
     engine().prefetch?.(head, {
@@ -798,7 +810,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (gen !== speakGen) return
         if (granted && notice) showNotice(notice)
         browserFallback = granted && remaining.length > 0
-        if (granted) speakQueue.push(...remaining)
+        if (granted) for (const clip of remaining) speakQueue.push(clip)
         pump()
       })
       .catch(() => {
@@ -893,7 +905,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     fillerUsed = false
     // Still speaking the last reply: that is feedback enough.
     if (activeSpeaker()) return
-    if (speakingNow || speakQueue.length > 0) return
+    if (speakingNow || queuedSpeechCount() > 0) return
     const { prefs } = get()
     const out = thinkingOut()
     if (prefs.thinkingCue && out) startThinkingCue(out)
@@ -909,7 +921,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const sayFiller = () => {
     fillerTimer = null
     if (!get().panelOpen || !awaitingReply || fillerUsed || fillerNow) return
-    if (speakingNow || speakQueue.length > 0 || userCapturing()) return
+    if (speakingNow || queuedSpeechCount() > 0 || userCapturing()) return
     const out = thinkingOut()
     const pick = thinkingOutputReady(out) ? pickFiller(activeVoice()) : null
     if (!out || !pick) {
@@ -940,6 +952,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     speakerRequest?.abort()
     speakerRequest = null
     speakQueue = []
+    speakQueueHead = 0
     speakBuffer = ''
     mergeBuffer = ''
     speakingNow = false
@@ -960,14 +973,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
   /** Speech is audible, or queued and not held for the user. */
   const assistantAudible = () =>
-    speakingNow || fillerNow !== null || (speakQueue.length > 0 && !userCapturing())
+    speakingNow || fillerNow !== null || (queuedSpeechCount() > 0 && !userCapturing())
 
   /** Barge-in: the user talks over the assistant — stop speaking and
    *  interrupt its running turn so the new utterance is answered next. */
   const bargeIn = (heard: string) => {
     // Only the thinking filler was audible: it's Peckboard's, not the
     // reply — silence it, but the user hasn't cut the turn off.
-    if (fillerNow && !speakingNow && speakQueue.length === 0) {
+    if (fillerNow && !speakingNow && queuedSpeechCount() === 0) {
       voiceLog('user talked over the thinking filler:', JSON.stringify(heard))
       stopThinking('user talked over the filler')
       userOverSpeech = false
@@ -1398,7 +1411,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (failure) reportTurnFailure(failure)
         pump()
         // Nothing to say: the thinking cue has nothing left to wait for.
-        if (!speakingNow && speakQueue.length === 0)
+        if (!speakingNow && queuedSpeechCount() === 0)
           stopThinking('turn ended with no speech', false)
         refreshStatus()
         break
@@ -1588,7 +1601,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     !speakingNow &&
     !awaitingReply &&
     !agentRunning &&
-    speakQueue.length === 0 &&
+    queuedSpeechCount() === 0 &&
     !get().heard &&
     !get().interim
 
@@ -2325,7 +2338,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     },
 
     stopSpeaking: () => {
-      if (speakingNow || speakQueue.length > 0 || agentRunning) interruptPending = true
+      if (speakingNow || queuedSpeechCount() > 0 || agentRunning) interruptPending = true
       cancelSpeech('Stop speaking button')
       if (agentRunning) muteTurn = true
       refreshStatus()
