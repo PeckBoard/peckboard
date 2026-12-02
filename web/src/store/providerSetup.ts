@@ -17,10 +17,14 @@ export interface ProviderSetupStatus {
   hidden: boolean
   installed: boolean
   version: string | null
+  /** Compatibility is checked by the server, never inferred from the version here. */
+  cli_status?: 'ready' | 'unavailable' | 'outdated'
+  cli_status_message?: string | null
   signed_in: boolean
+  login_error?: string | null
   /** The stored account that is signed in; `null` for the CLI's own host login. */
   account: { id: string; name: string } | null
-  sign_in: 'claude' | 'device_account' | 'host_cursor'
+  sign_in: 'claude' | 'device_account' | 'host_cursor' | 'host_gemini'
   install_command: string
   auto_install: boolean
   install_job: InstallJob | null
@@ -36,7 +40,13 @@ export interface OtherProvider {
 
 /** Whether a provider's models can actually run a session. */
 export function isProviderReady(p: ProviderSetupStatus): boolean {
-  return p.installed && p.signed_in && p.active && !p.hidden
+  return (
+    p.installed &&
+    p.signed_in &&
+    p.active &&
+    !p.hidden &&
+    (!p.cli_status || p.cli_status === 'ready')
+  )
 }
 
 /**

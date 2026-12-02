@@ -14,6 +14,7 @@ import type { CodexAccount, GrokAccount, KimiAccount } from '../types/api'
 import ClaudeAccountModal from './ClaudeAccountModal'
 import CodexSignInModal from './CodexSignInModal'
 import CursorSignInModal from './CursorSignInModal'
+import HostSignInModal from './HostSignInModal'
 import HelpTip from './HelpTip'
 import ModelPicker from './ModelPicker'
 import FieldError from './FieldError'
@@ -34,6 +35,7 @@ const NEW_ACCOUNT_DEFAULTS = {
 type SignInDialog =
   | { kind: 'claude' }
   | { kind: 'cursor' }
+  | { kind: 'gemini' }
   | { kind: 'codex'; account: CodexAccount }
   | { kind: 'grok'; account: GrokAccount }
   | { kind: 'kimi'; account: KimiAccount }
@@ -65,6 +67,7 @@ async function deviceAccountFor(id: string): Promise<SignInDialog> {
       }))
     return { kind: 'grok', account }
   }
+  if (id !== 'kimi') throw new Error('This provider does not support account sign-in.')
   const store = useKimiAccountsStore.getState()
   await store.fetchAccounts()
   const existing = useKimiAccountsStore
@@ -83,22 +86,25 @@ async function deviceAccountFor(id: string): Promise<SignInDialog> {
 
 function statusText(p: ProviderSetupStatus): string {
   if (p.install_job?.running) return 'Installing…'
-  if (!p.installed) return 'Not installed'
   const version = p.version ? ` · ${p.version}` : ''
+  if (p.cli_status === 'outdated') return `Update required${version}`
+  if (p.cli_status === 'unavailable') return `Unavailable${version}`
+  if (!p.installed) return 'Not installed'
   if (!p.signed_in) return `Installed, not signed in${version}`
   const who = p.account ? ` as ${p.account.name}` : ''
   if (!isProviderReady(p)) return `Signed in${who}, not turned on${version}`
   return `✓ Ready${who}${version}`
 }
 
-/** Which paid plan each tool signs in with, so a new user can tell which
- *  one they already pay for. Keyed by provider id. */
+/** Which account each tool signs in with, so a new user can tell which
+ *  one they already have. Keyed by provider id. */
 const PLAN_FOR: Record<string, string> = {
   claude: 'Claude Pro or Max',
   codex: 'ChatGPT Plus or Pro',
   cursor: 'a Cursor plan',
   grok: 'SuperGrok or X Premium+',
   kimi: 'a Kimi plan',
+  gemini: 'a Google account',
 }
 
 /** Settings only: the per-provider "Hide from pickers" switch. A provider
@@ -148,11 +154,14 @@ function ProviderRow({
   const [showDetails, setShowDetails] = useState(false)
 
   const installing = p.install_job?.running ?? false
-  const failed = p.install_job?.succeeded === false && !p.installed
+  const outdated = p.cli_status === 'outdated'
+  const unavailable = p.cli_status === 'unavailable'
+  const needsInstall = !p.installed || outdated
+  const failed = p.install_job?.succeeded === false && needsInstall
   const ready = isProviderReady(p)
   const showLog = (installing || failed) && (p.install_job?.log.length ?? 0) > 0
   const plan = PLAN_FOR[p.id]
-  const needsCommand = !p.installed && !installing
+  const needsCommand = needsInstall && !installing
 
   const logRef = useRef<HTMLPreElement>(null)
   useEffect(() => {
@@ -177,6 +186,7 @@ function ProviderRow({
       if (!p.active || p.hidden) await enable(p.id)
       if (p.sign_in === 'claude') setDialog({ kind: 'claude' })
       else if (p.sign_in === 'host_cursor') setDialog({ kind: 'cursor' })
+      else if (p.sign_in === 'host_gemini') setDialog({ kind: 'gemini' })
       else setDialog(await deviceAccountFor(p.id))
     })
 
@@ -218,7 +228,7 @@ function ProviderRow({
               Details
             </button>
           )}
-          {!installing && !p.installed && p.auto_install && (
+          {!installing && needsInstall && p.auto_install && (
             <button
               type="button"
               className="btn-secondary"
@@ -226,20 +236,25 @@ function ProviderRow({
               disabled={busy}
               data-testid={`provider-setup-install-${p.id}`}
             >
-              {failed ? 'Retry install' : 'Install'}
+              {failed ? 'Retry install' : outdated ? 'Update CLI' : 'Install'}
             </button>
           )}
-          {!p.installed && !p.auto_install && (
+          {!installing && ((needsInstall && !p.auto_install) || unavailable) && (
             <button
               type="button"
               className="btn-secondary"
-              onClick={() => void refreshOne(p.id)}
+              onClick={() =>
+                void run(async () => {
+                  await refreshOne(p.id)
+                })
+              }
+              disabled={busy}
               data-testid={`provider-setup-recheck-${p.id}`}
             >
               Check again
             </button>
           )}
-          {p.installed && !installing && !p.signed_in && (
+          {p.installed && !installing && !outdated && !unavailable && !p.signed_in && (
             <button
               type="button"
               className="btn-primary"
@@ -250,7 +265,7 @@ function ProviderRow({
               Sign in
             </button>
           )}
-          {p.installed && !installing && p.signed_in && !ready && (
+          {p.installed && !installing && !outdated && !unavailable && p.signed_in && !ready && (
             <button
               type="button"
               className="btn-primary"
@@ -263,6 +278,15 @@ function ProviderRow({
           )}
         </div>
       </div>
+
+      {p.cli_status_message && (
+        <p
+          className="form-hint provider-setup-command"
+          data-testid={`provider-setup-reason-${p.id}`}
+        >
+          {p.cli_status_message}
+        </p>
+      )}
 
       {/* Install runs the command for the user, so it hides behind Details;
           where the user has to run it themselves it stays in view. */}
@@ -290,6 +314,9 @@ function ProviderRow({
         <ClaudeAccountModal account={null} quickSetup onClose={closeDialog} />
       )}
       {dialog?.kind === 'cursor' && <CursorSignInModal onClose={closeDialog} />}
+      {dialog?.kind === 'gemini' && (
+        <HostSignInModal providerId="gemini" displayName="Gemini" onClose={closeDialog} />
+      )}
       {dialog?.kind === 'codex' && (
         <CodexSignInModal account={dialog.account} onClose={closeDialog} />
       )}
@@ -470,7 +497,7 @@ export default function ProviderSetupPanel({ showDefaultModel, visibility }: Pan
   return (
     <div className="provider-setup" data-testid="provider-setup">
       <p className="form-hint provider-setup-advice" data-testid="provider-setup-advice">
-        Have one of these plans? Start with that. Not sure? Claude or ChatGPT.
+        Have an account or plan for one of these tools? Start with that.
       </p>
       {providers.some((p) => !p.installed && !p.auto_install) && (
         <p className="form-hint" data-testid="provider-setup-install-note">

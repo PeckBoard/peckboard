@@ -1,6 +1,6 @@
 # AI Provider System
 
-Peckboard uses a provider factory pattern for AI integration. First-party providers (claude, grok, cursor, kimi, codex, ollama, mock) are trusted crate plugins compiled into the binary: each `peck-plugins/<id>/` crate builds natively (rlib) and as WASM (cdylib), and at boot `src/plugin/crates.rs` registers a native `CrateAgentProvider` (`src/provider/crate_provider.rs`) around the crate's `send_turn`/`refresh_models` hooks — same code the WASM build runs, no FFI. Third-party providers load as WASM plugins and register through the `provider.register` hook via `PluginProviderAdapter`. A WASM plugin can never displace a provider id that is already registered.
+Peckboard uses a provider factory pattern for AI integration. First-party providers (claude, grok, gemini, cursor, kimi, codex, ollama, mock) are trusted crate plugins compiled into the binary: each `peck-plugins/<id>/` crate builds natively (rlib) and as WASM (cdylib), and at boot `src/plugin/crates.rs` registers a native `CrateAgentProvider` (`src/provider/crate_provider.rs`) around the crate's `send_turn`/`refresh_models` hooks — same code the WASM build runs, no FFI. Third-party providers load as WASM plugins and register through the `provider.register` hook via `PluginProviderAdapter`. A WASM plugin can never displace a provider id that is already registered.
 
 ## Architecture
 
@@ -74,7 +74,7 @@ Providers parse their native output format and emit a unified stream of `Provide
 
 ### Provider Registry
 
-The registry holds every AI provider currently loaded. There is no compiled-in `AgentProvider`. First-party providers (claude, grok, cursor, kimi, codex, ollama, mock) ship as WASM in `peck-plugins-wasm/`, extract into `<dataDir>/plugins/` at boot, and auto-approve. Third-party plugins register the same way via the `provider.register` hook.
+The registry holds every active AI provider. First-party providers (claude, grok, gemini, cursor, kimi, codex, ollama, mock) register native `CrateAgentProvider`s from `src/plugin/crates.rs`; installing or removing one toggles that compiled-in provider without downloading code. Third-party plugins register through the `provider.register` hook.
 
 **Registry operations:**
 
@@ -107,7 +107,7 @@ Resolved per dispatch and handed to `send_message` as
 
 ## First-Party: Claude CLI Plugin
 
-Lives in `peck-plugins/claude` (embedded WASM at `peck-plugins-wasm/claude.wasm`). Core does not compile in a Claude `AgentProvider`.
+Lives in `peck-plugins/claude`; core registers its native crate hooks through `src/plugin/crates.rs`.
 
 Provider ID: `claude`
 
@@ -143,6 +143,16 @@ Discovered from:
 - Non-AskUserQuestion permission prompts auto-allowed (for workers)
 - Soft interrupt writes a `control_request{subtype:'interrupt'}` on stdin
 - Hard kill sends SIGTERM with timeout escalation to SIGKILL
+
+## First-Party: Gemini CLI Plugin
+
+Lives in `peck-plugins/gemini`; provider ID and model prefix: `gemini`.
+
+- Installs the official `@google/gemini-cli` npm package; browsers can select only the fixed provider id, never an install command.
+- Discovers authenticated model choices through ACP `initialize` and `session/new`, caches the last good catalog, and falls back to stable CLI aliases.
+- Runs turns in headless `stream-json` mode and resumes with Gemini's session id.
+- Uses Gemini's `.gemini/settings.json` MCP configuration for Peckboard and user-defined servers.
+- Google sign-in uses Gemini CLI's supported `NO_BROWSER=true` manual authorization flow. Core bridges the vendor URL and authorization code through a PTY; readiness requires a successful ACP `session/new` response with a nonempty session id, without sending a model prompt. Direct Gemini API keys are not a Peckboard provider transport.
 
 ## Plugin Providers
 

@@ -262,8 +262,6 @@ def rewrite_rust(text: str) -> str:
     text = re.sub(r"tracing::debug!\([^;]*\);", "", text)
     text = re.sub(r"tracing::(?:info|warn|error|debug)!\([\s\S]*?\);", "", text)
     return text
-
-
 def copy_rewritten(src: Path, dst: Path) -> None:
     text = rewrite_rust(src.read_text())
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -271,7 +269,7 @@ def copy_rewritten(src: Path, dst: Path) -> None:
 
 
 def main() -> None:
-    cli = ["claude", "grok", "cursor", "kimi", "codex"]
+    cli = ["claude", "grok", "gemini", "cursor", "kimi", "codex"]
     for pid in cli:
         d = PLUGINS / pid / "src"
         (d / "event.rs").write_text(EVENT_RS)

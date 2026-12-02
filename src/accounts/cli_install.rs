@@ -34,6 +34,8 @@ pub enum SignIn {
     DeviceAccount,
     /// The CLI's single host login (`/api/provider-setup/cursor/login/start`).
     HostCursor,
+    /// Host Google OAuth through Gemini CLI's manual browser-code flow.
+    HostGemini,
 }
 
 pub struct CliProvider {
@@ -71,6 +73,15 @@ pub const CLI_PROVIDERS: &[CliProvider] = &[
         windows_install: "npm install -g @openai/codex",
         home_dirs: &[".codex", ".local/bin"],
         sign_in: SignIn::DeviceAccount,
+    },
+    CliProvider {
+        id: "gemini",
+        display_name: "Gemini CLI",
+        binary: "gemini",
+        install_script: "npm install -g --prefix \"$HOME/.local\" @google/gemini-cli",
+        windows_install: "npm install -g @google/gemini-cli",
+        home_dirs: &[".gemini", ".local/bin", ".local/lib"],
+        sign_in: SignIn::HostGemini,
     },
     CliProvider {
         id: "cursor",
@@ -352,15 +363,34 @@ mod tests {
     }
 
     #[test]
-    fn every_installer_targets_https_and_a_crate_provider() {
+    fn every_installer_is_fixed_user_level_and_targets_a_crate_provider() {
         for p in CLI_PROVIDERS {
             assert!(
                 crate::plugin::crates::is_crate_provider_id(p.id),
                 "{}",
                 p.id
             );
-            assert!(p.install_script.contains("https://"), "{}", p.id);
+            assert!(
+                p.install_script.contains("https://")
+                    || p.install_script
+                        == "npm install -g --prefix \"$HOME/.local\" @google/gemini-cli",
+                "{}",
+                p.id
+            );
             assert!(!p.install_script.contains("sudo"), "{}", p.id);
+            assert!(!p.windows_install.contains("sudo"), "{}", p.id);
         }
+    }
+
+    #[test]
+    fn gemini_uses_the_official_npm_package_and_host_login() {
+        let gemini = find_provider("gemini").unwrap();
+        assert_eq!(gemini.binary, "gemini");
+        assert_eq!(
+            gemini.install_script,
+            "npm install -g --prefix \"$HOME/.local\" @google/gemini-cli"
+        );
+        assert_eq!(gemini.windows_install, "npm install -g @google/gemini-cli");
+        assert_eq!(gemini.sign_in, SignIn::HostGemini);
     }
 }

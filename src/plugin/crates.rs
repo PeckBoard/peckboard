@@ -28,6 +28,7 @@ use crate::provider::registry::ProviderRegistry;
 pub const CRATE_PLUGIN_IDS: &[&str] = &[
     "claude",
     "grok",
+    "gemini",
     "cursor",
     "kimi",
     "codex",
@@ -46,7 +47,15 @@ pub fn is_crate_plugin_id(id: &str) -> bool {
 pub fn is_crate_provider_id(id: &str) -> bool {
     matches!(
         id,
-        "claude" | "grok" | "cursor" | "kimi" | "codex" | "ollama" | "openai-compat" | "mock"
+        "claude"
+            | "grok"
+            | "gemini"
+            | "cursor"
+            | "kimi"
+            | "codex"
+            | "ollama"
+            | "openai-compat"
+            | "mock"
     )
 }
 
@@ -381,6 +390,14 @@ const GROK: CrateHooks = CrateHooks {
     interrupt_frame: None,
     base_prompt: None,
 };
+const GEMINI: CrateHooks = CrateHooks {
+    send: peckboard_gemini_plugin::send_turn,
+    refresh_models: peckboard_gemini_plugin::refresh_models,
+    registration: peckboard_gemini_plugin::registration,
+    manifest_json: peckboard_gemini_plugin::manifest_json,
+    interrupt_frame: None,
+    base_prompt: None,
+};
 const CURSOR: CrateHooks = CrateHooks {
     send: peckboard_cursor_plugin::send_turn,
     refresh_models: peckboard_cursor_plugin::refresh_models,
@@ -444,6 +461,13 @@ const SPECS: &[Spec] = &[
         description: "Drives sessions via the Grok CLI in streaming-json mode.",
         perms: PROVIDER_PERMS,
         hooks: Some(GROK),
+    },
+    Spec {
+        id: "gemini",
+        display_name: "Gemini CLI",
+        description: "Drives sessions through Google's Gemini CLI in stream-json mode.",
+        perms: PROVIDER_PERMS,
+        hooks: Some(GEMINI),
     },
     Spec {
         id: "cursor",
@@ -533,6 +557,19 @@ mod tests {
             assert_eq!(reg.id, id);
             validate_registration(&reg).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
+    }
+
+    #[test]
+    fn gemini_is_a_trusted_cli_provider_with_process_permissions() {
+        assert!(super::CRATE_PLUGIN_IDS.contains(&"gemini"));
+        assert!(super::is_crate_provider_id("gemini"));
+        let spec = super::SPECS
+            .iter()
+            .find(|spec| spec.id == "gemini")
+            .unwrap();
+        assert_eq!(spec.display_name, "Gemini CLI");
+        assert_eq!(spec.perms, super::PROVIDER_PERMS);
+        assert!(spec.hooks.is_some());
     }
 
     /// A leftover registry `openai-compat.wasm` activates the built-in crate

@@ -1,6 +1,6 @@
 //! Provider login keep-alive.
 //!
-//! Auth tokens for the CLI-backed providers (Claude, Grok, Cursor, Kimi) go
+//! Auth tokens for CLI-backed providers (Claude, Gemini, Grok, Cursor, Kimi) go
 //! stale if a login sits unused. This background task periodically spins up a
 //! throwaway session per login, sends a one-word "hi", waits for the turn to
 //! finish, then tears the session down — just enough real traffic to refresh
@@ -14,7 +14,7 @@
 //! Scope is "every auth login": for Claude, Grok and Kimi that means the host
 //! default login **and** each stored account (the account rides on the model
 //! id as an `@<account_id>` suffix, which the provider turns into per-account
-//! credential env). Cursor has a single system login. Of the built-in
+//! credential env). Cursor and Gemini each have a single system login.
 //! providers only Mock (a fake) and Ollama (local models, no remote auth) are
 //! skipped; providers contributed by third-party plugins aren't covered by
 //! this static list.
@@ -40,7 +40,7 @@ pub const KEEPALIVE_FOLDER_ID: &str = "__peckboard_keepalive__";
 /// Providers with a login worth refreshing, in dispatch order. Mock (a fake)
 /// and Ollama (local, no remote auth) are intentionally absent — they have no
 /// token to go stale.
-const AUTH_PROVIDERS: &[&str] = &["claude", "grok", "cursor", "kimi"];
+const AUTH_PROVIDERS: &[&str] = &["claude", "gemini", "grok", "cursor", "kimi"];
 
 /// Providers whose logins are multi-account (a login per stored account plus
 /// the host default). Others get a single default ping.

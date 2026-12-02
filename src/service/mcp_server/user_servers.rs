@@ -6,14 +6,10 @@
 //! chokepoint where the model (hence provider) is finally resolved —
 //! [`append_user_mcp_servers`] merges the provider-applicable entries into
 //! the per-session `worker-mcp/{sid}.json` next to the built-in `peckboard`
-//! entry. Claude consumes that file directly via `--mcp-config`; the Cursor
-//! provider copies the extra entries into the workspace `.cursor/mcp.json`
-//! (see `provider::cursor::mcp`); the Grok provider mirrors them into the
-//! workspace `.mcp.json`, which Grok Build loads as a compatibility source
-//! (see `provider::grok::mcp`); the Codex provider writes a managed block
-//! into the workspace `.codex/config.toml` (see `provider::codex::mcp`); the
-//! Ollama provider connects a native MCP client and folds the servers' tools
-//! into its inline tool loop (see `service::mcp_client`). Only Mock has no
+//! entry. Claude consumes that file directly via `--mcp-config`; Cursor copies
+//! entries into `.cursor/mcp.json`; Grok mirrors them into `.mcp.json`; Gemini
+//! merges them into `.gemini/settings.json`; Codex writes a managed block in
+//! `.codex/config.toml`; Ollama uses its native MCP client. Only Mock has no
 //! external-MCP hook.
 //!
 //! Values (env vars, headers) are stored and returned verbatim — the editor
@@ -25,7 +21,8 @@ use crate::db::Db;
 use crate::routes::settings::{SETTINGS_COLLECTION, SETTINGS_NS};
 
 /// Providers whose sessions can consume user-defined MCP servers.
-pub const MCP_SUPPORTED_PROVIDERS: &[&str] = &["claude", "codex", "cursor", "grok", "ollama"];
+pub const MCP_SUPPORTED_PROVIDERS: &[&str] =
+    &["claude", "codex", "cursor", "gemini", "grok", "ollama"];
 
 /// Plugin-store key under [`SETTINGS_NS`]/[`SETTINGS_COLLECTION`].
 pub const MCP_SERVERS_KEY: &str = "mcp_servers";

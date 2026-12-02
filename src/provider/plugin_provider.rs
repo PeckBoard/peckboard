@@ -1710,8 +1710,19 @@ fn project_config_base(folder: &Path, path: &str, project_root: bool) -> Result<
     let root = folder.ancestors().find(|dir| dir.join(".git").exists());
     Ok(root.unwrap_or(folder).to_path_buf())
 }
+#[derive(Default)]
+struct ProbeEntries {
+    generation: u64,
+    values: HashMap<String, (Instant, String)>,
+}
+
+/// Proof token: bearer captured the cache generation before starting a probe.
+/// See ProbeCache::get; store rejects results superseded by sign-in.
+#[derive(Clone, Copy)]
+struct ProbeGeneration(u64);
+
 struct ProbeCache {
-    entries: std::sync::Mutex<HashMap<String, (Instant, String)>>,
+    entries: std::sync::Mutex<ProbeEntries>,
     /// Keys with a background refresh in flight — at most one per key.
     refreshing: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -1724,17 +1735,50 @@ impl ProbeCache {
         }
     }
 
-    fn store(&self, input: &str, out: &str) {
+    fn store(&self, input: &str, out: &str, generation: ProbeGeneration) {
         if let Ok(mut cache) = self.entries.lock() {
-            cache.retain(|_, (at, _)| at.elapsed() < PROBE_CACHE_MAX_STALE);
-            cache.insert(input.to_string(), (Instant::now(), out.to_string()));
+            if cache.generation != generation.0 {
+                return;
+            }
+            cache
+                .values
+                .retain(|_, (at, _)| at.elapsed() < PROBE_CACHE_MAX_STALE);
+            cache
+                .values
+                .insert(input.to_string(), (Instant::now(), out.to_string()));
         }
     }
 
-    /// Serve `input` from cache: `run` goes inline only on a cold miss, and
-    /// on a background thread (one per key) when the entry is merely stale.
+    fn invalidate_command(&self, command: &str) {
+        if let Ok(mut cache) = self.entries.lock() {
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.values.retain(|input, _| {
+                let cached_command = serde_json::from_str::<serde_json::Value>(input)
+                    .ok()
+                    .and_then(|v| v.get("command")?.as_str().map(str::to_string));
+                cached_command.is_none_or(|cached| {
+                    cached != command
+                        && crate::provider::turn::resolve_cli_path(
+                            &cached,
+                            crate::provider::turn::COMMON_CLI_FALLBACK_DIRS,
+                        ) != command
+                })
+            });
+        }
+    }
+
+    /// Serve from cache; only a cold miss blocks on the CLI.
     fn get(&'static self, input: &str, run: fn(&str) -> String) -> String {
-        let cached = self.entries.lock().ok().and_then(|c| c.get(input).cloned());
+        let (generation, cached) = self
+            .entries
+            .lock()
+            .map(|cache| {
+                (
+                    ProbeGeneration(cache.generation),
+                    cache.values.get(input).cloned(),
+                )
+            })
+            .unwrap_or((ProbeGeneration(0), None));
         if let Some((at, out)) = cached {
             let age = at.elapsed();
             if age < PROBE_CACHE_TTL {
@@ -1750,7 +1794,7 @@ impl ProbeCache {
                     let key = input.to_string();
                     std::thread::spawn(move || {
                         let fresh = run(&key);
-                        self.store(&key, &fresh);
+                        self.store(&key, &fresh, generation);
                         if let Ok(mut r) = self.refreshing.lock() {
                             r.remove(&key);
                         }
@@ -1760,7 +1804,7 @@ impl ProbeCache {
             }
         }
         let out = run(input);
-        self.store(input, &out);
+        self.store(input, &out, generation);
         out
     }
 }
@@ -1771,6 +1815,12 @@ static PROBE_CACHE: std::sync::LazyLock<ProbeCache> = std::sync::LazyLock::new(P
 /// CLI capture for `provider.models` discovery. Not tied to a turn.
 pub fn probe_cli_json(input: &str) -> String {
     PROBE_CACHE.get(input, probe_cli_uncached)
+}
+
+/// A successful host login changes account-scoped model discovery immediately.
+/// Accepts the resolved CLI path, including binaries installed outside PATH.
+pub(crate) fn invalidate_cli_probe_cache(command: &str) {
+    PROBE_CACHE.invalidate_command(command);
 }
 
 fn probe_cli_uncached(input: &str) -> String {
@@ -3198,6 +3248,7 @@ mod tests {
             .entries
             .lock()
             .unwrap()
+            .values
             .insert("k".into(), (old, "stale".into()));
 
         let started = Instant::now();
@@ -3210,12 +3261,45 @@ mod tests {
 
         // Exactly one background refresh lands the fresh value.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while CACHE.entries.lock().unwrap()["k"].1 != "fresh" {
+        while CACHE.entries.lock().unwrap().values["k"].1 != "fresh" {
             assert!(Instant::now() < deadline, "background refresh never landed");
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(RUNS.load(Ordering::SeqCst), 2);
         assert_eq!(CACHE.get("k", slow_probe), "fresh");
+    }
+
+    #[test]
+    fn probe_cache_sign_in_invalidation_rejects_in_flight_stale_results() {
+        use std::sync::Barrier;
+        static CACHE: std::sync::LazyLock<ProbeCache> = std::sync::LazyLock::new(ProbeCache::new);
+        static STARTED: std::sync::LazyLock<Barrier> = std::sync::LazyLock::new(|| Barrier::new(2));
+        static RELEASE: std::sync::LazyLock<Barrier> = std::sync::LazyLock::new(|| Barrier::new(2));
+        const INPUT: &str = r#"{"command":"/test/gemini"}"#;
+        const OTHER: &str = r#"{"command":"/test/other"}"#;
+        fn old_probe(_: &str) -> String {
+            STARTED.wait();
+            RELEASE.wait();
+            "signed-out".into()
+        }
+        assert_eq!(CACHE.get(OTHER, |_| "unrelated".into()), "unrelated");
+        let old = std::thread::spawn(|| CACHE.get(INPUT, old_probe));
+        STARTED.wait();
+        CACHE.invalidate_command("/test/gemini");
+        assert_eq!(
+            CACHE.get(INPUT, |_| "authenticated".into()),
+            "authenticated"
+        );
+        RELEASE.wait();
+        assert_eq!(old.join().unwrap(), "signed-out");
+        assert_eq!(
+            CACHE.get(INPUT, |_| panic!("fresh result was replaced")),
+            "authenticated"
+        );
+        assert_eq!(
+            CACHE.get(OTHER, |_| panic!("unrelated cache was evicted")),
+            "unrelated"
+        );
     }
 
     /// A catalog dump bigger than the old 256 KiB cap comes back whole —

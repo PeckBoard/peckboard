@@ -558,6 +558,12 @@ const SECTION_INDEX: { page: SubPage; section: string; anchor: string; keywords:
   { page: 'providers', section: 'Cursor', anchor: 'cursor', keywords: 'cli binary discovery' },
   {
     page: 'providers',
+    section: 'Gemini',
+    anchor: 'gemini',
+    keywords: 'google cli login install models',
+  },
+  {
+    page: 'providers',
     section: 'Codex',
     anchor: 'codex',
     keywords: 'cli binary openai install',
@@ -1747,8 +1753,8 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
               <section className="settings-section" data-settings-anchor="provider-setup">
                 <h3>Connect your AI</h3>
                 <p className="form-hint">
-                  Set up the AI tools PeckBoard works through and sign in with a plan you already
-                  have. Hidden ones stay connected but leave the model pickers.
+                  Set up the AI tools PeckBoard works through and sign in with your account. Hidden
+                  ones stay connected but leave the model pickers.
                 </p>
                 <ProviderSetupPanel
                   visibility={{

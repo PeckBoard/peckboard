@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -39,14 +40,21 @@ class Entry:
     tier: int
 
 
-def run_cmd(argv: list[str], timeout: float = 30.0) -> str | None:
+def run_cmd(
+    argv: list[str],
+    timeout: float = 30.0,
+    *,
+    stdin: str | None = None,
+    cwd: Path = ROOT,
+) -> str | None:
     try:
         proc = subprocess.run(
             argv,
+            input=stdin,
             capture_output=True,
             text=True,
             timeout=timeout,
-            cwd=str(ROOT),
+            cwd=str(cwd),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
@@ -180,6 +188,54 @@ def _codex_from_value(value: object) -> list[Entry]:
         display = str(item.get("display_name") or item.get("displayName") or mid)
         out.append(Entry(mid, display, ["code", "reasoning"], i))
     return out
+
+
+def parse_gemini(output: str) -> list[Entry]:
+    """Parse the authenticated ACP `session/new` model catalog."""
+    response: object | None = None
+    for line in output.splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(value, dict)
+            and value.get("id") == "peckboard-model-discovery-session"
+        ):
+            response = value
+            break
+    if not isinstance(response, dict) or response.get("error") is not None:
+        return []
+    result = response.get("result")
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("sessionId"), str)
+        or not result["sessionId"].strip()
+    ):
+        return []
+    models = result.get("models")
+    items = models.get("availableModels") if isinstance(models, dict) else None
+    if not isinstance(items, list):
+        return []
+
+    out: list[Entry] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("modelId") or item.get("value") or item.get("id") or "").strip()
+        if not mid:
+            continue
+        display = str(
+            item.get("name")
+            or item.get("title")
+            or item.get("displayName")
+            or mid
+        ).strip()
+        caps = ["code"]
+        if mid == "auto" or "pro" in mid.lower():
+            caps.append("reasoning")
+        out.append(Entry(mid, display or mid, caps, i))
+    return _dedup_entries(out)
 
 
 def parse_kimi(output: str) -> list[Entry]:
@@ -355,6 +411,24 @@ def jobs(with_ollama: bool) -> list[ProviderJob]:
             parse_grok,
         ),
         ProviderJob(
+            "gemini",
+            ROOT / "peck-plugins/gemini/src/models.rs",
+            ["gemini"],
+            [
+                "--acp",
+                "--extensions",
+                "none",
+                "--allowed-mcp-server-names",
+                "__peckboard_model_discovery__",
+            ],
+            parse_gemini,
+            rewrite=False,
+            note=(
+                "seed stays stable CLI aliases; authenticated ACP discovery "
+                "+ last-good cover concrete models"
+            ),
+        ),
+        ProviderJob(
             "cursor",
             ROOT / "peck-plugins/cursor/src/models.rs",
             ["cursor-agent", "agent"],
@@ -419,12 +493,48 @@ def probe(job: ProviderJob) -> tuple[str | None, list[Entry] | None, str | None]
     binary = next((b for b in job.binaries if which(b)), None)
     if not binary:
         return None, None, f"no binary on PATH ({', '.join(job.binaries)})"
-    out = run_cmd([binary, *job.argv])
+
+    if job.id == "gemini":
+        with tempfile.TemporaryDirectory(prefix="peckboard-gemini-models-") as tmp:
+            cwd = Path(tmp)
+            requests = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "peckboard-model-discovery-init",
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": 1,
+                                "clientCapabilities": {},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "peckboard-model-discovery-session",
+                            "method": "session/new",
+                            "params": {"cwd": str(cwd), "mcpServers": []},
+                        }
+                    ),
+                    "",
+                ]
+            )
+            out = run_cmd(
+                [binary, *job.argv],
+                timeout=30.0,
+                stdin=requests,
+                cwd=cwd,
+            )
+    else:
+        out = run_cmd([binary, *job.argv])
+
     if out is None:
         return binary, None, "command failed or timed out"
     entries = job.parse(out)
     if not entries:
-        return binary, None, "parsed empty catalog"
+        return binary, None, "authenticated catalog unavailable or empty"
     return binary, entries, None
 
 

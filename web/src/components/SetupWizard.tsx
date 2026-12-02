@@ -389,7 +389,7 @@ export default function SetupWizard({ onDone, progress }: Props) {
           <form id="setup-pw-form" onSubmit={(e) => void submitPassword(e)}>
             <p className="setup-wizard-lead" data-testid="setup-what-is">
               PeckBoard gives you AI helpers that do real work on this computer — chat with one, or
-              hand a board of tasks to several. They run on an AI plan you already pay for.
+              hand a board of tasks to several. Connect them through your own AI accounts.
             </p>
             <p className="form-hint">
               First, swap the temporary password for one of your own. This step is required.
@@ -485,8 +485,8 @@ export default function SetupWizard({ onDone, progress }: Props) {
           <div>
             <h3>Connect your AI</h3>
             <p className="form-hint">
-              PeckBoard works through one of these AI tools, signed in with your own plan. Set up at
-              least one; you can add more later in Settings.
+              PeckBoard works through one of these AI tools, signed in with your own account. Set up
+              at least one; you can add more later in Settings.
             </p>
             <ProviderSetupPanel showDefaultModel />
           </div>

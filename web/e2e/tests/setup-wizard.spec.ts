@@ -173,7 +173,7 @@ test.describe('first-run setup wizard', () => {
         'Uses ChatGPT Plus or Pro',
       )
       await expect(page.getByTestId('provider-setup-advice')).toContainText(
-        'Not sure? Claude or ChatGPT.',
+        'Have an account or plan for one of these tools? Start with that.',
       )
       await expect(page.getByTestId('provider-setup-more')).toHaveText(
         'Self-hosted models (advanced)',

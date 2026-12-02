@@ -77,6 +77,7 @@ const DEFAULT_PROVIDER_SEND_TIMEOUT: Duration = Duration::from_secs(300);
 pub const FIRST_PARTY_PLUGIN_IDS: &[&str] = &[
     "claude",
     "grok",
+    "gemini",
     "cursor",
     "kimi",
     "codex",

@@ -2,9 +2,9 @@
 //! CLI provider from nothing to usable: whether its CLI is installed, whether
 //! it is signed in, and a one-click install that needs no working agent.
 //!
-//! Sign-in itself mostly reuses the per-provider account routes. Only Cursor
-//! has a login here, because it has no accounts (see
-//! [`crate::accounts::cursor_login`]).
+//! Sign-in itself mostly reuses per-provider account routes. Cursor and Gemini
+//! are host-level logins, so their fixed server-side flows live here (see
+//! [`crate::accounts::cursor_login`] and [`crate::accounts::gemini_login`]).
 //!
 //! Admin-only: installing software and minting logins are host-wide.
 
@@ -21,7 +21,7 @@ use axum::{
 use serde::Serialize;
 
 use crate::accounts::cli_install::{self, CLI_PROVIDERS, CliProvider, InstallJob, SignIn};
-use crate::accounts::{codex_login, cursor_login, grok_login, kimi_login};
+use crate::accounts::{codex_login, cursor_login, gemini_login, grok_login, kimi_login};
 use crate::auth::middleware::{require_admin, require_auth};
 use crate::plugin::settings::{PluginSettingsStore, SettingsSchema};
 use crate::provider::turn;
@@ -39,6 +39,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/provider-setup/cursor/login/start",
             post(start_cursor_login),
+        )
+        .route(
+            "/api/provider-setup/gemini/login/start",
+            post(start_gemini_login),
+        )
+        .route(
+            "/api/provider-setup/gemini/login/complete",
+            post(complete_gemini_login),
         )
         .route_layer(middleware::from_fn(require_admin))
         .route_layer(middleware::from_fn_with_state(state, require_auth))
@@ -87,6 +95,14 @@ struct AccountRef {
     name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliStatus {
+    Ready,
+    Unavailable,
+    Outdated,
+}
+
 #[derive(Serialize)]
 struct ProviderStatus {
     id: &'static str,
@@ -97,7 +113,13 @@ struct ProviderStatus {
     hidden: bool,
     installed: bool,
     version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cli_status: Option<CliStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cli_status_message: Option<String>,
     signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_error: Option<String>,
     /// The stored account that is signed in. `None` when the sign-in is the
     /// host's own CLI login, whose models carry no `@account` suffix.
     account: Option<AccountRef>,
@@ -111,10 +133,17 @@ struct ProviderStatus {
 /// The first line a CLI prints for `--version`.
 async fn cli_version(cli_path: &str) -> Option<String> {
     let output = run_probe(cli_path, &["--version"]).await?;
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
+    if !output.status.success() {
+        return None;
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|line| !line.is_empty())
         .map(str::to_string)
 }
 
@@ -124,13 +153,66 @@ async fn run_probe(cli_path: &str, args: &[&str]) -> Option<std::process::Output
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let child = cmd.spawn().ok()?;
     tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
         .await
         .ok()?
         .ok()
+}
+
+fn classify_gemini_help(help: &str) -> (CliStatus, Option<String>) {
+    let required = ["--prompt", "--output-format", "--resume"];
+    if required.iter().all(|flag| help.contains(flag)) {
+        (CliStatus::Ready, None)
+    } else {
+        (
+            CliStatus::Outdated,
+            Some(
+                "This Gemini CLI is too old for Peckboard. Update it to enable streaming and session resume."
+                    .into(),
+            ),
+        )
+    }
+}
+
+async fn gemini_cli_status(
+    cli_path: &str,
+    installed: bool,
+    installing: bool,
+    version: Option<&str>,
+) -> (Option<CliStatus>, Option<String>) {
+    if !installed || installing {
+        return (None, None);
+    }
+    if version.is_none() {
+        return (
+            Some(CliStatus::Unavailable),
+            Some(
+                "Gemini CLI did not answer `--version`. Check its installation, then retry.".into(),
+            ),
+        );
+    }
+    let Some(output) = run_probe(cli_path, &["--help"]).await else {
+        return (
+            Some(CliStatus::Unavailable),
+            Some("Gemini CLI could not be started. Check its installation, then retry.".into()),
+        );
+    };
+    if !output.status.success() {
+        return (
+            Some(CliStatus::Unavailable),
+            Some("Gemini CLI failed its compatibility check. Reinstall it, then retry.".into()),
+        );
+    }
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (status, message) = classify_gemini_help(&help);
+    (Some(status), message)
 }
 
 /// Whether a CLI's default home holds a non-empty `auth.json`. The "Default"
@@ -152,7 +234,7 @@ async fn sign_in_state(
     id: &str,
     cli_path: &str,
     installed: bool,
-) -> (bool, Option<AccountRef>) {
+) -> (bool, Option<AccountRef>, Option<String>) {
     let account = match id {
         "claude" => state.db.list_claude_accounts().await.ok().and_then(|a| {
             a.into_iter().next().map(|a| AccountRef {
@@ -199,19 +281,38 @@ async fn sign_in_state(
         _ => None,
     };
     if account.is_some() {
-        return (true, account);
+        return (true, account, None);
     }
-    let host = match id {
-        "claude" if installed => match run_probe(cli_path, &["auth", "status", "--json"]).await {
-            Some(output) => parse_claude_auth(&output.stdout),
-            None => false,
-        },
-        "cursor" if installed => cursor_login::signed_in(cli_path).await,
-        "codex" => host_auth_file("CODEX_HOME", ".codex"),
-        "grok" => host_auth_file("GROK_HOME", ".grok"),
-        _ => false,
+    let (host, login_error) = match id {
+        "claude" if installed => (
+            match run_probe(cli_path, &["auth", "status", "--json"]).await {
+                Some(output) => parse_claude_auth(&output.stdout),
+                None => false,
+            },
+            None,
+        ),
+        "cursor" if installed => (cursor_login::signed_in(cli_path).await, None),
+        "gemini" if installed => {
+            if let Some(error) = gemini_login::GEMINI_LOGIN.login_error().await {
+                (false, Some(error))
+            } else {
+                match gemini_login::auth_state(
+                    cli_path,
+                    &state.config.data_dir.join("provider-login/gemini"),
+                )
+                .await
+                {
+                    gemini_login::AuthState::SignedIn => (true, None),
+                    gemini_login::AuthState::SignedOut => (false, None),
+                    gemini_login::AuthState::Unavailable(error) => (false, Some(error)),
+                }
+            }
+        }
+        "codex" => (host_auth_file("CODEX_HOME", ".codex"), None),
+        "grok" => (host_auth_file("GROK_HOME", ".grok"), None),
+        _ => (false, None),
     };
-    (host, None)
+    (host, None, login_error)
 }
 
 fn parse_claude_auth(stdout: &[u8]) -> bool {
@@ -231,7 +332,19 @@ async fn status_for(state: &AppState, provider: &'static CliProvider) -> Provide
     } else {
         None
     };
-    let (signed_in, account) = sign_in_state(state, provider.id, &cli_path, installed).await;
+    let (cli_status, cli_status_message) = if provider.id == "gemini" {
+        gemini_cli_status(&cli_path, installed, installing, version.as_deref()).await
+    } else {
+        (None, None)
+    };
+    let can_probe_auth = installed
+        && !installing
+        && !matches!(
+            cli_status,
+            Some(CliStatus::Unavailable | CliStatus::Outdated)
+        );
+    let (signed_in, account, login_error) =
+        sign_in_state(state, provider.id, &cli_path, can_probe_auth).await;
     let active = state
         .provider_registry
         .list_providers()
@@ -248,7 +361,10 @@ async fn status_for(state: &AppState, provider: &'static CliProvider) -> Provide
         hidden,
         installed,
         version,
+        cli_status,
+        cli_status_message,
         signed_in,
+        login_error,
         account,
         sign_in: provider.sign_in,
         install_command: if cli_install::auto_install_supported() {
@@ -365,6 +481,51 @@ async fn start_cursor_login(
     }
 }
 
+/// `POST /api/provider-setup/gemini/login/start` — run Gemini CLI's supported
+/// manual Google OAuth flow in a PTY and return the vendor authorization URL.
+async fn start_gemini_login(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cli_path = configured_cli_path(&state, "gemini", "gemini").await;
+    if !command_check::check_command(&cli_path).found {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Install Gemini CLI before signing in.",
+        ));
+    }
+    let login_dir = state.config.data_dir.join("provider-login/gemini");
+    match gemini_login::GEMINI_LOGIN
+        .start(&cli_path, &login_dir)
+        .await
+    {
+        Ok(url) => Ok(Json(serde_json::json!({ "url": url }))),
+        Err(e) => {
+            tracing::warn!("Gemini login start failed: {e}");
+            Err(api_error(StatusCode::BAD_REQUEST, e))
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct GeminiLoginCode {
+    code: String,
+}
+
+/// `POST /api/provider-setup/gemini/login/complete` — send the browser-returned
+/// authorization code to the fixed in-flight Gemini CLI login process.
+async fn complete_gemini_login(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<GeminiLoginCode>,
+) -> Result<impl IntoResponse, ApiError> {
+    gemini_login::GEMINI_LOGIN
+        .complete(&body.code)
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    let cli = configured_cli_path(&state, "gemini", "gemini").await;
+    crate::provider::plugin_provider::invalidate_cli_probe_cache(&cli);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +561,17 @@ mod tests {
         for dir in ["~/.local/bin", "~/.grok/bin", "~/.kimi-code/bin"] {
             assert!(turn::COMMON_CLI_FALLBACK_DIRS.contains(&dir), "{dir}");
         }
+    }
+
+    #[test]
+    fn gemini_help_capabilities_decide_ready_or_outdated() {
+        let (ready, message) =
+            classify_gemini_help("gemini --prompt --output-format stream-json --resume");
+        assert_eq!(ready, CliStatus::Ready);
+        assert!(message.is_none());
+
+        let (outdated, message) = classify_gemini_help("gemini --prompt --model");
+        assert_eq!(outdated, CliStatus::Outdated);
+        assert!(message.unwrap().contains("too old"));
     }
 }

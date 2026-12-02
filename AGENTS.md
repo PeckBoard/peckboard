@@ -484,6 +484,11 @@ expected to use:
   never a client-supplied command), sign in, turn on. Used by the setup wizard
   and Settings → Providers. It needs no working agent, which is why the wizard
   must not fall back to `startInstallSession`.
+- **`HostSignInModal`** (`web/src/components/HostSignInModal.tsx`) — shared
+  host CLI sign-in used by ProviderSetupPanel in Settings and onboarding.
+  Uses fixed provider setup login routes; Cursor opens an authorization link,
+  Gemini also accepts Google's returned code. Reuse it for host logins rather
+  than creating an account store.
 - **`HelpTip`** (`web/src/components/HelpTip.tsx`) — the (?) "What's
   this?" button next to a label or heading whose word a new user may not
   know: `<HelpTip term="project" />`. Text comes from the shared

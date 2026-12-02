@@ -136,11 +136,11 @@ mod tests {
     use super::*;
 
     /// One envelope for every provider that streams plain assistant text, so
-    /// a todo-hook plugin parses `cursor`, `grok`, `kimi`, `ollama` and
+    /// a todo-hook plugin parses `cursor`, `gemini`, `grok`, `kimi`, `ollama` and
     /// `mock` with the same code path.
     #[test]
     fn assistant_text_payload_is_the_same_shape_for_every_provider() {
-        for provider in ["cursor", "grok", "kimi", "ollama", "mock"] {
+        for provider in ["cursor", "gemini", "grok", "kimi", "ollama", "mock"] {
             let payload = assistant_text_payload(provider, "Ship the feature");
             assert_eq!(payload["provider"], provider);
             assert_eq!(payload["text"], "Ship the feature");
