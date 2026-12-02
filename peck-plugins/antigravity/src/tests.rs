@@ -16,6 +16,14 @@ struct Mock {
     omit_reject: bool,
     cancel: bool,
     killed: bool,
+    permission_statuses: VecDeque<&'static str>,
+    permission_requests: Vec<Value>,
+    permission_cancellations: Vec<Value>,
+    permission_polls: usize,
+    permission_interrupt: Option<&'static str>,
+    permission_tool: Option<Value>,
+    permission_after_tool_end: Option<&'static str>,
+    ambiguous_allow: bool,
 }
 
 impl Mock {
@@ -40,12 +48,26 @@ impl Mock {
                 self.spawned = Some(input.clone());
                 json!({"ok": true})
             }
-            "peckboard_provider_should_stop" => json!({"stop": false}),
+            "peckboard_provider_should_stop" => json!({
+                "stop": match self.permission_interrupt {
+                    Some("stop") => !self.permission_requests.is_empty(),
+                    Some("stop_after_status") => self.permission_polls > 0,
+                    _ => false,
+                }
+            }),
             "peckboard_provider_get_mcp_config" => json!({
                 "contents": json!({"mcpServers":{"peckboard":{"type":"http","url":"http://localhost/mcp",
                     "headers":{"Authorization":"Bearer test"}}}}).to_string()
             }),
             "peckboard_provider_read_line" => {
+                if self.frames.is_empty() && !self.permission_requests.is_empty() {
+                    if self.permission_interrupt == Some("deadline") {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            input["timeout_ms"].as_u64().unwrap(),
+                        ));
+                    }
+                    return json!({"timeout": true});
+                }
                 let frame = self.frames.pop_front().expect("unexpected read");
                 json!({"line": frame.to_string()})
             }
@@ -55,6 +77,25 @@ impl Mock {
                 let frame: Value = serde_json::from_str(line).unwrap();
                 self.write(&frame);
                 self.writes.push(frame);
+                json!({"ok": true})
+            }
+            "peckboard_provider_request_permission" => {
+                if self.permission_statuses.is_empty() {
+                    return json!({"error": "interactive approval unavailable"});
+                }
+                self.permission_requests.push(input.clone());
+                json!({"request_id": "host-approval"})
+            }
+            "peckboard_provider_permission_status" => {
+                assert_eq!(
+                    input,
+                    &json!({"session_id": "pb-session", "request_id": "host-approval"})
+                );
+                self.permission_polls += 1;
+                json!({"status": self.permission_statuses.pop_front().expect("unexpected approval poll")})
+            }
+            "peckboard_provider_cancel_permission" => {
+                self.permission_cancellations.push(input.clone());
                 json!({"ok": true})
             }
             "peckboard_emit_provider_event" => {
@@ -107,18 +148,44 @@ impl Mock {
                 if !self.omit_reject {
                     options.push(json!({"kind": "reject_once", "optionId": "deny"}));
                 }
+                if self.ambiguous_allow {
+                    options.push(json!({"kind": "allow_always", "optionId": "one"}));
+                }
+                let tool_call = self
+                    .permission_tool
+                    .clone()
+                    .unwrap_or_else(|| json!({"toolCallId": "call"}));
                 self.frames.extend([
                     update(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Think"}})),
                     update(json!({"sessionUpdate": "tool_call", "toolCallId": "call", "title": "Read settings", "rawInput": {"path": "settings.json"}})),
-                    json!({"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": {
-                        "sessionId": "agy-session", "toolCall": {"toolCallId": "call"}, "options": options
-                    }})
                 ]);
+                if let Some(status) = self.permission_after_tool_end {
+                    self.frames.push_back(update(json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": "call", "status": status
+                    })));
+                }
+                self.frames.push_back(json!({
+                    "jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
+                    "params": {"sessionId": "agy-session", "toolCall": tool_call, "options": options}
+                }));
+                match self.permission_interrupt {
+                    Some("rpc") => self.frames.push_back(json!({
+                        "jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": "permission"}
+                    })),
+                    Some("end") => self.frames.push_back(json!({
+                        "jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}
+                    })),
+                    Some("changed_input") => self.frames.push_back(update(json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": "call",
+                        "rawInput": {"path": "different.json"}
+                    }))),
+                    _ => {}
+                }
                 return;
             }
             Some("session/cancel") => {
                 assert_eq!(frame["params"]["sessionId"], "agy-session");
-                assert!(self.cancel);
+                assert!(self.cancel || self.permission_interrupt == Some("deadline"));
                 let id = &self
                     .writes
                     .iter()
@@ -136,11 +203,8 @@ impl Mock {
                     .iter()
                     .find(|frame| frame["method"] == "session/prompt")
                     .unwrap()["id"];
-                let outcome = &frame["result"]["outcome"];
-                if self.omit_reject {
-                    assert_eq!(outcome["outcome"], "cancelled");
-                } else {
-                    assert_eq!(outcome["optionId"], "deny");
+                if matches!(self.permission_interrupt, Some("end" | "deadline")) {
+                    return;
                 }
                 self.frames.extend([
                     update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "call", "status": "failed"})),
@@ -260,6 +324,234 @@ fn loads_history_silently_and_cancels_permission_without_a_reject_option() {
     assert_eq!(mock.writes[1]["method"], "session/load");
     assert_eq!(mock.writes[5]["result"]["outcome"]["outcome"], "cancelled");
     assert!(mock.events.iter().all(|event| event["text"] != "historic"));
+}
+
+fn permission_outcome(mock: &Mock) -> &Value {
+    &mock
+        .writes
+        .iter()
+        .find(|frame| frame["id"] == "permission")
+        .expect("ACP permission response")["result"]["outcome"]
+}
+#[test]
+fn permission_waits_for_an_explicit_once_decision_with_the_prior_input() {
+    for (decision, option) in [("approve", "one"), ("deny", "deny")] {
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from(["pending", decision]),
+                ..Default::default()
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        assert_eq!(mock.permission_requests.len(), 1);
+        let request = &mock.permission_requests[0];
+        assert_eq!(request["session_id"], "pb-session");
+        assert_eq!(request["title"], "Read settings");
+        let details: Value = serde_json::from_str(request["details"].as_str().unwrap()).unwrap();
+        assert_eq!(details["rawInput"]["path"], "settings.json");
+        assert_eq!(mock.permission_polls, 2);
+        assert_eq!(
+            permission_outcome(&mock),
+            &json!({"outcome": "selected", "optionId": option})
+        );
+        assert!(
+            mock.events
+                .iter()
+                .all(|event| event["subtype"] != "permission_denied")
+        );
+        assert_eq!(mock.events.last().unwrap()["kind"], "completed");
+    }
+}
+
+#[test]
+fn permission_cancels_the_host_request_when_the_request_or_turn_is_invalidated() {
+    for interrupt in ["rpc", "end", "stop", "stop_after_status", "changed_input"] {
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from(["approve"]),
+                permission_interrupt: Some(interrupt),
+                ..Default::default()
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        assert_eq!(mock.permission_requests.len(), 1, "{interrupt}");
+        assert_eq!(
+            mock.permission_polls,
+            usize::from(interrupt == "stop_after_status"),
+            "{interrupt}"
+        );
+        assert_eq!(
+            mock.permission_cancellations,
+            [json!({"session_id": "pb-session", "request_id": "host-approval"})],
+            "{interrupt}"
+        );
+        assert!(
+            mock.writes
+                .iter()
+                .all(|frame| frame["result"]["outcome"]["optionId"] != "one")
+        );
+        if matches!(interrupt, "rpc" | "changed_input") {
+            assert_eq!(permission_outcome(&mock)["outcome"], "cancelled");
+        }
+    }
+}
+
+#[test]
+fn permission_cancels_requests_for_already_ended_tools() {
+    for (prior_status, inline_status) in [
+        (Some("completed"), None),
+        (Some("failed"), None),
+        (None, Some("completed")),
+        (None, Some("failed")),
+    ] {
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from(["approve"]),
+                permission_after_tool_end: prior_status,
+                permission_tool: Some(json!({
+                    "toolCallId": "call", "title": "Read settings",
+                    "rawInput": {"path": "settings.json"}, "status": inline_status
+                })),
+                ..Default::default()
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        if prior_status.is_some() {
+            assert!(
+                mock.events
+                    .iter()
+                    .any(|event| { event["kind"] == "tool_end" && event["tool_use_id"] == "call" })
+            );
+        }
+        assert!(
+            mock.permission_requests.is_empty(),
+            "prior status {prior_status:?}, inline status {inline_status:?}"
+        );
+        assert_eq!(permission_outcome(&mock)["outcome"], "cancelled");
+    }
+}
+
+#[test]
+fn permission_shows_the_complete_path_when_only_locations_are_available() {
+    let locations = json!([{"path": "/workspace/path with spaces.json", "line": 14}]);
+    let (_, mock) = Mock::run(
+        Mock {
+            permission_statuses: VecDeque::from(["approve"]),
+            permission_tool: Some(json!({
+                "toolCallId": "path-only", "title": "Read settings", "locations": locations
+            })),
+            ..Default::default()
+        },
+        || send_turn(&payload()).unwrap(),
+    );
+    let details: Value =
+        serde_json::from_str(mock.permission_requests[0]["details"].as_str().unwrap()).unwrap();
+    assert_eq!(details["locations"], locations);
+    assert_eq!(permission_outcome(&mock)["optionId"], "one");
+}
+
+#[test]
+fn permission_accepts_an_explicit_empty_input_for_a_no_argument_tool() {
+    let (_, mock) = Mock::run(
+        Mock {
+            permission_statuses: VecDeque::from(["approve"]),
+            permission_tool: Some(json!({
+                "toolCallId": "list-files", "title": "List files",
+                "name": "mcp_peckboard_list_files", "rawInput": {}
+            })),
+            ..Default::default()
+        },
+        || send_turn(&payload()).unwrap(),
+    );
+    assert_eq!(mock.permission_requests.len(), 1);
+    let details: Value =
+        serde_json::from_str(mock.permission_requests[0]["details"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        details,
+        json!({"name": "mcp_peckboard_list_files", "rawInput": {}})
+    );
+    assert_eq!(permission_outcome(&mock)["optionId"], "one");
+}
+
+#[test]
+fn permission_rejects_ambiguous_options_and_unshowable_context() {
+    for mock in [
+        Mock {
+            ambiguous_allow: true,
+            ..Default::default()
+        },
+        Mock {
+            permission_tool: Some(
+                json!({"toolCallId": "call", "rawInput": {"path": "x".repeat(100_000)}}),
+            ),
+            ..Default::default()
+        },
+        Mock {
+            permission_tool: Some(json!({"toolCallId": "unknown", "title": "Read settings"})),
+            ..Default::default()
+        },
+        Mock {
+            permission_tool: Some(
+                json!({"toolCallId": "unknown", "title": "List files", "rawInput": null}),
+            ),
+            ..Default::default()
+        },
+    ] {
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from(["approve"]),
+                ..mock
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        assert!(mock.permission_requests.is_empty());
+        assert_eq!(permission_outcome(&mock)["optionId"], "deny");
+    }
+}
+
+#[test]
+fn pending_permission_is_cancelled_when_the_prompt_times_out() {
+    let mut turn = payload();
+    turn["spawn_config"]["timeout_ms"] = json!(200);
+    let (_, mock) = Mock::run(
+        Mock {
+            permission_statuses: VecDeque::from(["approve"]),
+            permission_interrupt: Some("deadline"),
+            ..Default::default()
+        },
+        || send_turn(&turn).unwrap(),
+    );
+    assert_eq!(mock.permission_requests.len(), 1);
+    assert_eq!(mock.permission_polls, 0);
+    assert_eq!(mock.permission_cancellations.len(), 1);
+    assert_eq!(permission_outcome(&mock)["outcome"], "cancelled");
+    assert_eq!(mock.events.last().unwrap()["error_kind"], "timeout");
+}
+
+#[test]
+fn permission_expiry_cancels_and_unavailable_status_denies() {
+    for (status, outcome) in [
+        ("expired", json!({"outcome": "cancelled"})),
+        (
+            "unknown",
+            json!({"outcome": "selected", "optionId": "deny"}),
+        ),
+    ] {
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from([status]),
+                ..Default::default()
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        assert_eq!(permission_outcome(&mock), &outcome);
+        assert_eq!(
+            mock.events
+                .iter()
+                .any(|event| event["subtype"] == "permission_denied"),
+            status == "unknown",
+        );
+    }
 }
 
 #[test]

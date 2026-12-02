@@ -12,6 +12,7 @@
 //! MCP tools: `peckboard_provider_get_mcp_config` (schemas) and
 //! `peckboard_provider_invoke_mcp` (dispatch).
 
+pub(crate) mod tool_permissions;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,6 +243,7 @@ pub(crate) struct TurnState {
     /// events into the session while the turn is active.
     pub(crate) plugin_id: String,
     pub(crate) stop: AtomicBool,
+    pub(crate) tool_permissions: tokio::sync::Mutex<tool_permissions::ToolPermissions>,
     /// Set by [`PluginProviderRuntime::retire_turn`]: let the current turn
     /// settle naturally, but hand it no more injected messages, so the
     /// plugin's send returns at this turn's `result` instead of starting
@@ -2207,6 +2209,7 @@ impl AgentProvider for PluginProviderAdapter {
                 TurnState {
                     plugin_id: self.plugin_id.clone(),
                     stop: AtomicBool::new(false),
+                    tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
                     end_linger: AtomicBool::new(false),
                     lingering: AtomicBool::new(false),
@@ -2496,6 +2499,7 @@ mod tests {
                 TurnState {
                     plugin_id: "p1".into(),
                     stop: AtomicBool::new(false),
+                    tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
                     end_linger: AtomicBool::new(false),
                     lingering: AtomicBool::new(false),
@@ -2527,6 +2531,7 @@ mod tests {
                     TurnState {
                         plugin_id: "p1".into(),
                         stop: AtomicBool::new(false),
+                        tool_permissions: Default::default(),
                         retire: AtomicBool::new(false),
                         end_linger: AtomicBool::new(false),
                         lingering: AtomicBool::new(false),
@@ -2667,6 +2672,7 @@ mod tests {
                     TurnState {
                         plugin_id: "p1".into(),
                         stop: AtomicBool::new(false),
+                        tool_permissions: Default::default(),
                         retire: AtomicBool::new(false),
                         end_linger: AtomicBool::new(false),
                         lingering: AtomicBool::new(false),
@@ -2766,6 +2772,7 @@ mod tests {
                 TurnState {
                     plugin_id: "p1".into(),
                     stop: AtomicBool::new(false),
+                    tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
                     end_linger: AtomicBool::new(false),
                     lingering: AtomicBool::new(false),

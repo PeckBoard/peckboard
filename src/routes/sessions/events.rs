@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use crate::auth::middleware::AuthUser;
 use crate::db::models::UpdateSession;
+use crate::provider::plugin_provider::tool_permissions::{
+    REQUESTED, RESOLVED, ToolPermissionDecision,
+};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -139,6 +142,36 @@ pub(super) async fn list_events(
 /// raw append for tooling and e2e fixtures.
 const USER_POSTABLE_EVENT_KINDS: &[&str] = &["question-resolved"];
 
+#[derive(Deserialize)]
+pub(super) struct ToolPermissionRequest {
+    decision: ToolPermissionDecision,
+}
+
+pub(super) async fn decide_tool_permission(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path((session_id, request_id)): Path<(String, String)>,
+    Json(body): Json<ToolPermissionRequest>,
+) -> StatusCode {
+    // Shared-board sessions are readable to members, but a tool can act
+    // on the owner's workspace. Only the owner or an admin can authorize it.
+    if !user.is_admin() {
+        match state.db.get_session(&session_id).await {
+            Ok(Some(session)) if session.user_id.as_deref() == Some(user.user_id.as_str()) => {}
+            Ok(_) => return StatusCode::FORBIDDEN,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+    let runtime = state.plugins.provider_runtime();
+    if runtime
+        .decide_tool_permission(&session_id, &request_id, body.decision, &user.user_id)
+        .await
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::GONE
+    }
+}
 /// POST /api/sessions/:id/events -- append an event
 pub(super) async fn append_event(
     State(state): State<Arc<AppState>>,
@@ -146,7 +179,9 @@ pub(super) async fn append_event(
     Path(id): Path<String>,
     Json(body): Json<AppendEventRequest>,
 ) -> impl IntoResponse {
-    if !user.is_admin() && !USER_POSTABLE_EVENT_KINDS.contains(&body.kind.as_str()) {
+    if matches!(body.kind.as_str(), REQUESTED | RESOLVED)
+        || (!user.is_admin() && !USER_POSTABLE_EVENT_KINDS.contains(&body.kind.as_str()))
+    {
         return Err((
             StatusCode::FORBIDDEN,
             Json(
@@ -325,5 +360,38 @@ mod tests {
             post(&state, "admin", "agent-text").await,
             StatusCode::CREATED
         );
+    }
+
+    #[tokio::test]
+    async fn raw_event_api_cannot_forge_tool_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_session(&state, "s1", Some("u1"), None).await;
+        for kind in ["tool-permission-requested", "tool-permission-resolved"] {
+            assert_eq!(post(&state, "admin", kind).await, StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_approval_route_rejects_non_browser_credentials() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let token = state.mcp_tokens.issue_token("s1".into(), None).await;
+        let response = crate::routes::sessions::router(state.clone())
+            .with_state(state)
+            .oneshot(
+                axum::http::Request::post(
+                    "/api/sessions/s1/tool-permissions/00000000-0000-0000-0000-000000000001",
+                )
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"decision":"approve"}"#))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }

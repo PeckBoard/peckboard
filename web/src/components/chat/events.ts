@@ -231,6 +231,15 @@ export type DisplayItem =
     }
   | { type: 'interrupt'; ts: number; key: string }
   | {
+      type: 'tool-permission'
+      requestId: string
+      title: string
+      details: string
+      expiresAt: number
+      decision?: 'approve' | 'deny' | 'expired'
+      key: string
+    }
+  | {
       type: 'question'
       questionId: string
       /** ControlRequest correlation id — answers echo it as `request_id`. */
@@ -349,6 +358,8 @@ export function displayItemSearchText(item: DisplayItem): string {
       return [item.branch, item.reason, item.detail].filter(Boolean).join('\n')
     case 'handover':
       return item.doc
+    case 'tool-permission':
+      return [item.title, item.details, item.decision].join('\n')
     case 'question':
     case 'question-resolved':
       return item.questions
@@ -561,6 +572,7 @@ interface FoldState {
   /** question event id -> index in items, so a later `question-resolved`
    *  swaps the pending card in place. */
   questionItems: Map<string, number>
+  pendingPermissions: Map<string, number>
   /** Indices of pre-hatch items not yet superseded by a later `user`. */
   livePreHatch: number[]
   /** Index of the `limit-parked` item no `limit-resumed` has lifted yet. */
@@ -587,6 +599,7 @@ function newFoldState(): FoldState {
     turnAnchorTs: 0,
     prevContextTokens: 0,
     questionItems: new Map(),
+    pendingPermissions: new Map(),
     livePreHatch: [],
     liveLimitPark: null,
     liveModelUnavailable: null,
@@ -703,6 +716,15 @@ function foldEvent(st: FoldState, ev: Event): void {
     if (previous?.type === 'model-unavailable')
       items[st.liveModelUnavailable!] = { ...previous, active: false }
     st.liveModelUnavailable = null
+  }
+  // A stopped turn can no longer consume a decision. A late authoritative
+  // resolution can still replace the local expiry in the transcript.
+  if (ev.kind === 'interrupt' || ev.kind === 'agent-end') {
+    for (const index of st.pendingPermissions.values()) {
+      const item = items[index]
+      if (item.type === 'tool-permission' && !item.decision)
+        items[index] = { ...item, decision: 'expired' }
+    }
   }
   switch (ev.kind) {
     case 'user': {
@@ -1289,6 +1311,35 @@ function foldEvent(st: FoldState, ev: Event): void {
         caption: typeof d.caption === 'string' ? d.caption : undefined,
       }
       items.push({ type: 'file-shared', file, ts: ev.ts, key: ev.id })
+      break
+    }
+    case 'tool-permission-requested': {
+      const { request_id, title, details, expires_at } = ev.data
+      if (typeof request_id !== 'string' || !request_id || typeof title !== 'string') break
+      if (st.pendingPermissions.has(request_id)) break
+      flushAssistant(st)
+      st.pendingPermissions.set(request_id, items.length)
+      items.push({
+        type: 'tool-permission',
+        requestId: request_id,
+        title,
+        details: typeof details === 'string' ? details : '',
+        expiresAt: typeof expires_at === 'string' ? Date.parse(expires_at) || 0 : 0,
+        key: ev.id,
+      })
+      break
+    }
+    case 'tool-permission-resolved': {
+      const { request_id, decision } = ev.data
+      if (typeof request_id !== 'string') break
+      if (decision !== 'approve' && decision !== 'deny' && decision !== 'expired') break
+      const index = st.pendingPermissions.get(request_id)
+      if (index === undefined) break
+      const item = items[index]
+      if (item.type === 'tool-permission') {
+        items[index] = { ...item, decision }
+      }
+      st.pendingPermissions.delete(request_id)
       break
     }
     case 'question': {

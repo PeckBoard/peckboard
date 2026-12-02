@@ -68,6 +68,7 @@ import {
   QuestionModal,
   ResolvedQuestionCard,
 } from './chat/QuestionCard'
+import ToolPermissionCard from './chat/ToolPermissionCard'
 import { useQuestionModalSlot } from '../hooks/useQuestionModalSlot'
 import { fetchPlanId, openPlan } from '../lib/plan'
 import { PLUGIN_EVAL_INIT_PROMPT } from '../lib/pluginEvals'
@@ -872,6 +873,12 @@ export const ChatRow = memo(function ChatRow({
           <div className="chat-step-divider">
             <span>{item.label}</span>
           </div>
+        </div>
+      )
+    case 'tool-permission':
+      return (
+        <div className="chat-row chat-row-system">
+          <ToolPermissionCard sessionId={sessionId} item={item} />
         </div>
       )
     case 'question':

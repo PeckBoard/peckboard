@@ -50,6 +50,16 @@ host_calls! {
     store_put => peckboard_store_put,
     register_provider => peckboard_register_provider,
 }
+// Permission prompts are available only through the native Antigravity host.
+pub fn permission_call(method: &str, input: &Value) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return peck_plugin_native_host::call_json(method, input);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (method, input);
+        Err("interactive approval unavailable".to_owned())
+    }
+}
 pub fn cli_path() -> String {
     setting(&json!({"key": "cli_path"}))
         .ok()

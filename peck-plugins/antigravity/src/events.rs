@@ -14,6 +14,9 @@ impl Events {
         self.active.get(id)
     }
 
+    pub fn tool_ended(&self, id: &str) -> bool {
+        self.ended.contains(id)
+    }
     pub fn update(&mut self, update: &Value) -> Vec<Value> {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         match kind {
@@ -61,7 +64,7 @@ impl Events {
         let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
             return vec![];
         };
-        if self.ended.contains(id) {
+        if self.tool_ended(id) {
             return vec![];
         }
         let mut events = Vec::new();

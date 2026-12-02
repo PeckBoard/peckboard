@@ -10,6 +10,10 @@ use crate::host;
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const PERMISSION_TITLE_LIMIT: usize = 160;
+const PERMISSION_DETAILS_LIMIT: usize = 4_000;
+const PERMISSION_DETAIL_FIELDS: [&str; 6] =
+    ["kind", "name", "rawInput", "locations", "content", "_meta"];
 
 // WASM has no std monotonic clock. Count completed idle polls there.
 struct Clock {
@@ -109,11 +113,21 @@ impl From<String> for Failure {
     }
 }
 
+struct PendingPermission {
+    acp_request_id: Value,
+    host_request_id: String,
+    tool_call_id: String,
+    context: Value,
+    title: String,
+    allow_once: String,
+    reject_once: Option<String>,
+}
 pub struct Client<'a> {
     session_id: &'a str,
     pub acp_id: Option<String>,
     next_id: u64,
     events: Events,
+    permissions: Vec<PendingPermission>,
 }
 
 impl<'a> Client<'a> {
@@ -123,6 +137,7 @@ impl<'a> Client<'a> {
             acp_id: None,
             next_id: 0,
             events: Events::default(),
+            permissions: Vec::new(),
         }
     }
 
@@ -144,8 +159,20 @@ impl<'a> Client<'a> {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, Failure> {
+        let result = self.call_inner(method, params, timeout);
+        self.cancel_permissions();
+        result
+    }
+
+    fn call_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, Failure> {
         let prompt = method == "session/prompt";
         let mut clock = Clock::new();
+        let mut last_permission_poll = Duration::ZERO;
         let mut cancelling: Option<(Duration, Failure)> = None;
         if self.stop_requested()? {
             return Err(Failure::interrupted());
@@ -170,7 +197,12 @@ impl<'a> Client<'a> {
                 if !prompt || self.cancel_prompt().is_err() {
                     return Err(failure);
                 }
+                self.cancel_permissions();
                 cancelling = Some((clock.elapsed().saturating_add(CANCEL_GRACE), failure));
+            }
+            let waiting_for_permission = !self.permissions.is_empty();
+            if !waiting_for_permission {
+                last_permission_poll = elapsed;
             }
             let line = host::read_line(&json!({
                 "session_id": self.session_id, "timeout_ms": POLL_INTERVAL.as_millis()
@@ -191,34 +223,37 @@ impl<'a> Client<'a> {
                 failure.stderr = line["stderr"].as_str().map(str::to_owned);
                 return Err(failure);
             }
-            let Some(raw) = line["line"].as_str().filter(|raw| !raw.trim().is_empty()) else {
-                continue;
-            };
-            let Ok(frame) = serde_json::from_str::<Value>(raw) else {
-                continue;
-            };
-            if frame["jsonrpc"] != "2.0" {
-                continue;
+            let frame = line["line"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .filter(|frame| frame["jsonrpc"] == "2.0");
+            if let Some(frame) = frame {
+                if frame["method"].is_string() {
+                    self.agent_frame(&frame, prompt && cancelling.is_none())?;
+                } else if frame["id"].as_u64() == Some(id) {
+                    if let Some((_, failure)) = cancelling.take() {
+                        return Err(failure);
+                    }
+                    if !frame["error"].is_null() {
+                        return Err(Failure::rpc(method, &frame["error"]));
+                    }
+                    return frame.get("result").cloned().ok_or_else(|| {
+                        Failure::new(
+                            "unknown",
+                            format!("Antigravity {method} response has no result"),
+                        )
+                    });
+                }
             }
-            if frame["method"].is_string() {
-                self.agent_frame(&frame, prompt && cancelling.is_none())?;
-                continue;
+            let elapsed = clock.elapsed();
+            if waiting_for_permission
+                && !self.permissions.is_empty()
+                && (line["timeout"] == true
+                    || elapsed.saturating_sub(last_permission_poll) >= POLL_INTERVAL)
+            {
+                self.poll_permissions(&clock, timeout)?;
+                last_permission_poll = elapsed;
             }
-            if frame["id"].as_u64() != Some(id) {
-                continue;
-            }
-            if let Some((_, failure)) = cancelling.take() {
-                return Err(failure);
-            }
-            if !frame["error"].is_null() {
-                return Err(Failure::rpc(method, &frame["error"]));
-            }
-            return frame.get("result").cloned().ok_or_else(|| {
-                Failure::new(
-                    "unknown",
-                    format!("Antigravity {method} response has no result"),
-                )
-            });
         }
     }
 
@@ -242,20 +277,29 @@ impl<'a> Client<'a> {
         let id = frame.get("id").filter(|id| id.is_string() || id.is_i64());
         match (frame["method"].as_str(), id) {
             (Some("session/update"), None) if in_prompt && same_session => {
+                let update = &params["update"];
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ) {
+                    self.cancel_changed_permissions(update)?;
+                }
                 for event in self.events.update(&params["update"]) {
                     self.emit(event)?;
                 }
             }
             (Some("session/request_permission"), Some(id)) => {
-                let visible = in_prompt && same_session;
-                let option = if visible {
-                    reject_once(&params["options"])
+                if let Some(index) = self.permission_index(id) {
+                    self.cancel_permission_at(index)?;
+                } else if in_prompt && same_session {
+                    self.request_permission(id, params)?;
                 } else {
-                    None
-                };
-                self.write(&permission_response(id, option))?;
-                if visible {
-                    self.emit_permission_denied(params)?;
+                    self.write(&permission_response(id, None))?;
+                }
+            }
+            (Some("$/cancel_request"), None) => {
+                if let Some(index) = self.permission_index(&params["requestId"]) {
+                    self.cancel_permission_at(index)?;
                 }
             }
             (_, Some(id)) => {
@@ -269,15 +313,150 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn emit_permission_denied(&self, params: &Value) -> Result<(), String> {
+    fn permission_index(&self, id: &Value) -> Option<usize> {
+        self.permissions
+            .iter()
+            .position(|pending| &pending.acp_request_id == id)
+    }
+    // Approval is scoped to the input and target shown before the tool runs.
+    fn cancel_changed_permissions(&mut self, update: &Value) -> Result<(), String> {
+        let mut index = 0;
+        while let Some(pending) = self.permissions.get(index) {
+            let changed = update["toolCallId"] == pending.tool_call_id
+                && (matches!(
+                    update["status"].as_str(),
+                    Some("in_progress" | "completed" | "failed")
+                ) || tool_field(update, None, "title")
+                    .is_some_and(|title| title != &pending.title)
+                    || PERMISSION_DETAIL_FIELDS.iter().any(|field| {
+                        tool_field(update, None, field)
+                            .is_some_and(|value| value != &pending.context[field])
+                    }));
+            if changed {
+                self.cancel_permission_at(index)?;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn request_permission(&mut self, id: &Value, params: &Value) -> Result<(), String> {
         let call = &params["toolCall"];
-        let previous = call["toolCallId"]
+        let call_id = call["toolCallId"]
             .as_str()
-            .and_then(|id| self.events.tool(id));
-        let title = call["title"]
-            .as_str()
-            .or_else(|| previous.and_then(|tool| tool["title"].as_str()))
+            .filter(|id| !id.trim().is_empty());
+        if matches!(call["status"].as_str(), Some("completed" | "failed"))
+            || call_id.is_some_and(|id| self.events.tool_ended(id))
+        {
+            return self.write(&permission_response(id, None));
+        }
+        let previous = call_id.and_then(|id| self.events.tool(id));
+        let title = tool_field(call, previous, "title")
+            .and_then(Value::as_str)
             .filter(|title| !title.trim().is_empty());
+        let options = &params["options"];
+        let reject_once = once_option(options, "reject_once");
+        if let (Some(tool_call_id), Some(title), Some(allow_once)) =
+            (call_id, title, once_option(options, "allow_once"))
+            && title.len() <= PERMISSION_TITLE_LIMIT
+            && !title.chars().any(invisible_control)
+            && let Some(context) = permission_context(call, previous)
+            && let Some(details) = display_permission_context(&context)
+            && let Ok(reply) = host::permission_call(
+                "peckboard_provider_request_permission",
+                &json!({"session_id": self.session_id, "title": title, "details": details}),
+            )
+            && let Some(request_id) = reply["request_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+        {
+            self.permissions.push(PendingPermission {
+                acp_request_id: id.clone(),
+                host_request_id: request_id.to_owned(),
+                tool_call_id: tool_call_id.to_owned(),
+                context,
+                title: title.to_owned(),
+                allow_once: allow_once.to_owned(),
+                reject_once: reject_once.map(str::to_owned),
+            });
+            return Ok(());
+        }
+        self.write(&permission_response(id, reject_once))?;
+        self.emit_permission_denied(title)
+    }
+
+    fn poll_permissions(
+        &mut self,
+        clock: &Clock,
+        timeout: Option<Duration>,
+    ) -> Result<(), Failure> {
+        let mut index = 0;
+        while let Some(pending) = self.permissions.get(index) {
+            if self.stop_requested()? {
+                return Err(Failure::interrupted());
+            }
+            if timeout.is_some_and(|timeout| clock.elapsed() >= timeout) {
+                break;
+            }
+            let reply = self.permission_call("peckboard_provider_permission_status", pending);
+            let status = reply
+                .as_ref()
+                .ok()
+                .and_then(|reply| reply["status"].as_str());
+            if self.stop_requested()? {
+                return Err(Failure::interrupted());
+            }
+            if timeout.is_some_and(|timeout| clock.elapsed() >= timeout) {
+                break;
+            }
+            let option = match status {
+                Some("pending") => {
+                    index += 1;
+                    continue;
+                }
+                Some("approve") => Some(pending.allow_once.as_str()),
+                Some("expired") => None,
+                _ => pending.reject_once.as_deref(),
+            };
+            let unavailable = !matches!(status, Some("approve" | "deny" | "expired"));
+            if unavailable {
+                self.cancel_permission(pending);
+            }
+            self.write(&permission_response(&pending.acp_request_id, option))?;
+            let pending = self.permissions.remove(index);
+            if unavailable {
+                self.emit_permission_denied(Some(&pending.title))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn permission_call(&self, method: &str, pending: &PendingPermission) -> Result<Value, String> {
+        host::permission_call(
+            method,
+            &json!({"session_id": self.session_id, "request_id": pending.host_request_id}),
+        )
+    }
+
+    fn cancel_permission(&self, pending: &PendingPermission) {
+        let _ = self.permission_call("peckboard_provider_cancel_permission", pending);
+    }
+
+    fn cancel_permission_at(&mut self, index: usize) -> Result<(), String> {
+        let pending = self.permissions.remove(index);
+        self.cancel_permission(&pending);
+        self.write(&permission_response(&pending.acp_request_id, None))
+    }
+
+    fn cancel_permissions(&mut self) {
+        for pending in std::mem::take(&mut self.permissions) {
+            self.cancel_permission(&pending);
+            let _ = self.write(&permission_response(&pending.acp_request_id, None));
+        }
+    }
+
+    fn emit_permission_denied(&self, title: Option<&str>) -> Result<(), String> {
         let text = match title {
             Some(title) => {
                 let title: String = title.chars().take(160).collect();
@@ -289,14 +468,12 @@ impl<'a> Client<'a> {
     }
 }
 
-fn reject_once(options: &Value) -> Option<&str> {
+fn once_option<'a>(options: &'a Value, kind: &str) -> Option<&'a str> {
     let options = options.as_array()?;
-    let mut rejects = options
-        .iter()
-        .filter(|option| option["kind"] == "reject_once");
-    let id = rejects.next()?["optionId"].as_str()?;
-    if id.is_empty()
-        || rejects.next().is_some()
+    let mut choices = options.iter().filter(|option| option["kind"] == kind);
+    let id = choices.next()?["optionId"].as_str()?;
+    if id.trim().is_empty()
+        || choices.next().is_some()
         || options
             .iter()
             .filter(|option| option["optionId"] == id)
@@ -308,6 +485,78 @@ fn reject_once(options: &Value) -> Option<&str> {
     Some(id)
 }
 
+fn tool_field<'a>(call: &'a Value, previous: Option<&'a Value>, field: &str) -> Option<&'a Value> {
+    call.get(field)
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            previous
+                .and_then(|tool| tool.get(field))
+                .filter(|value| !value.is_null())
+        })
+}
+
+fn permission_context(call: &Value, previous: Option<&Value>) -> Option<Value> {
+    let raw_input = tool_field(call, previous, "rawInput");
+    let locations = tool_field(call, previous, "locations");
+    let has_input = raw_input.is_some_and(|input| match input {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(values) => !values.is_empty(),
+        _ => true,
+    });
+    let has_paths = match locations {
+        None => false,
+        Some(value) => {
+            let paths = value.as_array()?;
+            if !paths.iter().all(|location| {
+                location["path"]
+                    .as_str()
+                    .is_some_and(|path| !path.trim().is_empty())
+            }) {
+                return None;
+            }
+            !paths.is_empty()
+        }
+    };
+    if !has_input && !has_paths {
+        return None;
+    }
+
+    Some(Value::Object(
+        PERMISSION_DETAIL_FIELDS
+            .into_iter()
+            .filter_map(|field| {
+                Some((field.to_owned(), tool_field(call, previous, field)?.clone()))
+            })
+            .collect(),
+    ))
+}
+
+fn display_permission_context(context: &Value) -> Option<String> {
+    // JSON escaping makes control characters visible without losing the original input.
+    let serialized = context.to_string();
+    let mut visible = String::new();
+    use std::fmt::Write;
+    for character in serialized.chars() {
+        if invisible_control(character) {
+            write!(visible, "\\u{:04x}", character as u32).ok()?;
+        } else {
+            visible.push(character);
+        }
+        if visible.len() > PERMISSION_DETAILS_LIMIT {
+            return None;
+        }
+    }
+    Some(visible)
+}
+
+fn invisible_control(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
 fn permission_response(id: &Value, option: Option<&str>) -> Value {
     let outcome = match option {
         Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),

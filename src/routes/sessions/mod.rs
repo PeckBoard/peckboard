@@ -125,6 +125,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/sessions/{id}/events",
             get(events::list_events).post(events::append_event),
         )
+        .route(
+            "/api/sessions/{id}/tool-permissions/{request_id}",
+            post(events::decide_tool_permission),
+        )
         .route("/api/sessions/{id}/children", get(list_children))
         .route("/api/sessions/{id}/todos", get(events::get_session_todos))
         .route("/api/sessions/{id}/read", post(mark_read))

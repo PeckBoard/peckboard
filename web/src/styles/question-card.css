@@ -61,6 +61,20 @@
   font-weight: 500;
 }
 
+.tool-permission-card {
+  max-width: min(100%, 500px);
+  overflow-wrap: anywhere;
+}
+
+.tool-permission-card .question-item {
+  padding-block: 12px;
+}
+
+.tool-permission-card .tool-pre {
+  white-space: pre-wrap;
+  max-height: 16rem;
+  overflow: auto;
+}
 .question-input {
   padding: 8px 12px;
   border: 1px solid var(--border);

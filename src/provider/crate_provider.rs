@@ -261,6 +261,7 @@ impl AgentProvider for CrateAgentProvider {
                 TurnState {
                     plugin_id: self.plugin_id.clone(),
                     stop: AtomicBool::new(false),
+                    tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
                     end_linger: AtomicBool::new(false),
                     lingering: AtomicBool::new(false),
@@ -324,6 +325,7 @@ impl AgentProvider for CrateAgentProvider {
                     .and_then(|r| r),
                 Err(e) => Err(format!("failed to spawn crate provider turn thread: {e}")),
             };
+            runtime.close_tool_permissions(&session_id).await;
             let ended = runtime.end_turn_full(&session_id);
             requeue_untaken(&db, &broadcaster, &session_id, ended.untaken).await;
             let terminal = ended.terminal;
@@ -516,6 +518,11 @@ fn dispatch_crate_host(
         "peckboard_register_provider" => serde_json::json!({ "ok": true }).to_string(),
         "peckboard_emit_provider_event" => runtime.emit_from_plugin(plugin_id, input),
         "peckboard_provider_should_stop" => runtime.should_stop_json(plugin_id, input),
+        "peckboard_provider_request_permission" => {
+            runtime.request_permission_json(plugin_id, input)
+        }
+        "peckboard_provider_permission_status" => runtime.permission_status_json(plugin_id, input),
+        "peckboard_provider_cancel_permission" => runtime.cancel_permission_json(plugin_id, input),
         "peckboard_provider_take_message" => runtime.take_message_json(plugin_id, input),
         "peckboard_provider_get_session" => runtime.get_session_json(plugin_id, input),
         "peckboard_provider_get_mcp_config" => runtime.get_mcp_config_json(plugin_id, input),

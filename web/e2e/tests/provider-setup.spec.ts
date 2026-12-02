@@ -57,8 +57,31 @@ if (args === '--version') {
   })
 } else if (args === 'acp' || args === 'acp --process-per-session') {
   const respond = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }))
+  let promptId
+  const ask = (id, title, rawInput) => respond({ id, method: 'session/request_permission', params: {
+    sessionId: 'agy-e2e', toolCall: { toolCallId: id, title, kind: 'read', rawInput },
+    options: [
+      { optionId: 'fixture-yes', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'fixture-no', kind: 'reject_once', name: 'Reject once' },
+    ],
+  } })
+  const stream = (text) => respond({ method: 'session/update', params: {
+    sessionId: 'agy-e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+  } })
   readline.createInterface({ input: process.stdin }).on('line', (line) => {
-    const { id, method, params } = JSON.parse(line)
+    const { id, method, params, result } = JSON.parse(line)
+    if (id === 'permission-1' || id === 'permission-2') {
+      const first = id === 'permission-1'
+      if (result?.outcome?.outcome !== 'selected' || result.outcome.optionId !== (first ? 'fixture-yes' : 'fixture-no')) {
+        return respond({ id: promptId, error: { code: -32602, message: 'Unexpected permission choice' } })
+      }
+      if (first) {
+        stream('File listing approved.')
+        return ask('permission-2', 'Read the second note', { path: 'notes.txt' })
+      }
+      stream('Second read denied.')
+      return respond({ id: promptId, result: { stopReason: 'end_turn' } })
+    }
     if (id == null) return
     if (method === 'initialize') return respond({ id, result: { protocolVersion: 1 } })
     if (!fs.existsSync(marker)) {
@@ -78,11 +101,9 @@ if (args === '--version') {
       if (params.sessionId !== 'agy-e2e' || !params.prompt.some((part) => part.text === 'Hello Antigravity')) {
         return respond({ id, error: { code: -32602, message: 'Unexpected prompt' } })
       }
-      respond({ method: 'session/update', params: {
-        sessionId: params.sessionId,
-        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello from fake Antigravity.' } },
-      } })
-      return respond({ id, result: { stopReason: 'end_turn' } })
+      promptId = id
+      stream('Hello from fake Antigravity.')
+      return ask('permission-1', 'Run mcp_peckboard_list_files', {})
     }
     respond({ id, error: { code: -32601, message: 'Unsupported method' } })
   })
@@ -477,6 +498,54 @@ test('Antigravity installs, retries sign-in, and runs a chat with a discovered m
   await expect(page.getByText('Hello from fake Antigravity.', { exact: true })).toBeVisible({
     timeout: 30_000,
   })
+  const permission = (title: string) =>
+    page.getByTestId('tool-permission-card').filter({ hasText: title })
+  const first = permission('Run mcp_peckboard_list_files')
+  const second = permission('Read the second note')
+  await expect(first.getByRole('button', { name: 'Approve once', exact: true })).toBeVisible()
+  await expect(second).toHaveCount(0)
+  await page.reload()
+  await expect(first.getByRole('button', { name: 'Deny', exact: true })).toBeEnabled()
+  await first.screenshot({ path: test.info().outputPath('antigravity-tool-permission.png') })
+  await page.route(
+    `**/api/sessions/${session.id}/tool-permissions/*`,
+    (route) => route.fulfill({ status: 503 }),
+    { times: 1 },
+  )
+  await first.getByRole('button', { name: 'Approve once', exact: true }).click()
+  await expect(first.getByRole('alert')).toContainText(/try again/i)
+  const observer = await page.context().newPage()
+  await observer.goto(page.url())
+  const observed = observer
+    .getByTestId('tool-permission-card')
+    .filter({ hasText: 'Run mcp_peckboard_list_files' })
+  await expect(observed.getByRole('button', { name: 'Approve once', exact: true })).toBeEnabled()
+  const decide = async (card: typeof first, decision: 'approve' | 'deny') => {
+    const response = page.waitForResponse(
+      (r) =>
+        r.request().method() === 'POST' &&
+        new URL(r.url()).pathname.startsWith(`/api/sessions/${session.id}/tool-permissions/`),
+    )
+    await card
+      .getByRole('button', { name: decision === 'approve' ? 'Approve once' : 'Deny', exact: true })
+      .click()
+    const receipt = await response
+    expect(receipt.request().postDataJSON()).toEqual({ decision })
+    expect(receipt.status()).toBe(204)
+  }
+  await decide(first, 'approve')
+  await expect(first).toContainText('Approved')
+  await expect(observed).toContainText('Approved')
+  await expect(observed.getByRole('button')).toHaveCount(0)
+  await observer.close()
+  await expect(page.getByText('File listing approved.', { exact: true })).toBeVisible()
+  await expect(second).toContainText('notes.txt')
+  await decide(second, 'deny')
+  await expect(page.getByText('Second read denied.', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(first).toContainText('Approved')
+  await expect(second).toContainText('Denied')
+  await expect(page.getByTestId('tool-permission-card').getByRole('button')).toHaveCount(0)
 })
 
 test('provider setup is admin-only and only ever runs its own table', async ({ request }) => {

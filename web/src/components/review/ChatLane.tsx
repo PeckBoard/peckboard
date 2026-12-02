@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 
 import SafeMarkdown from '../SafeMarkdown'
 import QuestionCard from './QuestionCard'
+import ToolPermissionCard from '../chat/ToolPermissionCard'
 import {
   EMPTY_EVENTS,
   buildDisplayItems,
@@ -205,6 +206,7 @@ export default function ChatLane({ reviewId, sessionId, status, model, onSent }:
         (it) =>
           it.type === 'user' ||
           it.type === 'assistant' ||
+          it.type === 'tool-permission' ||
           it.type === 'question' ||
           it.type === 'question-resolved' ||
           it.type === 'agent-crashed' ||
@@ -304,6 +306,10 @@ export default function ChatLane({ reviewId, sessionId, status, model, onSent }:
             </div>
           </div>
         )
+      case 'tool-permission':
+        return sessionId ? (
+          <ToolPermissionCard key={item.key} sessionId={sessionId} item={item} />
+        ) : null
       case 'question':
         return sessionId ? (
           <QuestionCard
