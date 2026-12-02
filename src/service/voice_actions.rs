@@ -30,6 +30,9 @@ use crate::db::Db;
 use crate::db::models::{PendingAction, Session};
 use crate::service::voice_relay::{RELAY_PREFIX, VOICE_EXPERT_KIND};
 use crate::ws::broadcaster::{Broadcaster, WsEvent};
+use peckboard_skill_format::actions::{
+    ActionClass, ActionKind, ApproveJoinParams, JoinRole, WebAction,
+};
 
 /// Channel of an action confirmed on the web voice panel.
 pub const CHANNEL_WEB: &str = "web";
@@ -53,68 +56,125 @@ pub enum ToolPolicy {
 /// Confirmation policy for one MCP call. Ordinary tools run unconfirmed;
 /// grouped hub actions mirror the website safety boundary.
 pub fn policy(tool: &str, args: &Value) -> ToolPolicy {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     let params = args.get("params").unwrap_or(args);
     let role = params
         .get("role")
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("member");
-    let gated = match tool {
-        "assistant_delete" | "skill_set_enabled" | "skill_subscribe" | "skill_unsubscribe"
-        | "skill_set_version" | "skill_publish" | "skill_source_sync" => true,
-        "assistant_update" => args.get("job").is_some(),
-        "skills_hub" => matches!(
-            action,
-            "create"
-                | "update"
-                | "delete"
-                | "install"
-                | "uninstall"
-                | "set_version"
-                | "set_enabled"
-                | "publish"
-                | "sync_source"
-                | "create_source"
-                | "delete_source"
-                | "set_source_team"
-                | "sync_fork"
-                | "create_merge_request"
-                | "comment_merge_request"
-                | "merge"
-                | "close_merge_request"
-                | "accept_request"
-        ),
-        "assistant_hub" => matches!(
-            action,
-            "update"
-                | "delete"
-                | "add"
-                | "share"
-                | "install"
-                | "publish"
-                | "update_assistant"
-                | "restore"
-                | "unpublish"
-                | "delete_assistant"
-        ),
-        "memory_hub" => matches!(action, "add" | "delete" | "share" | "publish" | "install"),
-        "team_hub" => {
-            matches!(
-                action,
-                "forget" | "leave" | "set_role" | "remove_member" | "transfer" | "revoke_invite"
-            ) || (action == "approve_request" && role == "admin")
+    let class = match tool {
+        "assistant_delete" => Some(ActionKind::DeleteAssistant.class()),
+        "assistant_update" if args.get("job").is_some() || args.get("skills").is_some() => {
+            Some(ActionKind::Update.class())
         }
-        _ => false,
+        "skill_create"
+        | "skill_update"
+        | "skill_set_version"
+        | "skill_source_sync"
+        | "skill_sync_fork"
+        | "skill_merge_request_create"
+        | "skill_merge_request_comment"
+        | "skill_merge_request_merge"
+        | "skill_merge_request_close" => Some(ActionKind::Update.class()),
+        "skill_delete" | "skill_unsubscribe" => Some(ActionKind::RemoveSkill.class()),
+        "skill_subscribe" | "skill_fork" => Some(ActionKind::Install.class()),
+        "skill_set_enabled" => Some(ActionKind::SetEnabled.class()),
+        "skill_publish" => Some(ActionKind::Publish.class()),
+        "skills_hub" => match action {
+            "install" | "create_source" | "accept_request" => Some(ActionKind::Install.class()),
+            "delete" | "uninstall" | "delete_source" | "close_merge_request" => {
+                Some(ActionKind::RemoveSkill.class())
+            }
+            "set_enabled" => Some(ActionKind::SetEnabled.class()),
+            "publish" => Some(ActionKind::Publish.class()),
+            "create"
+            | "update"
+            | "set_version"
+            | "sync_source"
+            | "set_source_team"
+            | "sync_fork"
+            | "create_merge_request"
+            | "comment_merge_request"
+            | "merge" => Some(ActionKind::Update.class()),
+            _ => None,
+        },
+        "assistant_hub" => match action {
+            "add" | "install" => Some(ActionKind::Install.class()),
+            "delete" => Some(ActionKind::RemoveSkill.class()),
+            "delete_assistant" => Some(ActionKind::DeleteAssistant.class()),
+            "share" | "publish" => Some(ActionKind::Publish.class()),
+            "unpublish" => Some(ActionKind::Unpublish.class()),
+            "update" | "update_assistant" | "restore" => Some(ActionKind::Update.class()),
+            _ => None,
+        },
+        "memory_hub" => match action {
+            "add" | "install" => Some(ActionKind::Install.class()),
+            "delete" => Some(ActionKind::RemoveSkill.class()),
+            "share" | "publish" => Some(ActionKind::Publish.class()),
+            _ => None,
+        },
+        "team_hub" => match action {
+            "approve_request" => Some(
+                WebAction::ApproveJoin(ApproveJoinParams {
+                    team_id: String::new(),
+                    request_id: String::new(),
+                    role: if role == "admin" {
+                        JoinRole::Admin
+                    } else {
+                        JoinRole::Member
+                    },
+                })
+                .class(),
+            ),
+            "forget" | "leave" => Some(ActionKind::LeaveTeam.class()),
+            "set_role" | "remove_member" | "revoke_invite" => {
+                Some(ActionKind::RemoveMember.class())
+            }
+            "transfer" => Some(ActionKind::Transfer.class()),
+            _ => None,
+        },
+        _ => None,
     };
-    if gated {
+    if class == Some(ActionClass::Confirm) {
         ToolPolicy::Gated
     } else {
         ToolPolicy::Free
     }
 }
+
+fn is_hub_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "skills_hub" | "assistant_hub" | "memory_hub" | "team_hub"
+    )
+}
+
+fn canonicalize_hub_action(tool: &str, args: &mut Value) -> anyhow::Result<()> {
+    if !is_hub_tool(tool) {
+        return Ok(());
+    }
+    let object = args
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("hub tool arguments must be an object"))?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("give action"))?
+        .to_string();
+    object.insert("action".into(), action.into());
+    Ok(())
+}
+
 /// Outcome of [`gate_call`].
 pub enum Gate {
-    /// Not an owned voice/chat session, or a free tool: dispatch as usual.
+    /// A free tool may dispatch normally.
     Proceed,
     /// Parked; return this to the model instead of running the tool.
     Parked(Value),
@@ -137,10 +197,10 @@ fn now() -> String {
     ts(chrono::Utc::now())
 }
 
-/// The confirmation gate at dispatch. A no-op for every session except an
-/// owned voice or ordinary chat. Free tools proceed; gated tools are parked
-/// as pending actions. A model-sent `confirmed` argument is dropped and
-/// means nothing.
+/// The confirmation gate at dispatch. Hub action names are canonicalized
+/// before classification and dispatch. Free tools proceed. Gated tools are
+/// parked only for an owned voice or ordinary chat session; every other caller
+/// fails closed. A model-sent `confirmed` argument is dropped and means nothing.
 pub async fn gate_call(
     db: &Db,
     broadcaster: &Broadcaster,
@@ -148,16 +208,30 @@ pub async fn gate_call(
     tool: &str,
     args: &mut Value,
 ) -> anyhow::Result<Gate> {
-    let session = match db.get_session(caller_session_id).await? {
-        Some(s) if is_owned_voice_or_chat(&s) => s,
-        _ => return Ok(Gate::Proceed),
-    };
     if let Some(o) = args.as_object_mut() {
         o.remove("confirmed");
     }
-    match policy(tool, args) {
+    canonicalize_hub_action(tool, args)?;
+    let policy = policy(tool, args);
+    let session = if is_hub_tool(tool) || policy == ToolPolicy::Gated {
+        Some(
+            db.get_session(caller_session_id)
+                .await?
+                .filter(is_owned_voice_or_chat)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "tool '{tool}' is available only to an owned voice or ordinary chat session"
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    match policy {
         ToolPolicy::Free => Ok(Gate::Proceed),
         ToolPolicy::Gated => {
+            let session = session
+                .ok_or_else(|| anyhow::anyhow!("confirmation gate lost its owned session"))?;
             // Refuse an unknown or default assistant before making a confirmation
             // card. Store the canonical id so confirmation cannot resolve a later
             // assistant that happens to reuse the same name.
@@ -513,7 +587,15 @@ mod tests {
         })
         .await
         .unwrap();
-        for (id, kind) in [("voice", Some(VOICE_EXPERT_KIND)), ("chat", None)] {
+        for (id, kind) in [
+            ("voice", Some(VOICE_EXPERT_KIND)),
+            ("chat", None),
+            (
+                "external",
+                Some(crate::service::mcp_server::EXTERNAL_MCP_EXPERT_KIND),
+            ),
+            ("doc-review", Some(crate::service::doc_reviews::EXPERT_KIND)),
+        ] {
             db.create_session(NewSession {
                 id: id.into(),
                 name: id.into(),
@@ -565,7 +647,7 @@ mod tests {
         assert_eq!(
             policy(
                 "team_hub",
-                &json!({"action": "approve_request", "params": {"role": "admin"}})
+                &json!({"action": "approve_request", "params": {"role": " admin "}})
             ),
             ToolPolicy::Gated
         );
@@ -576,6 +658,27 @@ mod tests {
             ),
             ToolPolicy::Free
         );
+        for tool in [
+            "skill_create",
+            "skill_update",
+            "skill_delete",
+            "skill_fork",
+            "skill_sync_fork",
+            "skill_merge_request_create",
+            "skill_merge_request_comment",
+            "skill_merge_request_merge",
+            "skill_merge_request_close",
+        ] {
+            assert_eq!(policy(tool, &json!({})), ToolPolicy::Gated, "{tool}");
+        }
+        assert_eq!(
+            policy("assistant_update", &json!({"skills": ["homekit"]})),
+            ToolPolicy::Gated
+        );
+        assert_eq!(
+            policy("assistant_update", &json!({"name": "Home"})),
+            ToolPolicy::Free
+        );
     }
 
     #[tokio::test]
@@ -583,7 +686,7 @@ mod tests {
         let db = setup().await;
         let bc = Broadcaster::new();
         let mut confirm = json!({
-            "action": "install",
+            "action": " install ",
             "params": {"name": "helper"}
         });
         assert!(matches!(
@@ -594,6 +697,7 @@ mod tests {
         ));
         let open = list_open(&db, "u1").await.unwrap();
         assert_eq!(open.len(), 1);
+        assert_eq!(confirm["action"], "install");
         assert_eq!(open[0].tool, "assistant_hub");
         assert_eq!(open[0].args_json, confirm.to_string());
 
@@ -608,6 +712,34 @@ mod tests {
             Gate::Proceed
         ));
         assert_eq!(list_open(&db, "u1").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn confirm_class_calls_from_other_experts_fail_closed() {
+        let db = setup().await;
+        let bc = Broadcaster::new();
+        for caller in ["external", "doc-review"] {
+            for (tool, original) in [
+                (
+                    "assistant_hub",
+                    json!({ "action": "install", "params": {} }),
+                ),
+                ("skill_update", json!({ "name": "helper" })),
+                ("assistant_update", json!({ "skills": ["homekit"] })),
+            ] {
+                let mut args = original.clone();
+                let error = match gate_call(&db, &bc, caller, tool, &mut args).await {
+                    Err(error) => error,
+                    Ok(_) => panic!("{caller} {tool} call must fail closed"),
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("only to an owned voice or ordinary chat")
+                );
+            }
+        }
+        assert!(list_open(&db, "u1").await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn voice_calls_proceed_and_parked_actions_confirm_exactly_once() {

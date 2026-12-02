@@ -10,7 +10,7 @@
 
 use crate::db::models::Session;
 
-use super::handlers::autoswitch_enabled;
+use super::handlers::{HUB_TOOL_NAMES, autoswitch_enabled};
 use super::schemas::{
     EXTERNAL_MCP_EXPERT_KIND, PRE_HATCHER_EXPERT_KIND, chat_hidden_tool_names,
     external_blocked_tool_names, pre_hatcher_allowed_tool_names, worker_hidden_tool_names,
@@ -34,6 +34,8 @@ pub struct ToolGate {
     /// (`expert_kind == "external_mcp"`): no agent process behind it, so
     /// the tools that act on the caller's own agent are refused.
     external: bool,
+    /// Hub administration belongs only to user-owned voice and ordinary chat sessions.
+    hub_access: bool,
     autoswitch_on: bool,
     /// Names of plugin-owned tools this session's role must never dispatch
     /// — populated via [`Self::with_plugin_tools`] from each active plugin's
@@ -53,6 +55,8 @@ impl ToolGate {
         let voice =
             session.expert_kind.as_deref() == Some(crate::service::voice_relay::VOICE_EXPERT_KIND);
         let external = session.expert_kind.as_deref() == Some(EXTERNAL_MCP_EXPERT_KIND);
+        let hub_access =
+            session.user_id.is_some() && !session.is_worker && (voice || !session.is_expert);
         let autoswitch_on = autoswitch_enabled(session.model_autoswitch, session.is_worker);
         Self {
             is_worker: session.is_worker,
@@ -60,6 +64,7 @@ impl ToolGate {
             doc_review,
             voice,
             external,
+            hub_access,
             autoswitch_on,
             worker_denied_plugin_tools: std::collections::HashSet::new(),
         }
@@ -76,6 +81,7 @@ impl ToolGate {
             doc_review: false,
             voice: false,
             external: false,
+            hub_access: false,
             autoswitch_on: false,
             worker_denied_plugin_tools: std::collections::HashSet::new(),
         }
@@ -108,6 +114,9 @@ impl ToolGate {
         }
         if self.pre_hatcher {
             return pre_hatcher_allowed_tool_names().contains(&name);
+        }
+        if HUB_TOOL_NAMES.contains(&name) {
+            return self.hub_access;
         }
         // The voice assistant asks out loud; an on-screen dialog would send
         // a user who is talking to it off to the text chat.
@@ -180,6 +189,11 @@ impl ToolGate {
             ));
         }
 
+        if HUB_TOOL_NAMES.contains(&name) && !self.hub_access {
+            return Some(format!(
+                "tool '{name}' is blocked: hub tools require an owned voice or ordinary chat session."
+            ));
+        }
         if name == "ask_user" && self.voice {
             return Some("tool 'ask_user' is blocked for the voice assistant: the user is talking to you by voice. Ask the question out loud in your spoken reply and wait for the spoken answer.".to_string());
         }
@@ -305,7 +319,7 @@ mod tests {
             handover_run_id: None,
             pending_handover_doc: None,
             worker_step: None,
-            user_id: None,
+            user_id: Some("u1".into()),
             context_reset_ts: None,
             model_autoswitch: autoswitch,
             system_prompt_name: None,
@@ -393,6 +407,34 @@ mod tests {
         assert!(gate.advertised("clear_session"));
     }
 
+    #[test]
+    fn hub_tools_are_limited_to_owned_chat_and_voice_sessions() {
+        for gate in [
+            ToolGate::from_session(&session(false, None, None)),
+            ToolGate::from_session(&session(false, Some("voice"), None)),
+        ] {
+            for tool in HUB_TOOL_NAMES {
+                assert!(gate.blocked(tool).is_none(), "{tool}");
+                assert!(gate.advertised(tool), "{tool}");
+            }
+        }
+
+        for gate in [
+            ToolGate::from_session(&session(false, Some(EXTERNAL_MCP_EXPERT_KIND), None)),
+            ToolGate::from_session(&session(
+                false,
+                Some(crate::service::doc_reviews::EXPERT_KIND),
+                None,
+            )),
+            ToolGate::from_session(&session(true, None, None)),
+            ToolGate::none(),
+        ] {
+            for tool in HUB_TOOL_NAMES {
+                assert!(gate.blocked(tool).is_some(), "{tool}");
+                assert!(!gate.advertised(tool), "{tool}");
+            }
+        }
+    }
     #[test]
     fn answer_question_is_for_voice_and_orchestrators_not_workers() {
         let voice = ToolGate::from_session(&session(false, Some("voice"), None));

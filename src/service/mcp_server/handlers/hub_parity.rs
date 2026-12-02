@@ -378,6 +378,7 @@ impl McpToolRegistry {
         params: Value,
         ctx: &ToolCallContext,
     ) -> anyhow::Result<Value> {
+        admin(ctx).await?;
         let dir = data_dir(ctx)?;
         match action {
             "list" => {
@@ -588,6 +589,7 @@ impl McpToolRegistry {
         params: Value,
         ctx: &ToolCallContext,
     ) -> anyhow::Result<Value> {
+        admin(ctx).await?;
         let dir = data_dir(ctx)?;
         match action {
             "list" => {
@@ -987,18 +989,18 @@ mod tests {
             assert_eq!(definition.input_schema["required"], json!(["action"]));
         }
     }
-    async fn admin_ctx() -> (tempfile::TempDir, ToolCallContext) {
+    async fn role_ctx(role: &str) -> (tempfile::TempDir, ToolCallContext) {
         use crate::db::models::{NewFolder, NewSession, NewUser};
 
         let db = std::sync::Arc::new(crate::db::Db::in_memory().unwrap());
         let dir = tempfile::tempdir().unwrap();
         let now = chrono::Utc::now().to_rfc3339();
         db.create_user(NewUser {
-            id: "admin".into(),
-            username: "admin".into(),
+            id: "user".into(),
+            username: "user".into(),
             email: None,
             password_hash: "hash".into(),
-            role: "admin".into(),
+            role: role.into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -1018,7 +1020,7 @@ mod tests {
             folder_id: "folder".into(),
             created_at: now.clone(),
             last_activity: now,
-            user_id: Some("admin".into()),
+            user_id: Some("user".into()),
             ..Default::default()
         })
         .await
@@ -1036,6 +1038,10 @@ mod tests {
             background: None,
         };
         (dir, ctx)
+    }
+
+    async fn admin_ctx() -> (tempfile::TempDir, ToolCallContext) {
+        role_ctx("admin").await
     }
 
     async fn list(tool: &str, ctx: &ToolCallContext) -> Value {
@@ -1067,6 +1073,28 @@ mod tests {
     async fn team_hub_list_is_a_happy_read() {
         let (_dir, ctx) = admin_ctx().await;
         assert_eq!(list("team_hub", &ctx).await["teams"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn assistant_and_memory_hubs_require_admin_for_reads_and_writes() {
+        let (_dir, ctx) = role_ctx("member").await;
+        let registry = McpToolRegistry::new();
+        for (tool, action, params) in [
+            ("assistant_hub", "list", json!({})),
+            ("assistant_hub", "install", json!({})),
+            ("memory_hub", "list", json!({})),
+            ("memory_hub", "export_preview", json!({})),
+            ("memory_hub", "install", json!({})),
+        ] {
+            let error = registry
+                .handle_hub_tool(tool, json!({ "action": action, "params": params }), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("only to an admin"),
+                "{tool}/{action}: {error}"
+            );
+        }
     }
 
     #[test]
