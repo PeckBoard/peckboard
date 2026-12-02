@@ -47,15 +47,13 @@ pub const VOICE_ACTION_EVENT: &str = "voice-action";
 pub enum ToolPolicy {
     /// Runs immediately.
     Free,
-    /// Parked for a human confirmation. No tool is gated today (see
-    /// [`policy`]); the variant and the confirm / cancel flow stay for
-    /// channels that need them.
+    /// Parked for human confirmation before dispatch.
     Gated,
 }
 
-/// The voice session's policy for one call. Every MCP tool Peckboard offers
-/// runs unconfirmed for the voice assistant — the user's explicit choice:
-/// it has the same tool surface as any chat session, browser included.
+/// The voice session's policy for one call. Most MCP tools run unconfirmed.
+/// Deleting another assistant is the deliberate exception: it waits for
+/// explicit user confirmation before dispatch.
 pub fn policy(tool: &str, _args: &Value) -> ToolPolicy {
     if tool == "assistant_delete" {
         ToolPolicy::Gated
@@ -63,7 +61,6 @@ pub fn policy(tool: &str, _args: &Value) -> ToolPolicy {
         ToolPolicy::Free
     }
 }
-
 /// Outcome of [`gate_call`].
 pub enum Gate {
     /// Not a voice session, or a free tool: dispatch as usual.
