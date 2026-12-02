@@ -354,26 +354,32 @@ impl McpToolRegistry {
         if action == "browse" {
             return match opt(&params, "kind").unwrap_or("skill") {
                 "skill" => self.handle_skill_tool("skill_search", params, ctx).await,
-                "assistant" => presets::browse_filtered(
-                    &ctx.db,
-                    &data_dir(ctx)?,
-                    opt(&params, "q"),
-                    opt(&params, "source_id"),
-                    opt(&params, "category"),
-                    opt(&params, "works_with"),
-                )
-                .await
-                .map_err(skill_err),
-                "memory" => memory_items::browse_filtered(
-                    &ctx.db,
-                    &data_dir(ctx)?,
-                    opt(&params, "q"),
-                    opt(&params, "source_id"),
-                    opt(&params, "category"),
-                    opt(&params, "works_with"),
-                )
-                .await
-                .map_err(skill_err),
+                "assistant" => {
+                    admin(ctx).await?;
+                    presets::browse_filtered(
+                        &ctx.db,
+                        &data_dir(ctx)?,
+                        opt(&params, "q"),
+                        opt(&params, "source_id"),
+                        opt(&params, "category"),
+                        opt(&params, "works_with"),
+                    )
+                    .await
+                    .map_err(skill_err)
+                }
+                "memory" => {
+                    admin(ctx).await?;
+                    memory_items::browse_filtered(
+                        &ctx.db,
+                        &data_dir(ctx)?,
+                        opt(&params, "q"),
+                        opt(&params, "source_id"),
+                        opt(&params, "category"),
+                        opt(&params, "works_with"),
+                    )
+                    .await
+                    .map_err(skill_err)
+                }
                 other => anyhow::bail!("kind must be skill, assistant, or memory; got {other}"),
             };
         }
@@ -1046,6 +1052,8 @@ mod tests {
             ("memory_hub", "list", json!({})),
             ("memory_hub", "export_preview", json!({})),
             ("memory_hub", "install", json!({})),
+            ("skills_hub", "browse", json!({ "kind": "assistant" })),
+            ("skills_hub", "browse", json!({ "kind": "memory" })),
         ] {
             let error = registry
                 .handle_hub_tool(tool, json!({ "action": action, "params": params }), &ctx)
@@ -1056,6 +1064,20 @@ mod tests {
                 "{tool}/{action}: {error}"
             );
         }
+
+        let skills = registry
+            .handle_hub_tool(
+                "skills_hub",
+                json!({ "action": "browse", "params": { "kind": "skill" } }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            skills["items"]
+                .as_array()
+                .is_some_and(|items| { items.iter().all(|item| item["kind"] == "skill") })
+        );
     }
 
     #[tokio::test]
