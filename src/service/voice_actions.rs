@@ -2,10 +2,10 @@
 //! confirmations ("pending actions").
 //!
 //! The voice session is global: it can reach every session in every folder.
-//! It may call every MCP tool Peckboard offers, unconfirmed ([`policy`]
-//! returns [`ToolPolicy::Free`] for all of them). The gated path below is
-//! kept for channels that need a confirmation; a gated call is never
-//! trusted to the model's own say-so:
+//! It may call ordinary MCP tools unconfirmed. `assistant_delete` is the
+//! exception: it always waits for the user's one-time confirmation before
+//! removing another voice assistant. A gated call is never trusted to the
+//! model's own say-so:
 //!
 //! 1. The voice session calls a [`ToolPolicy::Gated`] tool. [`gate_call`]
 //!    does NOT run it: it stores the exact call (tool + args) as a
@@ -56,8 +56,12 @@ pub enum ToolPolicy {
 /// The voice session's policy for one call. Every MCP tool Peckboard offers
 /// runs unconfirmed for the voice assistant — the user's explicit choice:
 /// it has the same tool surface as any chat session, browser included.
-pub fn policy(_tool: &str, _args: &Value) -> ToolPolicy {
-    ToolPolicy::Free
+pub fn policy(tool: &str, _args: &Value) -> ToolPolicy {
+    if tool == "assistant_delete" {
+        ToolPolicy::Gated
+    } else {
+        ToolPolicy::Free
+    }
 }
 
 /// Outcome of [`gate_call`].
@@ -102,6 +106,27 @@ pub async fn gate_call(
     match policy(tool, args) {
         ToolPolicy::Free => Ok(Gate::Proceed),
         ToolPolicy::Gated => {
+            // Refuse an unknown or default assistant before making a confirmation
+            // card. Store the canonical id so confirmation cannot resolve a later
+            // assistant that happens to reuse the same name.
+            if tool == "assistant_delete" {
+                let selector = args
+                    .get("assistant")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("give assistant (an assistant id or name)"))?;
+                let target = crate::service::mcp_server::resolve_assistant(db, selector).await?;
+                if target.is_default {
+                    anyhow::bail!(
+                        "{} is the default assistant and cannot be deleted",
+                        target.name
+                    );
+                }
+                if let Some(object) = args.as_object_mut() {
+                    object.insert("assistant".into(), target.id.into());
+                }
+            }
             let action = create(db, &session, CHANNEL_WEB, tool, args).await?;
             broadcast(broadcaster, &action);
             Ok(Gate::Parked(json!({
@@ -347,9 +372,20 @@ pub async fn summarize(db: &Db, tool: &str, args: &Value) -> String {
             _ => words,
         };
     }
+    if tool == "assistant_delete" {
+        words = "Delete voice assistant".into();
+    }
     let s = |k: &str| args.get(k).and_then(|v| v.as_str());
     let mut parts = vec![words];
     let mut shown: Vec<&str> = vec!["action"];
+    if let Some(id) = s("assistant") {
+        shown.push("assistant");
+        let name = match db.get_assistant(id).await {
+            Ok(Some(row)) => format!("assistant \"{}\"", row.name),
+            _ => format!("assistant {id}"),
+        };
+        parts.push(name);
+    }
     if let Some(id) = s("session_id") {
         shown.push("session_id");
         let name = match db.get_session(id).await {
@@ -444,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_may_call_every_tool_unconfirmed() {
+    fn voice_calls_are_free_except_assistant_delete() {
         for t in [
             "list_sessions",
             "delete_project",
@@ -462,6 +498,10 @@ mod tests {
             policy("voice_prompt", &json!({"action": "append"})),
             ToolPolicy::Free
         );
+        assert_eq!(
+            policy("assistant_delete", &json!({"assistant": "HomeKit"})),
+            ToolPolicy::Gated
+        );
     }
 
     #[tokio::test]
@@ -469,7 +509,7 @@ mod tests {
         let db = setup().await;
         let bc = Broadcaster::new();
 
-        // Every tool proceeds, for chat and voice alike; a model-sent
+        // Ordinary tools proceed, for chat and voice alike; a model-sent
         // `confirmed` flag is still dropped.
         for caller in ["chat", "voice"] {
             for tool in ["delete_project", "browser_open", "read_file"] {
@@ -482,7 +522,7 @@ mod tests {
         }
         assert!(list_open(&db, "u1").await.unwrap().is_empty());
 
-        // The dormant confirm path still runs a parked call once, owner only.
+        // Confirmation tokens are owner-only and single-use.
         let voice = db.get_session("voice").await.unwrap().unwrap();
         let args = json!({"session_id": "chat"});
         let action = create(&db, &voice, CHANNEL_WEB, "clear_session", &args)

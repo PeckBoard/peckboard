@@ -5,16 +5,15 @@ import path from 'node:path'
 import { openVoicePanel, voiceTypeInput } from './voice-harness'
 
 /**
- * The voice assistant may call every MCP tool Peckboard offers, unconfirmed.
+ * The voice assistant may call ordinary Peckboard MCP tools unconfirmed.
  *
  * The voice session runs on `mock:mcp`, which executes every ```mcp block in
  * the message against the REAL MCP dispatcher, so typing a call into the
  * panel is exactly the model calling the tool. A tool that used to be denied
- * (`list_files`) and one that used to wait for a Confirm card
- * (`delete_project`) both run right away.
+ * (`list_files`) and a destructive project tool (`delete_project`) both run
+ * right away. Deleting another voice assistant is the deliberate exception
+ * covered in assistant-mcp-tools.spec.ts.
  */
-
-const E2E_USER = 'e2e-user'
 const E2E_PASS = 'e2e-password-1234'
 
 type Auth = { Authorization: string }

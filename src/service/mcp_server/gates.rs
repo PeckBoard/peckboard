@@ -132,6 +132,10 @@ impl ToolGate {
                 | "assistant_topics"
                 | "assistant_memory"
                 | "assistant_handoff"
+                | "assistant_list"
+                | "assistant_create"
+                | "assistant_update"
+                | "assistant_delete"
         ) {
             return self.voice;
         }
@@ -201,6 +205,15 @@ impl ToolGate {
         }
         if name == "assistant_memory" && !self.voice {
             return Some("tool 'assistant_memory' is blocked: only the voice assistant session has a temporary memory.".to_string());
+        }
+        if matches!(
+            name,
+            "assistant_list" | "assistant_create" | "assistant_update" | "assistant_delete"
+        ) && !self.voice
+        {
+            return Some(format!(
+                "tool '{name}' is blocked: only a voice assistant session manages voice assistants."
+            ));
         }
         if name == "assistant_handoff" && !self.voice {
             return Some("tool 'assistant_handoff' is blocked: only a voice assistant session hands tasks to another assistant.".to_string());
@@ -421,6 +434,10 @@ mod tests {
             "voice_prompt",
             "assistant_topics",
             "assistant_memory",
+            "assistant_list",
+            "assistant_create",
+            "assistant_update",
+            "assistant_delete",
         ] {
             assert!(voice.blocked(tool).is_none());
             assert!(voice.advertised(tool));

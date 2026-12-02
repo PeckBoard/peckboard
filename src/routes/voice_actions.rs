@@ -102,7 +102,7 @@ async fn confirm_action(
         .get_session(&row.session_id)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let result = match session {
+    let mut result = match session {
         Some(session) => {
             let ctx = crate::service::mcp_server::ToolCallContext {
                 session_id: session.id.clone(),
@@ -127,17 +127,29 @@ async fn confirm_action(
         }
         None => Err(anyhow::anyhow!("the session that asked for this is gone")),
     };
-    // Internal `_marker` keys are route plumbing for other tools; a gated
-    // tool never needs one, so they are dropped rather than acted on.
-    let result = result.map(|mut v| {
-        if let Some(o) = v.as_object_mut() {
-            o.retain(|k, _| !k.starts_with('_'));
+    // Most internal markers are plumbing for the /mcp HTTP route. Assistant
+    // deletion is also confirmed here, so its marker must be acted on through
+    // the same /api/assistants handler before internal keys are removed.
+    if let Ok(value) = &mut result
+        && let Some(marker) = value
+            .as_object_mut()
+            .and_then(|object| object.remove("_assistant_action"))
+    {
+        result = crate::routes::assistants::apply_mcp_action(state.clone(), &user.user_id, marker)
+            .await
+            .map_err(anyhow::Error::msg);
+    }
+    let result = result.map(|mut value| {
+        if let Some(object) = value.as_object_mut() {
+            object.retain(|key, _| !key.starts_with('_'));
         }
-        v
+        value
     });
+    let audit = result.as_ref().cloned().map_err(|error| error.to_string());
+    voice_actions::record_result(&state.db, &row.id, &audit).await;
     let outcome = match &result {
-        Ok(v) => Ok(Some(v.clone())),
-        Err(e) => Err(e.to_string()),
+        Ok(value) => Ok(Some(value.clone())),
+        Err(error) => Err(error.to_string()),
     };
     tracing::info!(
         action_id = %row.id, user_id = %user.user_id, tool = %row.tool,

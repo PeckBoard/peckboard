@@ -278,7 +278,7 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct CreateBody {
+pub(crate) struct CreateBody {
     name: String,
     #[serde(default)]
     job: Option<String>,
@@ -305,7 +305,7 @@ struct FromPreset {
     version: Option<String>,
 }
 
-async fn create(
+pub(crate) async fn create(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Json(body): Json<CreateBody>,
@@ -649,15 +649,14 @@ async fn get_skills(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
 }
 
 #[derive(Deserialize)]
-struct SkillsBody {
+pub(crate) struct SkillsBody {
     /// Installed skills, by id or name. Only skills: a preset or memory
     /// item id is "not found".
     skills: Vec<String>,
 }
-
 /// `PUT /api/assistants/{id}/skills {skills}`: replace the skills the
 /// assistant always uses. Skill groups its conversation has stay.
-async fn put_skills(
+pub(crate) async fn put_skills(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<SkillsBody>,
@@ -679,6 +678,147 @@ async fn put_skills(
     skills_json(&state, &a).await
 }
 
+/// Execute an assistant marker returned by a core MCP handler through the
+/// same route handlers as the web UI. The marker has already been validated
+/// against the calling voice session; route handlers remain the authority for
+/// name limits, roster size, prompt refresh, session creation, and deletion.
+pub(crate) async fn apply_mcp_action(
+    state: Arc<AppState>,
+    user_id: &str,
+    marker: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let action = marker
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "assistant action has no action".to_string())?;
+    let assistant_id = || {
+        marker
+            .get("assistant_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "assistant action has no assistant id".to_string())
+    };
+    match action {
+        "create" => {
+            let body: CreateBody =
+                serde_json::from_value(marker.get("body").cloned().unwrap_or_default())
+                    .map_err(|e| format!("invalid assistant create action: {e}"))?;
+            let from_preset = body.from_preset.is_some();
+            let user = AuthUser {
+                user_id: user_id.to_string(),
+                role: "admin".into(),
+                session_id: String::new(),
+            };
+            let response = create(State(state.clone()), Extension(user), Json(body)).await;
+            let created = response_value(response).await?;
+            if let Some(mut skills) = marker
+                .get("skills")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+            {
+                let id = created
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "created assistant response has no id".to_string())?;
+                // A preset's required skills stay attached; explicitly named
+                // skills are added to them rather than replacing the bundle.
+                if from_preset
+                    && let Ok(a) = assistant_ref(&state, id).await
+                    && let Ok(rows) = state.db.list_session_skills(a.session_id()).await
+                {
+                    let existing = rows.into_iter().filter_map(|row| row.skill_id);
+                    skills.extend(existing.map(serde_json::Value::String));
+                }
+                let response = put_skills(
+                    State(state.clone()),
+                    Path(id.to_string()),
+                    Json(SkillsBody {
+                        skills: skills
+                            .into_iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect(),
+                    }),
+                )
+                .await;
+                response_value(response).await?;
+            }
+            Ok(created)
+        }
+        "update" => {
+            let id = assistant_id()?;
+            let body_value = marker.get("body").cloned().unwrap_or_default();
+            let mut updated = if body_value.as_object().is_some_and(|body| !body.is_empty()) {
+                let body: UpdateBody = serde_json::from_value(body_value)
+                    .map_err(|e| format!("invalid assistant update action: {e}"))?;
+                response_value(update(State(state.clone()), Path(id.clone()), Json(body)).await)
+                    .await?
+            } else {
+                let row = state
+                    .db
+                    .get_assistant(&id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "no such assistant".to_string())?;
+                serde_json::json!({ "id": row.id, "name": row.name })
+            };
+            if let Some(skills) = marker.get("skills").and_then(serde_json::Value::as_array) {
+                let response = put_skills(
+                    State(state.clone()),
+                    Path(id),
+                    Json(SkillsBody {
+                        skills: skills
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect(),
+                    }),
+                )
+                .await;
+                let skill_result = response_value(response).await?;
+                updated["skills"] = skill_result["skills"].clone();
+            }
+            Ok(updated)
+        }
+        "delete" => {
+            let user = AuthUser {
+                user_id: user_id.to_string(),
+                role: "admin".into(),
+                session_id: String::new(),
+            };
+            response_value(
+                delete_with_options(
+                    State(state),
+                    Extension(user),
+                    Path(assistant_id()?),
+                    Json(versions::DeleteOptions {
+                        remove_skills: false,
+                        keep_memory: true,
+                        unpublish: false,
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+        other => Err(format!("unknown assistant action {other}")),
+    }
+}
+
+async fn response_value(response: Response) -> Result<serde_json::Value, String> {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("assistant action failed")
+            .to_string())
+    }
+}
 // ── Presets ───────────────────────────────────────────────────────────────
 //
 // The "Start from" gallery. Presets are items of the skills system
@@ -1161,6 +1301,209 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    fn mcp_ctx(
+        state: &Arc<AppState>,
+        session: &crate::db::models::Session,
+    ) -> crate::service::mcp_server::ToolCallContext {
+        crate::service::mcp_server::ToolCallContext {
+            session_id: session.id.clone(),
+            project_id: None,
+            card_id: None,
+            folder_id: session.folder_id.clone(),
+            db: Arc::new(state.db.clone()),
+            broadcaster: state.broadcaster.clone(),
+            provider_registry: Some(state.provider_registry.clone()),
+            data_dir: Some(state.config.data_dir.clone()),
+            device_registry: Some(state.device_registry.clone()),
+            background: Some(state.background.clone()),
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_mcp_creates_and_renames_an_assistant_with_its_own_roster_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let token = seed_authenticated_user(&state, "admin").await;
+        let user_id = state
+            .db
+            .list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|user| user.role == "admin")
+            .unwrap()
+            .id;
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "mcp-assistant-folder".into(),
+                name: "mcp assistants".into(),
+                path: dir.path().to_string_lossy().into_owned(),
+                created_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        let (status, opened) = call(
+            &state,
+            &token,
+            "POST",
+            "/api/voice/session",
+            Some(serde_json::json!({ "model": "mock:happy-path" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let voice_id = opened["session_id"].as_str().unwrap();
+        let voice = state.db.get_session(voice_id).await.unwrap().unwrap();
+        let ctx = mcp_ctx(&state, &voice);
+        let registry = crate::service::mcp_server::McpToolRegistry::new();
+
+        let create = registry
+            .handle_tool_call(
+                "assistant_create",
+                serde_json::json!({
+                    "name": "HomeKit",
+                    "job": "Handle HomeKit actions."
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let created =
+            apply_mcp_action(state.clone(), &user_id, create["_assistant_action"].clone())
+                .await
+                .unwrap();
+        let homekit = state
+            .db
+            .get_assistant(created["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let homekit_session = state
+            .db
+            .get_session(homekit.session_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(homekit_session.id, voice.id);
+        let homekit_prompt = homekit_session.system_prompt.unwrap_or_default();
+        assert!(homekit_prompt.contains("Your name is HomeKit."));
+        assert!(homekit_prompt.contains("Handle HomeKit actions."));
+        assert!(homekit_prompt.contains("Assistant"));
+
+        let update = registry
+            .handle_tool_call(
+                "assistant_update",
+                serde_json::json!({
+                    "assistant": "homekit",
+                    "name": "Home Pilot"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        apply_mcp_action(state.clone(), &user_id, update["_assistant_action"].clone())
+            .await
+            .unwrap();
+        let renamed = state.db.get_assistant(&homekit.id).await.unwrap().unwrap();
+        assert_eq!(renamed.name, "Home Pilot");
+        assert_eq!(
+            state
+                .db
+                .get_session(renamed.session_id.as_deref().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .name,
+            "Home Pilot"
+        );
+
+        let default = state.db.default_assistant().await.unwrap();
+        for selector in [default.name.as_str(), "missing assistant"] {
+            let error = crate::service::mcp_server::dispatch_tool_call(
+                &state.plugins,
+                &registry,
+                "assistant_delete",
+                serde_json::json!({ "assistant": selector }),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("default assistant") || error.contains("no assistant"),
+                "{error}"
+            );
+            assert!(
+                crate::service::voice_actions::list_open(&state.db, &user_id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let parked = crate::service::mcp_server::dispatch_tool_call(
+            &state.plugins,
+            &registry,
+            "assistant_delete",
+            serde_json::json!({ "assistant": "Home Pilot" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(parked["status"], "awaiting_confirmation");
+        assert_eq!(
+            crate::service::voice_actions::list_open(&state.db, &user_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(state.db.get_assistant(&homekit.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn assistant_mcp_tools_refuse_a_non_voice_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .db
+            .create_folder(crate::db::models::NewFolder {
+                id: "mcp-chat-folder".into(),
+                name: "chat".into(),
+                path: dir.path().to_string_lossy().into_owned(),
+                created_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .create_session(crate::db::models::NewSession {
+                id: "plain-chat".into(),
+                name: "plain".into(),
+                folder_id: "mcp-chat-folder".into(),
+                created_at: "now".into(),
+                last_activity: "now".into(),
+                user_id: Some("u1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let session = state.db.get_session("plain-chat").await.unwrap().unwrap();
+        let error = crate::service::mcp_server::McpToolRegistry::new()
+            .handle_tool_call(
+                "assistant_list",
+                serde_json::json!({}),
+                &mcp_ctx(&state, &session),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("only available to a voice assistant"),
+            "{error}"
+        );
     }
 
     /// Two assistants get two separate voice sessions, each knows its own

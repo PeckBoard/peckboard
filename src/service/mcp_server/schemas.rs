@@ -220,6 +220,7 @@ fn read_only_tool_names() -> &'static [&'static str] {
         "list_system_prompts",
         "get_model_guidance",
         "list_sessions",
+        "assistant_list",
         "search_sessions",
         "list_worker_sessions",
         "read_worker_session",
@@ -280,6 +281,7 @@ fn destructive_tool_names() -> &'static [&'static str] {
         "delete_view",
         "delete_card",
         "delete_project",
+        "assistant_delete",
         "delete_repeating_task",
         "delete_variable",
         "write_file",
@@ -2418,6 +2420,67 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         "text": { "type": "string", "description": "append: text added on a new line at the end of the prompt." },
                         "note": { "type": "string", "description": "update/append: one line on why, shown in the prompt history, e.g. \"user asked for shorter answers\"." }
                     },
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDef {
+                name: "assistant_list".into(),
+                description: "Voice assistant only: list the user's named voice assistants, their jobs, colours, ids, and which one is default. Assistants are not chat sessions: manage them with assistant_create, assistant_update, and assistant_delete, never create_session.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDef {
+                name: "assistant_create".into(),
+                description: "Voice assistant only: create another named voice assistant with its own conversation and job. Assistants are not chat sessions: use this tool, never create_session. skills are installed skill names. preset is an installed assistant preset name; its bundle is installed through the normal preset flow.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "New assistant name." },
+                        "job": { "type": "string", "description": "What this assistant handles." },
+                        "colour": { "type": "string", "description": "Optional orb colour." },
+                        "skills": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional installed skill names."
+                        },
+                        "preset": { "type": "string", "description": "Optional installed assistant preset name." }
+                    },
+                    "required": ["name", "job"],
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDef {
+                name: "assistant_update".into(),
+                description: "Voice assistant only: change a named voice assistant's name, job, colour, or installed skills. Select it by assistant id or name. Assistants are not chat sessions: use this tool, never session-control tools.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "assistant": { "type": "string", "description": "Assistant id or name." },
+                        "name": { "type": "string", "description": "New assistant name." },
+                        "job": { "type": "string", "description": "New job." },
+                        "colour": { "type": "string", "description": "New orb colour." },
+                        "skills": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Complete replacement list of installed skill names."
+                        }
+                    },
+                    "required": ["assistant"],
+                    "additionalProperties": false
+                }),
+            },
+            McpToolDef {
+                name: "assistant_delete".into(),
+                description: "Voice assistant only: delete a named voice assistant after user confirmation. Select it by assistant id or name. The default assistant cannot be deleted. Its memory is kept private and nothing shared is removed. Assistants are not chat sessions: use this tool, never terminate_agent or delete a session.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "assistant": { "type": "string", "description": "Assistant id or name." }
+                    },
+                    "required": ["assistant"],
                     "additionalProperties": false
                 }),
             },

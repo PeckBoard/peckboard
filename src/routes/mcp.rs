@@ -595,6 +595,39 @@ async fn handle_rpc(
                             }
                         }
                     }
+                    // Assistant write handlers validate and return a marker
+                    // because the registry has no AppState. Apply it here
+                    // through the same handlers as /api/assistants.
+                    if let Some(marker) = result
+                        .as_object_mut()
+                        .and_then(|o| o.remove("_assistant_action"))
+                    {
+                        let Some(user_id) = session_row.user_id.as_deref() else {
+                            return (
+                                StatusCode::OK,
+                                rpc_json(JsonRpcResponse::error(
+                                    id.clone(),
+                                    -32000,
+                                    "the calling voice session has no owner".to_string(),
+                                )),
+                            );
+                        };
+                        match crate::routes::assistants::apply_mcp_action(
+                            state.clone(),
+                            user_id,
+                            marker,
+                        )
+                        .await
+                        {
+                            Ok(value) => result = value,
+                            Err(e) => {
+                                return (
+                                    StatusCode::OK,
+                                    rpc_json(JsonRpcResponse::error(id.clone(), -32000, e)),
+                                );
+                            }
+                        }
+                    }
                     let text_block = serde_json::json!({
                         "type": "text",
                         "text": serde_json::to_string(&result).unwrap_or_default(),

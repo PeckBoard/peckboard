@@ -6,6 +6,7 @@
 mod assistant_handoff;
 mod assistant_memory;
 mod assistant_topics;
+mod assistants;
 mod background;
 mod browser;
 mod cards;
@@ -35,6 +36,7 @@ mod voice_prompt;
 mod voice_pronunciation;
 mod voice_queue;
 mod workers;
+pub(crate) use assistants::resolve_assistant;
 
 pub use model_control::autoswitch_enabled;
 pub(crate) use skills::{SKILL_TOOL_NAMES, tool_definitions as skill_tool_definitions};
