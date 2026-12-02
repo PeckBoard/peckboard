@@ -10,6 +10,10 @@ export interface SpeakerResult {
   error?: string
 }
 
+export interface SpeakerFallbackClaim {
+  granted: boolean
+  remaining: string[]
+}
 export function speakerNotice(result: SpeakerResult): string | null {
   if (result.played) return null
   if (
@@ -28,7 +32,7 @@ export function speakerNotice(result: SpeakerResult): string | null {
 export async function claimSpeakerFallback(
   result: SpeakerResult,
   signal: AbortSignal,
-): Promise<string[]> {
+): Promise<SpeakerFallbackClaim> {
   const res = await authedFetch('/api/voice/audio-outputs/fallback', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -37,7 +41,12 @@ export async function claimSpeakerFallback(
   })
   if (!res.ok) throw new Error('Could not claim browser fallback')
   const data = await res.json()
-  return data.granted === true && Array.isArray(data.remaining)
-    ? data.remaining.filter((clip: unknown): clip is string => typeof clip === 'string')
-    : []
+  const granted = data.granted === true
+  return {
+    granted,
+    remaining:
+      granted && Array.isArray(data.remaining)
+        ? data.remaining.filter((clip: unknown): clip is string => typeof clip === 'string')
+        : [],
+  }
 }

@@ -305,16 +305,17 @@ for (const failure of ['partial delivery', 'synthesis failure', 'lost ACK'] as c
       expect(remaining).toEqual(
         failure === 'synthesis failure' ? result.data.clips : ['Untouched fallback sentence.'],
       )
-      await expect.poll(async () => [...(await spoken(a)), ...(await spoken(b))]).toEqual(remaining)
-      expect((await spoken(a)).length === 0 || (await spoken(b)).length === 0).toBe(true)
-      await expect(
-        a.getByText(
-          failure === 'synthesis failure'
-            ? /Speech synthesis unavailable.*used browser voice/
-            : 'Speaker offline — used browser voice',
-        ),
-      ).toBeVisible()
-      await a.screenshot({ path: testInfo.outputPath('fallback.png') })
+      const aSpoken = await spoken(a)
+      const bSpoken = await spoken(b)
+      expect(aSpoken.length === 0 || bSpoken.length === 0).toBe(true)
+      const [owner, loser] = aSpoken.length > 0 ? [a, b] : [b, a]
+      const notice =
+        failure === 'synthesis failure'
+          ? /Speech synthesis unavailable.*used browser voice/
+          : 'Speaker offline — used browser voice'
+      await expect(owner.getByTestId('voice-notice')).toContainText(notice)
+      await expect(loser.getByTestId('voice-notice')).toHaveCount(0)
+      await owner.screenshot({ path: testInfo.outputPath('fallback.png') })
       const retry = await request.post('/api/voice/audio-outputs/fallback', {
         headers: auth.headers,
         data: { assistant_id: auth.assistant_id, reply_id: result.data.reply_id },

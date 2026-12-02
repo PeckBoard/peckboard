@@ -762,19 +762,25 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     for (const clip of result.clips.slice(0, result.played_clips + (result.ambiguous_clips ?? 0)))
       rememberSpoken(clip)
     const notice = speakerNotice(result)
-    if (notice) showNotice(notice)
     if (result.played) {
       stopThinking('speaker reply delivered', false)
+      pump()
+      return
+    }
+    const fallbackFrom = result.played_clips + (result.ambiguous_clips ?? 0)
+    if (fallbackFrom >= result.clips.length) {
+      if (notice) showNotice(notice)
       pump()
       return
     }
     const controller = new AbortController()
     speakerRequest = controller
     void claimSpeakerFallback(result, controller.signal)
-      .then((remaining) => {
+      .then(({ granted, remaining }) => {
         if (gen !== speakGen) return
-        browserFallback = remaining.length > 0
-        speakQueue.push(...remaining)
+        if (granted && notice) showNotice(notice)
+        browserFallback = granted && remaining.length > 0
+        if (granted) speakQueue.push(...remaining)
         pump()
       })
       .catch(() => {
