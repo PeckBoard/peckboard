@@ -60,6 +60,14 @@ fn team_err(e: teams::TeamError) -> anyhow::Error {
     anyhow::anyhow!("{} ({})", e.message, e.code)
 }
 
+fn team_changed(ctx: &ToolCallContext) {
+    ctx.broadcaster.broadcast(crate::ws::broadcaster::WsEvent {
+        event_type: "team-update".into(),
+        session_id: String::new(),
+        data: json!({}),
+    });
+}
+
 fn data_dir(ctx: &ToolCallContext) -> anyhow::Result<std::path::PathBuf> {
     ctx.data_dir
         .clone()
@@ -343,6 +351,32 @@ impl McpToolRegistry {
                 _ => unreachable!(),
             };
         }
+        if action == "browse" {
+            return match opt(&params, "kind").unwrap_or("skill") {
+                "skill" => self.handle_skill_tool("skill_search", params, ctx).await,
+                "assistant" => presets::browse_filtered(
+                    &ctx.db,
+                    &data_dir(ctx)?,
+                    opt(&params, "q"),
+                    opt(&params, "source_id"),
+                    opt(&params, "category"),
+                    opt(&params, "works_with"),
+                )
+                .await
+                .map_err(skill_err),
+                "memory" => memory_items::browse_filtered(
+                    &ctx.db,
+                    &data_dir(ctx)?,
+                    opt(&params, "q"),
+                    opt(&params, "source_id"),
+                    opt(&params, "category"),
+                    opt(&params, "works_with"),
+                )
+                .await
+                .map_err(skill_err),
+                other => anyhow::bail!("kind must be skill, assistant, or memory; got {other}"),
+            };
+        }
         let legacy = match action {
             "list" => "skill_list",
             "browse" => "skill_search",
@@ -385,11 +419,16 @@ impl McpToolRegistry {
                 Ok(json!({ "presets": presets::installed(&ctx.db).await.map_err(skill_err)? }))
             }
             "gallery" => Ok(json!({ "presets": presets::gallery(&ctx.db).await })),
-            "browse" => {
-                presets::browse(&ctx.db, &dir, opt(&params, "q"), opt(&params, "source_id"))
-                    .await
-                    .map_err(skill_err)
-            }
+            "browse" => presets::browse_filtered(
+                &ctx.db,
+                &dir,
+                opt(&params, "q"),
+                opt(&params, "source_id"),
+                opt(&params, "category"),
+                opt(&params, "works_with"),
+            )
+            .await
+            .map_err(skill_err),
             "preview" => serde_json::to_value(
                 presets::preview(
                     &ctx.db,
@@ -600,11 +639,16 @@ impl McpToolRegistry {
                 serde_json::to_value(memory_items::get(&ctx.db, &id).await.map_err(skill_err)?)
                     .map_err(Into::into)
             }
-            "browse" => {
-                memory_items::browse(&ctx.db, &dir, opt(&params, "q"), opt(&params, "source_id"))
-                    .await
-                    .map_err(skill_err)
-            }
+            "browse" => memory_items::browse_filtered(
+                &ctx.db,
+                &dir,
+                opt(&params, "q"),
+                opt(&params, "source_id"),
+                opt(&params, "category"),
+                opt(&params, "works_with"),
+            )
+            .await
+            .map_err(skill_err),
             "create" => {
                 let actor = actor(ctx).await?;
                 let input = decode::<memory_items::MemoryItemInput>(&params, "memory item")?;
@@ -793,19 +837,29 @@ impl McpToolRegistry {
                 .await
                 .map_err(team_err),
             "approve_request" => {
-                req(&params, "team")?;
-                req(&params, "request")?;
-                if let Some(role) = opt(&params, "role")
-                    && !matches!(role, "member" | "admin")
-                {
+                let team = req(&params, "team")?;
+                let request = req(&params, "request")?;
+                let role = opt(&params, "role").unwrap_or("member");
+                if !matches!(role, "member" | "admin") {
                     anyhow::bail!("role must be member or admin");
                 }
-                Ok(hub_marker("team_hub", action, params))
+                if role == "admin" {
+                    return Ok(hub_marker("team_hub", action, params));
+                }
+                let result = teams::approve_request_as(&ctx.db, &dir, team, request, role)
+                    .await
+                    .map_err(team_err)?;
+                team_changed(ctx);
+                serde_json::to_value(result).map_err(Into::into)
             }
             "decline_request" => {
-                req(&params, "team")?;
-                req(&params, "request")?;
-                Ok(hub_marker("team_hub", action, params))
+                let team = req(&params, "team")?;
+                let request = req(&params, "request")?;
+                teams::reject_request(&ctx.db, &dir, team, request)
+                    .await
+                    .map_err(team_err)?;
+                team_changed(ctx);
+                Ok(json!({ "declined": request }))
             }
             "get_listing" => serde_json::to_value(
                 teams::get_listing(&ctx.db, &dir, req(&params, "team")?)
@@ -834,141 +888,48 @@ impl McpToolRegistry {
     }
 }
 
-fn def(name: &str, description: &str, actions: &[&str], params: &str) -> McpToolDef {
-    McpToolDef {
-        name: name.into(),
-        description: description.into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": actions,
-                },
-                "params": {
-                    "type": "object",
-                    "description": params,
-                },
-            },
-            "required": ["action"],
-            "additionalProperties": false,
-        }),
-    }
-}
-
 pub(crate) fn tool_definitions() -> Vec<McpToolDef> {
+    const SKILL_ACTIONS: &[&str] = &[
+        "list",
+        "browse",
+        "get",
+        "create",
+        "update",
+        "delete",
+        "install",
+        "uninstall",
+        "set_version",
+        "set_enabled",
+        "publish",
+        "requests",
+        "request",
+        "accept_request",
+        "decline_request",
+        "sources",
+        "create_source",
+        "delete_source",
+        "set_source_team",
+        "sync_source",
+        "fork",
+        "sync_fork",
+        "history",
+        "diff",
+        "merge_requests",
+        "merge_request",
+        "create_merge_request",
+        "comment_merge_request",
+        "merge",
+        "close_merge_request",
+    ];
+    let skills_description = "Browse and manage installed, team and public skills plus website install requests with one grouped tool. Read and direct actions run immediately. Confirmation-class actions such as install, publish, accepting a request, delete and merge wait for the user.";
+    let assistant_description = "Browse assistant presets and bundles, install and publish them, and inspect or apply assistant versions and backups. Read actions run immediately. Confirmation-class actions including install, publish, update, restore, unpublish and delete wait for the user.";
+    let memory_description = "Browse and manage reusable assistant memory items, preview an assistant's export, and install notes into an assistant. Read and direct actions run immediately. Confirmation-class add, delete, share and install actions wait for the user.";
+    let team_description = "Read and manage teams, members, invitations, join requests and public listings. Read and direct actions run immediately. Confirmation-class forget, leave, role/member changes, transfer, invite revocation, and admin-level request approval actions wait for the user.";
     vec![
-        def(
-            "skills_hub",
-            "Browse and manage installed, team and public skills plus website install requests with one grouped tool. Read and direct actions run immediately. Confirmation-class actions such as install, publish, accepting a request, delete and merge wait for the user.",
-            &[
-                "list",
-                "browse",
-                "get",
-                "create",
-                "update",
-                "delete",
-                "install",
-                "uninstall",
-                "set_version",
-                "set_enabled",
-                "publish",
-                "requests",
-                "request",
-                "accept_request",
-                "decline_request",
-                "sources",
-                "create_source",
-                "delete_source",
-                "set_source_team",
-                "sync_source",
-                "fork",
-                "sync_fork",
-                "history",
-                "diff",
-                "merge_requests",
-                "merge_request",
-                "create_merge_request",
-                "comment_merge_request",
-                "merge",
-                "close_merge_request",
-            ],
-            "Parameters for the selected action; these are the same fields as the corresponding skill_* tool.",
-        ),
-        def(
-            "assistant_hub",
-            "Browse assistant presets and bundles, install and publish them, and inspect or apply assistant versions and backups. Read actions run immediately. Confirmation-class actions including install, publish, update, restore, unpublish and delete wait for the user.",
-            &[
-                "list",
-                "gallery",
-                "browse",
-                "preview",
-                "create",
-                "update",
-                "delete",
-                "add",
-                "share",
-                "install_plan",
-                "install",
-                "publish_plan",
-                "publish_check",
-                "publish",
-                "versions",
-                "update_plan",
-                "update_assistant",
-                "restore",
-                "unpublish",
-                "delete_plan",
-                "delete_assistant",
-            ],
-            "Action fields. Select presets/items/assistants by id or name with preset, item, or assistant. Catalog actions use source_id and name.",
-        ),
-        def(
-            "memory_hub",
-            "Browse and manage reusable assistant memory items, preview an assistant's export, and install notes into an assistant. Read and direct actions run immediately. Confirmation-class add, delete, share and install actions wait for the user.",
-            &[
-                "list",
-                "get",
-                "browse",
-                "create",
-                "add",
-                "delete",
-                "share",
-                "publish",
-                "export_preview",
-                "install",
-            ],
-            "Action fields. Use item or assistant for id/name selectors; catalog actions use source_id and name.",
-        ),
-        def(
-            "team_hub",
-            "Read and manage teams, members, invitations, join requests and public listings. Read and direct actions run immediately. Confirmation-class forget, leave, role/member changes, transfer, invite revocation, and admin-level request approval actions wait for the user.",
-            &[
-                "list",
-                "get",
-                "refresh_all",
-                "refresh",
-                "create",
-                "browse_public",
-                "preview_join",
-                "join",
-                "forget",
-                "rename",
-                "leave",
-                "set_role",
-                "remove_member",
-                "transfer",
-                "list_invites",
-                "invite",
-                "revoke_invite",
-                "list_requests",
-                "approve_request",
-                "decline_request",
-                "get_listing",
-                "set_listing",
-            ],
-            "Action fields. Use team for a team id; member for a member key; request/invite for those ids.",
-        ),
+        super::hub_schemas::skills(SKILL_ACTIONS, skills_description),
+        super::hub_schemas::assistant(assistant_description),
+        super::hub_schemas::memory(memory_description),
+        super::hub_schemas::team(team_description),
     ]
 }
 
@@ -1093,6 +1054,62 @@ mod tests {
             assert!(
                 error.to_string().contains("only to an admin"),
                 "{tool}/{action}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skills_browse_accepts_every_catalog_kind() {
+        let (_dir, ctx) = admin_ctx().await;
+        let registry = McpToolRegistry::new();
+        for kind in ["skill", "assistant", "memory"] {
+            let result = registry
+                .handle_hub_tool(
+                    "skills_hub",
+                    json!({
+                        "action": "browse",
+                        "params": {
+                            "kind": kind,
+                            "category": "productivity",
+                            "works_with": "any"
+                        }
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["items"], json!([]), "{kind}");
+        }
+        let error = registry
+            .handle_hub_tool(
+                "skills_hub",
+                json!({ "action": "browse", "params": { "kind": "plugin" } }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("kind must be"));
+    }
+
+    #[tokio::test]
+    async fn direct_team_request_actions_execute_instead_of_returning_markers() {
+        let (_dir, ctx) = admin_ctx().await;
+        let registry = McpToolRegistry::new();
+        for action in ["approve_request", "decline_request"] {
+            let error = registry
+                .handle_hub_tool(
+                    "team_hub",
+                    json!({
+                        "action": action,
+                        "params": { "team": "missing", "request": "missing" }
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                !error.to_string().contains("_hub_action"),
+                "{action}: {error}"
             );
         }
     }

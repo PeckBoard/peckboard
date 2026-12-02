@@ -130,9 +130,23 @@ pub async fn browse(
     q: Option<&str>,
     source_id: Option<&str>,
 ) -> SkillResult<serde_json::Value> {
+    browse_filtered(db, data_dir, q, source_id, None, None).await
+}
+
+/// Faceted catalog browse used by the grouped MCP hub.
+pub async fn browse_filtered(
+    db: &Db,
+    data_dir: &Path,
+    q: Option<&str>,
+    source_id: Option<&str>,
+    category: Option<&str>,
+    works_with: Option<&str>,
+) -> SkillResult<serde_json::Value> {
     let q = q.unwrap_or("").trim();
+    let category = category.map(str::trim).filter(|v| !v.is_empty());
+    let works_with = works_with.map(str::trim).filter(|v| !v.is_empty());
     let mine = installed(db).await?;
-    let mut items: Vec<MemoryItemView> = Vec::new();
+    let mut items: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
     for source in db.list_skill_sources().await? {
         if source_id.is_some_and(|f| !f.is_empty() && f != source.id) {
@@ -148,15 +162,29 @@ pub async fn browse(
             }
         };
         for entry in &index.skills {
+            let category_matches = category.is_none_or(|wanted| {
+                entry
+                    .category
+                    .as_deref()
+                    .is_some_and(|value| value == wanted)
+            });
+            let works_matches = works_with.is_none_or(|wanted| {
+                entry
+                    .works_with
+                    .iter()
+                    .any(|value| value == wanted || value == "any")
+            });
             if !format::valid_name(&entry.name)
                 || !matches_q(q, &entry.name, &entry.description, &entry.tags)
+                || !category_matches
+                || !works_matches
             {
                 continue;
             }
             let have = mine
                 .iter()
                 .find(|m| m.source_id.as_deref() == Some(&source.id) && m.name == entry.name);
-            items.push(match have {
+            let memory = match have {
                 Some(m) => m.clone(),
                 None => MemoryItemView {
                     id: format!("{}:{}", source.id, entry.name),
@@ -171,7 +199,15 @@ pub async fn browse(
                     installed: false,
                     editable: false,
                 },
-            });
+            };
+            let mut item =
+                serde_json::to_value(memory).map_err(|e| SkillError::BadRequest(e.to_string()))?;
+            if let Some(object) = item.as_object_mut() {
+                object.insert("kind".into(), serde_json::json!("memory"));
+                object.insert("category".into(), serde_json::json!(entry.category));
+                object.insert("works_with".into(), serde_json::json!(entry.works_with));
+            }
+            items.push(item);
         }
     }
     Ok(serde_json::json!({ "items": items, "errors": errors }))

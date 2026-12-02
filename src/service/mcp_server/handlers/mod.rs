@@ -14,6 +14,7 @@ mod common_tools;
 mod doc_reviews;
 mod folders;
 mod hub_parity;
+mod hub_schemas;
 mod misc;
 mod model_control;
 mod plans;

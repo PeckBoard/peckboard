@@ -1086,9 +1086,12 @@ pub async fn search(
                 let mut v = cat.view(s, None);
                 v.available_versions = Some(v.versions.clone());
                 v.installed = Some(true);
-                items.push(
-                    serde_json::to_value(v).map_err(|e| SkillError::BadRequest(e.to_string()))?,
-                );
+                let mut item =
+                    serde_json::to_value(v).map_err(|e| SkillError::BadRequest(e.to_string()))?;
+                if let Some(object) = item.as_object_mut() {
+                    object.insert("kind".into(), serde_json::json!("skill"));
+                }
+                items.push(item);
             }
         }
     }
@@ -1155,6 +1158,7 @@ pub async fn search(
             };
             let mut item = item;
             if let Some(object) = item.as_object_mut() {
+                object.insert("kind".into(), serde_json::json!("skill"));
                 object.insert(
                     "category".into(),
                     serde_json::to_value(&entry.category)
