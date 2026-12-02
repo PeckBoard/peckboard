@@ -26,6 +26,7 @@ use crate::provider::registry::ProviderRegistry;
 /// installed-plugins list; the registry lists these ids as installable
 /// activations of the compiled-in code, never as downloads.
 pub const CRATE_PLUGIN_IDS: &[&str] = &[
+    "antigravity",
     "claude",
     "grok",
     "gemini",
@@ -50,6 +51,7 @@ pub fn is_crate_provider_id(id: &str) -> bool {
         "claude"
             | "grok"
             | "gemini"
+            | "antigravity"
             | "cursor"
             | "kimi"
             | "codex"
@@ -398,6 +400,23 @@ const GEMINI: CrateHooks = CrateHooks {
     interrupt_frame: None,
     base_prompt: None,
 };
+fn antigravity_models() -> Option<serde_json::Value> {
+    peckboard_antigravity_plugin::refresh_models(|executable, cwd| {
+        let scope = crate::sandbox::SpawnScope::folder(cwd);
+        let mut command = crate::sandbox::SandboxedCommand::new(executable, &scope);
+        command.arg("acp");
+        command.into_inner()
+    })
+}
+
+const ANTIGRAVITY: CrateHooks = CrateHooks {
+    send: peckboard_antigravity_plugin::send_turn,
+    refresh_models: antigravity_models,
+    registration: peckboard_antigravity_plugin::registration,
+    manifest_json: peckboard_antigravity_plugin::manifest_json,
+    interrupt_frame: None,
+    base_prompt: None,
+};
 const CURSOR: CrateHooks = CrateHooks {
     send: peckboard_cursor_plugin::send_turn,
     refresh_models: peckboard_cursor_plugin::refresh_models,
@@ -468,6 +487,13 @@ const SPECS: &[Spec] = &[
         description: "Drives sessions through Google's Gemini CLI in stream-json mode.",
         perms: PROVIDER_PERMS,
         hooks: Some(GEMINI),
+    },
+    Spec {
+        id: "antigravity",
+        display_name: "Google Antigravity",
+        description: "Drives sessions through the Antigravity CLI using Agent Client Protocol.",
+        perms: PROVIDER_PERMS,
+        hooks: Some(ANTIGRAVITY),
     },
     Spec {
         id: "cursor",
@@ -570,6 +596,65 @@ mod tests {
         assert_eq!(spec.display_name, "Gemini CLI");
         assert_eq!(spec.perms, super::PROVIDER_PERMS);
         assert!(spec.hooks.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_model_discovery_sandboxes_the_acp_child() {
+        use crate::sandbox::{self, Mode, SandboxConfig};
+        use serde_json::json;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        if !sandbox::supported() {
+            eprintln!("skipping Antigravity sandbox test: Landlock is unavailable");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("server-data");
+        fs::create_dir(&data_dir).unwrap();
+        let sentinel = data_dir.join("sentinel");
+        fs::write(&sentinel, "protected").unwrap();
+        let cli = root.path().join("agy");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = acp ]
+protected="${0%/*}/server-data/sentinel"
+if ( : < "$protected" ) 2>/dev/null; then exit 1; fi
+if ( : > "$protected" ) 2>/dev/null; then exit 1; fi
+printf '%s\n' writable > probe.txt
+IFS= read -r scratch < probe.txt
+[ "$scratch" = writable ]
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r open
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"probe","models":{"availableModels":[{"modelId":"sandboxed-fixture","name":"Fixture"}]}}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let hooks = super::hooks_for("antigravity").unwrap();
+        let host: peck_plugin_native_host::HostFn = Arc::new(move |name, _| match name {
+            "peckboard_get_plugin_setting" => json!({"value": cli}).to_string(),
+            "peckboard_store_put" | "peckboard_store_get" => "{}".into(),
+            _ => panic!("unexpected host call: {name}"),
+        });
+        let config = SandboxConfig {
+            data_dir,
+            mode: Mode::Enforce,
+            extra_rw: vec![],
+        };
+        let models = sandbox::with_test_config(config, || {
+            peck_plugin_native_host::with_host(host, hooks.refresh_models)
+        })
+        .unwrap();
+        assert_eq!(models[1]["id"], "sandboxed-fixture");
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "protected");
     }
 
     /// A leftover registry `openai-compat.wasm` activates the built-in crate

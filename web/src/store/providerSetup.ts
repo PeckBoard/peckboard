@@ -24,7 +24,7 @@ export interface ProviderSetupStatus {
   login_error?: string | null
   /** The stored account that is signed in; `null` for the CLI's own host login. */
   account: { id: string; name: string } | null
-  sign_in: 'claude' | 'device_account' | 'host_cursor' | 'host_gemini'
+  sign_in: 'claude' | 'device_account' | 'host_cursor' | 'host_gemini' | 'host_antigravity'
   install_command: string
   auto_install: boolean
   install_job: InstallJob | null

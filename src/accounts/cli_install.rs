@@ -36,6 +36,8 @@ pub enum SignIn {
     HostCursor,
     /// Host Google OAuth through Gemini CLI's manual browser-code flow.
     HostGemini,
+    /// Host Google OAuth through `agy acp --login`.
+    HostAntigravity,
 }
 
 pub struct CliProvider {
@@ -73,6 +75,15 @@ pub const CLI_PROVIDERS: &[CliProvider] = &[
         windows_install: "npm install -g @openai/codex",
         home_dirs: &[".codex", ".local/bin"],
         sign_in: SignIn::DeviceAccount,
+    },
+    CliProvider {
+        id: "antigravity",
+        display_name: "Google Antigravity",
+        binary: "agy",
+        install_script: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        windows_install: "irm https://antigravity.google/cli/install.ps1 | iex",
+        home_dirs: &[".local/bin", ".cache/antigravity", ".gemini"],
+        sign_in: SignIn::HostAntigravity,
     },
     CliProvider {
         id: "gemini",
@@ -191,12 +202,14 @@ fn finish(id: &str, result: Result<(), String>) {
 /// Run an install to completion for a slot claimed with [`try_begin`]. Success
 /// means the script exited 0 AND `binary_present` now holds: installers can
 /// exit 0 without producing anything usable, and a login that then can't find
-/// the CLI would be a much more confusing failure. Returns whether it worked.
+/// the CLI would be a much more confusing failure. Keep the job running until
+/// the successful install has been activated.
 pub async fn run(
     id: &str,
     script: &str,
     home_dirs: &[&str],
     binary_present: impl Fn() -> bool,
+    activate: impl std::future::Future<Output = ()>,
 ) -> bool {
     let result = match prepare_home(home_dirs) {
         Ok(()) => execute(id, script).await,
@@ -210,6 +223,9 @@ pub async fn run(
         }
     });
     let ok = result.is_ok();
+    if ok {
+        activate.await;
+    }
     finish(id, result);
     ok
 }
@@ -315,7 +331,10 @@ mod tests {
         let id = "test-pipefail";
         assert!(try_begin(id));
         // Without pipefail this pipeline exits 0, the status of `cat`.
-        let ok = run(id, "echo fetching; false | cat", &[], || true).await;
+        let ok = run(id, "echo fetching; false | cat", &[], || true, async {
+            panic!("failed installs must stay inactive");
+        })
+        .await;
         assert!(!ok);
         let job = job_snapshot(id).unwrap();
         assert!(!job.running);
@@ -327,7 +346,7 @@ mod tests {
     async fn success_needs_the_binary_as_well_as_exit_zero() {
         let id = "test-binary";
         assert!(try_begin(id));
-        assert!(!run(id, "true", &[], || false).await);
+        assert!(!run(id, "true", &[], || false, async {}).await);
         assert!(
             job_snapshot(id)
                 .unwrap()
@@ -337,7 +356,14 @@ mod tests {
         );
 
         assert!(try_begin(id));
-        assert!(run(id, "echo done >&2", &[], || true).await);
+        assert!(
+            run(id, "echo done >&2", &[], || true, async {
+                let job = job_snapshot(id).unwrap();
+                assert!(job.running);
+                assert_eq!(job.succeeded, None);
+            })
+            .await
+        );
         let job = job_snapshot(id).unwrap();
         assert_eq!(job.succeeded, Some(true));
         // stderr is captured too, and a retry starts from a clean log.

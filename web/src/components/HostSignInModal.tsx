@@ -5,7 +5,7 @@ import Modal from './Modal'
 import FieldError from './FieldError'
 
 interface Props {
-  providerId: 'cursor' | 'gemini'
+  providerId: 'cursor' | 'gemini' | 'antigravity'
   displayName: string
   onClose: () => void
 }
@@ -14,16 +14,18 @@ interface Props {
 export default function HostSignInModal({ providerId, displayName, onClose }: Props) {
   const refreshOne = useProviderSetupStore((s) => s.refreshOne)
   const [url, setUrl] = useState('')
+  const [attemptId, setAttemptId] = useState<string>()
   const [error, setError] = useState('')
   const [starting, setStarting] = useState(false)
   const [signedIn, setSignedIn] = useState(false)
   const [code, setCode] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitted, setSubmitted] = useState(false)
-  const needsCode = providerId === 'gemini'
+  const needsCode = providerId !== 'cursor'
 
   const begin = async () => {
     setUrl('')
+    setAttemptId(undefined)
     setCode('')
     setSubmitted(false)
     setError('')
@@ -32,9 +34,14 @@ export default function HostSignInModal({ providerId, displayName, onClose }: Pr
       const res = await authedFetch(`/api/provider-setup/${providerId}/login/start`, {
         method: 'POST',
       })
-      const body = (await res.json().catch(() => null)) as { url?: string; error?: string } | null
+      const body = (await res.json().catch(() => null)) as {
+        url?: string
+        attempt_id?: string
+        error?: string
+      } | null
       if (!res.ok || !body?.url)
         throw new Error(body?.error || `Failed to start ${displayName} login`)
+      setAttemptId(body.attempt_id)
       setUrl(body.url)
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to start ${displayName} login`)
@@ -50,7 +57,7 @@ export default function HostSignInModal({ providerId, displayName, onClose }: Pr
       const res = await authedFetch(`/api/provider-setup/${providerId}/login/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code.trim() }),
+        body: JSON.stringify({ code: code.trim(), attempt_id: attemptId }),
       })
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as { error?: string } | null

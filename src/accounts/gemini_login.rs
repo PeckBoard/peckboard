@@ -464,7 +464,7 @@ impl GeminiLoginManager {
     }
 }
 
-fn validate_code(code: &str) -> anyhow::Result<&str> {
+pub(super) fn validate_code(code: &str) -> anyhow::Result<&str> {
     let code = code.trim();
     if code.is_empty() {
         anyhow::bail!("Authorization code is required.");
@@ -475,7 +475,7 @@ fn validate_code(code: &str) -> anyhow::Result<&str> {
     Ok(code)
 }
 
-fn extract_auth_url(output: &str) -> Option<String> {
+pub(super) fn extract_auth_url(output: &str) -> Option<String> {
     let clean = strip_ansi(output).replace('\r', "");
     let start = clean.find("https://accounts.google.com/")?;
     let rest = &clean[start..];

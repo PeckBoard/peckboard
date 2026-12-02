@@ -1,0 +1,31 @@
+[package]
+name = "peckboard-antigravity-plugin"
+version = "0.1.0"
+edition = "2024"
+description = "Drives sessions through the Google Antigravity CLI Agent Client Protocol (agy acp)."
+repository = "https://github.com/PeckBoard/peckboard"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+similar = "2"
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+extism-pdk = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+peck-plugin-native-host = { path = "../native-host" }
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

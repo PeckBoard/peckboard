@@ -4625,7 +4625,7 @@ dependencies = [
 
 [[package]]
 name = "peckboard"
-version = "0.1.182"
+version = "0.1.183"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4664,6 +4664,7 @@ dependencies = [
  "p256 0.13.2",
  "peck-plugin-native-host",
  "peckboard-agent-protocol",
+ "peckboard-antigravity-plugin",
  "peckboard-claude-plugin",
  "peckboard-codex-plugin",
  "peckboard-cursor-plugin",
@@ -4721,6 +4722,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "peckboard-antigravity-plugin"
+version = "0.1.0"
+dependencies = [
+ "extism-pdk",
+ "libc",
+ "peck-plugin-native-host",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
 ]
 
 [[package]]

@@ -39,6 +39,55 @@ esac
 }
 
 const FAKE_CLIS: Record<string, string> = {
+  agy: `#!${process.execPath}
+const fs = require('node:fs')
+const path = require('node:path')
+const readline = require('node:readline')
+const marker = path.join(process.env.HOME, '.gemini', 'agy-test-login')
+const args = process.argv.slice(2).join(' ')
+if (args === '--version') {
+  console.log('agy 1.5.22')
+} else if (args === 'acp --login') {
+  console.error('https://accounts.google.com/o/oauth2/v2/auth?state=antigravity-test')
+  readline.createInterface({ input: process.stdin }).once('line', (code) => {
+    if (code !== 'accepted-test-code') process.exit(1)
+    fs.mkdirSync(path.dirname(marker), { recursive: true })
+    fs.writeFileSync(marker, 'signed in')
+    process.exit(0)
+  })
+} else if (args === 'acp' || args === 'acp --process-per-session') {
+  const respond = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }))
+  readline.createInterface({ input: process.stdin }).on('line', (line) => {
+    const { id, method, params } = JSON.parse(line)
+    if (id == null) return
+    if (method === 'initialize') return respond({ id, result: { protocolVersion: 1 } })
+    if (!fs.existsSync(marker)) {
+      return respond({ id, error: { code: -32000, message: 'Authentication required' } })
+    }
+    if (method === 'session/list') return respond({ id, result: { sessions: [] } })
+    if (method === 'session/new') {
+      return respond({ id, result: {
+        sessionId: 'agy-e2e',
+        configOptions: [{
+          id: 'model', category: 'model', type: 'select', currentValue: 'e2e-model',
+          options: [{ value: 'e2e-model', name: 'Fixture Model' }],
+        }],
+      } })
+    }
+    if (method === 'session/prompt') {
+      if (params.sessionId !== 'agy-e2e' || !params.prompt.some((part) => part.text === 'Hello Antigravity')) {
+        return respond({ id, error: { code: -32602, message: 'Unexpected prompt' } })
+      }
+      respond({ method: 'session/update', params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello from fake Antigravity.' } },
+      } })
+      return respond({ id, result: { stopReason: 'end_turn' } })
+    }
+    respond({ id, error: { code: -32601, message: 'Unsupported method' } })
+  })
+} else process.exit(2)
+`,
   claude: `${BASH}case "$*" in
   --version) echo "9.9.9 (Claude Code)" ;;
   "auth status --json") echo '{"loggedIn":false}' ;;
@@ -87,6 +136,7 @@ esac
 function fakeCurl(fakesDir: string): string {
   return `${BASH}for a in "$@"; do case "$a" in https://*) url="$a" ;; esac; done
 case "$url" in
+  https://antigravity.google/cli/install.sh) name=agy; dir=.local/bin ;;
   *claude.ai*) name=claude; dir=.local/bin ;;
   *chatgpt.com*) name=codex; dir=.local/bin ;;
   *cursor.com*) name=cursor-agent; dir=.local/bin ;;
@@ -357,6 +407,78 @@ test('fresh install: install and sign in every CLI from the wizard, no agent or 
   await expect(page.getByTestId('setup-default-ai')).toHaveCount(0)
   await expect(page.getByTestId('claude-settings-section')).toBeVisible()
 })
+test('Antigravity installs, retries sign-in, and runs a chat with a discovered model', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000)
+  const token = await login(request, base, ADMIN, NEW_PASS)
+  await page.addInitScript((value) => localStorage.setItem('peckboard_token', value), token)
+  await page.goto(`${base}/settings`)
+  await page.getByTestId('settings-nav-providers').click()
+  await expect(
+    page.getByTestId('provider-setup-antigravity').getByText('Google Antigravity', { exact: true }),
+  ).toBeVisible()
+  await page.getByTestId('provider-setup-details-antigravity').click()
+  await expect(page.getByTestId('provider-setup-command-antigravity')).toContainText(
+    'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+  )
+  await install(page, 'antigravity', 'agy 1.5.22')
+  await page.getByTestId('provider-setup-signin-antigravity').click()
+  await expect(page.getByRole('heading', { name: 'Sign in to Google Antigravity' })).toBeVisible()
+  await page.getByTestId('antigravity-signin-start').click()
+  await expect(page.getByTestId('antigravity-signin-url')).toHaveAttribute(
+    'href',
+    'https://accounts.google.com/o/oauth2/v2/auth?state=antigravity-test',
+  )
+  await expect(page.getByTestId('antigravity-signin-submit')).toBeDisabled()
+  await page.getByTestId('antigravity-signin-code').fill('rejected-test-code')
+  await page.getByTestId('antigravity-signin-submit').click()
+  await expect(page.getByTestId('antigravity-signin-error')).toContainText('Start again')
+  await page.getByTestId('antigravity-signin-restart').click()
+  await expect(page.getByTestId('antigravity-signin-code')).toHaveValue('')
+  await page.getByTestId('antigravity-signin-modal').screenshot({
+    path: test.info().outputPath('antigravity-sign-in.png'),
+  })
+  await page.getByTestId('antigravity-signin-code').fill('accepted-test-code')
+  await page.getByTestId('antigravity-signin-submit').click()
+  await expect(page.getByTestId('antigravity-signin-done')).toBeVisible()
+  await page.getByTestId('antigravity-signin-close').click()
+  await page.reload()
+  await page.getByTestId('settings-nav-providers').click()
+  await expect(page.getByTestId('provider-setup-status-antigravity')).toContainText('✓ Ready')
+  await expect(page.getByTestId('provider-toggle-antigravity')).not.toBeChecked()
+  const headers = { Authorization: `Bearer ${token}` }
+  await expect
+    .poll(
+      async () => {
+        const response = await request.get(`${base}/api/models`, { headers })
+        return JSON.stringify(await response.json())
+      },
+      { timeout: 45_000 },
+    )
+    .toContain('antigravity:e2e-model')
+  const response = await request.get(`${base}/api/folders`, { headers })
+  expect(response.ok()).toBe(true)
+  const folders = (await response.json()) as { id: string }[]
+  const created = await request.post(`${base}/api/sessions`, {
+    headers,
+    data: {
+      name: 'Antigravity browser test',
+      folder_id: folders[0].id,
+      model: 'antigravity:e2e-model',
+    },
+  })
+  expect(created.ok(), await created.text()).toBe(true)
+  const session = (await created.json()) as { id: string }
+  await page.goto(`${base}/sessions/${session.id}`)
+  await page.locator('.input-textarea').fill('Hello Antigravity')
+  await page.getByRole('button', { name: 'Send message', exact: true }).click()
+  await expect(page.getByText('Hello from fake Antigravity.', { exact: true })).toBeVisible({
+    timeout: 30_000,
+  })
+})
+
 test('provider setup is admin-only and only ever runs its own table', async ({ request }) => {
   const adminToken = await login(request, base, ADMIN, NEW_PASS)
   const admin = { Authorization: `Bearer ${adminToken}` }

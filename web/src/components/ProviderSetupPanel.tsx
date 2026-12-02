@@ -35,7 +35,7 @@ const NEW_ACCOUNT_DEFAULTS = {
 type SignInDialog =
   | { kind: 'claude' }
   | { kind: 'cursor' }
-  | { kind: 'gemini' }
+  | { kind: 'gemini' | 'antigravity' }
   | { kind: 'codex'; account: CodexAccount }
   | { kind: 'grok'; account: GrokAccount }
   | { kind: 'kimi'; account: KimiAccount }
@@ -105,6 +105,7 @@ const PLAN_FOR: Record<string, string> = {
   grok: 'SuperGrok or X Premium+',
   kimi: 'a Kimi plan',
   gemini: 'a Google account',
+  antigravity: 'a Google account',
 }
 
 /** Settings only: the per-provider "Hide from pickers" switch. A provider
@@ -187,6 +188,7 @@ function ProviderRow({
       if (p.sign_in === 'claude') setDialog({ kind: 'claude' })
       else if (p.sign_in === 'host_cursor') setDialog({ kind: 'cursor' })
       else if (p.sign_in === 'host_gemini') setDialog({ kind: 'gemini' })
+      else if (p.sign_in === 'host_antigravity') setDialog({ kind: 'antigravity' })
       else setDialog(await deviceAccountFor(p.id))
     })
 
@@ -314,8 +316,12 @@ function ProviderRow({
         <ClaudeAccountModal account={null} quickSetup onClose={closeDialog} />
       )}
       {dialog?.kind === 'cursor' && <CursorSignInModal onClose={closeDialog} />}
-      {dialog?.kind === 'gemini' && (
-        <HostSignInModal providerId="gemini" displayName="Gemini" onClose={closeDialog} />
+      {(dialog?.kind === 'gemini' || dialog?.kind === 'antigravity') && (
+        <HostSignInModal
+          providerId={dialog.kind}
+          displayName={dialog.kind === 'gemini' ? 'Gemini' : p.display_name}
+          onClose={closeDialog}
+        />
       )}
       {dialog?.kind === 'codex' && (
         <CodexSignInModal account={dialog.account} onClose={closeDialog} />

@@ -21,7 +21,9 @@ use axum::{
 use serde::Serialize;
 
 use crate::accounts::cli_install::{self, CLI_PROVIDERS, CliProvider, InstallJob, SignIn};
-use crate::accounts::{codex_login, cursor_login, gemini_login, grok_login, kimi_login};
+use crate::accounts::{
+    antigravity_login, codex_login, cursor_login, gemini_login, grok_login, kimi_login,
+};
 use crate::auth::middleware::{require_admin, require_auth};
 use crate::plugin::settings::{PluginSettingsStore, SettingsSchema};
 use crate::provider::turn;
@@ -47,6 +49,14 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/provider-setup/gemini/login/complete",
             post(complete_gemini_login),
+        )
+        .route(
+            "/api/provider-setup/antigravity/login/start",
+            post(start_antigravity_login),
+        )
+        .route(
+            "/api/provider-setup/antigravity/login/complete",
+            post(complete_antigravity_login),
         )
         .route_layer(middleware::from_fn(require_admin))
         .route_layer(middleware::from_fn_with_state(state, require_auth))
@@ -83,10 +93,20 @@ pub(crate) async fn configured_cli_path(state: &AppState, plugin: &str, default:
             None
         }
     };
-    turn::resolve_cli_path(
-        configured.as_deref().unwrap_or(default),
-        turn::COMMON_CLI_FALLBACK_DIRS,
-    )
+    let cli = configured.as_deref().unwrap_or(default);
+    #[cfg(windows)]
+    if plugin == "antigravity" && matches!(cli, "agy" | "agy.exe") {
+        if let Some(path) = command_check::check_command("agy.exe").resolved_path {
+            return path.to_string_lossy().into_owned();
+        }
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let path = std::path::PathBuf::from(base).join("agy/bin/agy.exe");
+            if path.is_file() {
+                return path.to_string_lossy().into_owned();
+            }
+        }
+    }
+    turn::resolve_cli_path(cli, turn::COMMON_CLI_FALLBACK_DIRS)
 }
 
 #[derive(Serialize)]
@@ -292,6 +312,20 @@ async fn sign_in_state(
             None,
         ),
         "cursor" if installed => (cursor_login::signed_in(cli_path).await, None),
+        "antigravity" if installed => {
+            match antigravity_login::auth_state(
+                cli_path,
+                &state.config.data_dir.join("provider-login/antigravity"),
+            )
+            .await
+            {
+                gemini_login::AuthState::SignedIn => (true, None),
+                gemini_login::AuthState::SignedOut => {
+                    (false, antigravity_login::login_error().await)
+                }
+                gemini_login::AuthState::Unavailable(error) => (false, Some(error)),
+            }
+        }
         "gemini" if installed => {
             if let Some(error) = gemini_login::GEMINI_LOGIN.login_error().await {
                 (false, Some(error))
@@ -451,11 +485,10 @@ async fn start_install(
             provider.install_script,
             provider.home_dirs,
             check,
+            super::plugins::activate_crate_plugin(&task_state, provider.id),
         )
         .await;
-        if ok {
-            super::plugins::activate_crate_plugin(&task_state, provider.id).await;
-        } else {
+        if !ok {
             tracing::warn!(provider = provider.id, "provider setup: install failed");
         }
     });
@@ -509,6 +542,34 @@ async fn start_gemini_login(
 #[derive(serde::Deserialize)]
 struct GeminiLoginCode {
     code: String,
+}
+
+async fn start_antigravity_login(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cli_path = configured_cli_path(&state, "antigravity", "agy").await;
+    antigravity_login::start(
+        &cli_path,
+        &state.config.data_dir.join("provider-login/antigravity"),
+    )
+    .await
+    .map(Json)
+    .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityLoginCode {
+    attempt_id: String,
+    code: String,
+}
+
+async fn complete_antigravity_login(
+    Json(body): Json<AntigravityLoginCode>,
+) -> Result<StatusCode, ApiError> {
+    antigravity_login::complete(&body.attempt_id, &body.code)
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/provider-setup/gemini/login/complete` — send the browser-returned
