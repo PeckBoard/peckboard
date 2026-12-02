@@ -15,6 +15,8 @@ use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const BUSY_RETRIES: usize = 2;
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_CLIPS: usize = 32;
 
 fn allowed_ip(ip: IpAddr) -> bool {
@@ -270,29 +272,47 @@ pub async fn push_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, 
             .build()
             .map_err(|e| PushFailure::unsent(e.into()))?;
         for wav in &rendered {
-            let response = match client
-                .post(url.clone())
-                .header(reqwest::header::CONTENT_TYPE, "audio/wav")
-                .body(wav.clone())
-                .send()
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    // A failed connect cannot have sent this clip. Other errors
-                    // include a receiver that consumed WAV then lost its ACK.
-                    let ambiguous = usize::from(!error.is_connect());
-                    return Err(PushFailure::after(acknowledged, ambiguous, error.into()));
+            let mut busy_retries = 0;
+            loop {
+                let response = match client
+                    .post(url.clone())
+                    .header(reqwest::header::CONTENT_TYPE, "audio/wav")
+                    .body(wav.clone())
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        // A failed connect cannot have sent this clip. Other errors
+                        // include a receiver that consumed WAV then lost its ACK.
+                        let ambiguous = usize::from(!error.is_connect());
+                        return Err(PushFailure::after(acknowledged, ambiguous, error.into()));
+                    }
+                };
+                if response.status().is_success() {
+                    acknowledged += 1;
+                    break;
                 }
-            };
-            if !response.status().is_success() {
+                if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    if busy_retries < BUSY_RETRIES {
+                        busy_retries += 1;
+                        tokio::time::sleep(BUSY_RETRY_DELAY).await;
+                        continue;
+                    }
+                    // The firmware contract reserves 503 for a clip it rejected,
+                    // so this clip and every later clip remain safe to fall back.
+                    return Err(PushFailure::after(
+                        acknowledged,
+                        0,
+                        anyhow::anyhow!("speaker remained busy after retries"),
+                    ));
+                }
                 return Err(PushFailure::after(
                     acknowledged,
                     1,
                     anyhow::anyhow!("speaker returned HTTP {}", response.status()),
                 ));
             }
-            acknowledged += 1;
         }
         Ok(acknowledged)
     }
@@ -396,6 +416,39 @@ mod tests {
         }
     }
 
+    async fn receive_http_wav(listener: &tokio::net::TcpListener, status: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let (end, length) = loop {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buf[..n]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..end]);
+                let length: usize = headers
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                    .unwrap()
+                    .split(':')
+                    .nth(1)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if request.len() >= end + 4 + length {
+                    break (end, length);
+                }
+            }
+        };
+        let body = request[end + 4..end + 4 + length].to_vec();
+        let response =
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(response.as_bytes()).await.unwrap();
+        body
+    }
     #[tokio::test]
     async fn plain_http_wav_receiver_needs_no_status_route() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -483,6 +536,58 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(received, vec![first, second]);
+    }
+
+    #[tokio::test]
+    async fn http_push_retries_busy_clip_then_preserves_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first = tts::kokoro::encode_wav(&[0.1], tts::kokoro::SAMPLE_RATE);
+        let second = tts::kokoro::encode_wav(&[0.2], tts::kokoro::SAMPLE_RATE);
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            received.push(receive_http_wav(&listener, "503 Service Unavailable").await);
+            received.push(receive_http_wav(&listener, "200 OK").await);
+            received.push(receive_http_wav(&listener, "200 OK").await);
+            received
+        });
+        let speaker = row("http_wav", format!("http://127.0.0.1:{port}/play"));
+
+        assert_eq!(
+            push_wavs(&speaker, &[first.clone(), second.clone()])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(server.await.unwrap(), vec![first.clone(), first, second]);
+    }
+
+    #[tokio::test]
+    async fn persistent_http_busy_leaves_rejected_and_later_clips_unsent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let first = tts::kokoro::encode_wav(&[0.1], tts::kokoro::SAMPLE_RATE);
+        let second = tts::kokoro::encode_wav(&[0.2], tts::kokoro::SAMPLE_RATE);
+        let third = tts::kokoro::encode_wav(&[0.3], tts::kokoro::SAMPLE_RATE);
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            received.push(receive_http_wav(&listener, "200 OK").await);
+            for _ in 0..=BUSY_RETRIES {
+                received.push(receive_http_wav(&listener, "503 Service Unavailable").await);
+            }
+            received
+        });
+        let speaker = row("http_wav", format!("http://127.0.0.1:{port}/play"));
+
+        let failure = push_wavs(&speaker, &[first.clone(), second.clone(), third])
+            .await
+            .unwrap_err();
+        assert_eq!(failure.acknowledged_clips, 1);
+        assert_eq!(failure.ambiguous_clips, 0);
+        assert_eq!(
+            server.await.unwrap(),
+            vec![first, second.clone(), second.clone(), second]
+        );
     }
 
     #[tokio::test]

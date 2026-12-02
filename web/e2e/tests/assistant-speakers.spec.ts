@@ -399,7 +399,7 @@ for (const width of [1280, 380])
     })
   }
 
-test('persisted partial failure claims only untouched clips; synthesis failure explains fallback', async ({
+test('persisted 503 failure falls back rejected and untouched clips; synthesis failure explains fallback', async ({
   page,
   request,
 }) => {
@@ -432,14 +432,19 @@ test('persisted partial failure claims only untouched clips; synthesis failure e
     )
     await voiceTypeInput(page).press('Enter')
     const partial = await persistedOutcome(request, auth, 'Already on speaker.')
-    expect(partial).toMatchObject({ played: false, played_clips: 1, ambiguous_clips: 1 })
+    expect(partial).toMatchObject({ played: false, played_clips: 1, ambiguous_clips: 0 })
     expect(received).toHaveLength(1)
-    expect(playAttempts).toBe(2)
-    await expectFallback(request, auth, partial, await partialClaim, ['Browser fallback sentence.'])
+    expect(playAttempts).toBe(4)
+    await expectFallback(request, auth, partial, await partialClaim, [
+      'Rejected by receiver.',
+      'Browser fallback sentence.',
+    ])
     await expect(page.getByTestId('voice-notice')).toContainText(
       'Speaker offline — used browser voice',
     )
-    await expect.poll(() => spoken(page)).toEqual(['Browser fallback sentence.'])
+    await expect
+      .poll(() => spoken(page))
+      .toEqual(['Rejected by receiver.', 'Browser fallback sentence.'])
 
     failSynthesis = true
     const synthesisClaim = fallbackResponse(page)
@@ -455,8 +460,12 @@ test('persisted partial failure claims only untouched clips; synthesis failure e
     )
     await expect
       .poll(() => spoken(page))
-      .toEqual(['Browser fallback sentence.', 'Synthesis fallback sentence.'])
-    expect(playAttempts).toBe(2)
+      .toEqual([
+        'Rejected by receiver.',
+        'Browser fallback sentence.',
+        'Synthesis fallback sentence.',
+      ])
+    expect(playAttempts).toBe(4)
     expect(legacyPosts).toEqual([])
   } finally {
     await request.delete(`/api/audio-outputs/${speaker.id}`, { headers: auth.headers })
@@ -598,7 +607,7 @@ test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', asy
     expect(await spoken(page)).toEqual([])
 
     // Firmware accepts first clip, then returns 503 without queueing second.
-    // Attempted clips are never replayed; only untouched third clip falls back.
+    // PeckBoard retries the rejected clip, then uses browser fallback for it and later clips.
     received.length = 0
     playAttempts = 0
     busyAfter = 1
@@ -611,19 +620,22 @@ test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', asy
       'Speaker offline — used browser voice',
       { timeout: 30_000 },
     )
-    await expect.poll(() => spoken(page)).toEqual(['Only browser should say this.'])
+    await expect
+      .poll(() => spoken(page))
+      .toEqual(['Rejected by receiver.', 'Only browser should say this.'])
     expect(received).toHaveLength(1)
     const partial = await persistedOutcome(request, auth, 'Accepted on speaker.')
-    expect(partial).toMatchObject({ played: false, played_clips: 1, ambiguous_clips: 1 })
+    expect(partial).toMatchObject({ played: false, played_clips: 1, ambiguous_clips: 0 })
     expect(partial.clips).toEqual([
       'Accepted on speaker.',
       'Rejected by receiver.',
       'Only browser should say this.',
     ])
     await expectFallback(request, auth, partial, await partialClaim, [
+      'Rejected by receiver.',
       'Only browser should say this.',
     ])
-    expect(playAttempts).toBe(2)
+    expect(playAttempts).toBe(4)
 
     received.length = 0
     receiver.closeAllConnections()
@@ -633,7 +645,7 @@ test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', asy
     await voiceTypeInput(page).press('Enter')
     await expect
       .poll(() => spoken(page), { timeout: 30_000 })
-      .toEqual(['Only browser should say this.', 'Entire offline reply.'])
+      .toEqual(['Rejected by receiver.', 'Only browser should say this.', 'Entire offline reply.'])
     const offline = await persistedOutcome(request, auth, 'Entire offline reply.')
     expect(offline).toMatchObject({ played: false, played_clips: 0, ambiguous_clips: 0 })
     await expectFallback(request, auth, offline, await offlineClaim, ['Entire offline reply.'])

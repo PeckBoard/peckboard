@@ -17,8 +17,8 @@ Configure `http://host:port/play` (`http_wav`). Firmware must:
   RIFF/WAVE: PCM format 1, signed 16-bit little-endian, mono.
 - Return **200** only after accepting clip into ordered playback queue.
   Play clips in arrival order. Do not wait for playback to finish before replying.
-- Return **503** when busy and clip was **not** accepted. PeckBoard stops
-  that reply's network playback after an error. It does not retry sent clips.
+- Return **503** when busy and clip was **not** accepted. PeckBoard retries the
+  clip twice after brief waits, then stops that reply's network playback.
 - Answer `GET /status` with `Content-Type: application/json` and
   `{"ok":true,"ready":true}`. Return `ready:false`, `ok:false`, or 503
   when unavailable. Keep status body under 16 KiB.
@@ -52,10 +52,11 @@ Assistant replies start server playback after the reply is saved, even with no
 browser open. Browsers wait for the saved result; only one browser can claim
 fallback speech for that reply. Reconnecting or retrying a claim does not replay it.
 If transport fails, browser speaks only clips the server knows were unsent.
-Attempted HTTP clips (including non-success responses such as 503) and TCP clips
+Attempted HTTP clips with a lost acknowledgment or a non-503 error and TCP clips
 with a partial write may have reached the speaker, so browser does not repeat them.
-Connection refusal and later untouched clips can still fall back. Speech synthesis
-unavailability also falls back to browser voice.
+A 503 explicitly rejects its clip; after retries, that clip and later untouched clips
+can fall back. Connection refusal also permits full fallback. Speech synthesis
+unavailability falls back to browser voice.
 
 ## Network Access
 
