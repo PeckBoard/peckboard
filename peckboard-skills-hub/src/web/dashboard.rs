@@ -575,6 +575,17 @@ fn page(hub: &Hub, headers: &HeaderMap, uri: &Uri, part: Part) -> ApiResult<Resp
     };
     let key = s.public_key.clone();
     let key_id = s.key_id.clone();
+    // Read the session's results before the feed so the browser can ignore
+    // replayed results without missing one that arrived during rendering.
+    let action_states = (part == Part::Activity).then(|| {
+        let states: std::collections::HashMap<_, _> = hub
+            .live
+            .session_results(&s.session_id)
+            .into_iter()
+            .map(|result| (result.id, result.status))
+            .collect();
+        esc(&serde_json::json!(states).to_string())
+    });
     let mine = gather(hub, &key)?;
     let server = mine
         .snap
@@ -647,12 +658,17 @@ fn page(hub: &Hub, headers: &HeaderMap, uri: &Uri, part: Part) -> ApiResult<Resp
         Part::Memory => memory_pane(&ctx, &mine, &server),
         Part::Teams => teams_pane(&ctx, &mine),
         Part::Published => published_pane(&ctx, &mine, &server),
-        Part::Activity => activity_pane(&mine, &server),
+        Part::Activity => {
+            activity_pane(&mine, &server, action_states.as_deref().unwrap_or_default())
+        }
     };
+    // The snapshot this page was built from: the script compares it with the
+    // first one the socket brings and reloads when a newer one came between.
     let body = format!(
-        r#"<div class="w"><div class="dash">{side}<section data-live-topic="dashboard" data-live-part="{slug}" aria-label="{label}">{pane}</section></div></div>"#,
+        r#"<div class="w"><div class="dash">{side}<section data-live-topic="dashboard" data-live-part="{slug}" data-live-snapshot="{rendered}" aria-label="{label}">{pane}</section></div></div>"#,
         slug = part.slug(),
         label = part.label(),
+        rendered = esc(mine.snap.as_ref().map_or("", |s| s.generated_at.as_str())),
     );
     let title = match part {
         Part::Overview => "My PeckBoard".to_string(),
@@ -1234,7 +1250,7 @@ fn memory_pane(ctx: &Ctx, mine: &Mine, server: &str) -> String {
     format!("{head}{note}{table}")
 }
 
-fn activity_pane(mine: &Mine, server: &str) -> String {
+fn activity_pane(mine: &Mine, server: &str, action_states: &str) -> String {
     let head = ph(
         "Activity",
         &format!(
@@ -1244,7 +1260,7 @@ fn activity_pane(mine: &Mine, server: &str) -> String {
         "",
     );
     format!(
-        r#"{head}<div data-live-part="activity">{}</div>"#,
+        r#"{head}<div data-live-action-states="{action_states}">{}</div>"#,
         feed(&mine.activity, 30)
     )
 }

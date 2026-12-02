@@ -331,9 +331,10 @@ async fn approve(
     State(state): State<Arc<AppState>>,
     Path((id, request)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let team = teams::approve_request(&state.db, &state.config.data_dir, &id, &request)
-        .await
-        .map_err(api_err)?;
+    let team = teams::approve_request(&state.db, &state.config.data_dir, &id, &request).await;
+    // The website dashboard lists open requests from this cache.
+    crate::service::website::requests::refresh_joins(&state).await;
+    let team = team.map_err(api_err)?;
     changed(&state);
     Ok::<_, ApiError>(Json(team))
 }
@@ -342,9 +343,9 @@ async fn reject(
     State(state): State<Arc<AppState>>,
     Path((id, request)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    teams::reject_request(&state.db, &state.config.data_dir, &id, &request)
-        .await
-        .map_err(api_err)?;
+    let r = teams::reject_request(&state.db, &state.config.data_dir, &id, &request).await;
+    crate::service::website::requests::refresh_joins(&state).await;
+    r.map_err(api_err)?;
     changed(&state);
     Ok::<_, ApiError>(StatusCode::NO_CONTENT)
 }

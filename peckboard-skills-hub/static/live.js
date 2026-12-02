@@ -15,6 +15,7 @@
   var pending = {}; // action id -> form, until a final result
   var baseline = null; // the dashboard this page was shown with
   var stale = false; // a reload is wanted
+  var actionStates = null; // Activity results already rendered or seen
   var answeredAt = 0; // when an action last got its final answer
   var RESULT_HOLD_MS = 2000;
 
@@ -250,11 +251,15 @@
     all("[data-live-join]").forEach(function (el) {
       if (el.getAttribute("data-live-join") === requestId) el.hidden = true;
     });
-    // The team page's waiting line (one per team: a key has one open request).
+    // A prior answer for this team may be replayed after a new request.
     var changed = false;
     all('[data-live-topic="join_request"][data-live-team]').forEach(
       function (el) {
-        if (el.getAttribute("data-live-team") !== teamId) return;
+        if (
+          el.getAttribute("data-live-team") !== teamId ||
+          el.getAttribute("data-live-request") !== requestId
+        )
+          return;
         if (JOIN_WORDS[state]) {
           el.classList.remove("state-pending");
           setText(el, JOIN_WORDS[state]);
@@ -279,8 +284,8 @@
 
   function applyDashboard(server, snapshot) {
     applyPresence(server);
-    if (!snapshot || !document.querySelector('[data-live-topic="dashboard"]'))
-      return;
+    var section = document.querySelector('[data-live-topic="dashboard"]');
+    if (!snapshot || !section) return;
     // What the page shows is built from the snapshot; the time it was made
     // and the confirmations counter do not change it.
     var shape = JSON.stringify([
@@ -292,8 +297,14 @@
     ]);
     if (baseline === null) {
       baseline = shape;
-      // Rendered before any snapshot had arrived.
-      if (document.querySelector("[data-live-hide-when-snapshot]")) refresh();
+      // Rendered before any snapshot had arrived, or from an older one than
+      // the socket brought first (a newer one came between page and socket).
+      var rendered = section.getAttribute("data-live-snapshot") || "";
+      if (
+        document.querySelector("[data-live-hide-when-snapshot]") ||
+        (rendered && rendered !== snapshot.generated_at)
+      )
+        refresh();
     } else if (shape !== baseline) {
       refresh();
     }
@@ -377,6 +388,15 @@
         break;
       case "action":
         applyResult(event.result);
+        // The socket and poll both replay past results.
+        var activity = document.querySelector("[data-live-action-states]");
+        if (!activity) break;
+        if (actionStates === null)
+          actionStates = JSON.parse(activity.getAttribute("data-live-action-states"));
+        if (actionStates[event.result.id] !== event.result.status) {
+          actionStates[event.result.id] = event.result.status;
+          refresh();
+        }
         break;
     }
   }

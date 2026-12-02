@@ -248,6 +248,10 @@ async fn run(
 }
 
 async fn team_done(state: &AppState, r: Result<String, TeamError>) -> Outcome {
+    // Success or not ("not found" means the list was stale), re-read the
+    // open join requests: the dashboard's list is built from them, and an
+    // answered row left there would be offered again.
+    super::requests::refresh_joins(state).await;
     match r {
         Ok(message) => {
             super::to_admins(state, TEAM_CHANGED_EVENT, json!({})).await;
@@ -749,5 +753,25 @@ pub async fn summary(state: &AppState, action: &WebAction) -> String {
             member_name(state, &p.team_id, &p.member_key).await,
             team_name(state, &p.team_id).await
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_team_answer_drops_answered_requests_from_the_dashboard_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let rt = super::super::runtime(&state.config.data_dir);
+        // A request this server no longer has (answered meanwhile).
+        *rt.joins.lock().unwrap() = vec![json!({"team_id": "t1", "request_id": "old"})];
+        let out = team_done(&state, Ok("Join request declined.".into())).await;
+        assert_eq!(out.status, ActionStatus::Done);
+        assert!(
+            rt.joins.lock().unwrap().is_empty(),
+            "the stale request stayed listed"
+        );
     }
 }

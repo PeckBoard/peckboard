@@ -751,6 +751,12 @@ async fn website_actions_show_in_the_activity_pane_with_escaped_server_text() {
     .await;
     let (_, _, page) = t.get("/web/me/activity", &browser.session).await;
     assert!(page.contains("Could not rename an assistant"), "{page}");
+    assert!(
+        page.contains(&format!(
+            r#"data-live-action-states="{{&quot;{id}&quot;:&quot;failed&quot;}}""#
+        )),
+        "{page}"
+    );
     assert!(page.contains("&lt;script&gt;alert(1)"), "{page}");
     assert!(!page.contains("<script>alert(1)"), "{page}");
     assert!(!page.contains("sent, no answer yet"), "{page}");

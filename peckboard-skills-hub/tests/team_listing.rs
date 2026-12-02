@@ -553,6 +553,12 @@ async fn request_to_join_reaches_the_owners_and_can_be_approved() {
     assert_eq!(request["proof"], Value::Null);
     assert_eq!(request["invite_id"], Value::Null);
     let request_id = request["request_id"].as_str().unwrap().to_string();
+    assert!(
+        page.contains(&format!(
+            r#"data-live-topic="join_request" data-live-team="{id}" data-live-request="{request_id}""#
+        )),
+        "{page}"
+    );
 
     let (_, v) = t
         .signed(&asker, "GET", "/api/teams/my-requests", None)

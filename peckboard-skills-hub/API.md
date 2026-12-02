@@ -751,7 +751,8 @@ data-live-request="<pending id or empty>">` with a `<span data-live-text>`.
 **Teams**: `/` on `team.` lists the publicly listed teams (search with
 `?q=`), each card opening `/t/<team id or slug>` (see [Public
 Listing](#public-listing)), where Request to join is. A pending request's
-state line carries `data-live-topic="join_request" data-live-team="<id>"`.
+state line carries `data-live-topic="join_request"`, `data-live-team="<team id>"`
+and `data-live-request="<request id>"`.
 
 **My PeckBoard** (signed in; a sign-in prompt otherwise): `/web/me`
 (overview: status, counts, recent activity) and `/web/me/skills`,
@@ -1077,20 +1078,24 @@ the page has `data-live-server`, `data-live-topic` or `data-live-action`.
   inside, and writes "Connected" / "Not connected" into `[data-live-text]`.
 - `[data-live-topic="login"]`: the code page. A `login` event that is not
   `pending` loads `/web/login`.
-- `[data-live-topic="dashboard"]`: a dashboard page. When the snapshot's
-  content changes (or one arrives on a page showing
-  `data-live-hide-when-snapshot`) the page is reloaded: never while an
-  action is unanswered, a form is open or a field has focus, and at most
-  once per 10 s.
+- `[data-live-topic="dashboard"]`: a dashboard page. The page reloads when
+  the snapshot content changes or the first live snapshot is newer than
+  `data-live-snapshot`, the timestamp used to render the page. It also
+  reloads when the first snapshot fills a page showing
+  `data-live-hide-when-snapshot`. Reloads wait for unanswered actions,
+  open forms and focused fields, and run at most once per 10 s.
+- `[data-live-action-states]`: the Activity pane's rendered action IDs
+  and statuses. A new result reloads the page using the dashboard rules.
+  The initial socket and fallback poll can replay results already shown.
 - `[data-live-topic="install_request"][data-live-request=<id>]`: with
   `data-live-state` (the request pages) a different state reloads; without
   it (a status line) the state is written into `[data-live-text]` and the
   classes `pend` / `ok` follow.
 - `[data-live-join=<request id>]`: hidden once that join request is
   answered.
-- `[data-live-topic="join_request"][data-live-team=<team id>]`: a team
-  page's waiting line. When this key's join request in that team is
-  `approved` / `rejected` the state is written into `[data-live-text]`,
+- `[data-live-topic="join_request"][data-live-team][data-live-request]`: a
+  team page's waiting line. When this exact join request is `approved` or
+  `rejected` the state is written into `[data-live-text]`,
   class `state-pending` is removed and the page reloads (same rules as
   the dashboard).
 - `form[data-live-action=<kind>]` with a `csrf` field, one field per

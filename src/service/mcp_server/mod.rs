@@ -53,6 +53,34 @@ impl Default for McpToolRegistry {
     }
 }
 
+/// Skill tools that only read; every other skill tool can change the
+/// dashboard's skills, memory items or an assistant's skills.
+const SKILL_READ_TOOLS: &[&str] = &[
+    "skill_list",
+    "skill_search",
+    "skill_get",
+    "skill_group_list",
+    "session_get_skills",
+    "skill_source_list",
+    "team_memory_list",
+    "team_memory_get",
+    "skill_read",
+    "skill_history",
+    "skill_diff",
+    "skill_merge_request_list",
+    "skill_merge_request_get",
+];
+
+/// Whether a successful call of `tool` can change the website dashboard
+/// (skills and memory items, an assistant's skill and note counts).
+fn changes_dashboard(tool: &str) -> bool {
+    matches!(
+        tool,
+        "memory_add" | "memory_update" | "memory_remove" | "memory_compact"
+    ) || handlers::HUB_TOOL_NAMES.contains(&tool)
+        || (handlers::SKILL_TOOL_NAMES.contains(&tool) && !SKILL_READ_TOOLS.contains(&tool))
+}
+
 impl McpToolRegistry {
     pub fn new() -> Self {
         McpToolRegistry {
@@ -67,8 +95,27 @@ impl McpToolRegistry {
         &self.tools
     }
 
-    /// Dispatch a tool call to the appropriate handler.
+    /// Dispatch a tool call to the appropriate handler. A successful write
+    /// to what the website dashboard shows (skills, an assistant's skills or
+    /// notes) marks it dirty, so the website sees it at once and not at the
+    /// next recheck: these writes send no `skills-changed` event.
     pub async fn handle_tool_call(
+        &self,
+        tool_name: &str,
+        args: Value,
+        ctx: &ToolCallContext,
+    ) -> anyhow::Result<Value> {
+        let out = self.dispatch_tool_call(tool_name, args, ctx).await;
+        if out.is_ok()
+            && changes_dashboard(tool_name)
+            && let Some(dir) = ctx.data_dir.as_deref().or_else(|| ctx.db.data_dir())
+        {
+            crate::service::website::runtime(dir).mark_dirty();
+        }
+        out
+    }
+
+    async fn dispatch_tool_call(
         &self,
         tool_name: &str,
         args: Value,
@@ -1050,6 +1097,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read["content"].as_str(), Some("hello"));
+    }
+
+    /// An agent's write through MCP (no `skills-changed` event, no HTTP
+    /// route) still marks the website dashboard dirty; a read or a failed
+    /// call does not.
+    #[tokio::test]
+    async fn an_mcp_write_marks_the_website_dashboard_dirty() {
+        use crate::db::models::{NewFolder, NewSession};
+
+        let registry = McpToolRegistry::new();
+        let db = Arc::new(crate::db::Db::in_memory().unwrap());
+        let ts = chrono::Utc::now().to_rfc3339();
+        let tmp = tempfile::tempdir().unwrap();
+        db.create_folder(NewFolder {
+            id: "f1".into(),
+            name: "Folder".into(),
+            path: "/tmp/f".into(),
+            created_at: ts.clone(),
+        })
+        .await
+        .unwrap();
+        db.create_session(NewSession {
+            id: "s1".into(),
+            name: "voice".into(),
+            folder_id: "f1".into(),
+            created_at: ts.clone(),
+            last_activity: ts.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ctx = ToolCallContext {
+            session_id: "s1".into(),
+            project_id: None,
+            card_id: None,
+            db,
+            broadcaster: crate::ws::broadcaster::Broadcaster::new(),
+            provider_registry: None,
+            data_dir: Some(tmp.path().to_path_buf()),
+            folder_id: "f1".into(),
+            device_registry: None,
+            background: None,
+        };
+        let mut seen = crate::service::website::runtime(tmp.path()).changes();
+        seen.mark_unchanged();
+
+        registry
+            .handle_tool_call("memory_list", serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+        assert!(!seen.has_changed().unwrap(), "a read marked it");
+        let _ = registry
+            .handle_tool_call("memory_add", serde_json::json!({}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(!seen.has_changed().unwrap(), "a failed write marked it");
+        registry
+            .handle_tool_call("memory_add", serde_json::json!({ "content": "n" }), &ctx)
+            .await
+            .unwrap();
+        assert!(seen.has_changed().unwrap(), "a note write did not mark it");
+
+        // Skill tools: writes count, reads do not.
+        seen.mark_unchanged();
+        registry
+            .handle_tool_call("skill_list", serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+        assert!(!seen.has_changed().unwrap(), "a skill read marked it");
+        registry
+            .handle_tool_call(
+                "skill_create",
+                serde_json::json!({ "name": "dashboard-scratch", "body": "Write a summary." }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(seen.has_changed().unwrap(), "a skill write did not mark it");
+        assert!(changes_dashboard("skill_create"));
+        assert!(changes_dashboard("session_set_skills"));
+        assert!(changes_dashboard("team_memory_add"));
+        assert!(!changes_dashboard("skill_list"));
+        assert!(!changes_dashboard("skill_read"));
+        assert!(!changes_dashboard("write_report"));
+        for t in SKILL_READ_TOOLS {
+            assert!(
+                handlers::SKILL_TOOL_NAMES.contains(t),
+                "{t} is not a skill tool"
+            );
+        }
     }
 
     #[tokio::test]

@@ -100,6 +100,7 @@ pub fn request_host(headers: &HeaderMap, uri: &Uri) -> String {
 
 /// Who is signed in on this host.
 pub struct SignedIn {
+    pub(super) session_id: String,
     pub handle: String,
     pub key_id: String,
     pub csrf: String,
@@ -203,7 +204,8 @@ pub fn ctx(hub: &Hub, headers: &HeaderMap, uri: &Uri, forced: Option<Site>) -> A
             handle: hub.store().handle(&s.public_key)?,
             key_id: crate::auth::key_id(&s.public_key),
             csrf: s.csrf(),
-            public_key: s.public_key.clone(),
+            session_id: s.id,
+            public_key: s.public_key,
         }),
         None => None,
     };

@@ -107,7 +107,7 @@ fn not_listed(ctx: &Ctx) -> Response {
 enum Standing {
     SignedOut,
     Member,
-    Waiting { code: String },
+    Waiting { id: String, code: String },
     CanAsk,
 }
 
@@ -137,12 +137,15 @@ pub async fn team_page(
         let standing = match &ctx.signed_in {
             None => Standing::SignedOut,
             Some(s) if state.role_of(&s.public_key).is_some() => Standing::Member,
-            Some(s) if listing::has_open_request(store.conn(), &public.team_id, &s.public_key)? => {
-                Standing::Waiting {
-                    code: public_request_code(&public.team_id, &s.public_key),
+            Some(s) => {
+                match listing::open_request_id(store.conn(), &public.team_id, &s.public_key)? {
+                    Some(id) => Standing::Waiting {
+                        id,
+                        code: public_request_code(&public.team_id, &s.public_key),
+                    },
+                    None => Standing::CanAsk,
                 }
             }
-            Some(_) => Standing::CanAsk,
         };
         (public, standing)
     };
@@ -150,9 +153,10 @@ pub async fn team_page(
         (Standing::Member, _) => {
             r#"<p class="state">Your PeckBoard is already in this team.</p>"#.to_string()
         }
-        (Standing::Waiting { code }, _) => format!(
-            r#"<p class="state state-pending" role="status" data-live-topic="join_request" data-live-team="{team}"><span data-live-text>Waiting for an owner to answer.</span></p><p>The owners see your request in their PeckBoard. If you know one of them, read them this code so they can tell it is you:</p><p class="code request-code" aria-label="Your request code">{code}</p>"#,
+        (Standing::Waiting { id, code }, _) => format!(
+            r#"<p class="state state-pending" role="status" data-live-topic="join_request" data-live-team="{team}" data-live-request="{id}"><span data-live-text>Waiting for an owner to answer.</span></p><p>The owners see your request in their PeckBoard. If you know one of them, read them this code so they can tell it is you:</p><p class="code request-code" aria-label="Your request code">{code}</p>"#,
             team = esc(&public.team_id),
+            id = esc(id),
             code = esc(code)
         ),
         (Standing::CanAsk, Some(s)) => format!(

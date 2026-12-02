@@ -187,15 +187,21 @@ pub(crate) fn expire_public_requests(conn: &Connection) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Has `key` an open request from the public page for this team?
-pub fn has_open_request(conn: &Connection, team_id: &str, key: &str) -> rusqlite::Result<bool> {
+/// The open request from the public page for this key and team, if any.
+pub(crate) fn open_request_id(
+    conn: &Connection,
+    team_id: &str,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
     expire_public_requests(conn)?;
     conn.query_row(
-        "SELECT COUNT(*) > 0 FROM team_join_requests
-         WHERE team_id = ?1 AND public_key = ?2 AND source = ?3 AND state = 'pending'",
+        "SELECT id FROM team_join_requests
+         WHERE team_id = ?1 AND public_key = ?2 AND source = ?3 AND state = 'pending'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
         params![team_id, key, SOURCE_PUBLIC],
         |r| r.get(0),
     )
+    .optional()
 }
 
 /// How asking to join from the public page went.
@@ -225,7 +231,7 @@ pub fn ask_to_join(
     if team.role_of(key).is_some() {
         return Ok(Asked::AlreadyMember);
     }
-    if has_open_request(conn, &team.id, key)? {
+    if open_request_id(conn, &team.id, key)?.is_some() {
         return Ok(Asked::Waiting);
     }
     let open = |column: &str, value: &str| -> rusqlite::Result<i64> {

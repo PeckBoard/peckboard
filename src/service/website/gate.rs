@@ -956,4 +956,61 @@ mod tests {
             .collect();
         assert_eq!(ids, ["newest", "fresh"]);
     }
+
+    #[tokio::test]
+    async fn finish_retries_a_failed_outcome_write_with_the_least_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let now = chrono::Utc::now().timestamp();
+        let sql = async |q: &'static str| {
+            state
+                .db
+                .with_conn(move |conn| {
+                    use diesel::RunQueryDsl;
+                    diesel::sql_query(q).execute(conn)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        };
+        let done = || Outcome {
+            status: ActionStatus::Done,
+            code: None,
+            message: "Renamed.".into(),
+            undo: None,
+        };
+
+        // Only the fallback write (code `internal`) gets through.
+        sql(
+            "CREATE TRIGGER no_outcome BEFORE UPDATE ON website_actions \
+             WHEN NEW.code IS NOT 'internal' BEGIN SELECT RAISE(ABORT, 'disk says no'); END",
+        )
+        .await;
+        let mut row = held_row("r1", "running", now);
+        assert!(state.db.insert_website_action(row.clone()).await.unwrap());
+        let out = finish(&state, &mut row, done()).await;
+        assert_eq!(out.status, ActionStatus::Done, "the action itself ran");
+        let stored = state.db.website_action("r1").await.unwrap().unwrap();
+        assert_eq!(
+            (stored.status.as_str(), stored.code.as_deref()),
+            ("failed", Some("internal"))
+        );
+        assert_eq!(
+            (row.status.as_str(), row.code.as_deref()),
+            ("failed", Some("internal"))
+        );
+
+        // Both writes fail: the row stays running, nothing panics.
+        sql("DROP TRIGGER no_outcome").await;
+        sql(
+            "CREATE TRIGGER no_outcome BEFORE UPDATE ON website_actions \
+             BEGIN SELECT RAISE(ABORT, 'disk says no'); END",
+        )
+        .await;
+        let mut row = held_row("r2", "running", now);
+        assert!(state.db.insert_website_action(row.clone()).await.unwrap());
+        finish(&state, &mut row, done()).await;
+        let stored = state.db.website_action("r2").await.unwrap().unwrap();
+        assert_eq!(stored.status, "running");
+    }
 }

@@ -49,8 +49,9 @@ pub fn add_login(state: &AppState, login: PendingLogin) {
 
 /// Read the open join requests of every team this server manages. A team
 /// that can't be read keeps what it had. Tells open pages when the list
-/// changed.
-pub async fn refresh_joins(state: &Arc<AppState>) {
+/// changed. Call it after anything that answers a request (here or on the
+/// website): the dashboard's request list is built from this one.
+pub async fn refresh_joins(state: &AppState) {
     let rows = match state.db.list_teams().await {
         Ok(rows) => rows,
         Err(e) => {
