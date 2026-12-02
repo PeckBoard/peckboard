@@ -28,6 +28,9 @@ import PublishAssistantWizard from './PublishAssistantWizard'
 import { useAuthStore } from '../../store/auth'
 import { useSpeakersStore } from '../../store/speakers'
 
+const MIN_SPEECH_RATE = 0.5
+const MAX_SPEECH_RATE = 2
+const DEFAULT_SPEECH_RATE = 1
 const MAX_NAME = 24
 const MAX_JOB = 4000
 
@@ -129,6 +132,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   )
   const [job, setJob] = useState(assistant?.job ?? startFrom?.job ?? '')
   const [voice, setVoice] = useState(assistant?.voice ?? '')
+  const [speechRate, setSpeechRate] = useState(assistant?.speech_rate ?? DEFAULT_SPEECH_RATE)
   const [color, setColor] = useState(
     assistant?.color ?? startFrom?.color ?? ASSISTANT_COLORS[0].value,
   )
@@ -244,7 +248,8 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
     setPreviewError('')
     engine.speak(`Hi, I'm ${name.trim() || 'your assistant'}.`, {
       voiceURI: voice || prefs.voiceURI,
-      rate: prefs.rate,
+      rate: speechRate,
+      serverRate: speechRate,
       pitch: prefs.pitch,
       onError: (code) =>
         setPreviewError(
@@ -267,6 +272,7 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       name: name.trim(),
       job: job.trim(),
       voice: voice || null,
+      speech_rate: speechRate,
       ...(admin ? { audio_output_id: selectedOutput || null } : {}),
       color,
       ...(assistant ? {} : { template, ...(fromPreset ? { from_preset: fromPreset } : {}) }),
@@ -575,6 +581,30 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
             <FieldError message={previewError} testId="assistant-voice-error" />
           </div>
 
+          <div className="form-field">
+            <label className="form-label" htmlFor="assistant-speech-rate">
+              Speech rate
+            </label>
+            <div className="assistant-voice-row">
+              <input
+                id="assistant-speech-rate"
+                type="range"
+                className="voice-settings-slider"
+                min={MIN_SPEECH_RATE}
+                max={MAX_SPEECH_RATE}
+                step={0.1}
+                value={speechRate}
+                onChange={(e) => setSpeechRate(Number(e.target.value))}
+                data-testid="assistant-speech-rate"
+              />
+              <output htmlFor="assistant-speech-rate" data-testid="assistant-speech-rate-value">
+                {speechRate.toFixed(1)}×
+              </output>
+            </div>
+            <p className="form-hint">
+              Used by this assistant in the browser and on network speakers.
+            </p>
+          </div>
           {admin && (
             <div className="form-field">
               <label className="form-label" htmlFor="assistant-audio-output">

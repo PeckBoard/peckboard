@@ -1621,7 +1621,7 @@ pub struct AudioOutput {
 /// voice id (`None` = the browser's chosen voice); `session_id` is the
 /// voice session holding its conversation, `None` until first opened.
 /// Exactly one row `is_default`: who answers when no name is said.
-#[derive(Queryable, Selectable, Insertable, Serialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Queryable, Selectable, Insertable, Serialize, Debug, Clone, PartialEq)]
 #[diesel(table_name = assistants)]
 pub struct Assistant {
     pub id: String,
@@ -1644,6 +1644,7 @@ pub struct Assistant {
     /// ...and the version installed.
     pub origin_version: Option<String>,
     pub audio_output_id: Option<String>,
+    pub speech_rate: f64,
 }
 
 /// One entry of the voice Assistant's temporary memory

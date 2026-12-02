@@ -24,8 +24,11 @@ pub const MAX_ASSISTANT_JOB_CHARS: usize = 4000;
 /// Most assistants one server may have. Each is a live session.
 pub const MAX_ASSISTANTS: usize = 8;
 
+pub const DEFAULT_SPEECH_RATE: f64 = 1.0;
+pub const MIN_SPEECH_RATE: f64 = 0.5;
+pub const MAX_SPEECH_RATE: f64 = 2.0;
 /// What a new assistant is created from.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct NewAssistant {
     pub name: String,
     pub job: String,
@@ -33,6 +36,21 @@ pub struct NewAssistant {
     pub color: Option<String>,
     pub icon: Option<String>,
     pub template: Option<String>,
+    pub speech_rate: f64,
+}
+
+impl Default for NewAssistant {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            job: String::new(),
+            voice: None,
+            color: None,
+            icon: None,
+            template: None,
+            speech_rate: DEFAULT_SPEECH_RATE,
+        }
+    }
 }
 
 /// A change to an assistant: `None` leaves a field alone; for the nullable
@@ -45,6 +63,7 @@ pub struct AssistantPatch {
     pub color: Option<Option<String>>,
     pub icon: Option<Option<String>>,
     pub position: Option<i32>,
+    pub speech_rate: Option<f64>,
 }
 /// Why an assistant write was refused. The routes map each kind to a status
 /// and pass [`AssistantError::code`] on, so the UI can put the message under
@@ -247,6 +266,15 @@ fn validate_job(raw: &str) -> Result<String, AssistantError> {
     Ok(job.to_string())
 }
 
+fn validate_speech_rate(rate: f64) -> Result<f64, AssistantError> {
+    if rate.is_finite() && (MIN_SPEECH_RATE..=MAX_SPEECH_RATE).contains(&rate) {
+        Ok(rate)
+    } else {
+        Err(AssistantError::Invalid(format!(
+            "speech rate must be between {MIN_SPEECH_RATE} and {MAX_SPEECH_RATE}"
+        )))
+    }
+}
 /// Trimmed, with blank meaning "not set".
 fn clean(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -318,6 +346,7 @@ fn ensure_default(conn: &mut SqliteConnection) -> anyhow::Result<()> {
             origin_slug: None,
             origin_version: None,
             audio_output_id: None,
+            speech_rate: DEFAULT_SPEECH_RATE,
         })
         .execute(conn)?;
     Ok(())
@@ -399,6 +428,7 @@ impl Db {
         origin: Option<(Option<String>, String, String)>,
     ) -> Result<Assistant, AssistantError> {
         let name = validate_name(&new.name)?;
+        let speech_rate = validate_speech_rate(new.speech_rate)?;
         let job = validate_job(&new.job)?;
         self.with_conn(move |conn| {
             Ok(conn.transaction::<_, AssistantError, _>(|conn| {
@@ -428,6 +458,7 @@ impl Db {
                     origin_slug: origin.as_ref().map(|o| o.1.clone()),
                     origin_version: origin.as_ref().map(|o| o.2.clone()),
                     audio_output_id: None,
+                    speech_rate,
                 };
                 diesel::insert_into(assistants::table)
                     .values(&row)
@@ -508,6 +539,7 @@ impl Db {
         id: &str,
         patch: AssistantPatch,
     ) -> Result<Option<Assistant>, AssistantError> {
+        let speech_rate = patch.speech_rate.map(validate_speech_rate).transpose()?;
         let name = patch.name.as_deref().map(validate_name).transpose()?;
         let job = patch.job.as_deref().map(validate_job).transpose()?;
         let id = id.to_string();
@@ -537,6 +569,9 @@ impl Db {
                 if let Some(position) = patch.position {
                     row.position = position;
                 }
+                if let Some(speech_rate) = speech_rate {
+                    row.speech_rate = speech_rate;
+                }
                 row.updated_at = now();
                 diesel::update(assistants::table.find(&id))
                     .set((
@@ -546,6 +581,7 @@ impl Db {
                         assistants::color.eq(&row.color),
                         assistants::icon.eq(&row.icon),
                         assistants::position.eq(row.position),
+                        assistants::speech_rate.eq(row.speech_rate),
                         assistants::updated_at.eq(&row.updated_at),
                     ))
                     .execute(conn)?;
@@ -701,6 +737,7 @@ mod tests {
                 name: "  Nova   Prime ".into(),
                 job: " Reviews pull requests. ".into(),
                 voice: Some("kokoro:af_heart".into()),
+                speech_rate: 1.35,
                 color: Some(" ".into()),
                 ..Default::default()
             })
@@ -709,6 +746,7 @@ mod tests {
         assert_eq!(nova.name, "Nova Prime");
         assert_eq!(nova.job, "Reviews pull requests.");
         assert_eq!(nova.color, None);
+        assert_eq!(nova.speech_rate, 1.35);
         assert!(!nova.is_default && nova.position > first.position);
 
         // Names: unique ignoring case, speakable.
@@ -737,6 +775,7 @@ mod tests {
             .update_assistant(
                 &nova.id,
                 AssistantPatch {
+                    speech_rate: Some(1.6),
                     name: Some("NOVA prime".into()),
                     voice: Some(None),
                     ..Default::default()
@@ -746,6 +785,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(renamed.name, "NOVA prime");
+        assert_eq!(renamed.speech_rate, 1.6);
+        assert!(matches!(
+            db.update_assistant(
+                &nova.id,
+                AssistantPatch {
+                    speech_rate: Some(MAX_SPEECH_RATE + 0.1),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(AssistantError::Invalid(_))
+        ));
         assert_eq!(renamed.voice, None);
         assert_eq!(renamed.job, "Reviews pull requests.");
         assert!(
@@ -850,6 +901,7 @@ mod tests {
             origin_slug: None,
             origin_version: None,
             audio_output_id: None,
+            speech_rate: DEFAULT_SPEECH_RATE,
         };
         let rows = vec![old("old-team", "Team"), old("old-zoe", "Zoë")];
         db.with_conn(move |conn| {

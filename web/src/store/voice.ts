@@ -174,6 +174,8 @@ export interface AssistantInfo {
   job: string
   /** TTS voice id; `null` = this browser's chosen voice. */
   voice: string | null
+  /** Durable assistant rate; absent only when connected to an older server. */
+  speech_rate?: number
   color: string | null
   icon: string | null
   template: string | null
@@ -219,6 +221,7 @@ export interface AssistantDraft {
   name: string
   job: string
   voice: string | null
+  speech_rate: number
   color: string | null
   template?: string | null
   /** The preset the form was filled from, so later versions are offered. */
@@ -543,6 +546,10 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     if (browserFallback) return isServerVoice(prefs.voiceURI) ? '' : prefs.voiceURI
     return assistants.find((a) => a.id === assistantId)?.voice || prefs.voiceURI
   }
+  const activeSpeechRate = () => {
+    const { assistants, assistantId, prefs } = get()
+    return assistants.find((a) => a.id === assistantId)?.speech_rate ?? prefs.rate
+  }
   const refreshStatus = () => {
     const status: VoiceStatus = speakingNow
       ? 'speaking'
@@ -719,7 +726,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     pauseAllMedia()
     engine().speak(next, {
       voiceURI: activeVoice(),
-      rate: prefs.rate,
+      rate: activeSpeechRate(),
+      serverRate: activeSpeechRate(),
       pitch: prefs.pitch,
       onStart: () => {
         if (gen !== speakGen) return
@@ -748,7 +756,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     const { prefs } = get()
     engine().prefetch?.(head, {
       voiceURI: activeVoice(),
-      rate: prefs.rate,
+      rate: activeSpeechRate(),
+      serverRate: activeSpeechRate(),
       pitch: prefs.pitch,
       onEnd: () => {},
     })

@@ -29,7 +29,9 @@ use super::{
     guard, memory_items, missing, remote_index, row_kind, sources,
 };
 use crate::db::Db;
-use crate::db::crud::assistants::{AssistantError, MAX_ASSISTANT_NAME_CHARS, NewAssistant};
+use crate::db::crud::assistants::{
+    AssistantError, DEFAULT_SPEECH_RATE, MAX_ASSISTANT_NAME_CHARS, NewAssistant,
+};
 use crate::db::models::{Assistant, SkillRow, SkillSourceRow};
 use crate::service::assistants::AssistantRef;
 use crate::state::AppState;
@@ -1616,6 +1618,7 @@ pub struct Overrides {
     pub voice: Option<String>,
     pub color: Option<String>,
     pub icon: Option<String>,
+    pub speech_rate: Option<f64>,
 }
 
 /// [`install`] with the form's own job, voice, colour and icon.
@@ -1709,6 +1712,7 @@ pub async fn install_with(
                 color: overrides.color.or_else(|| Some(plan.color.clone())),
                 icon: overrides.icon,
                 template: Some(plan.name.clone()),
+                speech_rate: overrides.speech_rate.unwrap_or(DEFAULT_SPEECH_RATE),
             },
             Some((
                 plan.source_id.clone(),

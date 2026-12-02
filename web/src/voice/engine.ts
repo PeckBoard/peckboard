@@ -40,6 +40,8 @@ export interface SpeakOptions {
   /** Engine-specific voice id (`SpeechSynthesisVoice.voiceURI`), `''` = default. */
   voiceURI: string
   rate: number
+  /** Per-assistant rate for server voices; absent keeps this device's natural-voice speed. */
+  serverRate?: number
   pitch: number
   /** Called when the utterance finishes or is cancelled. */
   onEnd: () => void

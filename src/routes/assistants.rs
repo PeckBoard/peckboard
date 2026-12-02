@@ -54,7 +54,8 @@ use serde::Deserialize;
 
 use crate::auth::middleware::{AuthUser, require_admin, require_auth};
 use crate::db::crud::assistants::{
-    AssistantError, AssistantPatch, MAX_ASSISTANTS, NewAssistant, is_default_error,
+    AssistantError, AssistantPatch, DEFAULT_SPEECH_RATE, MAX_ASSISTANTS, NewAssistant,
+    is_default_error,
 };
 use crate::db::models::{Assistant, RepeatingTask, UpdateSession};
 use crate::repeating::TARGET_ASSISTANT;
@@ -277,6 +278,10 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
+fn default_speech_rate() -> f64 {
+    DEFAULT_SPEECH_RATE
+}
+
 #[derive(Deserialize)]
 pub(crate) struct CreateBody {
     name: String,
@@ -284,6 +289,8 @@ pub(crate) struct CreateBody {
     job: Option<String>,
     #[serde(default)]
     voice: Option<String>,
+    #[serde(default = "default_speech_rate")]
+    speech_rate: f64,
     #[serde(default)]
     color: Option<String>,
     #[serde(default)]
@@ -325,6 +332,7 @@ pub(crate) async fn create(
         color: body.color,
         icon: body.icon,
         template: body.template,
+        speech_rate: body.speech_rate,
     };
     let mut created = match state.db.create_assistant(new).await {
         Ok(a) => a,
@@ -391,6 +399,7 @@ async fn create_from_preset(
         voice: body.voice.clone(),
         color: body.color.clone(),
         icon: body.icon.clone(),
+        speech_rate: Some(body.speech_rate),
     };
     let done = match bundles::install_with(state, &preset_actor(user), input, true, overrides).await
     {
@@ -450,6 +459,8 @@ pub(crate) struct UpdateBody {
     job: Option<String>,
     #[serde(default, deserialize_with = "nullable")]
     voice: Option<Option<String>>,
+    #[serde(default)]
+    speech_rate: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
     color: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable")]
@@ -480,6 +491,7 @@ pub(crate) async fn update(
         color: body.color,
         icon: body.icon,
         position: body.position,
+        speech_rate: body.speech_rate,
     };
     let mut updated = match state.db.update_assistant(&id, patch).await {
         Ok(Some(a)) => a,

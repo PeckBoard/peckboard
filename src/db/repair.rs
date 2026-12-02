@@ -1018,10 +1018,16 @@ fn ensure_assistants_table(conn: &mut SqliteConnection) -> anyhow::Result<()> {
             is_default  BOOLEAN NOT NULL DEFAULT 0,
             position    INTEGER NOT NULL DEFAULT 0,
             created_at  TEXT NOT NULL,
-            updated_at  TEXT NOT NULL
+            updated_at  TEXT NOT NULL,
+            speech_rate REAL NOT NULL DEFAULT 1.0 CHECK (speech_rate >= 0.5 AND speech_rate <= 2.0)
         )",
     )
     .execute(conn)?;
+    let columns: Vec<PragmaColumn> = sql_query("PRAGMA table_info(assistants)").load(conn)?;
+    if !columns.iter().any(|column| column.name == "speech_rate") {
+        tracing::info!("Repairing schema: adding assistants.speech_rate");
+        sql_query("ALTER TABLE assistants ADD COLUMN speech_rate REAL NOT NULL DEFAULT 1.0 CHECK (speech_rate >= 0.5 AND speech_rate <= 2.0)").execute(conn)?;
+    }
     sql_query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_assistants_name \
          ON assistants (name COLLATE NOCASE)",
@@ -3010,6 +3016,48 @@ mod tests {
                 .unwrap();
         assert_eq!(count.n, 1);
     }
+    #[test]
+    fn assistant_speech_rate_migration_preserves_nonempty_assistants() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE assistants (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);
+             INSERT INTO assistants (id, name) VALUES ('before', 'Assistant');",
+        )
+        .unwrap();
+        conn.batch_execute(include_str!(
+            "../../migrations/1796195621_assistant_speech_rate/up.sql"
+        ))
+        .unwrap();
+        let count: CountRow =
+            sql_query("SELECT COUNT(*) AS n FROM assistants WHERE speech_rate = 1.0")
+                .get_result(&mut conn)
+                .unwrap();
+        assert_eq!(count.n, 1);
+    }
+
+    #[test]
+    fn assistant_speech_rate_repair_is_idempotent_and_preserves_rows() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE assistants (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, job TEXT NOT NULL DEFAULT '',
+                voice TEXT, color TEXT, icon TEXT, template TEXT, session_id TEXT,
+                is_default BOOLEAN NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             INSERT INTO assistants (id, name, created_at, updated_at)
+             VALUES ('before', 'Assistant', 'now', 'now');",
+        )
+        .unwrap();
+        ensure_assistants_table(&mut conn).unwrap();
+        ensure_assistants_table(&mut conn).unwrap();
+        let count: CountRow =
+            sql_query("SELECT COUNT(*) AS n FROM assistants WHERE speech_rate = 1.0")
+                .get_result(&mut conn)
+                .unwrap();
+        assert_eq!(count.n, 1);
+    }
+
     /// Simulate a DB created during the collision window: same tables
     /// as today but without the two project columns. ensure_schema
     /// must add them.

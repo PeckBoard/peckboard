@@ -30,6 +30,7 @@ let restoreSettings:
       headers: Auth['headers']
       assistantId: string
       voice: string | null
+      speechRate: number
       speechServer: { base_url: string; model: string }
     }
   | undefined
@@ -58,13 +59,14 @@ async function authenticate(request: APIRequestContext, realTts = false): Promis
     expect(roster.ok()).toBeTruthy()
     expect(speechServer.ok()).toBeTruthy()
     const assistant = (await roster.json()).assistants.find(
-      (assistant: { id: string }) => assistant.id === assistantId,
+      (assistant: { id: string; speech_rate: number }) => assistant.id === assistantId,
     )
     const savedServer = await speechServer.json()
     restoreSettings = {
       headers,
       assistantId,
       voice: assistant.voice,
+      speechRate: assistant.speech_rate,
       speechServer: { base_url: savedServer.base_url ?? '', model: savedServer.model ?? '' },
     }
   }
@@ -229,6 +231,7 @@ async function editAssistant(page: Page) {
 let receiver: Server
 let port: number
 const received: Buffer[] = []
+const synthesisSpeeds: number[] = []
 let busyAfter = Number.POSITIVE_INFINITY
 let playAttempts = 0
 let releasePlayback: (() => void) | null = null
@@ -236,6 +239,7 @@ let holdPlayback = false
 let failSynthesis = false
 test.beforeEach(() => {
   received.length = 0
+  synthesisSpeeds.length = 0
   busyAfter = Number.POSITIVE_INFINITY
   playAttempts = 0
   holdPlayback = false
@@ -247,8 +251,11 @@ test.beforeAll(async () => {
     // Normal CI uses real server synthesis/transport paths with a tiny VoiceStudio
     // fixture. The opt-in Kokoro case below separately verifies genuine speech.
     if (req.method === 'POST' && req.url === '/v1/audio/speech') {
-      req.resume()
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
       req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as { speed: number }
+        synthesisSpeeds.push(body.speed)
         if (failSynthesis)
           res
             .writeHead(503, { 'Content-Type': 'application/json' })
@@ -287,9 +294,14 @@ test.beforeAll(async () => {
 })
 test.afterAll(async ({ request }) => {
   if (restoreSettings) {
-    const { headers, assistantId, voice, speechServer } = restoreSettings
+    const { headers, assistantId, voice, speechRate, speechServer } = restoreSettings
     expect(
-      (await request.patch(`/api/assistants/${assistantId}`, { headers, data: { voice } })).ok(),
+      (
+        await request.patch(`/api/assistants/${assistantId}`, {
+          headers,
+          data: { voice, speech_rate: speechRate },
+        })
+      ).ok(),
     ).toBeTruthy()
     expect(
       (await request.put('/api/voice/speech-server', { headers, data: speechServer })).ok(),
@@ -398,6 +410,56 @@ for (const width of [1280, 380])
       }
     })
   }
+
+test('assistant speech rate is saved and sent to speaker synthesis', async ({ page, request }) => {
+  const auth = await authenticate(request)
+  const created = await request.post('/api/audio-outputs', {
+    headers: auth.headers,
+    data: {
+      name: 'Rate speaker',
+      kind: 'http_wav',
+      address: `http://127.0.0.1:${port}/play`,
+      sample_rate: 24000,
+      volume: 1,
+    },
+  })
+  expect(created.ok()).toBeTruthy()
+  const speaker = await created.json()
+  await prime(page, auth.token)
+  try {
+    await page.goto('/assistant')
+    await expect(page.getByTestId('assistant-page')).toBeVisible()
+    await editAssistant(page)
+    await page.getByTestId('assistant-audio-output').selectOption(speaker.id)
+    await page.getByTestId('assistant-speech-rate').fill('1.4')
+    await expect(page.getByTestId('assistant-speech-rate-value')).toHaveText('1.4×')
+    await page
+      .getByTestId('assistant-dialog')
+      .getByRole('button', { name: 'Save', exact: true })
+      .click()
+    await expect(page.getByTestId('assistant-dialog')).toBeHidden()
+
+    const roster = await request.get('/api/assistants', { headers: auth.headers })
+    const selected = (await roster.json()).assistants.find(
+      (assistant: { id: string }) => assistant.id === auth.assistantId,
+    )
+    expect(selected.audio_output_id).toBe(speaker.id)
+    expect(selected.speech_rate).toBe(1.4)
+
+    await page.getByTestId('assistant-transcript-toggle').click()
+    const firstSentence = 'Assistant rate reaches speaker.'
+    await voiceTypeInput(page).fill(`${firstSentence} Second rate sentence.`)
+    await voiceTypeInput(page).press('Enter')
+    const result = await persistedOutcome(request, auth, firstSentence)
+    expect(result).toMatchObject({ played: true, played_clips: 2, ambiguous_clips: 0 })
+    expect(synthesisSpeeds).toHaveLength(2)
+    for (const speed of synthesisSpeeds) expect(speed).toBeCloseTo(1.4, 5)
+    expect(received).toHaveLength(2)
+    expect(await spoken(page)).toEqual([])
+  } finally {
+    await request.delete(`/api/audio-outputs/${speaker.id}`, { headers: auth.headers })
+  }
+})
 
 test('persisted 503 failure falls back rejected and untouched clips; synthesis failure explains fallback', async ({
   page,

@@ -429,8 +429,11 @@ export class KokoroEngine implements SpeechEngine {
     return isServerVoice(opts.voiceURI) ? { ...opts, voiceURI: '' } : opts
   }
 
+  private speed(opts: SpeakOptions): number {
+    return opts.serverRate ?? useKokoroDevicePrefs.getState().speed
+  }
   private key(text: string, opts: SpeakOptions): string {
-    return `${opts.voiceURI}|${useKokoroDevicePrefs.getState().speed}|${text}`
+    return `${opts.voiceURI}|${this.speed(opts)}|${text}`
   }
 
   /** A private copy of `buf` ready to play: wake noise, plus the burst's
@@ -454,9 +457,9 @@ export class KokoroEngine implements SpeechEngine {
       body: JSON.stringify({
         text,
         voice: serverVoiceId(opts.voiceURI),
-        // Kokoro has its own speed (Settings → Voice); `opts.rate` is the
-        // browser voice's, used on fallback.
-        speed: useKokoroDevicePrefs.getState().speed,
+        // Assistant speech supplies its durable rate; other server speech
+        // keeps this device's natural-voice speed.
+        speed: this.speed(opts),
       }),
       signal: ctrl.signal,
     }).then((res) => {

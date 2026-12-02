@@ -248,7 +248,15 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
         return Ok(());
     };
     let activity = SpeakerActivity::start(&claim.session_id);
-    let delivery = deliver(db, &claim, output_id, assistant.voice.as_deref(), &clips).await;
+    let delivery = deliver(
+        db,
+        &claim,
+        output_id,
+        assistant.voice.as_deref(),
+        assistant.speech_rate as f32,
+        &clips,
+    )
+    .await;
     drop(activity);
     let (played, played_clips, ambiguous_clips, error) = match delivery {
         Ok(count) => (true, count, 0, None),
@@ -288,6 +296,7 @@ async fn deliver(
     _claim: &ReplyClaim,
     output_id: &str,
     voice: Option<&str>,
+    speech_rate: f32,
     clips: &[String],
 ) -> Result<usize, super::PushFailure> {
     let output = db
@@ -306,7 +315,7 @@ async fn deliver(
     let mut wavs = Vec::new();
     for batch in clips.chunks(super::MAX_CLIPS) {
         wavs.extend(
-            super::synthesize_with_db(db, db.data_dir(), voice, None, batch)
+            super::synthesize_with_db(db, db.data_dir(), voice, Some(speech_rate), batch)
                 .await
                 .map_err(|e| {
                     super::PushFailure::unsent(anyhow::anyhow!("Speech synthesis unavailable: {e}"))

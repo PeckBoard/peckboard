@@ -730,6 +730,7 @@ diesel::table! {
         origin_slug -> Nullable<Text>,
         origin_version -> Nullable<Text>,
         audio_output_id -> Nullable<Text>,
+        speech_rate -> Double,
     }
 }
 diesel::table! {
