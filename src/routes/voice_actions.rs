@@ -139,6 +139,15 @@ async fn confirm_action(
             .await
             .map_err(anyhow::Error::msg);
     }
+    if let Ok(value) = &mut result
+        && let Some(marker) = value
+            .as_object_mut()
+            .and_then(|object| object.remove("_hub_action"))
+    {
+        result = crate::service::mcp_server::apply_hub_action(state.clone(), &user.user_id, marker)
+            .await
+            .map_err(anyhow::Error::msg);
+    }
     let result = result.map(|mut value| {
         if let Some(object) = value.as_object_mut() {
             object.retain(|key, _| !key.starts_with('_'));

@@ -1,14 +1,13 @@
-//! The voice assistant's tool policy and server-issued one-time
-//! confirmations ("pending actions").
+//! Human confirmation policy and server-issued one-time confirmations
+//! ("pending actions") for user-owned voice and chat sessions.
 //!
-//! The voice session is global: it can reach every session in every folder.
-//! It may call ordinary MCP tools unconfirmed. `assistant_delete` is the
-//! exception: it always waits for the user's one-time confirmation before
-//! removing another voice assistant. A gated call is never trusted to the
-//! model's own say-so:
+//! Most MCP tools run immediately. Actions matching the hub websites'
+//! confirmation class wait for the same explicit user approval when an agent
+//! calls them, and deleting another voice assistant keeps its existing gate.
+//! A gated call is never trusted to the model's own say-so:
 //!
-//! 1. The voice session calls a [`ToolPolicy::Gated`] tool. [`gate_call`]
-//!    does NOT run it: it stores the exact call (tool + args) as a
+//! 1. An owned voice or chat session calls a [`ToolPolicy::Gated`] tool.
+//!    [`gate_call`] does NOT run it: it stores the exact call (tool + args) as
 //!    `pending_actions` row, with a summary rendered by the server from the
 //!    args (never model prose), and returns "awaiting user confirmation".
 //! 2. The web voice panel shows the action with Confirm / Cancel. Only the
@@ -51,11 +50,63 @@ pub enum ToolPolicy {
     Gated,
 }
 
-/// The voice session's policy for one call. Most MCP tools run unconfirmed.
-/// Deleting another assistant is the deliberate exception: it waits for
-/// explicit user confirmation before dispatch.
-pub fn policy(tool: &str, _args: &Value) -> ToolPolicy {
-    if tool == "assistant_delete" {
+/// Confirmation policy for one MCP call. Ordinary tools run unconfirmed;
+/// grouped hub actions mirror the website safety boundary.
+pub fn policy(tool: &str, args: &Value) -> ToolPolicy {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+    let params = args.get("params").unwrap_or(args);
+    let role = params
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("member");
+    let gated = match tool {
+        "assistant_delete" | "skill_set_enabled" | "skill_subscribe" | "skill_unsubscribe"
+        | "skill_set_version" | "skill_publish" | "skill_source_sync" => true,
+        "assistant_update" => args.get("job").is_some(),
+        "skills_hub" => matches!(
+            action,
+            "create"
+                | "update"
+                | "delete"
+                | "install"
+                | "uninstall"
+                | "set_version"
+                | "set_enabled"
+                | "publish"
+                | "sync_source"
+                | "create_source"
+                | "delete_source"
+                | "set_source_team"
+                | "sync_fork"
+                | "create_merge_request"
+                | "comment_merge_request"
+                | "merge"
+                | "close_merge_request"
+                | "accept_request"
+        ),
+        "assistant_hub" => matches!(
+            action,
+            "update"
+                | "delete"
+                | "add"
+                | "share"
+                | "install"
+                | "publish"
+                | "update_assistant"
+                | "restore"
+                | "unpublish"
+                | "delete_assistant"
+        ),
+        "memory_hub" => matches!(action, "add" | "delete" | "share" | "publish" | "install"),
+        "team_hub" => {
+            matches!(
+                action,
+                "forget" | "leave" | "set_role" | "remove_member" | "transfer" | "revoke_invite"
+            ) || (action == "approve_request" && role == "admin")
+        }
+        _ => false,
+    };
+    if gated {
         ToolPolicy::Gated
     } else {
         ToolPolicy::Free
@@ -63,7 +114,7 @@ pub fn policy(tool: &str, _args: &Value) -> ToolPolicy {
 }
 /// Outcome of [`gate_call`].
 pub enum Gate {
-    /// Not a voice session, or a free tool: dispatch as usual.
+    /// Not an owned voice/chat session, or a free tool: dispatch as usual.
     Proceed,
     /// Parked; return this to the model instead of running the tool.
     Parked(Value),
@@ -71,6 +122,10 @@ pub enum Gate {
 
 fn is_voice(s: &Session) -> bool {
     s.expert_kind.as_deref() == Some(VOICE_EXPERT_KIND)
+}
+
+fn is_owned_voice_or_chat(s: &Session) -> bool {
+    s.user_id.is_some() && !s.is_worker && (is_voice(s) || !s.is_expert)
 }
 
 /// Fixed-width UTC timestamp, so `expires_at` compares correctly as text.
@@ -82,10 +137,10 @@ fn now() -> String {
     ts(chrono::Utc::now())
 }
 
-/// The voice-session gate at dispatch. A no-op for every other session.
-/// For the voice session: free tools proceed, gated tools are parked as a
-/// pending action. A model-sent `confirmed` argument is dropped and means
-/// nothing.
+/// The confirmation gate at dispatch. A no-op for every session except an
+/// owned voice or ordinary chat. Free tools proceed; gated tools are parked
+/// as pending actions. A model-sent `confirmed` argument is dropped and
+/// means nothing.
 pub async fn gate_call(
     db: &Db,
     broadcaster: &Broadcaster,
@@ -94,7 +149,7 @@ pub async fn gate_call(
     args: &mut Value,
 ) -> anyhow::Result<Gate> {
     let session = match db.get_session(caller_session_id).await? {
-        Some(s) if is_voice(&s) => s,
+        Some(s) if is_owned_voice_or_chat(&s) => s,
         _ => return Ok(Gate::Proceed),
     };
     if let Some(o) = args.as_object_mut() {
@@ -477,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_calls_are_free_except_assistant_delete() {
+    fn ordinary_tools_stay_free_and_hub_policy_uses_the_action() {
         for t in [
             "list_sessions",
             "delete_project",
@@ -492,15 +547,68 @@ mod tests {
             assert_eq!(policy(t, &json!({})), ToolPolicy::Free, "{t}");
         }
         assert_eq!(
-            policy("voice_prompt", &json!({"action": "append"})),
-            ToolPolicy::Free
-        );
-        assert_eq!(
             policy("assistant_delete", &json!({"assistant": "HomeKit"})),
             ToolPolicy::Gated
         );
+        assert_eq!(
+            policy("assistant_hub", &json!({"action": "install", "params": {}})),
+            ToolPolicy::Gated
+        );
+        assert_eq!(
+            policy("assistant_update", &json!({"job": "Handle HomeKit"})),
+            ToolPolicy::Gated
+        );
+        assert_eq!(
+            policy("assistant_hub", &json!({"action": "preview"})),
+            ToolPolicy::Free
+        );
+        assert_eq!(
+            policy(
+                "team_hub",
+                &json!({"action": "approve_request", "params": {"role": "admin"}})
+            ),
+            ToolPolicy::Gated
+        );
+        assert_eq!(
+            policy(
+                "team_hub",
+                &json!({"action": "approve_request", "params": {"role": "member"}})
+            ),
+            ToolPolicy::Free
+        );
     }
 
+    #[tokio::test]
+    async fn chat_confirm_class_parks_while_direct_action_proceeds() {
+        let db = setup().await;
+        let bc = Broadcaster::new();
+        let mut confirm = json!({
+            "action": "install",
+            "params": {"name": "helper"}
+        });
+        assert!(matches!(
+            gate_call(&db, &bc, "chat", "assistant_hub", &mut confirm)
+                .await
+                .unwrap(),
+            Gate::Parked(_)
+        ));
+        let open = list_open(&db, "u1").await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].tool, "assistant_hub");
+        assert_eq!(open[0].args_json, confirm.to_string());
+
+        let mut direct = json!({
+            "action": "invite",
+            "params": {"team": "t1"}
+        });
+        assert!(matches!(
+            gate_call(&db, &bc, "chat", "team_hub", &mut direct)
+                .await
+                .unwrap(),
+            Gate::Proceed
+        ));
+        assert_eq!(list_open(&db, "u1").await.unwrap().len(), 1);
+    }
     #[tokio::test]
     async fn voice_calls_proceed_and_parked_actions_confirm_exactly_once() {
         let db = setup().await;

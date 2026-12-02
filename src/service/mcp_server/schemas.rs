@@ -86,6 +86,10 @@ pub fn worker_hidden_tool_names() -> &'static [&'static str] {
         "skill_set_version",
         "session_set_skills",
         "skill_publish",
+        "skills_hub",
+        "assistant_hub",
+        "memory_hub",
+        "team_hub",
         "skill_source_sync",
         "skill_fork",
         "skill_sync_fork",
@@ -295,6 +299,10 @@ fn destructive_tool_names() -> &'static [&'static str] {
         "remote_agent_run",
         "remote_agent_server",
         "remote_agent_mouse",
+        "skills_hub",
+        "assistant_hub",
+        "memory_hub",
+        "team_hub",
         "remote_agent_keyboard",
         "skill_delete",
         "skill_group_delete",
@@ -347,6 +355,10 @@ fn open_world_tool_names() -> &'static [&'static str] {
         "skill_merge_request_list",
         "skill_merge_request_get",
         "skill_merge_request_comment",
+        "skills_hub",
+        "assistant_hub",
+        "memory_hub",
+        "team_hub",
         "skill_merge_request_merge",
         "skill_merge_request_close",
         "team_memory_remove",
@@ -2617,6 +2629,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
         ];
     // Skills tools (`handlers::skills`) keep their schemas next to their
     // handlers.
+    defs.extend(super::handlers::hub_tool_definitions());
     defs.extend(super::handlers::skill_tool_definitions());
     defs
 }

@@ -205,14 +205,20 @@ impl McpToolRegistry {
                 Ok(json!({ "skills": items, "count": items.len() }))
             }
             "skill_search" => {
-                let mut out =
-                    skills::search(db, &data_dir(ctx)?, s(&args, "q"), s(&args, "source_id"))
-                        .await
-                        .map_err(e)?;
-                if let Some(items) = out.get_mut("items").and_then(|v| v.as_array_mut()) {
-                    for it in items.iter_mut() {
-                        if let Some(o) = it.as_object_mut() {
-                            o.remove("updated_at");
+                let mut out = skills::search(
+                    db,
+                    &data_dir(ctx)?,
+                    s(&args, "q"),
+                    s(&args, "source_id"),
+                    s(&args, "category"),
+                    s(&args, "works_with"),
+                )
+                .await
+                .map_err(e)?;
+                if let Some(items) = out.get_mut("items").and_then(Value::as_array_mut) {
+                    for item in items.iter_mut() {
+                        if let Some(object) = item.as_object_mut() {
+                            object.remove("updated_at");
                         }
                     }
                 }
@@ -649,9 +655,14 @@ pub(crate) fn tool_definitions() -> Vec<McpToolDef> {
         ),
         def(
             "skill_search",
-            "Browse the skill catalog: local skills plus every source's index (team repos, the public Peckboard catalog), with each skill's available versions and whether it is installed.",
+            "Browse local, team and public skills. Filters: text, source, marketplace category, and compatible agent (`works_with`).",
             obj(
-                json!({ "q": { "type": "string" }, "source_id": { "type": "string", "description": "Only this source ('local' for local skills)." } }),
+                json!({
+                    "q": { "type": "string" },
+                    "source_id": { "type": "string", "description": "Only this source ('local' for local skills)." },
+                    "category": { "type": "string", "enum": ["coding", "writing", "research", "productivity", "creative", "data", "other"] },
+                    "works_with": { "type": "string", "description": "Agent id such as claude, codex, cursor, grok, kimi, or ollama." }
+                }),
                 &[],
             ),
         ),

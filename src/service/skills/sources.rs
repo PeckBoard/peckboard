@@ -56,6 +56,11 @@ pub struct IndexSkill {
     pub tags: Vec<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Marketplace facets supplied by the public hub. Older team indexes omit them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub works_with: Vec<String>,
     /// Newest first.
     #[serde(default)]
     pub versions: Vec<String>,
@@ -270,6 +275,11 @@ pub fn scan_repo(repo: &Path, kind: Kind) -> RepoIndex {
                 tags: doc.as_ref().map(|d| d.tags.clone()).unwrap_or_default(),
                 groups: doc.as_ref().map(|d| d.groups.clone()).unwrap_or_default(),
                 versions,
+                category: doc.as_ref().map(|d| d.category.as_str().to_string()),
+                works_with: doc
+                    .as_ref()
+                    .map(|d| d.works_with.clone())
+                    .unwrap_or_default(),
                 latest: Some(latest),
                 title: preset.as_ref().map(|p| p.title.clone()),
                 assistant_name: preset.as_ref().map(|p| p.assistant_name.clone()),

@@ -175,6 +175,8 @@ async fn list_skills(
 struct SearchQuery {
     q: Option<String>,
     source_id: Option<String>,
+    category: Option<String>,
+    works_with: Option<String>,
 }
 
 async fn search_skills(
@@ -186,6 +188,8 @@ async fn search_skills(
         &state.config.data_dir,
         q.q.as_deref(),
         q.source_id.as_deref(),
+        q.category.as_deref(),
+        q.works_with.as_deref(),
     )
     .await
     .map(Json)

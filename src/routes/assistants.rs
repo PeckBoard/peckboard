@@ -778,7 +778,17 @@ pub(crate) async fn apply_mcp_action(
             }
             Ok(updated)
         }
-        "delete" => {
+        "delete" | "delete_with_options" => {
+            let options = if action == "delete_with_options" {
+                serde_json::from_value(marker.get("options").cloned().unwrap_or_default())
+                    .map_err(|e| format!("invalid assistant delete options: {e}"))?
+            } else {
+                versions::DeleteOptions {
+                    remove_skills: false,
+                    keep_memory: true,
+                    unpublish: false,
+                }
+            };
             let user = AuthUser {
                 user_id: user_id.to_string(),
                 role: "admin".into(),
@@ -789,11 +799,7 @@ pub(crate) async fn apply_mcp_action(
                     State(state),
                     Extension(user),
                     Path(assistant_id()?),
-                    Json(versions::DeleteOptions {
-                        remove_skills: false,
-                        keep_memory: true,
-                        unpublish: false,
-                    }),
+                    Json(options),
                 )
                 .await,
             )

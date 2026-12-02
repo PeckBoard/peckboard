@@ -1065,21 +1065,30 @@ pub async fn search(
     data_dir: &Path,
     q: Option<&str>,
     source_id: Option<&str>,
+    category: Option<&str>,
+    works_with: Option<&str>,
 ) -> SkillResult<serde_json::Value> {
     let q = q.unwrap_or("").trim();
+    let category = category.map(str::trim).filter(|v| !v.is_empty());
+    let works_with = works_with.map(str::trim).filter(|v| !v.is_empty());
     let cat = Catalog::load(db).await?;
     let installed = db.list_skills(Kind::Skill).await?;
-    let mut items: Vec<SkillView> = Vec::new();
+    let mut items: Vec<serde_json::Value> = Vec::new();
     let mut groups: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
     let source_filter = source_id.filter(|s| !s.is_empty());
-    if source_filter.is_none() || source_filter == Some("local") {
+    if category.is_none()
+        && works_with.is_none()
+        && (source_filter.is_none() || source_filter == Some("local"))
+    {
         for s in installed.iter().filter(|s| s.scope == "local") {
             if matches_q(q, &s.name, &s.description, &parse_tags(&s.tags)) {
                 let mut v = cat.view(s, None);
                 v.available_versions = Some(v.versions.clone());
                 v.installed = Some(true);
-                items.push(v);
+                items.push(
+                    serde_json::to_value(v).map_err(|e| SkillError::BadRequest(e.to_string()))?,
+                );
             }
         }
     }
@@ -1095,8 +1104,22 @@ pub async fn search(
             }
         };
         for entry in &index.skills {
+            let category_matches = category.is_none_or(|wanted| {
+                entry
+                    .category
+                    .as_deref()
+                    .is_some_and(|value| value == wanted)
+            });
+            let works_matches = works_with.is_none_or(|wanted| {
+                entry
+                    .works_with
+                    .iter()
+                    .any(|value| value == wanted || value == "any")
+            });
             if !format::valid_name(&entry.name)
                 || !matches_q(q, &entry.name, &entry.description, &entry.tags)
+                || !category_matches
+                || !works_matches
             {
                 continue;
             }
@@ -1108,9 +1131,9 @@ pub async fn search(
                     let mut v = cat.view(s, None);
                     v.available_versions = Some(entry.versions.clone());
                     v.installed = Some(true);
-                    v
+                    serde_json::to_value(v).map_err(|e| SkillError::BadRequest(e.to_string()))?
                 }
-                None => SkillView {
+                None => serde_json::to_value(SkillView {
                     id: None,
                     scope: source.kind.clone(),
                     source_id: Some(source.id.clone()),
@@ -1127,8 +1150,22 @@ pub async fn search(
                     available_versions: Some(entry.versions.clone()),
                     installed: Some(false),
                     enabled: None,
-                },
+                })
+                .map_err(|e| SkillError::BadRequest(e.to_string()))?,
             };
+            let mut item = item;
+            if let Some(object) = item.as_object_mut() {
+                object.insert(
+                    "category".into(),
+                    serde_json::to_value(&entry.category)
+                        .map_err(|e| SkillError::BadRequest(e.to_string()))?,
+                );
+                object.insert(
+                    "works_with".into(),
+                    serde_json::to_value(&entry.works_with)
+                        .map_err(|e| SkillError::BadRequest(e.to_string()))?,
+                );
+            }
             items.push(item);
         }
         for g in &index.groups {

@@ -23,6 +23,7 @@ pub use config::{
 };
 pub use context::{ExpertDispatcher, McpToolDef, ScopedFolderId, ScopedProjectId, ToolCallContext};
 pub use gates::ToolGate;
+pub(crate) use handlers::apply_hub_action;
 pub use handlers::autoswitch_enabled;
 pub(crate) use handlers::resolve_assistant;
 pub(crate) use handlers::summarize_event;
@@ -174,6 +175,9 @@ impl McpToolRegistry {
             "stop_background" => self.handle_stop_background(args, ctx).await,
             name if name.starts_with("remote_agent_") => {
                 self.handle_remote_agent_tool(name, args, ctx).await
+            }
+            name if handlers::HUB_TOOL_NAMES.contains(&name) => {
+                self.handle_hub_tool(name, args, ctx).await
             }
             name if handlers::SKILL_TOOL_NAMES.contains(&name) => {
                 self.handle_skill_tool(name, args, ctx).await
@@ -657,7 +661,10 @@ mod tests {
         for t in handlers::SKILL_TOOL_NAMES {
             assert!(names.contains(t), "{t}");
         }
-        assert_eq!(names.len(), 154);
+        for t in handlers::HUB_TOOL_NAMES {
+            assert!(names.contains(t), "{t}");
+        }
+        assert_eq!(names.len(), 158);
     }
 
     #[test]

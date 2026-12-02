@@ -628,6 +628,35 @@ async fn handle_rpc(
                             }
                         }
                     }
+                    if let Some(marker) =
+                        result.as_object_mut().and_then(|o| o.remove("_hub_action"))
+                    {
+                        let Some(user_id) = session_row.user_id.as_deref() else {
+                            return (
+                                StatusCode::OK,
+                                rpc_json(JsonRpcResponse::error(
+                                    id.clone(),
+                                    -32000,
+                                    "the calling session has no owner".to_string(),
+                                )),
+                            );
+                        };
+                        match crate::service::mcp_server::apply_hub_action(
+                            state.clone(),
+                            user_id,
+                            marker,
+                        )
+                        .await
+                        {
+                            Ok(value) => result = value,
+                            Err(e) => {
+                                return (
+                                    StatusCode::OK,
+                                    rpc_json(JsonRpcResponse::error(id.clone(), -32000, e)),
+                                );
+                            }
+                        }
+                    }
                     let text_block = serde_json::json!({
                         "type": "text",
                         "text": serde_json::to_string(&result).unwrap_or_default(),

@@ -13,6 +13,7 @@ mod cards;
 mod common_tools;
 mod doc_reviews;
 mod folders;
+mod hub_parity;
 mod misc;
 mod model_control;
 mod plans;
@@ -35,6 +36,9 @@ mod voice_nav;
 mod voice_prompt;
 mod voice_pronunciation;
 mod voice_queue;
+pub(crate) use hub_parity::{
+    HUB_TOOL_NAMES, apply_hub_action, tool_definitions as hub_tool_definitions,
+};
 mod workers;
 pub(crate) use assistants::resolve_assistant;
 

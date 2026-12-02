@@ -364,6 +364,18 @@ impl Hub {
     }
 }
 
+/// Browse teams that owners chose to list publicly. This is the hub's public,
+/// unsigned read endpoint; membership decisions still use verified logs.
+pub async fn browse_public(q: Option<&str>) -> TeamResult<Value> {
+    let hub = Hub::new()?;
+    let url = format!(
+        "{}/api/teams/public?q={}",
+        hub.base,
+        urlencoding::encode(q.unwrap_or(""))
+    );
+    let response = hub.client.get(url).send().await.map_err(unreachable)?;
+    Hub::read(response).await
+}
 // ── Local state ─────────────────────────────────────────────────────────
 
 /// A team id as it appears in a URL path and in storage: 32 hex chars.
