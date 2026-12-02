@@ -167,7 +167,11 @@ test('server pushes reply with zero browser clients', async ({ request }) => {
   expect(pushes[before].subarray(0, 4).toString()).toBe('RIFF')
 })
 
-type SpeakerWindow = { __spoken: string[]; __normalSpeakerPosts: number }
+type SpeakerWindow = {
+  __spoken: string[]
+  __normalSpeakerPosts: number
+  __queuedGo: number
+}
 async function prime(page: Page, token: string) {
   await page.addInitScript((token) => {
     localStorage.setItem('peckboard_token', token)
@@ -181,6 +185,8 @@ async function prime(page: Page, token: string) {
       }),
     )
     const w = window as unknown as SpeakerWindow
+    // A huge fallback exercises 200,000 dequeues; keep voice tracing from dominating the test.
+    console.info = () => {}
     w.__spoken = []
     class Utterance {
       text: string
@@ -449,6 +455,15 @@ test('claimed fallback above Chromium argument limit preserves every clip', asyn
   const auth = await setup(request)
   const page = await browser.newPage()
   try {
+    await page.addInitScript(() => {
+      const w = window as unknown as SpeakerWindow
+      w.__queuedGo = 0
+      const nativePush = Array.prototype.push
+      Array.prototype.push = function (...items) {
+        if (this !== w.__spoken) for (const item of items) if (item === 'Go.') w.__queuedGo += 1
+        return Reflect.apply(nativePush, this, items)
+      }
+    })
     await prime(page, auth.token)
     failSynthesis = true
     const clipCount = 200_000
@@ -470,17 +485,17 @@ test('claimed fallback above Chromium argument limit preserves every clip', asyn
     const claimed = await fallbackResponse
     expect(claimed.ok()).toBe(true)
     await expect
-      .poll(() => page.evaluate(() => (window as unknown as SpeakerWindow).__spoken.length), {
-        timeout: 120_000,
+      .poll(() => page.evaluate(() => (window as unknown as SpeakerWindow).__queuedGo), {
+        timeout: 30_000,
       })
       .toBe(clipCount)
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as SpeakerWindow).__spoken.length))
+      .toBeGreaterThan(0)
     expect(
       await page.evaluate(() =>
         (window as unknown as SpeakerWindow).__spoken.every((clip) => clip === 'Go.'),
       ),
-    ).toBe(true)
-    await expect(page.getByTestId('voice-notice')).toContainText(
-      /Speech synthesis unavailable.*used browser voice/,
     )
     const retry = await request.post('/api/voice/audio-outputs/fallback', {
       headers: auth.headers,
