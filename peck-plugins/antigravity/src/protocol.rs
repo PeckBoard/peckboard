@@ -112,9 +112,13 @@ impl From<String> for Failure {
     }
 }
 
+enum PermissionSource {
+    Bypass,
+    Host(String),
+}
 struct PendingPermission {
     acp_request_id: Value,
-    host_request_id: String,
+    source: PermissionSource,
     tool_call_id: String,
     context: Value,
     title: String,
@@ -123,6 +127,7 @@ struct PendingPermission {
 }
 pub struct Client<'a> {
     session_id: &'a str,
+    bypass_permissions: bool,
     pub acp_id: Option<String>,
     next_id: u64,
     events: Events,
@@ -130,9 +135,10 @@ pub struct Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    pub fn new(session_id: &'a str) -> Self {
+    pub fn new(session_id: &'a str, bypass_permissions: bool) -> Self {
         Self {
             session_id,
+            bypass_permissions,
             acp_id: None,
             next_id: 0,
             events: Events::default(),
@@ -382,19 +388,24 @@ impl<'a> Client<'a> {
                 .ok_or("the tool arguments could not be displayed in full")?;
             let details = display_permission_context(&context)
                 .ok_or("the full tool details exceed the approval display limit")?;
-            let unavailable = "interactive approval is unavailable";
-            let reply = host::permission_call(
-                "peckboard_provider_request_permission",
-                &json!({"session_id": self.session_id, "title": title, "details": details}),
-            )
-            .map_err(|_| unavailable)?;
-            let request_id = reply["request_id"]
-                .as_str()
-                .filter(|id| !id.trim().is_empty())
-                .ok_or(unavailable)?;
+            let source = if self.bypass_permissions {
+                PermissionSource::Bypass
+            } else {
+                let unavailable = "interactive approval is unavailable";
+                let reply = host::permission_call(
+                    "peckboard_provider_request_permission",
+                    &json!({"session_id": self.session_id, "title": title, "details": details}),
+                )
+                .map_err(|_| unavailable)?;
+                let request_id = reply["request_id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or(unavailable)?;
+                PermissionSource::Host(request_id.to_owned())
+            };
             self.permissions.push(PendingPermission {
                 acp_request_id: id.clone(),
-                host_request_id: request_id.to_owned(),
+                source,
                 tool_call_id: tool_call_id.to_owned(),
                 context,
                 title: title.to_owned(),
@@ -423,11 +434,18 @@ impl<'a> Client<'a> {
             if timeout.is_some_and(|timeout| clock.elapsed() >= timeout) {
                 break;
             }
-            let reply = self.permission_call("peckboard_provider_permission_status", pending);
-            let status = reply
-                .as_ref()
-                .ok()
-                .and_then(|reply| reply["status"].as_str());
+            let reply;
+            let status = match &pending.source {
+                PermissionSource::Bypass => Some("approve"),
+                PermissionSource::Host(request_id) => {
+                    reply =
+                        self.permission_call("peckboard_provider_permission_status", request_id);
+                    reply
+                        .as_ref()
+                        .ok()
+                        .and_then(|reply| reply["status"].as_str())
+                }
+            };
             if self.stop_requested()? {
                 return Err(Failure::interrupted());
             }
@@ -459,15 +477,17 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn permission_call(&self, method: &str, pending: &PendingPermission) -> Result<Value, String> {
+    fn permission_call(&self, method: &str, request_id: &str) -> Result<Value, String> {
         host::permission_call(
             method,
-            &json!({"session_id": self.session_id, "request_id": pending.host_request_id}),
+            &json!({"session_id": self.session_id, "request_id": request_id}),
         )
     }
 
     fn cancel_permission(&self, pending: &PendingPermission) {
-        let _ = self.permission_call("peckboard_provider_cancel_permission", pending);
+        if let PermissionSource::Host(request_id) = &pending.source {
+            let _ = self.permission_call("peckboard_provider_cancel_permission", request_id);
+        }
     }
 
     fn cancel_permission_at(&mut self, index: usize) -> Result<(), String> {

@@ -13,6 +13,8 @@ struct Mock {
     spawned: Option<Value>,
     cached: Value,
     previous: bool,
+    supports_resume: bool,
+    permission_frame_read: bool,
     omit_reject: bool,
     cancel: bool,
     killed: bool,
@@ -50,7 +52,7 @@ impl Mock {
             }
             "peckboard_provider_should_stop" => json!({
                 "stop": match self.permission_interrupt {
-                    Some("stop") => !self.permission_requests.is_empty(),
+                    Some("stop") => self.permission_frame_read,
                     Some("stop_after_status") => self.permission_polls > 0,
                     _ => false,
                 }
@@ -60,7 +62,7 @@ impl Mock {
                     "headers":{"Authorization":"Bearer test"}}}}).to_string()
             }),
             "peckboard_provider_read_line" => {
-                if self.frames.is_empty() && !self.permission_requests.is_empty() {
+                if self.frames.is_empty() && self.permission_frame_read {
                     if self.permission_interrupt == Some("deadline") {
                         std::thread::sleep(std::time::Duration::from_millis(
                             input["timeout_ms"].as_u64().unwrap(),
@@ -69,6 +71,7 @@ impl Mock {
                     return json!({"timeout": true});
                 }
                 let frame = self.frames.pop_front().expect("unexpected read");
+                self.permission_frame_read |= frame["method"] == "session/request_permission";
                 json!({"line": frame.to_string()})
             }
             "peckboard_provider_write_stdin" => {
@@ -123,11 +126,15 @@ impl Mock {
                     "loadSession": self.previous,
                     "mcpCapabilities": {"http": true},
                     "promptCapabilities": {"image": true},
-                    "sessionCapabilities": {"close": {}}
+                    "sessionCapabilities": if self.supports_resume {
+                        json!({"close": {}, "resume": {}})
+                    } else {
+                        json!({"close": {}})
+                    }
                 }
             }),
             Some("session/new") => catalog(),
-            Some("session/load") => {
+            Some("session/resume" | "session/load") => {
                 assert_eq!(frame["params"]["sessionId"], "agy-session");
                 self.frames.push_back(update(json!({
                     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "historic"}
@@ -343,6 +350,71 @@ fn permission_outcome(mock: &Mock) -> &Value {
         .iter()
         .find(|frame| frame["id"] == "permission")
         .expect("ACP permission response")["result"]["outcome"]
+}
+#[test]
+fn bypass_selects_only_allow_once_on_new_loaded_and_resumed_turns() {
+    for method in ["session/new", "session/load", "session/resume"] {
+        let previous = method != "session/new";
+        let mut turn = payload();
+        turn["spawn_config"]["permission_mode"] = json!("bypass");
+        if previous {
+            turn["conversation_id"] = json!("agy-session");
+        }
+        let (_, mock) = Mock::run(
+            Mock {
+                previous,
+                supports_resume: method == "session/resume",
+                permission_statuses: VecDeque::from(["deny"]),
+                ..Default::default()
+            },
+            || send_turn(&turn).unwrap(),
+        );
+        assert_eq!(mock.writes[1]["method"], method);
+        assert!(mock.permission_requests.is_empty());
+        assert_eq!(mock.permission_polls, 0);
+        assert_eq!(
+            permission_outcome(&mock),
+            &json!({"outcome": "selected", "optionId": "one"})
+        );
+        assert_eq!(mock.events.last().unwrap()["kind"], "completed");
+    }
+}
+
+#[test]
+fn bypass_cancels_invalid_or_withdrawn_requests() {
+    let mut turn = payload();
+    turn["spawn_config"]["permission_mode"] = json!("bypass");
+    for mock in [
+        Mock {
+            ambiguous_allow: true,
+            ..Default::default()
+        },
+        Mock {
+            permission_after_tool_end: Some("completed"),
+            ..Default::default()
+        },
+        Mock {
+            permission_tool: Some(json!({"toolCallId": "unknown", "title": "Read settings"})),
+            ..Default::default()
+        },
+        Mock {
+            permission_interrupt: Some("rpc"),
+            ..Default::default()
+        },
+        Mock {
+            permission_interrupt: Some("changed_input"),
+            ..Default::default()
+        },
+        Mock {
+            permission_interrupt: Some("stop"),
+            ..Default::default()
+        },
+    ] {
+        let (_, mock) = Mock::run(mock, || send_turn(&turn).unwrap());
+        assert_eq!(permission_outcome(&mock), &json!({"outcome": "cancelled"}));
+        assert!(mock.permission_requests.is_empty());
+        assert!(mock.permission_cancellations.is_empty());
+    }
 }
 #[test]
 fn permission_waits_for_an_explicit_once_decision_with_the_prior_input() {

@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.187",
+    "date": "2026-12-03",
+    "highlights": [
+      "Antigravity now respects Bypass mode for eligible tool calls, including in resumed conversations. Enforced mode still asks for approval."
+    ]
+  },
+  {
     "version": "0.1.186",
     "date": "2026-12-03",
     "highlights": [
