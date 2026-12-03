@@ -48,11 +48,19 @@ const MAX_POW_BITS: u32 = 28;
 const DEFAULT_INVITE_DAYS: i64 = 3;
 const MAX_INVITE_DAYS: i64 = 7;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_HUB_URL: String;
+}
 /// Base URL of the team service. `PECKBOARD_TEAM_HUB_URL` overrides it
 /// (tests, a self-hosted hub). Invite links for any other service are
 /// refused: pasting a link must not make this server talk to an arbitrary
 /// address.
 pub fn hub_url() -> String {
+    #[cfg(test)]
+    if let Ok(url) = TEST_HUB_URL.try_with(Clone::clone) {
+        return url;
+    }
     std::env::var("PECKBOARD_TEAM_HUB_URL")
         .ok()
         .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -1485,6 +1493,7 @@ pub async fn set_listing(
             Err(e) => return Err(e),
         }
     }
+    crate::service::website::snapshot::forget_listing(data_dir, id);
     get_listing(db, data_dir, id).await
 }
 

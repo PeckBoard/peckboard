@@ -4,6 +4,7 @@
 //! carries).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,8 +36,13 @@ type Latest = HashMap<(&'static str, String), String>;
 #[derive(Default)]
 pub(crate) struct Cache {
     latest: Mutex<Option<(Instant, Latest)>>,
-    /// Whether a team is publicly listed.
-    listed: Mutex<HashMap<String, (Instant, bool)>>,
+    listed: Mutex<ListingCache>,
+}
+
+#[derive(Default)]
+struct ListingCache {
+    items: HashMap<String, (Instant, bool)>,
+    revision: u64,
 }
 
 fn short(s: &str, max: usize) -> String {
@@ -187,13 +193,10 @@ async fn assistants(state: &AppState) -> anyhow::Result<Vec<DashAssistant>> {
 
 async fn listed(state: &AppState, team_id: &str) -> bool {
     let rt = runtime(&state.config.data_dir);
-    let known = rt
-        .cache
-        .listed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(team_id)
-        .copied();
+    let (revision, known) = {
+        let cache = rt.cache.listed.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.revision, cache.items.get(team_id).copied())
+    };
     if let Some((at, listed)) = known
         && at.elapsed() < REFRESH
     {
@@ -203,22 +206,22 @@ async fn listed(state: &AppState, team_id: &str) -> bool {
         .await
         .map(|v| v.listed)
         .unwrap_or(known.is_some_and(|(_, l)| l));
-    rt.cache
-        .listed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(team_id.to_string(), (Instant::now(), now));
+    let mut cache = rt.cache.listed.lock().unwrap_or_else(|e| e.into_inner());
+    // A listing written during this fetch supersedes its cached result.
+    if cache.revision == revision {
+        cache
+            .items
+            .insert(team_id.to_string(), (Instant::now(), now));
+    }
     now
 }
 
-/// Forget what is cached about listings (one was just changed).
-pub(crate) fn forget_listings(state: &AppState) {
-    runtime(&state.config.data_dir)
-        .cache
-        .listed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+/// Forget the cached listing after the hub accepts a change.
+pub(crate) fn forget_listing(data_dir: &Path, team_id: &str) {
+    let rt = runtime(data_dir);
+    let mut cache = rt.cache.listed.lock().unwrap_or_else(|e| e.into_inner());
+    cache.items.remove(team_id);
+    cache.revision = cache.revision.wrapping_add(1);
 }
 
 async fn team_list(state: &AppState) -> anyhow::Result<Vec<DashTeam>> {
@@ -226,6 +229,7 @@ async fn team_list(state: &AppState) -> anyhow::Result<Vec<DashTeam>> {
         .joins
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .items
         .clone();
     let mut out = Vec::new();
     for row in state.db.list_teams().await? {

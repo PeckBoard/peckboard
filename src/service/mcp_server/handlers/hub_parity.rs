@@ -855,6 +855,7 @@ impl McpToolRegistry {
                 let result = teams::approve_request_as(&ctx.db, &dir, team, request, role)
                     .await
                     .map_err(team_err)?;
+                crate::service::website::requests::join_answered(&dir, team, request);
                 team_changed(ctx);
                 serde_json::to_value(result).map_err(Into::into)
             }
@@ -864,6 +865,7 @@ impl McpToolRegistry {
                 teams::reject_request(&ctx.db, &dir, team, request)
                     .await
                     .map_err(team_err)?;
+                crate::service::website::requests::join_answered(&dir, team, request);
                 team_changed(ctx);
                 Ok(json!({ "declined": request }))
             }
@@ -1134,6 +1136,106 @@ mod tests {
                 "{action}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn team_hub_writes_refresh_the_dashboard_before_returning() {
+        use crate::service::website::{requests, runtime, snapshot};
+        use peckboard_skills_hub::{Config, Hub, api};
+
+        let hub_dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new("team.test", hub_dir.path().to_path_buf());
+        config.new_key_pow_bits = 4;
+        let hub = Hub::open(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, api::router(hub)).await.unwrap();
+        });
+
+        teams::TEST_HUB_URL
+            .scope(hub_url, async {
+                let (dir, ctx) = admin_ctx().await;
+                let remote_access = crate::service::remote_access::RemoteAccess::new(
+                    ctx.db.as_ref().clone(),
+                    vec![0; 32],
+                    dir.path(),
+                    std::sync::Arc::new(crate::service::remote_access::relay::RelayBackend),
+                );
+                let state = crate::auth::middleware::tests::test_state_with(
+                    dir.path(),
+                    ctx.db.as_ref().clone(),
+                    remote_access,
+                );
+                let registry = McpToolRegistry::new();
+                let team = teams::create(&ctx.db, dir.path(), "Example", "Owner")
+                    .await
+                    .unwrap();
+                let rt = runtime(dir.path());
+                let mut dirty = rt.changes();
+                let mut notifications = ctx.broadcaster.subscribe_all();
+
+                for action in ["approve_request", "decline_request"] {
+                    let invite = teams::create_invite(&ctx.db, dir.path(), &team.id, None)
+                        .await
+                        .unwrap();
+                    let applicant_dir = tempfile::tempdir().unwrap();
+                    let applicant_db = crate::db::Db::in_memory().unwrap();
+                    teams::request_join(
+                        &applicant_db,
+                        applicant_dir.path(),
+                        invite["link"].as_str().unwrap(),
+                        "Applicant",
+                    )
+                    .await
+                    .unwrap();
+                    requests::refresh_joins(&state).await;
+
+                    let before = snapshot::build(&state).await.unwrap();
+                    let pending = &before.teams[0].requests;
+                    assert_eq!(pending.len(), 1, "{action}");
+                    dirty.mark_unchanged();
+                    registry
+                        .handle_tool_call(
+                            "team_hub",
+                            json!({
+                                "action": action,
+                                "params": { "team": team.id, "request": pending[0].request_id },
+                            }),
+                            &ctx,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(dirty.has_changed().unwrap(), "{action}");
+                    let after = snapshot::build(&state).await.unwrap();
+                    assert!(after.teams[0].requests.is_empty(), "{action}");
+                    assert_eq!(notifications.try_recv().unwrap().event_type, "team-update");
+                }
+
+                for listed in [true, false] {
+                    let before = snapshot::build(&state).await.unwrap();
+                    assert_ne!(before.teams[0].listed, listed);
+                    dirty.mark_unchanged();
+                    registry
+                        .handle_tool_call(
+                            "team_hub",
+                            json!({
+                                "action": "set_listing",
+                                "params": {
+                                    "team": team.id, "listed": listed, "name": "Example",
+                                    "description": "A team for the dashboard test."
+                                },
+                            }),
+                            &ctx,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(dirty.has_changed().unwrap());
+                    let after = snapshot::build(&state).await.unwrap();
+                    assert_eq!(after.teams[0].listed, listed);
+                }
+            })
+            .await;
     }
 
     #[test]

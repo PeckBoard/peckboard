@@ -52,7 +52,7 @@ pub struct Runtime {
     pub kick: Notify,
     pub(crate) pending_logins: Mutex<Vec<requests::PendingLogin>>,
     /// Open join requests of the teams this server manages, last read.
-    pub(crate) joins: Mutex<Vec<Value>>,
+    pub(crate) joins: Mutex<requests::JoinCache>,
     pub(crate) cache: snapshot::Cache,
 }
 

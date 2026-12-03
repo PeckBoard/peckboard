@@ -3,6 +3,7 @@
 //! actions held for a confirmation. Sent as `marketplace-requests` whenever
 //! it changes, and read by `GET /api/hub-web/requests`.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,11 +48,21 @@ pub fn add_login(state: &AppState, login: PendingLogin) {
     rt.mark_dirty();
 }
 
+#[derive(Default)]
+pub(crate) struct JoinCache {
+    pub(crate) items: Vec<Value>,
+    revision: u64,
+}
 /// Read the open join requests of every team this server manages. A team
 /// that can't be read keeps what it had. Tells open pages when the list
 /// changed. Call it after anything that answers a request (here or on the
 /// website): the dashboard's request list is built from this one.
 pub async fn refresh_joins(state: &AppState) {
+    let rt = runtime(&state.config.data_dir);
+    let (revision, before) = {
+        let cache = rt.joins.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.revision, cache.items.clone())
+    };
     let rows = match state.db.list_teams().await {
         Ok(rows) => rows,
         Err(e) => {
@@ -59,8 +70,6 @@ pub async fn refresh_joins(state: &AppState) {
             return;
         }
     };
-    let rt = runtime(&state.config.data_dir);
-    let before = rt.joins.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut joins: Vec<Value> = Vec::new();
     for row in rows
         .iter()
@@ -94,11 +103,27 @@ pub async fn refresh_joins(state: &AppState) {
             }
         }
     }
-    if joins != before {
-        *rt.joins.lock().unwrap_or_else(|e| e.into_inner()) = joins;
-        super::to_admins(state, TEAM_CHANGED_EVENT, json!({})).await;
-        rt.mark_dirty();
+    {
+        let mut cache = rt.joins.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent refresh or answer may already have changed these rows.
+        if cache.revision != revision || joins == before {
+            return;
+        }
+        cache.items = joins;
+        cache.revision = cache.revision.wrapping_add(1);
     }
+    super::to_admins(state, TEAM_CHANGED_EVENT, json!({})).await;
+}
+
+/// Apply a successful answer before the caller wakes the dashboard.
+/// A refresh already in flight cannot put the answered row back.
+pub(crate) fn join_answered(data_dir: &Path, team_id: &str, request_id: &str) {
+    let rt = runtime(data_dir);
+    let mut cache = rt.joins.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .items
+        .retain(|j| j["team_id"] != team_id || j["request_id"] != request_id);
+    cache.revision = cache.revision.wrapping_add(1);
 }
 
 /// `{items: [...]}`; each item has a `type`: `sign_in`, `install`, `join`
@@ -137,7 +162,13 @@ pub async fn combined(state: &AppState) -> Value {
         }
         Err(e) => tracing::debug!("website requests: installs: {e}"),
     }
-    items.extend(rt.joins.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    items.extend(
+        rt.joins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .clone(),
+    );
     let oldest = chrono::Utc::now().timestamp() - gate::HELD_FOR_SECS;
     match state.db.held_website_actions().await {
         Ok(rows) => {

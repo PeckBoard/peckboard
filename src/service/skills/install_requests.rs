@@ -32,6 +32,7 @@ use super::{
 };
 use crate::db::Db;
 use crate::service::push::{PushMessage, PushService};
+use crate::service::website;
 use crate::state::AppState;
 use crate::ws::broadcaster::{Broadcaster, WsEvent};
 /// `plugin_settings` key (under [`collab::SETTINGS_ID`]) holding the last
@@ -519,6 +520,7 @@ pub async fn install_with_parts(
         let item_id = out["item_id"].as_str().unwrap_or_default().to_string();
         match super::memory_items::install_into(db, &item_id, &assistant).await {
             Ok(res) => {
+                website::runtime(data_dir).mark_dirty();
                 out["memory"] = json!({
                     "assistant_id": assistant.assistant().id,
                     "assistant_name": assistant.assistant().name,
@@ -584,6 +586,8 @@ pub async fn install(
             }
         },
     };
+    // The dashboard can show the local install while the hub is being told.
+    website::runtime(data_dir).mark_dirty();
     let reported = match report(db, data_dir, &r.id, "installed").await {
         Ok(()) => true,
         Err(e) => {
@@ -656,6 +660,7 @@ mod tests {
     #[derive(Default)]
     struct Stub {
         nonces: Vec<String>,
+        fail_report: bool,
         /// `METHOD path` of every signed-route request.
         seen: Vec<String>,
         pending: Vec<Value>,
@@ -767,6 +772,9 @@ mod tests {
                 Json(json!({ "requests": st.pending.clone() })),
             );
         }
+        if st.fail_report {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
         let id = path
             .trim_start_matches("/api/web/install-requests/")
             .trim_end_matches("/result")
@@ -810,8 +818,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let db = Db::in_memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(dir.path());
+        let db = state.db.clone();
         let admin = Actor {
             user_id: Some("u1".into()),
             is_admin: true,
@@ -927,7 +936,33 @@ mod tests {
                 .any(|r| r["id"] == GONE_REQ)
         );
 
-        // Install a skill, then a preset: installed here, reported there.
+        let runtime = website::runtime(dir.path());
+        let mut changes = runtime.changes();
+        runtime.mark_dirty();
+        changes.mark_unchanged();
+        let before = website::snapshot::build(&state).await.unwrap();
+        assert!(!before.items.iter().any(|i| i.name == "tidy-commits"));
+
+        // Confirmation runs after the registry's earlier dirty signal was consumed.
+        // The local write must wake the dashboard even if the result cannot be reported.
+        hub.lock().unwrap().fail_report = true;
+        let out = crate::service::mcp_server::apply_hub_action(
+            state.clone(),
+            "u1",
+            json!({"tool": "skills_hub", "action": "accept_request",
+                "params": {"request": SKILL_REQ}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["reported"], false);
+        assert!(changes.has_changed().unwrap());
+        let after = website::snapshot::build(&state).await.unwrap();
+        assert!(after.items.iter().any(|i| {
+            i.kind == Kind::Skill && i.name == "tidy-commits" && i.version == "1.0.0"
+        }));
+        hub.lock().unwrap().fail_report = false;
+
+        // Retry the report, then install a preset.
         let out = install(&db, dir.path(), &admin, SKILL_REQ, None)
             .await
             .unwrap();

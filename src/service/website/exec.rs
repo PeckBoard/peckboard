@@ -229,7 +229,6 @@ async fn run(
             } else {
                 "Taken off the public list."
             };
-            super::snapshot::forget_listings(state);
             team_done(state, r.map(|_| text.into())).await
         }
         WebAction::RemoveMember(p) => {
@@ -606,6 +605,7 @@ fn joiner(state: &AppState, request_id: &str) -> String {
         .joins
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .items
         .iter()
         .find(|j| j["request_id"] == request_id)
         .and_then(|j| j["label"].as_str().map(str::to_string))
@@ -766,11 +766,11 @@ mod tests {
         let state = crate::auth::middleware::tests::test_state(dir.path());
         let rt = super::super::runtime(&state.config.data_dir);
         // A request this server no longer has (answered meanwhile).
-        *rt.joins.lock().unwrap() = vec![json!({"team_id": "t1", "request_id": "old"})];
+        rt.joins.lock().unwrap().items = vec![json!({"team_id": "t1", "request_id": "old"})];
         let out = team_done(&state, Ok("Join request declined.".into())).await;
         assert_eq!(out.status, ActionStatus::Done);
         assert!(
-            rt.joins.lock().unwrap().is_empty(),
+            rt.joins.lock().unwrap().items.is_empty(),
             "the stale request stayed listed"
         );
     }
