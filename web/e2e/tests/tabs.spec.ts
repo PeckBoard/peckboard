@@ -168,16 +168,16 @@ test.describe('tabs', () => {
     await expect(tab).toHaveCount(0)
 
     // Confirm server agrees: list_tabs returns no entry for this session.
-    // (Tiny wait so the optimistic-then-write DELETE has flushed.)
-    await page.waitForTimeout(200)
-    const res = await request.get('/api/me/tabs', { headers: auth })
-    expect(res.ok(), `GET tabs failed (${res.status()}): ${await res.text()}`).toBeTruthy()
-    const body = await res.json()
-    const tabList = Array.isArray(body) ? body : []
-    expect(
-      tabList.find((t: { item_id: string }) => t.item_id === sessionId),
-      `tab should be gone server-side; got: ${JSON.stringify(body)}`,
-    ).toBeUndefined()
+    await expect(async () => {
+      const res = await request.get('/api/me/tabs', { headers: auth })
+      expect(res.ok(), `GET tabs failed (${res.status()}): ${await res.text()}`).toBeTruthy()
+      const body = await res.json()
+      const tabList = Array.isArray(body) ? body : []
+      expect(
+        tabList.find((t: { item_id: string }) => t.item_id === sessionId),
+        `tab should be gone server-side; got: ${JSON.stringify(body)}`,
+      ).toBeUndefined()
+    }).toPass({ timeout: 5_000 })
   })
 
   test('switching to an already-open tab does not reorder the strip', async ({
@@ -270,11 +270,12 @@ test.describe('tabs', () => {
 
     // Server-side too: both the session row and the user_tabs row must
     // be gone, so a refetch (or a new device login) won't resurrect it.
-    await page.waitForTimeout(200)
-    const tabsRes = await request.get('/api/me/tabs', { headers: auth })
-    expect(tabsRes.ok()).toBeTruthy()
-    const tabsBody = (await tabsRes.json()) as Array<{ item_id: string }>
-    expect(tabsBody.find((t) => t.item_id === sessionId)).toBeUndefined()
+    await expect(async () => {
+      const tabsRes = await request.get('/api/me/tabs', { headers: auth })
+      expect(tabsRes.ok()).toBeTruthy()
+      const tabsBody = (await tabsRes.json()) as Array<{ item_id: string }>
+      expect(tabsBody.find((t) => t.item_id === sessionId)).toBeUndefined()
+    }).toPass({ timeout: 5_000 })
 
     const sessionRes = await request.get(`/api/sessions/${sessionId}`, { headers: auth })
     expect(sessionRes.status()).toBe(404)
@@ -300,6 +301,12 @@ test.describe('tabs', () => {
     await page.addInitScript((t) => {
       localStorage.setItem('peckboard_token', t)
     }, token)
+    const tabWrites: string[] = []
+    page.on('request', (req) => {
+      if (new URL(req.url()).pathname === '/api/me/tabs' && req.method() === 'POST') {
+        tabWrites.push(req.postData() ?? '')
+      }
+    })
     await page.goto('/sessions/00000000-0000-0000-0000-000000000000')
 
     // The shell renders; the rail is the cheapest stable thing to wait
@@ -314,7 +321,7 @@ test.describe('tabs', () => {
     await expect.poll(() => new URL(page.url()).pathname).toBe('/')
 
     // And server-side, no phantom tab should have been created.
-    await page.waitForTimeout(200)
+    expect(tabWrites).toEqual([])
     const tabsRes = await request.get('/api/me/tabs', { headers: auth })
     expect(tabsRes.ok()).toBeTruthy()
     expect((await tabsRes.json()) as unknown[]).toEqual([])

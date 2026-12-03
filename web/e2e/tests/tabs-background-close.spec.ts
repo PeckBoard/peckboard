@@ -138,15 +138,16 @@ test.describe('tabs-background-close', () => {
     await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}`))
     await expect(sessionTab).toHaveClass(/tab-active/)
 
-    // Server-side: project tab must be gone (tiny wait for DELETE to flush).
-    await page.waitForTimeout(200)
-    const tabsRes = await request.get('/api/me/tabs', { headers: auth })
-    expect(tabsRes.ok()).toBeTruthy()
-    const tabList = (await tabsRes.json()) as Array<{ item_type: string; item_id: string }>
-    expect(
-      tabList.find((t) => t.item_type === 'project' && t.item_id === projectId),
-      `project tab should be gone server-side; got: ${JSON.stringify(tabList)}`,
-    ).toBeUndefined()
+    // Confirm that the project tab was deleted on the server.
+    await expect(async () => {
+      const tabsRes = await request.get('/api/me/tabs', { headers: auth })
+      expect(tabsRes.ok()).toBeTruthy()
+      const tabList = (await tabsRes.json()) as Array<{ item_type: string; item_id: string }>
+      expect(
+        tabList.find((t) => t.item_type === 'project' && t.item_id === projectId),
+        `project tab should be gone server-side; got: ${JSON.stringify(tabList)}`,
+      ).toBeUndefined()
+    }).toPass({ timeout: 5_000 })
   })
 
   test('re-activating a previously closed background project chip stores a fresh tab', async ({
@@ -181,13 +182,14 @@ test.describe('tabs-background-close', () => {
     await expect(projectTab).toHaveCount(0)
 
     // Confirm it's gone server-side before re-activating.
-    await page.waitForTimeout(200)
-    const tabsBefore = await request.get('/api/me/tabs', { headers: auth })
-    expect(tabsBefore.ok()).toBeTruthy()
-    const listBefore = (await tabsBefore.json()) as Array<{ item_type: string; item_id: string }>
-    expect(
-      listBefore.find((t) => t.item_type === 'project' && t.item_id === projectId),
-    ).toBeUndefined()
+    await expect(async () => {
+      const tabsBefore = await request.get('/api/me/tabs', { headers: auth })
+      expect(tabsBefore.ok()).toBeTruthy()
+      const listBefore = (await tabsBefore.json()) as Array<{ item_type: string; item_id: string }>
+      expect(
+        listBefore.find((t) => t.item_type === 'project' && t.item_id === projectId),
+      ).toBeUndefined()
+    }).toPass({ timeout: 5_000 })
 
     // (b) Re-activate the project: chip must reappear and be stored server-side.
     await page.evaluate((id) => {
@@ -199,13 +201,14 @@ test.describe('tabs-background-close', () => {
     await expect(reopenedTab).toBeVisible({ timeout: 5_000 })
     await expect(reopenedTab).toHaveClass(/tab-active/)
 
-    await page.waitForTimeout(200)
-    const tabsAfter = await request.get('/api/me/tabs', { headers: auth })
-    expect(tabsAfter.ok()).toBeTruthy()
-    const listAfter = (await tabsAfter.json()) as Array<{ item_type: string; item_id: string }>
-    expect(
-      listAfter.find((t) => t.item_type === 'project' && t.item_id === projectId),
-      `project tab should be present server-side after re-activation; got: ${JSON.stringify(listAfter)}`,
-    ).toBeDefined()
+    await expect(async () => {
+      const tabsAfter = await request.get('/api/me/tabs', { headers: auth })
+      expect(tabsAfter.ok()).toBeTruthy()
+      const listAfter = (await tabsAfter.json()) as Array<{ item_type: string; item_id: string }>
+      expect(
+        listAfter.find((t) => t.item_type === 'project' && t.item_id === projectId),
+        `project tab should be present server-side after re-activation; got: ${JSON.stringify(listAfter)}`,
+      ).toBeDefined()
+    }).toPass({ timeout: 5_000 })
   })
 })

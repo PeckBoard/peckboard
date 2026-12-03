@@ -96,11 +96,12 @@ test('Sending a message shows an optimistic user bubble before the WS round-trip
     timeout: 10_000,
   })
 
-  // Slow down /message so the optimistic bubble is observable for a
-  // noticeable window before the real WS event arrives. Without this
-  // the round-trip can finish before Playwright polls.
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
   await page.route('**/api/sessions/*/message', async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 400))
+    await held
     await route.continue()
   })
 
@@ -120,6 +121,7 @@ test('Sending a message shows an optimistic user bubble before the WS round-trip
     page.locator('.chat-bubble-pending', { hasText: 'hello from the past' }),
   ).toHaveCount(1)
 
+  release()
   // Once the WS confirms the real event, the optimistic bubble loses
   // its `chat-bubble-pending` class — we should be left with exactly
   // one user bubble of that text.

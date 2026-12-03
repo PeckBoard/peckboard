@@ -197,19 +197,18 @@ function setSubagentLimit(maxConcurrent: number | null) {
 /** Open a session and wait until its WS subscription is on the wire, so a
  *  turn sent right after is seen live rather than missed mid-backfill. */
 async function openSession(page: Page, token: string, sessionId: string) {
-  const subscribed = new Promise<void>((resolve) => {
+  const caughtUp = new Promise<void>((resolve) => {
     page.on('websocket', (ws) => {
-      ws.on('framesent', (frame) => {
-        const text = typeof frame.payload === 'string' ? frame.payload : ''
-        if (text.includes('"subscribe"') && text.includes(sessionId)) resolve()
+      ws.on('framereceived', (frame) => {
+        const msg = JSON.parse(String(frame.payload)) as { type?: string; session_id?: string }
+        if (msg.type === 'resume_complete' && msg.session_id === sessionId) resolve()
       })
     })
   })
   await page.addInitScript((t) => localStorage.setItem('peckboard_token', t), token)
   await page.goto(`/sessions/${sessionId}`)
-  await subscribed
+  await caughtUp
   await expect(page.getByTestId('session-workspace')).toBeVisible({ timeout: 15_000 })
-  await page.waitForTimeout(300)
 }
 
 test.describe('auto subagent panes follow the subagent lifetime', () => {
@@ -238,7 +237,11 @@ test.describe('auto subagent panes follow the subagent lifetime', () => {
     // running: the pane must stay, and nothing sits in the overflow.
     await expect(primary).toContainText('Parent turn settled', { timeout: 15_000 })
     await expect(pane).toContainText('Background child is looking around', { timeout: 5_000 })
-    await page.waitForTimeout(700)
+    expect(
+      (await events(request, auth, parent)).some(
+        (event) => event.data.subtype === 'background-linger',
+      ),
+    ).toBe(true)
     await expect(pane).toBeVisible()
     await expect(chip).toHaveCount(0)
 
@@ -293,7 +296,6 @@ test.describe('auto subagent panes follow the subagent lifetime', () => {
         .toBe('agent-end')
 
       // Turn ended, task running: not claimed, not reported, pane still open.
-      await page.waitForTimeout(700)
       expect(await subagentReports(request, auth, parent)).toHaveLength(0)
       const midway = (await children(request, auth, parent)).find((s) => s.id === child.id)
       expect(midway?.subagent_completed_at ?? null).toBeNull()

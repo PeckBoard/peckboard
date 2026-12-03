@@ -552,7 +552,14 @@ async fn gate_on_requires_registered_box_for_relay_data() {
             .revoke(&id.public_key())
             .unwrap()
     );
-    tokio::time::sleep(Duration::from_millis(200)).await; // > reload interval
+    tokio::time::timeout(T, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        while reg.contains(&id.public_key()) {
+            poll.tick().await;
+        }
+    })
+    .await
+    .expect("relay did not reload the revoked registration");
     while dd.rx.try_recv().is_ok() {}
     assert!(!box_to_device(&bd, &mut dd).await);
     assert_eq!(h.relay.relay_stats().active_pairs, 0);

@@ -270,11 +270,15 @@ test('interview session stays out of session lists and survives being viewed', a
   const chip = page.locator(`.tab-wrap[data-tab-id="session:${id}"]`)
   await expect(chip).toBeVisible({ timeout: 15_000 })
   await expect(chip.locator('.tab-icon-temp-session')).toHaveCount(0)
+  const closed = page.waitForResponse(
+    (response) =>
+      response.url().endsWith(`/api/me/tabs/session/${id}`) &&
+      response.request().method() === 'DELETE',
+  )
   await chip.locator('.tab-close').click()
   await expect(chip).toHaveCount(0)
 
-  // Give a (wrong) delete-on-close time to land before asserting it didn't.
-  await page.waitForTimeout(1_000)
+  expect((await closed).ok()).toBeTruthy()
   const after = await request.get(`/api/sessions/${id}`, { headers: auth })
   expect(after.status(), 'planner session must survive being viewed').toBe(200)
 })

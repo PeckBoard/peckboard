@@ -143,7 +143,13 @@ test('a message from another session waits while you talk, and Show now delivers
   await expect(chip).toContainText('1 message held from MochiMask check')
   await expect(page.getByText('board check: all green')).toHaveCount(0)
 
+  const released = page.waitForResponse(
+    (res) =>
+      res.url().endsWith(`/api/sessions/${chat}/held/release`) && res.request().method() === 'POST',
+  )
   await page.getByTestId('chat-held-release').click()
+  const releaseResponse = await released
+  expect(releaseResponse.ok(), await releaseResponse.text()).toBeTruthy()
   await expect(chip).toHaveCount(0)
   await expect(page.getByText(/held while the user was talking to you/).first()).toBeVisible({
     timeout: 15_000,

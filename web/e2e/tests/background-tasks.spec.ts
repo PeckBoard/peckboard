@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { sendResumeFence, WebSocketImpl, type WsMessageEvent } from './ws-compat'
 
 /**
  * Peckboard-managed background tasks, end to end at the API/WS level.
@@ -80,7 +80,23 @@ async function watchBackgroundFrames(baseURL: string, token: string, sessionId: 
       frames.push(frame.data as BgFrame)
     }
   })
+  const ready = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('WS subscription timed out')), 10_000)
+    const onMessage = (msg: WsMessageEvent) => {
+      const frame = JSON.parse(String(msg.data))
+      if (frame.type !== 'resume_complete' || frame.session_id !== sessionId) return
+      clearTimeout(timer)
+      ws.removeEventListener('message', onMessage)
+      resolve()
+    }
+    ws.addEventListener('message', onMessage)
+  })
   ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
+  sendResumeFence(ws, sessionId)
+  await ready.catch((err) => {
+    ws.close()
+    throw err
+  })
   return { frames, close: () => ws.close() }
 }
 
@@ -141,7 +157,6 @@ test('mock:background starts tasks, reports each exit into the session, and wake
     const session = (await sessionRes.json()) as { id: string }
 
     ws = await watchBackgroundFrames(baseURL!, token, session.id)
-    await new Promise((r) => setTimeout(r, 250))
 
     const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
       headers: auth,

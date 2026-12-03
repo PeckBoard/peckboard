@@ -314,10 +314,13 @@ test('remote_agent_echo round-trips through a mock device: in-flight count and a
         }),
       )
     })
+    const releaseEcho = new Promise<void>((resolve) =>
+      window.addEventListener('test-echo-result', () => resolve(), { once: true }),
+    )
     ws.addEventListener('message', (ev) => {
       const frame = JSON.parse(String(ev.data))
       if (frame.type !== 'request') return
-      setTimeout(() => {
+      void releaseEcho.then(() => {
         ws.send(
           JSON.stringify({
             v: 1,
@@ -327,16 +330,13 @@ test('remote_agent_echo round-trips through a mock device: in-flight count and a
             payload: { capability: frame.capability, echo: frame.args },
           }),
         )
-      }, 1200)
+      })
     })
   }, enrollToken)
   await expect(row.getByTestId('agent-dot-online')).toBeVisible({ timeout: 10_000 })
   await lockDevice(request, mcpToken, deviceId!)
 
-  // Fire remote_agent_echo over the loopback /mcp JSON-RPC endpoint
-  // (same path a real Claude session's tool call takes) but don't await
-  // it yet — the mock device holds the reply for 1.2s so the in-flight
-  // tag has a window to appear.
+  // Keep the device response pending until the panel reports the active request.
   const echoPromise = request.post('/mcp', {
     headers: { Authorization: `Bearer ${mcpToken}` },
     data: {
@@ -354,6 +354,7 @@ test('remote_agent_echo round-trips through a mock device: in-flight count and a
     timeout: 10_000,
   })
 
+  await page.evaluate(() => window.dispatchEvent(new Event('test-echo-result')))
   const echoRes = await echoPromise
   expect(echoRes.ok(), `remote_agent_echo failed: ${await echoRes.text()}`).toBeTruthy()
   const echoBody = (await echoRes.json()) as {

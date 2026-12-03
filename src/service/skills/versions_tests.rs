@@ -529,9 +529,22 @@ async fn a_preset_name_is_never_shared_between_assistants() {
     };
     let first_time = at(&db).await;
     assert!(first_time.is_some());
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Give the first unpublish time a distinct fixture value so an accidental
+    // restamp cannot look unchanged on a coarse system clock.
+    const FIRST_UNPUBLISHED: &str = "2026-12-01T11:00:00Z";
+    db.with_conn(|conn| {
+        use diesel::RunQueryDsl;
+        diesel::sql_query(
+            "UPDATE assistant_publications SET unpublished_at = ? WHERE preset_name = 'helper'",
+        )
+        .bind::<diesel::sql_types::Text, _>(FIRST_UNPUBLISHED)
+        .execute(conn)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     db.mark_assistant_unpublished("helper", "1.0.0", "")
         .await
         .unwrap();
-    assert_eq!(at(&db).await, first_time);
+    assert_eq!(at(&db).await.as_deref(), Some(FIRST_UNPUBLISHED));
 }

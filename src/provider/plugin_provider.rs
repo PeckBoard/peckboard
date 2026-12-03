@@ -3084,7 +3084,7 @@ mod tests {
                 &serde_json::json!({
                     "session_id": "s1",
                     "command": "/bin/sh",
-                    "args": ["-c", "cat; echo stdin-closed; echo stalled >&2; exec sleep 30"],
+                    "args": ["-c", "cat; echo stalled >&2; echo stdin-closed; exec sleep 30"],
                     "cwd": folder,
                     "close_stdin": true,
                 })
@@ -3101,8 +3101,6 @@ mod tests {
         .unwrap();
         assert_eq!(line["line"], "stdin-closed", "line: {line}");
 
-        // The stderr reader runs on its own thread; give it the line.
-        std::thread::sleep(Duration::from_millis(200));
         let killed: serde_json::Value = serde_json::from_str(
             &runtime.kill_json("p1", &serde_json::json!({ "session_id": "s1" }).to_string()),
         )
@@ -3239,9 +3237,19 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CACHE: std::sync::LazyLock<ProbeCache> = std::sync::LazyLock::new(ProbeCache::new);
         static RUNS: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        static RELEASE: std::sync::Condvar = std::sync::Condvar::new();
         fn slow_probe(_: &str) -> String {
-            RUNS.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(200));
+            if RUNS.fetch_add(1, Ordering::SeqCst) != 0 {
+                let (_released, result) = RELEASE
+                    .wait_timeout_while(
+                        RELEASED.lock().unwrap(),
+                        Duration::from_secs(5),
+                        |released| !*released,
+                    )
+                    .unwrap();
+                assert!(!result.timed_out(), "stale read blocked on the refresh");
+            }
             "fresh".to_string()
         }
 
@@ -3258,13 +3266,10 @@ mod tests {
             .values
             .insert("k".into(), (old, "stale".into()));
 
-        let started = Instant::now();
         assert_eq!(CACHE.get("k", slow_probe), "stale");
         assert_eq!(CACHE.get("k", slow_probe), "stale");
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "stale read blocked"
-        );
+        *RELEASED.lock().unwrap() = true;
+        RELEASE.notify_all();
 
         // Exactly one background refresh lands the fresh value.
         let deadline = Instant::now() + Duration::from_secs(5);

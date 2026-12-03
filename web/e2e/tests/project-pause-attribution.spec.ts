@@ -152,7 +152,9 @@ async function openBoard(page: Page, token: string, projectId: string) {
     localStorage.setItem('peckboard_token', t)
   }, token)
   await page.goto(`/projects/${projectId}`)
-  await expect(page.locator('.kanban-columns')).toBeVisible({ timeout: 15_000 })
+  await expect(
+    page.getByRole('searchbox', { name: 'Filter cards by title or description' }),
+  ).toBeVisible({ timeout: 15_000 })
 }
 
 test('a person pausing is named on the board and can resume from the banner', async ({
@@ -323,10 +325,15 @@ test('screenshots of the paused banner with its history', async ({ request, page
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme })
     // Let the theme transition finish.
-    await page.waitForTimeout(600)
-    await page.screenshot({ path: path.join(SHOTS, `banner-${scheme}.png`) })
+    await page.screenshot({
+      animations: 'disabled',
+      path: path.join(SHOTS, `banner-${scheme}.png`),
+    })
     await page.setViewportSize({ width: 380, height: 800 })
-    await page.screenshot({ path: path.join(SHOTS, `banner-${scheme}-380.png`) })
+    await page.screenshot({
+      animations: 'disabled',
+      path: path.join(SHOTS, `banner-${scheme}-380.png`),
+    })
     await page.setViewportSize({ width: 1280, height: 720 })
   }
   await page.emulateMedia({ colorScheme: null })

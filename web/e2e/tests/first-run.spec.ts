@@ -93,6 +93,8 @@ test('a new user goes from first sign-in to a chat and a started card with no de
   // ── 1. Welcome: says what PeckBoard is, then the password ────────
   const wizard = page.getByTestId('setup-wizard')
   await expect(wizard).toBeVisible({ timeout: 10_000 })
+  await expect(wizard.getByTestId('setup-progress')).toBeVisible({ timeout: 30_000 })
+  await expect(wizard.getByTestId('setup-progress-step-1')).toHaveAttribute('aria-current', 'step')
   await expect(page.getByTestId('setup-what-is')).toBeVisible()
   await expect(wizard).not.toContainText('stdout')
   await page.getByTestId('setup-pw-current').fill(FIRST_PASS)

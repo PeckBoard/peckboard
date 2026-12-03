@@ -95,6 +95,7 @@ struct Mem {
     st: Mutex<St>,
     /// Told about every first grant (the test starts the `R` loop).
     granted: Mutex<Option<GrantTx>>,
+    activation: tokio::sync::Notify,
 }
 
 type GrantTx = mpsc::UnboundedSender<([u8; 32], RendezvousSecret)>;
@@ -169,6 +170,7 @@ impl EnrollHandler for Mem {
 
     async fn activated(&self, device_key: [u8; 32], _from: SocketAddr) {
         self.st.lock().unwrap().activated.push(device_key);
+        self.activation.notify_one();
     }
 }
 
@@ -464,7 +466,6 @@ async fn wrong_box_key_fails_handshake() {
         device_key: key(1),
     };
     assert!(connect_raw_with(dp, &wrong).await.is_err());
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(mem.st(|st| st.enroll_calls), 0);
 }
 
@@ -658,7 +659,9 @@ async fn enrolled_loop_accepts_only_the_device_key() {
     assert!(mem.st(|st| st.activated.is_empty()));
     let (dp, _ev, _t) = box_once(cred(), Some(mem.clone())).await;
     let (_ep, conn) = connect_raw_with(dp, &as_dev(d.clone())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(T, mem.activation.notified())
+        .await
+        .expect("paired device was not activated");
     assert!(conn.close_reason().is_none());
     mem.st(|st| assert_eq!(st.activated, [d.verifying_key().to_bytes()]));
 }
@@ -854,7 +857,6 @@ async fn legacy_upgrade_against_old_box_stays_legacy() {
     wait_for(&mut dev.ev, |e| matches!(e, DeviceEvent::Connected { .. })).await;
     let r = http_get(dev.port, "/old-box").await;
     assert!(r.ends_with("echo GET /old-box HTTP/1.1"), "{r}");
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(kick.network_changed());
     wait_for(&mut dev.ev, |e| matches!(e, DeviceEvent::Connected { .. })).await;
     let r = http_get(dev.port, "/still-legacy").await;

@@ -25,6 +25,7 @@ use peckboard::service::mcp_server::McpTokenRegistry;
 use peckboard::service::push::PushService;
 use peckboard::state::AppState;
 use peckboard::ws::broadcaster::Broadcaster;
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 mod common;
@@ -37,7 +38,7 @@ fn config() -> SpawnConfig {
     }
 }
 
-async fn build_state() -> (Arc<AppState>, String) {
+async fn build_state() -> (Arc<AppState>, String, oneshot::Receiver<anyhow::Result<()>>) {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = Config {
         port: 0,
@@ -135,20 +136,26 @@ async fn build_state() -> (Arc<AppState>, String) {
     });
     std::mem::forget(tmp);
 
+    let (settled_tx, settled_rx) = oneshot::channel();
     {
         let listener_state = state.clone();
         let mut rx = completion_rx;
         tokio::spawn(async move {
+            let mut settled_tx = Some(settled_tx);
             while let Some(completion) = rx.recv().await {
-                let sid = completion.session_id.clone();
-                let _ =
-                    peckboard::worker::orchestrator::drain_queue_for_session(&listener_state, &sid)
-                        .await;
+                let result = peckboard::worker::orchestrator::drain_queue_for_session(
+                    &listener_state,
+                    &completion.session_id,
+                )
+                .await;
+                if let Some(tx) = settled_tx.take() {
+                    let _ = tx.send(result);
+                }
             }
         });
     }
 
-    (state, token)
+    (state, token, settled_rx)
 }
 
 async fn send_and_queue_followup(state: &Arc<AppState>) {
@@ -210,14 +217,23 @@ async fn post(state: &Arc<AppState>, token: &str, path: &str) -> StatusCode {
         .status()
 }
 
-async fn assert_stop_is_final(state: &Arc<AppState>, path_status: StatusCode, label: &str) {
+async fn assert_stop_is_final(
+    state: &Arc<AppState>,
+    path_status: StatusCode,
+    label: &str,
+    settled: oneshot::Receiver<anyhow::Result<()>>,
+) {
     assert_eq!(
         path_status,
         StatusCode::NO_CONTENT,
         "{label} route should return 204"
     );
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::timeout(Duration::from_secs(5), settled)
+        .await
+        .expect("stop never reached the completion handler")
+        .expect("completion listener stopped before draining the queue")
+        .expect("completion handler failed to drain the queue");
 
     assert!(
         !state.session_manager.is_running("s1").await,
@@ -231,16 +247,16 @@ async fn assert_stop_is_final(state: &Arc<AppState>, path_status: StatusCode, la
 
 #[tokio::test(flavor = "multi_thread")]
 async fn terminate_clears_queue_and_does_not_respawn() {
-    let (state, token) = build_state().await;
+    let (state, token, settled) = build_state().await;
     send_and_queue_followup(&state).await;
 
     let status = post(&state, &token, "/api/sessions/s1/terminate").await;
-    assert_stop_is_final(&state, status, "terminate").await;
+    assert_stop_is_final(&state, status, "terminate", settled).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupt_drains_queued_followup_into_fresh_run() {
-    let (state, token) = build_state().await;
+    let (state, token, _settled) = build_state().await;
     send_and_queue_followup(&state).await;
 
     let status = post(&state, &token, "/api/sessions/s1/interrupt").await;

@@ -131,7 +131,7 @@ test('model picker: arrows + Enter pick a model, Escape closes only the popup', 
   // Scoped to the popup: the form behind it has native <select>s, whose
   // <option>s carry the same ARIA role.
   const options = listbox.getByRole('option')
-  await expect(options.first()).toBeVisible()
+  await expect(options.first()).toBeVisible({ timeout: 30_000 })
   const labels = await options.allTextContents()
   expect(labels.length, 'several mock models to arrow through').toBeGreaterThan(2)
 

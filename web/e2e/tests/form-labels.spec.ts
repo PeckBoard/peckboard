@@ -157,6 +157,15 @@ test('provider hide switches announce the provider and toggle from their text', 
   page,
 }) => {
   const { token } = await authenticate(request)
+  // Label behavior only needs an active Ollama row. Visibility writes still use the server.
+  await page.route('**/api/provider-setup', (route) =>
+    route.fulfill({
+      json: {
+        providers: [],
+        other_providers: [{ id: 'ollama', display_name: 'Ollama', active: true, hidden: false }],
+      },
+    }),
+  )
   await loadAt(page, token, '/')
 
   await expect(page.locator('.rail-brand')).toBeVisible({ timeout: 10_000 })
@@ -166,6 +175,7 @@ test('provider hide switches announce the provider and toggle from their text', 
   await expect(settings).toBeVisible()
   await settings.getByTestId('settings-nav-providers').click()
 
+  await expect(settings.getByTestId('provider-setup')).toBeVisible({ timeout: 30_000 })
   const toggle = page.getByTestId('provider-toggle-ollama')
   await expect(toggle).toBeVisible()
   await expect(toggle).toHaveAccessibleName('Hide Ollama from pickers')

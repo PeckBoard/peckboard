@@ -139,8 +139,10 @@ test('OAuth server: badge, sign in → connected, disconnect', async ({ request,
   await page.getByTestId('mcp-oauth-add-param').click()
   await page.getByTestId('mcp-oauth-param-key-0').fill('team')
 
-  await page.waitForTimeout(400)
-  await page.screenshot({ path: 'e2e/test-results/mcp-oauth-signin-panel.png' })
+  await page.screenshot({
+    animations: 'disabled',
+    path: 'e2e/test-results/mcp-oauth-signin-panel.png',
+  })
 
   // Sign in: opens the provider tab (here: the real callback page with an
   // unknown state — the actual public route), then the poll sees the token.
@@ -263,8 +265,10 @@ test('provider without dynamic registration asks for client credentials', async 
   await expect(page.getByTestId('mcp-oauth-client-id')).toBeVisible()
   await expect(page.getByTestId('mcp-oauth-client-secret')).toBeVisible()
   await expect(page.getByTestId('mcp-oauth-panel')).toContainText('/oauth/callback')
-  await page.waitForTimeout(400)
-  await page.screenshot({ path: 'e2e/test-results/mcp-oauth-needs-client.png' })
+  await page.screenshot({
+    animations: 'disabled',
+    path: 'e2e/test-results/mcp-oauth-needs-client.png',
+  })
   await page.keyboard.press('Escape')
 
   const wipe = await request.put('/api/settings/mcp-servers', {
@@ -395,8 +399,7 @@ test('fixed localhost callback URL: temporary listener, then paste fallback', as
     await page
       .getByTestId('mcp-oauth-paste-url')
       .fill(`http://localhost:${cbPort}/callback?code=E2ECODE&state=${encodeURIComponent(st)}`)
-    await page.waitForTimeout(300)
-    await page.screenshot({ path: 'e2e/test-results/mcp-oauth-paste.png' })
+    await page.screenshot({ animations: 'disabled', path: 'e2e/test-results/mcp-oauth-paste.png' })
     await page.getByTestId('mcp-oauth-paste-submit').click()
     await expect(page.getByTestId('mcp-oauth-status')).toContainText('Connected', {
       timeout: 10_000,

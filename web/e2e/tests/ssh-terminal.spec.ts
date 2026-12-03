@@ -98,8 +98,8 @@ test('a real shell in an app tab: keystrokes, completion, vim, ^C, reload, serve
     await expectScreen(page, /after-vim-2/, terminalId)
 
     // ── Ctrl+C interrupts a running command ─────────────────────────────
-    await page.keyboard.type('sleep 100\n')
-    await page.waitForTimeout(500)
+    await page.keyboard.type('echo interrupt-ready-$((3+4)) && sleep 100\n')
+    await expectScreen(page, /interrupt-ready-7/, terminalId)
     await page.keyboard.press('Control+c')
     await page.keyboard.type('echo intr-$((2+3))\n')
     await expectScreen(page, /intr-5/, terminalId, 5_000)

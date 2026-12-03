@@ -1,3 +1,4 @@
+import { observeJsonPaint } from './response-consumption'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -114,11 +115,9 @@ for (const { key, route } of [
     await expect(hint).toHaveCount(0)
     // The hint waits for the signed-in user, so wait for /me before
     // asserting it stayed away — otherwise the check passes vacuously.
-    const me = page.waitForResponse((r) => r.url().includes('/api/auth/me'))
+    await observeJsonPaint(page, '/api/auth/me')
     await page.reload()
-    await me
-    await page.waitForTimeout(500)
-    await expect(page.getByTestId(`first-visit-hint-${key}`)).toHaveCount(0)
-    await expect(page.getByTestId(`first-visit-hint-${key}`)).toHaveCount(0)
+    await expect(page.locator('html')).toHaveAttribute('data-json-paint-count', /^[1-9]\d*$/)
+    await expect(hint).toHaveCount(0)
   })
 }

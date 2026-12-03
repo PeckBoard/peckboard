@@ -90,14 +90,12 @@ type Collected = {
   denied: { sessionId: string; reason: string }[]
 }
 
-/** Open a WS, authenticate, subscribe to `sessionId`, and collect `event`
- *  and `subscribe_denied` frames until `untilKind` arrives or the timeout
- *  hits. A denial resolves immediately — nothing more will ever arrive. */
+/** Collect until the requested event, or observe the full window after a refused dispatch. */
 function collectFrames(
   baseURL: string,
   token: string,
   sessionId: string,
-  untilKind: string,
+  until: string | { afterDenial: () => Promise<void> },
   timeoutMs: number,
 ): Promise<Collected> {
   const wsUrl = baseURL.replace(/^http/, 'ws') + '/ws'
@@ -109,7 +107,8 @@ function collectFrames(
       ws.close()
       resolve(collected)
     }
-    const timer = setTimeout(finish, timeoutMs)
+    let timer = setTimeout(finish, timeoutMs)
+    let dispatched = false
 
     ws.addEventListener('error', (err) => {
       clearTimeout(timer)
@@ -127,11 +126,28 @@ function collectFrames(
       }
       if (frame.type === 'subscribe_denied') {
         collected.denied.push({ sessionId: frame.session_id, reason: frame.reason })
+        if (typeof until !== 'string' && frame.session_id === sessionId && !dispatched) {
+          dispatched = true
+          clearTimeout(timer)
+          void until.afterDenial().then(
+            () => {
+              timer = setTimeout(finish, timeoutMs)
+            },
+            (error) => {
+              ws.close()
+              reject(error)
+            },
+          )
+        }
         return
       }
       if (frame.type !== 'event') return
       collected.events.push({ sessionId: frame.session_id, kind: frame.event.kind })
-      if (frame.session_id === sessionId && frame.event.kind === untilKind) {
+      if (
+        typeof until === 'string' &&
+        frame.session_id === sessionId &&
+        frame.event.kind === until
+      ) {
         clearTimeout(timer)
         finish()
       }
@@ -166,16 +182,21 @@ test("a non-admin is refused another user's session and told so", async ({ reque
   const { token } = await createNonAdmin(request, adminAuth, 'other')
   const adminSessionId = await seedSession(request, adminAuth, adminAuth, 'owned by the admin')
 
-  const frames = collectFrames(baseURL!, token, adminSessionId, 'agent-end', 6_000)
-  await new Promise((r) => setTimeout(r, 500))
-
-  const sendRes = await request.post(`/api/sessions/${adminSessionId}/message`, {
-    headers: adminAuth,
-    data: { text: 'hello', model: 'mock:happy-path' },
-  })
-  expect(sendRes.ok(), `send failed: ${await sendRes.text()}`).toBeTruthy()
-
-  const { events, denied } = await frames
+  const { events, denied } = await collectFrames(
+    baseURL!,
+    token,
+    adminSessionId,
+    {
+      afterDenial: async () => {
+        const sendRes = await request.post(`/api/sessions/${adminSessionId}/message`, {
+          headers: adminAuth,
+          data: { text: 'hello', model: 'mock:happy-path' },
+        })
+        expect(sendRes.ok(), `send failed: ${await sendRes.text()}`).toBeTruthy()
+      },
+    },
+    6_000,
+  )
   // Refused, and told about it rather than left waiting in silence.
   expect(denied.map((d) => d.sessionId)).toContain(adminSessionId)
   expect(denied[0].reason.length).toBeGreaterThan(0)

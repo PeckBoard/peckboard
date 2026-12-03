@@ -90,19 +90,31 @@ test("a slow card fetch for the project you left can't paint the project you swi
   })
 
   // A's card list answers late — later than B's, which is served normally.
-  await page.route(`**/api/projects/${projectA}/cards`, async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-    await route.continue()
-  })
-
-  const staleResponse = page.waitForResponse(
-    (res) => res.url().endsWith(`/api/projects/${projectA}/cards`),
-    { timeout: 15_000 },
-  )
+  const gate = await page.evaluateHandle((pathname) => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const read = Response.prototype.json
+    Response.prototype.json = async function () {
+      const data = await read.call(this)
+      if (this.url && new URL(this.url).pathname === pathname) {
+        document.documentElement.dataset.cardsHeld = 'true'
+        await held
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            document.documentElement.dataset.cardsDelivered = 'true'
+          }),
+        )
+      }
+      return data
+    }
+    return { release }
+  }, `/api/projects/${projectA}/cards`)
 
   await spaNavigate(page, `/projects/${projectA}`)
   // Switch back before A's response can land.
-  await page.waitForTimeout(300)
+  await expect(page.locator('html')).toHaveAttribute('data-cards-held', 'true')
   await spaNavigate(page, `/projects/${projectB}`)
 
   await expect(backlog.locator('.kanban-card-title', { hasText: 'Bravo only card' })).toBeVisible({
@@ -110,10 +122,32 @@ test("a slow card fetch for the project you left can't paint the project you swi
   })
 
   // The stale response arrives now; it must be discarded, not committed.
-  await staleResponse
-  await page.waitForTimeout(500)
+  const stalePaint = await page.evaluateHandle(() => {
+    const state = {
+      seen: false,
+      observer: new MutationObserver(() => {
+        if (
+          [...document.querySelectorAll('.kanban-card-title')].some((el) =>
+            el.textContent?.includes('Alpha only card'),
+          )
+        )
+          state.seen = true
+      }),
+    }
+    state.observer.observe(document.body, { subtree: true, childList: true, characterData: true })
+    return state
+  })
+  await gate.evaluate((state) => state.release())
+  await expect(page.locator('html')).toHaveAttribute('data-cards-delivered', 'true')
 
   await expect(backlog.locator('.kanban-card-title', { hasText: 'Bravo only card' })).toBeVisible()
   await expect(page.locator('.kanban-card-title', { hasText: 'Alpha only card' })).toHaveCount(0)
+  expect(
+    await stalePaint.evaluate((state) => {
+      state.observer.disconnect()
+      return state.seen
+    }),
+    'the stale project title was rendered',
+  ).toBe(false)
   await expect(page).toHaveURL(new RegExp(`/projects/${projectB}$`))
 })

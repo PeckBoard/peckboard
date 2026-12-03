@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { collectTurnEvents, type SessionEvent } from './ws-compat'
 
 /**
  * Regression for the history-compare picker: a third click must drop the
@@ -25,81 +25,6 @@ async function authenticate(request: APIRequestContext): Promise<Auth> {
   expect(res.ok(), `login failed: ${await res.text()}`).toBeTruthy()
   const { token } = (await res.json()) as { token: string }
   return { token, auth: { Authorization: `Bearer ${token}` } }
-}
-
-type WsEvent = { kind: string; data: Record<string, unknown>; seq: number }
-
-async function collectEventsUntil(
-  baseURL: string,
-  token: string,
-  sessionId: string,
-  untilKind: string,
-  timeoutMs: number,
-): Promise<WsEvent[]> {
-  const wsUrl = baseURL.replace(/^http/, 'ws') + '/ws'
-  const ws = new WebSocketImpl(wsUrl)
-  const collected: WsEvent[] = []
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`WS handshake timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      )
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      ws.addEventListener('error', (err) => {
-        clearTimeout(timer)
-        reject(new Error(`WS error: ${String(err)}`))
-      })
-    })
-
-    ws.send(JSON.stringify({ type: 'auth', token }))
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS auth_ok not received')), timeoutMs)
-      const handler = (msg: WsMessageEvent) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type === 'auth_ok') {
-          clearTimeout(timer)
-          ws.removeEventListener('message', handler)
-          resolve()
-        }
-      }
-      ws.addEventListener('message', handler)
-    })
-
-    ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `Did not see '${untilKind}' within ${timeoutMs}ms; got: ${collected
-                .map((e) => e.kind)
-                .join(', ')}`,
-            ),
-          ),
-        timeoutMs,
-      )
-      ws.addEventListener('message', (msg) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type !== 'event' || frame.session_id !== sessionId) return
-        const ev = frame.event as WsEvent
-        collected.push(ev)
-        if (ev.kind === untilKind) {
-          clearTimeout(timer)
-          resolve()
-        }
-      })
-    })
-  } finally {
-    ws.close()
-  }
-
-  return collected
 }
 
 async function seedFolder(
@@ -154,7 +79,8 @@ async function armReviewer(
           headers: auth,
         })
         if (!events.ok()) return 0
-        return ((await events.json()) as WsEvent[]).filter((e) => e.kind === 'agent-end').length
+        return ((await events.json()) as SessionEvent[]).filter((e) => e.kind === 'agent-end')
+          .length
       },
       { timeout: 20_000, message: 'the warm-up turn never finished' },
     )
@@ -211,9 +137,9 @@ test.describe('history tab compare picker', () => {
 
     // v1 -> v2 via a pass.
     await annotate(page, 3, 'wrong', 'we ship on Tuesdays')
-    const events = collectEventsUntil(baseURL!, token, sessionId, 'agent-end', 30_000)
-    await page.getByTestId('review-run-pass').click()
-    await events
+    await collectTurnEvents(baseURL!, token, sessionId, 30_000, async () => {
+      await page.getByTestId('review-run-pass').click()
+    })
     await expect(page.getByTestId('review-version')).toHaveText('v2', { timeout: 15_000 })
 
     // v2 -> v3 via a revert to v1.

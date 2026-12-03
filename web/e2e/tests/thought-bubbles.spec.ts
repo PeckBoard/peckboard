@@ -91,6 +91,23 @@ test('a card shows a thought bubble while its worker emits events', async ({
 
   // Load the board; the card should render and the board should subscribe
   // to the worker session.
+  await page.addInitScript((id) => {
+    const send = WebSocket.prototype.send
+    WebSocket.prototype.send = function (data) {
+      send.call(this, data)
+      if (typeof data !== 'string' || !data.includes('"subscribe"')) return
+      const frame = JSON.parse(data)
+      if (frame.type !== 'subscribe' || frame.session_id !== id) return
+      this.addEventListener('message', (event) => {
+        const reply = JSON.parse(String(event.data))
+        if (reply.type === 'resume_complete' && reply.session_id === id) {
+          document.documentElement.dataset.workerSubscribed = 'true'
+        }
+      })
+      // Resume is processed after subscribe on this socket. Replay no history.
+      send.call(this, JSON.stringify({ type: 'resume', session_id: id, last_seq: 2_147_483_647 }))
+    }
+  }, session.id)
   await loadAt(page, token, `/projects/${project.id}`)
   await expect(page.locator('.kanban-card-title', { hasText: 'Bubble Card' })).toBeVisible({
     timeout: 10_000,
@@ -99,8 +116,7 @@ test('a card shows a thought bubble while its worker emits events', async ({
   // No bubble before any events arrive.
   await expect(page.locator('.card-thought-bubble')).toHaveCount(0)
 
-  // Give the WS subscribe a beat to land before the agent emits.
-  await page.waitForTimeout(300)
+  await expect(page.locator('html')).toHaveAttribute('data-worker-subscribed', 'true')
 
   const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
     headers: auth,

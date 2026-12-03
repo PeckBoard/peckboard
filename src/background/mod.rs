@@ -239,6 +239,8 @@ pub struct BackgroundRegistry {
     reporter: OnceLock<Reporter>,
     /// Set by [`Self::shutdown_all`]: silent exits then keep their sidecar.
     shutting_down: AtomicBool,
+    #[cfg(test)]
+    supervisor_settled: Notify,
 }
 
 impl Default for BackgroundRegistry {
@@ -307,6 +309,8 @@ impl BackgroundRegistry {
             deleted_sessions: Mutex::new(HashSet::new()),
             reporter: OnceLock::new(),
             shutting_down: AtomicBool::new(false),
+            #[cfg(test)]
+            supervisor_settled: Notify::new(),
         }
     }
 
@@ -786,9 +790,13 @@ impl BackgroundRegistry {
         let registry = self.clone();
         let handle = task.clone();
         tokio::spawn(async move {
+            #[cfg(test)]
+            let test_registry = registry.clone();
             registry
                 .supervise(task, child, pumps, sink, Duration::from_secs(timeout_secs))
                 .await;
+            #[cfg(test)]
+            test_registry.supervisor_settled.notify_one();
         });
         Ok(handle)
     }

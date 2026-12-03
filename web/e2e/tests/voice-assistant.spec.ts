@@ -503,6 +503,7 @@ test('speech streams while the turn runs; talking over it ignores echo, then bar
   // interrupted — a reply that is still streaming.
   const voice = await setVoiceModel(request, token, 'mock:block')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
   const cancels = () => page.evaluate(() => (window as unknown as StubWindow).__cancels)
 
@@ -524,7 +525,7 @@ test('speech streams while the turn runs; talking over it ignores echo, then bar
 
   // The mic hearing the assistant's own voice is not the user talking.
   await page.evaluate(() => (window as unknown as StubWindow).__voiceInterim('working'))
-  await page.waitForTimeout(300)
+  await page.clock.runFor(300)
   await expect(page.getByTestId('voice-status')).toHaveText('Speaking')
   expect(await cancels()).toBe(cancelsBefore)
   await expect(page.getByTestId('voice-interim')).toHaveCount(0)
@@ -575,6 +576,7 @@ test('an interrupted reply is never spoken again, and the model is told it was c
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
 
   await openVoicePanel(page)
@@ -606,7 +608,7 @@ test('an interrupted reply is never spoken again, and the model is told it was c
     w.__ttsHold = false
     w.__ttsFinish()
   })
-  await page.waitForTimeout(300)
+  await page.clock.runFor(300)
   expect(await spoken(page)).not.toContain(reply[1])
 
   // They finish their sentence. It talked over the reply, so the held rest
@@ -648,7 +650,7 @@ test('an interrupted reply is never spoken again, and the model is told it was c
       timeout: 15_000,
     })
     .toBe(true)
-  await page.waitForTimeout(500)
+  await expect(page.getByTestId('voice-status')).toHaveText('Listening')
   const all = await spoken(page)
   for (const unheard of reply.slice(1)) {
     expect(all.some((s) => s.includes(unheard.split(' ')[0]))).toBe(false)
@@ -702,7 +704,7 @@ test('a sentence heard before a barge-in is never read again', async ({ request,
       timeout: 15_000,
     })
     .toBe(true)
-  await page.waitForTimeout(500)
+  await expect(page.getByTestId('voice-status')).toHaveText('Listening')
   const all = await spoken(page)
   expect(all.filter((s) => s.includes('Fair enough')).length).toBe(1)
   expect(all.some((s) => s.includes('Hotel'))).toBe(false)
@@ -715,10 +717,12 @@ test('Kokoro audio fetched before a barge-in never plays after it', async ({ req
   await page.addInitScript(() => {
     const w = window as unknown as Record<string, number>
     w.__audioStarts = 0
+    w.__unheardStarts = 0
     const proto = AudioBufferSourceNode.prototype
     const start = proto.start
     proto.start = function (...args: Parameters<typeof start>) {
       w.__audioStarts += 1
+      if (this.buffer && this.buffer.duration >= 2 && this.buffer.duration < 3) w.__unheardStarts++
       return start.apply(this, args)
     }
   })
@@ -727,18 +731,25 @@ test('Kokoro audio fetched before a barge-in never plays after it', async ({ req
   const ready = { state: 'ready', progress: 1, error: null }
   await page.route('**/api/voice/tts/prepare', (r) => r.fulfill({ json: ready }))
   await page.route('**/api/voice/tts/status', (r) => r.fulfill({ json: ready }))
-  const requested: { text: string; at: number }[] = []
+  const requested: string[] = []
+  let releasePrefetch!: () => void
+  const held = new Promise<void>((resolve) => {
+    releasePrefetch = resolve
+  })
+  let prefetchSettled = false
   await page.route('**/api/voice/tts', async (r) => {
     const text = String((r.request().postDataJSON() as { text?: string }).text ?? '')
-    requested.push({ text, at: Date.now() })
-    if (!text.startsWith('Kilo')) await new Promise((res) => setTimeout(res, 1500))
+    requested.push(text)
+
+    if (text.startsWith('Lima')) await held
     await r
       .fulfill({
         status: 200,
         contentType: 'audio/wav',
-        body: wav(text.startsWith('Kilo') ? 6 : 0.2),
+        body: wav(text.startsWith('Kilo') ? 6 : /^(Lima|Mike)/.test(text) ? 2.25 : 0.2),
       })
       .catch(() => undefined)
+    if (text.startsWith('Lima')) prefetchSettled = true
   })
   await page.goto('/')
   const audioStarts = () =>
@@ -760,18 +771,19 @@ test('Kokoro audio fetched before a barge-in never plays after it', async ({ req
   await page.evaluate((t) => (window as unknown as StubWindow).__voiceSay(t), reply.join(' '))
   await expect.poll(audioStarts, { timeout: 15_000 }).toBe(1)
   // The next sentence is being prefetched while the first plays.
-  await expect.poll(() => requested.some((q) => q.text.startsWith('Lima'))).toBe(true)
+  await expect.poll(() => requested.some((text) => text.startsWith('Lima'))).toBe(true)
 
   await page.evaluate(() =>
     (window as unknown as StubWindow).__voiceInterim('stop right there please'),
   )
-  const bargedAt = Date.now()
+  const requestCountAtBarge = requested.length
   await expect(page.getByTestId('voice-status')).not.toHaveText('Speaking')
   // The prefetched audio lands after the barge-in: it must not play.
-  await page.waitForTimeout(2500)
+  releasePrefetch()
+  await expect.poll(() => prefetchSettled).toBe(true)
   expect(await audioStarts()).toBe(1)
   expect(
-    requested.some((q) => q.at > bargedAt && /^(Lima|Mike)/.test(q.text)),
+    requested.slice(requestCountAtBarge).some((text) => /^(Lima|Mike)/.test(text)),
     'no unheard sentence is fetched after the barge-in',
   ).toBe(false)
 
@@ -779,12 +791,16 @@ test('Kokoro audio fetched before a barge-in never plays after it', async ({ req
     (window as unknown as StubWindow).__voiceSay('stop right there please and count zebras'),
   )
   await expect
-    .poll(() => requested.some((q) => q.text.includes('zebras')), {
+    .poll(() => requested.some((text) => text.includes('zebras')), {
       timeout: 15_000,
     })
     .toBe(true)
-  await page.waitForTimeout(500)
-  expect(requested.some((q) => q.at > bargedAt && /^(Lima|Mike)/.test(q.text))).toBe(false)
+  await expect.poll(audioStarts).toBeGreaterThan(1)
+  await expect(page.getByTestId('voice-status')).toHaveText('Listening')
+  expect(
+    await page.evaluate(() => (window as unknown as { __unheardStarts: number }).__unheardStarts),
+  ).toBe(0)
+  expect(requested.slice(requestCountAtBarge).some((text) => /^(Lima|Mike)/.test(text))).toBe(false)
 })
 
 test('a relay arriving mid-utterance is not spoken over the user and does not split the utterance', async ({
@@ -794,6 +810,7 @@ test('a relay arriving mid-utterance is not spoken over the user and does not sp
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
 
   await openVoicePanel(page)
@@ -825,7 +842,7 @@ test('a relay arriving mid-utterance is not spoken over the user and does not sp
     )
     .toBe(true)
   // The reply to the relay is in, but the user is still mid-sentence.
-  await page.waitForTimeout(500)
+  await page.clock.runFor(500)
   expect((await spoken(page)).some((s) => s.includes('QUOKKA'))).toBe(false)
 
   // The user finishes the sentence in two phrases with a short pause: one
@@ -833,7 +850,7 @@ test('a relay arriving mid-utterance is not spoken over the user and does not sp
   await page.evaluate(() =>
     (window as unknown as StubWindow).__voiceSay('please tell the stashify session'),
   )
-  await page.waitForTimeout(300)
+  await page.clock.runFor(300)
   expect((await spoken(page)).some((s) => s.includes('QUOKKA'))).toBe(false)
   await page.evaluate(() => (window as unknown as StubWindow).__voiceInterim('to add'))
   await page.evaluate(() => (window as unknown as StubWindow).__voiceSay('to add tests'))
@@ -891,6 +908,7 @@ test('a mid-sentence pause waits for the rest; the finished sentence goes as one
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
   await openListening(page)
 
@@ -901,7 +919,7 @@ test('a mid-sentence pause waits for the rest; the finished sentence goes as one
   await expect(heard).toContainText(fragment)
   await expect(heard).toHaveAttribute('data-unfinished', 'true')
   // Well past the short end-of-turn gap: still not sent.
-  await page.waitForTimeout(2000)
+  await page.clock.runFor(2_000)
   expect(await userTexts(request, token, voice.session_id)).not.toContain(fragment)
   await expect(heard).toContainText(fragment)
 
@@ -921,20 +939,19 @@ test('a finished sentence is sent after a short silence', async ({ request, page
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
   await openListening(page)
 
   const sentence = "What's the status of Stashify?"
   const line = page.getByTestId('voice-line-user').filter({ hasText: sentence })
-  const saidAt = Date.now()
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1_000)))
   await say(page, sentence)
-  await page.waitForTimeout(800)
+  await page.clock.runFor(1_199)
   await expect(line).toHaveCount(0)
   await expect(page.getByTestId('voice-interim')).not.toHaveAttribute('data-unfinished', 'true')
+  await page.clock.runFor(1_800)
   await expect(line).toHaveCount(1, { timeout: 5_000 })
-  const elapsed = Date.now() - saidAt
-  expect(elapsed).toBeGreaterThanOrEqual(1_200)
-  expect(elapsed).toBeLessThan(3_000)
   await expect.poll(() => userTexts(request, token, voice.session_id)).toContain(sentence)
 })
 
@@ -945,6 +962,7 @@ test('a recognition restart mid-utterance neither sends nor drops what was heard
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
   await openListening(page)
   const recStarts = () => page.evaluate(() => (window as unknown as StubWindow).__recStarts)
@@ -956,7 +974,7 @@ test('a recognition restart mid-utterance neither sends nor drops what was heard
   await page.evaluate(() => (window as unknown as StubWindow).__voiceRec?.finish())
   await expect.poll(recStarts).toBeGreaterThan(startsBefore)
   await expect(page.getByTestId('voice-interim')).toContainText('please remind me to check the')
-  await page.waitForTimeout(1_500)
+  await page.clock.runFor(1_500)
   const early = await userTexts(request, token, voice.session_id)
   expect(early.some((t) => t.startsWith('please remind me'))).toBe(false)
 
@@ -1169,6 +1187,7 @@ test('phantom finals are dropped: low confidence after a restart, and stale sess
   page.on('console', (m) => {
     if (m.text().includes('dropped utterance')) dropped.push(m.text())
   })
+  await page.clock.install()
   await page.goto('/')
   await openListening(page)
   const recStarts = () => page.evaluate(() => (window as unknown as StubWindow).__recStarts)
@@ -1183,7 +1202,7 @@ test('phantom finals are dropped: low confidence after a restart, and stale sess
   )
   // …and the session that already ended delivers a late result.
   await page.evaluate(() => (window as unknown as StubWindow).__voiceStale('see you tomorrow then'))
-  await page.waitForTimeout(2_500)
+  await page.clock.runFor(2_500)
   const texts = await userTexts(request, token, voice.session_id)
   expect(texts.some((t) => t.includes('have a good morning'))).toBe(false)
   expect(texts.some((t) => t.includes('see you tomorrow then'))).toBe(false)
@@ -1217,6 +1236,7 @@ test('over the assistant, a final with no interim buildup never barges in; real 
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:block')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
   const cancels = () => page.evaluate(() => (window as unknown as StubWindow).__cancels)
   await openListening(page)
@@ -1230,7 +1250,7 @@ test('over the assistant, a final with no interim buildup never barges in; real 
 
   // A hallucinated phrase with no interim before it: not the user.
   await say(page, 'have a good morning everyone')
-  await page.waitForTimeout(300)
+  await page.clock.runFor(300)
   await expect(page.getByTestId('voice-status')).toHaveText('Speaking')
   expect(await cancels()).toBe(cancelsBefore)
 
@@ -1256,6 +1276,7 @@ test('speech started as the last sentence ends is kept whole: one message, nothi
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
   await primePage(page, token)
+  await page.clock.install()
   await page.goto('/')
   await openListening(page)
   await page.evaluate(() => {
@@ -1275,11 +1296,11 @@ test('speech started as the last sentence ends is kept whole: one message, nothi
   await page.evaluate(() => (window as unknown as StubWindow).__voiceSay('wait'))
   // …it ends, and within 300ms they go on.
   await page.evaluate(() => (window as unknown as StubWindow).__ttsFinish())
-  await page.waitForTimeout(150)
+  await page.clock.runFor(150)
   await page.evaluate(() => (window as unknown as StubWindow).__voiceInterim('I also want'))
   await page.evaluate(() => (window as unknown as StubWindow).__voiceSay('I also want'))
   // A mid-sentence pause: the first fragment is not sent on its own.
-  await page.waitForTimeout(2_500)
+  await page.clock.runFor(2_500)
   await page.evaluate(() => (window as unknown as StubWindow).__voiceInterim('to check'))
   await page.evaluate(() => (window as unknown as StubWindow).__voiceSay('to check Stashify'))
 

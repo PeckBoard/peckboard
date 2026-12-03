@@ -310,6 +310,7 @@ test('a speech server that cannot recognize speech stops the mic with its reason
   await setSpeechServer(request, token, 'http://127.0.0.1:9')
   try {
     await primePage(page, token)
+    await page.clock.install()
     await page.goto('/')
     await openVoicePanel(page)
     await expect(page.getByTestId('voice-status')).toHaveText('Listening')
@@ -331,7 +332,7 @@ test('a speech server that cannot recognize speech stops the mic with its reason
     await expect(page.getByTestId('voice-error')).toContainText('Settings → Assistant')
     await expect(page.getByTestId('voice-status')).not.toHaveText('Listening')
     // No reconnect loop: the mic stays off, one socket only.
-    await page.waitForTimeout(3000)
+    await page.clock.fastForward(3_000)
     expect(await stub(page, '__sttSockets')).toBe(1)
   } finally {
     await setSpeechServer(request, token, '')

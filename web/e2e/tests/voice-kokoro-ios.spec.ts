@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { openVoicePanel } from './voice-harness'
+import { holdNextVoiceReply, openVoicePanel } from './voice-harness'
 
 /**
  * Kokoro on iPhone/iPad. Web Audio on iOS shares the audio session with the
@@ -377,14 +377,6 @@ async function stubKokoroFillers(page: Page, fillerBase: number) {
   })
 }
 
-/** The reply is slow: hold every message POST for `ms`. */
-async function delayReplies(page: Page, ms: number) {
-  await page.route('**/api/sessions/*/message', async (r) => {
-    await new Promise((res) => setTimeout(res, ms))
-    await r.continue()
-  })
-}
-
 /** Media plays split into the looping cue, fillers, and reply clips. */
 async function mediaPlays(page: Page, fillerBase: number) {
   const plays = await page.evaluate(() => (window as unknown as StubWindow).__mediaPlays)
@@ -415,17 +407,21 @@ test('on iPhone a slow reply gets the cue and one filler through <audio>', async
 }) => {
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
+  await page.clock.install()
   await primePage(page, token)
   await stubKokoroFillers(page, 0.6)
-  await delayReplies(page, 3500)
+  const gate = await holdNextVoiceReply(page)
   await openPanel(page)
 
   await say(page, 'Slow question number one.')
   await expect.poll(async () => (await mediaPlays(page, 0.6)).cues.length).toBe(1)
+  await gate.intercepted
+  await expect.poll(async () => (await mediaPlays(page, 0.6)).fillers.length).toBe(1)
+  gate.release()
   await expect
     .poll(async () => (await mediaPlays(page, 0.6)).replies.length, { timeout: 20_000 })
     .toBe(1)
-  await page.waitForTimeout(800)
+  await page.clock.runFor(800)
   const { cues, fillers, replies } = await mediaPlays(page, 0.6)
   expect(fillers, JSON.stringify(fillers)).toHaveLength(1)
   const [cue] = cues
@@ -462,6 +458,7 @@ test('on iPhone a quick reply stops the cue as it starts, with no filler', async
 }) => {
   const token = await authenticate(request)
   await setVoiceModel(request, token, 'mock:echo')
+  await page.clock.install()
   await primePage(page, token)
   await stubKokoroFillers(page, 0.6)
   await openPanel(page)
@@ -470,7 +467,7 @@ test('on iPhone a quick reply stops the cue as it starts, with no filler', async
   await expect
     .poll(async () => (await mediaPlays(page, 0.6)).replies.length, { timeout: 15_000 })
     .toBe(1)
-  await page.waitForTimeout(2500)
+  await page.clock.runFor(2500)
   const { cues, fillers, replies } = await mediaPlays(page, 0.6)
   expect(fillers).toHaveLength(0)
   expect(cues).toHaveLength(1)
@@ -484,7 +481,7 @@ test('on iPhone talking over the filler silences it and the cue', async ({ reque
   await primePage(page, token)
   // Long fillers, so the user can talk over one.
   await stubKokoroFillers(page, 3)
-  await delayReplies(page, 6000)
+  const gate = await holdNextVoiceReply(page)
   await openPanel(page)
 
   await say(page, 'Tell me a long story.')
@@ -498,6 +495,8 @@ test('on iPhone talking over the filler silences it and the cue', async ({ reque
     (window as unknown as StubWindow).__voiceInterim('hold on please stop talking'),
   )
   await expect.poll(async () => (await mediaPlays(page, 3)).fillers[0].end).not.toBeNull()
+  await gate.intercepted
+  gate.release()
   const { cues, fillers } = await mediaPlays(page, 3)
   // Cut off well before its ~3 s end.
   expect(fillers[0].end! - fillers[0].start).toBeLessThan(2500)

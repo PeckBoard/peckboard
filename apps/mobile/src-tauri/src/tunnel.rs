@@ -1056,8 +1056,8 @@ mod tests {
         let now = mgr.status().unwrap();
         assert_eq!((now.port, key(&now.url)), (st.port, key(&st.url)));
         mgr.pause().await;
-        // Past the debounce, so only "paused" can refuse the kick.
-        tokio::time::sleep(peckboard_relay::tunnel::KICK_DEBOUNCE).await;
+        // Clear the running tunnel's debounce history to isolate the pause check.
+        mgr.session.lock().unwrap().as_mut().unwrap().kick = DeviceKick::new();
         assert!(!mgr.network_changed(), "kicked a paused tunnel");
         mgr.stop().await;
     }

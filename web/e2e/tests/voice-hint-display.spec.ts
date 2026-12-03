@@ -64,33 +64,39 @@ test('fully hinted voice replies show plain words in the chat view, mid-stream a
   await page.goto(`/sessions/${sessionId}`)
   await expect(page.locator('.tabbar')).toBeVisible({ timeout: 10_000 })
 
+  const frames = await page.evaluateHandle(() => {
+    const seen = new Set<string>()
+    const record = () => {
+      document
+        .querySelectorAll('.chat-bubble-assistant')
+        .forEach((el) => seen.add(el.textContent ?? ''))
+    }
+    const observer = new MutationObserver(record)
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true })
+    record()
+    return { observer, seen }
+  })
   const send = await request.post(`/api/sessions/${sessionId}/message`, {
     headers: auth,
     data: { text: HINTED },
   })
   expect(send.ok(), `send failed: ${await send.text()}`).toBeTruthy()
 
-  // Sample every assistant bubble while the reply streams: no frame may
-  // show markup, even if the reply is split across bubbles mid-hint.
   const bubbles = page.locator('.chat-bubble-assistant')
   await expect(bubbles.last()).toBeVisible({ timeout: 15_000 })
   const allText = async () => (await bubbles.allTextContents()).join(' ')
-  const seen: string[] = []
-  const deadline = Date.now() + 15_000
-  while (Date.now() < deadline) {
-    const frame = await bubbles.allTextContents()
-    seen.push(...frame)
-    if (frame.join(' ').includes('Peckboard!')) break
-    await page.waitForTimeout(25)
-  }
-  for (const frame of seen) {
-    expect(frame, `streaming frame leaked markup: ${frame}`).not.toContain('](/')
-    expect(frame, `streaming frame leaked markup: ${frame}`).not.toMatch(/\(\/[^)]*$|\/\)/)
-  }
   // The words arrive whole, whichever bubbles they land in.
   await expect
     .poll(async () => (await allText()).replace(/\s+/g, ' '), { timeout: 15_000 })
     .toContain('to be a bit faster, Peckboard!')
+  const seen = await frames.evaluate(({ observer, seen }) => {
+    observer.disconnect()
+    return [...seen]
+  })
+  for (const frame of seen) {
+    expect(frame, `streaming frame leaked markup: ${frame}`).not.toContain('](/')
+    expect(frame, `streaming frame leaked markup: ${frame}`).not.toMatch(/\(\/[^)]*$|\/\)/)
+  }
   const text = await allText()
   for (const word of PLAIN.replace(/[.,!]/g, '').split(' ')) expect(text).toContain(word)
   expect(text).not.toContain('](/')

@@ -156,8 +156,6 @@ async function closeDrawer(page: Page) {
   const toggle = page.getByTestId('assistant-transcript-toggle')
   if ((await toggle.getAttribute('aria-expanded')) === 'true') await toggle.click()
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  // The drawer and the orb both animate for about half a second.
-  await page.waitForTimeout(800)
 }
 
 async function expectAboveOrb(page: Page) {
@@ -195,7 +193,7 @@ test('an image opens above the orb, turns and zooms on command, and closes', asy
     .toBeGreaterThan(0)
   await expect(page.getByTestId('assistant-page')).toHaveAttribute('data-media-open', 'true')
   await closeDrawer(page)
-  await expect.poll(() => expectAboveOrb(page).then(() => true)).toBe(true)
+  await expect(() => expectAboveOrb(page)).toPass({ timeout: 5_000 })
   await page.screenshot({ path: testInfo.outputPath('image-desktop.png') })
 
   const toggle = page.getByTestId('assistant-transcript-toggle')
@@ -231,7 +229,7 @@ test('a video autoplays with sound and obeys play, pause, and seek', async ({
   expect(started.paused).toBe(false)
   expect(started.muted, 'plays with sound after a gesture').toBe(false)
   await closeDrawer(page)
-  await page.screenshot({ path: testInfo.outputPath('video-desktop.png') })
+  await page.screenshot({ animations: 'disabled', path: testInfo.outputPath('video-desktop.png') })
   await page.getByTestId('assistant-transcript-toggle').click()
 
   await call(page, 'media_control', { action: 'pause' })
@@ -305,8 +303,13 @@ test('a 3D model rotates, zooms, and resets on command', async ({ request, page 
   await expect(model).toHaveAttribute('data-yaw', /.+/, { timeout: 30_000 })
   await expect(model.locator('canvas')).toBeVisible({ timeout: 30_000 })
   await closeDrawer(page)
-  await expect.poll(() => expectAboveOrb(page).then(() => true)).toBe(true)
-  await page.waitForTimeout(300)
+  await expect(() => expectAboveOrb(page)).toPass({ timeout: 5_000 })
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  )
   const canvas = model.locator('canvas')
   const before = await canvas.screenshot({ path: testInfo.outputPath('model-before.png') })
   await page.screenshot({ path: testInfo.outputPath('model-desktop.png') })
@@ -319,9 +322,15 @@ test('a 3D model rotates, zooms, and resets on command', async ({ request, page 
   // Measured from the camera itself, not the command.
   await call(page, 'media_control', { action: 'rotate', degrees: 45 })
   await expect.poll(yaw).toBeCloseTo(45, 0)
-  await page.waitForTimeout(300)
-  const after = await canvas.screenshot({ path: testInfo.outputPath('model-rotated.png') })
-  expect(after.equals(before), 'the picture actually changed').toBe(false)
+  await expect
+    .poll(
+      async () => {
+        const after = await canvas.screenshot({ path: testInfo.outputPath('model-rotated.png') })
+        return after.equals(before)
+      },
+      { message: 'the picture actually changed' },
+    )
+    .toBe(false)
   await call(page, 'media_control', { action: 'rotate', degrees: 45 })
   await expect.poll(yaw).toBeCloseTo(90, 0)
   await call(page, 'media_control', { action: 'rotate', degrees: -90 })
@@ -357,7 +366,7 @@ test('on a phone the embed stays above the orb, and the close button works', asy
   await call(page, 'show_media', { path: path.join(dir, 'picture.png'), title: 'Phone picture' })
   await expect(page.getByTestId('assistant-media-image')).toBeVisible({ timeout: 15_000 })
   await closeDrawer(page)
-  await expect.poll(() => expectAboveOrb(page).then(() => true)).toBe(true)
+  await expect(() => expectAboveOrb(page)).toPass({ timeout: 5_000 })
   await page.screenshot({ path: testInfo.outputPath('image-phone.png') })
 
   await page.getByTestId('assistant-media-close').click()

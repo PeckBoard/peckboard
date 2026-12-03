@@ -27,3 +27,22 @@ export async function openVoicePanel(page: Page): Promise<Locator> {
 export function voiceTypeInput(page: Page): Locator {
   return page.getByTestId('voice-panel').locator('.voice-type-input')
 }
+
+/** Hold one outgoing turn until the test observes the cue, filler, or interruption. */
+export async function holdNextVoiceReply(page: Page) {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const pattern = '**/api/sessions/*/message'
+  const intercepted = page.waitForRequest(pattern)
+  await page.route(
+    pattern,
+    async (route) => {
+      await held
+      await route.continue()
+    },
+    { times: 1 },
+  )
+  return { intercepted, release }
+}

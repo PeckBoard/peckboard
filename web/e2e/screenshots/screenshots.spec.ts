@@ -1104,8 +1104,6 @@ test('capture subagent panes screenshot @screenshot', async ({ request, page }) 
       timeout: 10_000,
     })
   }
-  // Let the slide-in animation settle.
-  await page.waitForTimeout(1_000)
   await capture(page, 'subagent-panes.png')
   await page.unrouteAll({ behavior: 'ignoreErrors' })
   // Drop the session so its tab doesn't show up in later captures.
@@ -1184,8 +1182,33 @@ test('capture background tasks screenshot @screenshot', async ({ request, page }
     await expect(page.locator('[data-testid="chat-bg-notice"][data-status="failed"]')).toBeVisible({
       timeout: 20_000,
     })
-    // Both reports wake the session; let those mock turns finish.
-    await waitForAgentEnds(request, authHeader, sessionId, 3)
+    // Both completions can queue during the launch turn and wake the mock together.
+    // Wait for a completed turn that started after the later report.
+    await expect
+      .poll(
+        async () => {
+          const res = await request.get(`/api/sessions/${sessionId}/events?limit=200`, {
+            headers: authHeader,
+          })
+          expect(res.ok()).toBeTruthy()
+          const events = (await res.json()) as Array<{
+            seq: number
+            kind: string
+            data: { background_task?: { label: string } }
+          }>
+          const reportSeq = (label: string) =>
+            events.find((e) => e.kind === 'user' && e.data.background_task?.label === label)?.seq
+          const tests = reportSeq('unit tests')
+          const lint = reportSeq('lint')
+          if (tests === undefined || lint === undefined) return false
+          const wake = events.find((e) => e.kind === 'agent-start' && e.seq > Math.max(tests, lint))
+          return (
+            wake !== undefined && events.some((e) => e.kind === 'agent-end' && e.seq > wake.seq)
+          )
+        },
+        { timeout: 30_000, message: 'a wake after both background reports has finished' },
+      )
+      .toBe(true)
 
     // Reload with the backfill polished: the prompt without its ```mcp
     // blocks, and the mock's replies to the wake-ups ("no ```mcp blocks")
@@ -1215,7 +1238,6 @@ test('capture background tasks screenshot @screenshot', async ({ request, page }
     await expect(panel.getByTestId('bg-task-row')).toHaveCount(3)
     await panel.getByTestId('bg-task-row').filter({ hasText: 'dev server' }).click()
     await expect(panel.getByTestId('bg-task-output-pre')).toContainText('ready in 312 ms')
-    await page.waitForTimeout(500)
     await capture(page, 'background-tasks.png')
 
     // Stop the dev server so no process outlives the capture.
@@ -1333,7 +1355,6 @@ test('capture voice assistant screenshot @screenshot', async ({ request, page })
   await expect(panel).toContainText('three retries or five')
   await expect(page.getByTestId('voice-status')).toHaveText('Listening')
   await expect(page.getByText('Storefront search facets')).toBeVisible()
-  await page.waitForTimeout(800)
   await capture(page, 'voice-assistant.png')
 })
 /** The closing line `polishHappyPath` gives a `mock:happy-path` run. */
@@ -1562,7 +1583,6 @@ test('capture dashboard view screenshot @screenshot', async ({ request, page }) 
   await expect(widget('workers').getByTestId('dash-workers-list')).toBeVisible()
   await expect(widget('session').getByText(RETRY_DONE)).toBeVisible({ timeout: 15_000 })
   await expect(page.locator('[aria-busy="true"]')).toHaveCount(0, { timeout: 15_000 })
-  await page.waitForTimeout(800)
   await capture(page, 'dashboard.png')
   await page.unrouteAll({ behavior: 'ignoreErrors' })
 })
@@ -1714,10 +1734,8 @@ test('capture ssh terminal screenshot @screenshot', async ({ request, page }) =>
     const run = async (id: string, lines: string[], done: RegExp) => {
       await page.locator(`[data-terminal-id="${id}"] .xterm`).click()
       await page.keyboard.type(`cd ${repo} && export PS1='\\u@${label}:\\W$ ' && clear\n`)
-      await page.waitForTimeout(800)
       for (const line of lines) {
         await page.keyboard.type(`${line}\n`)
-        await page.waitForTimeout(500)
       }
       await expectScreen(page, done, id)
     }
@@ -1726,7 +1744,6 @@ test('capture ssh terminal screenshot @screenshot', async ({ request, page }) =>
     await expect(page.getByText(RETRY_DONE)).toBeVisible()
     // Drop focus so neither terminal draws an active cursor.
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
-    await page.waitForTimeout(800)
     await capture(page, 'terminal.png')
   } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' })

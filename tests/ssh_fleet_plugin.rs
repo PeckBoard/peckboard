@@ -586,7 +586,7 @@ async fn ssh_fleet_slow_op_does_not_freeze_the_plugin() {
 
     // A TCP endpoint that accepts but never sends the SSH banner — the connect
     // blocks until the 5s timeout.
-    let hang = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hang_port = hang.local_addr().unwrap().port();
 
     let add = invoke(
@@ -611,23 +611,25 @@ async fn ssh_fleet_slow_op_does_not_freeze_the_plugin() {
         }
     });
 
-    // Give the probe a moment to reach its defer (release the instance).
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // The concurrent call must NOT queue behind the ~5s probe. Pre-defer it
-    // blocked for the whole connect; now it returns in well under a second.
-    let start = std::time::Instant::now();
-    let list = invoke(&plugins, "ssh_host_list", json!({}), &ctx).await;
-    let elapsed = start.elapsed();
+    // Acceptance proves that the deferred operation reached the core SSH connect.
+    let (_peer, _) = tokio::time::timeout(Duration::from_secs(5), hang.accept())
+        .await
+        .expect("deferred probe never reached the endpoint")
+        .unwrap();
+    let list = tokio::time::timeout(
+        Duration::from_secs(2),
+        invoke(&plugins, "ssh_host_list", json!({}), &ctx),
+    )
+    .await
+    .expect("listing must return while the deferred probe is blocked");
     assert_eq!(
         list["count"],
         json!(1),
         "list while probe in flight: {list}"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "a concurrent call blocked {elapsed:?} behind the in-flight slow op — the \
-         instance was held, defer is not releasing it"
+        !slow.is_finished(),
+        "probe finished before the concurrent listing"
     );
 
     // The slow op itself ends as a graceful error (connect timeout), not a trap.

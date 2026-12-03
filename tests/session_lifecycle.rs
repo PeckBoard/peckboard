@@ -25,8 +25,16 @@ use peckboard::provider::stream::SpawnConfig;
 use peckboard::ws::broadcaster::Broadcaster;
 
 mod common;
+#[path = "common/rejected_dispatch.rs"]
+mod rejected_dispatch;
 
 async fn build_env() -> (SessionManager, Db, Arc<Broadcaster>, tempfile::TempDir) {
+    build_env_with_rejection(false).await
+}
+
+async fn build_env_with_rejection(
+    reject_dispatch: bool,
+) -> (SessionManager, Db, Arc<Broadcaster>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::in_memory().unwrap();
     let registry = Arc::new(ProviderRegistry::new());
@@ -35,6 +43,9 @@ async fn build_env() -> (SessionManager, Db, Arc<Broadcaster>, tempfile::TempDir
         registry.get_info("mock").await.is_some(),
         "mock crate provider must register"
     );
+    if reject_dispatch {
+        rejected_dispatch::register(&registry).await;
+    }
     let manager = SessionManager::new(registry).with_plugins(plugins);
     let broadcaster = Broadcaster::new();
     let ts = chrono::Utc::now().to_rfc3339();
@@ -107,6 +118,7 @@ async fn interrupt_aborts_blocking_run_and_delivers_completion() {
     let (manager, db, broadcaster, _dir) = build_env().await;
     let mut rx = manager.take_completion_rx().await.unwrap();
     make_session(&db, "s1").await;
+    let mut events = broadcaster.subscribe_all();
 
     // mock:ask blocks indefinitely waiting on stdin.
     manager
@@ -122,8 +134,16 @@ async fn interrupt_aborts_blocking_run_and_delivers_completion() {
         .await
         .unwrap();
 
-    // Let the run register itself so is_running flips true.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.session_id == "s1" && event.data["kind"] == "agent-start" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mock turn never started");
     assert!(manager.is_running("s1").await);
 
     // Interrupt — must terminate the run AND deliver a completion.
@@ -175,7 +195,7 @@ async fn send_or_queue_queues_when_agent_already_running() {
         .await
         .unwrap();
     assert_eq!(first, SendOutcome::Started);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(manager.is_running("s2").await);
 
     // Second message must be queued, not spawn a parallel agent.
     let second = manager
@@ -293,7 +313,7 @@ async fn drain_queued_delivers_after_interrupted_run() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(manager.is_running("s4").await);
     db.enqueue_message(NewQueuedMessage {
         session_id: "s4".into(),
         text: "drain-me".into(),
@@ -372,7 +392,7 @@ async fn drain_queued_is_noop_while_already_running() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(manager.is_running("s6").await);
 
     // Drain attempted while busy must skip — queue stays put.
     let drained = manager
@@ -402,7 +422,7 @@ async fn drain_queued_is_noop_while_already_running() {
 /// before delivery — every later completion then ate the next row too.
 #[tokio::test(flavor = "multi_thread")]
 async fn drain_queued_keeps_row_when_dispatch_fails() {
-    let (manager, db, broadcaster, _dir) = build_env().await;
+    let (manager, db, broadcaster, _dir) = build_env_with_rejection(true).await;
     let mut rx = manager.take_completion_rx().await.unwrap();
     make_session(&db, "s7").await;
 
@@ -415,22 +435,18 @@ async fn drain_queued_keeps_row_when_dispatch_fails() {
     .await
     .unwrap();
 
-    // Dispatch fails: no such provider is registered. Stands in for the
-    // real-world causes (folder gone, Claude account deleted, spawn error).
+    // An eligible provider rejects the dispatch after the user event is recorded.
     let err = manager
         .drain_queued(
             "s7",
             &db,
             &broadcaster,
-            cfg("nosuchprovider:x"),
+            cfg(rejected_dispatch::MODEL),
             std::path::Path::new("/tmp"),
         )
         .await
-        .expect_err("dispatch with an unknown provider must fail");
-    assert!(
-        err.to_string().contains("unknown agent provider"),
-        "unexpected error: {err}"
-    );
+        .expect_err("fixture provider must reject the dispatch");
+    assert_eq!(err.to_string(), rejected_dispatch::ERROR);
     let still = db.next_queued_message("s7").await.unwrap();
     assert!(
         still.is_some(),
@@ -475,6 +491,7 @@ async fn concurrent_send_or_queue_never_double_spawns() {
     let (manager, db, broadcaster, _dir) = build_env().await;
     let mut rx = manager.take_completion_rx().await.unwrap();
     make_session(&db, "s7").await;
+    let mut events = broadcaster.subscribe_all();
     let manager = Arc::new(manager);
     let broadcaster_a = broadcaster.clone();
     let broadcaster_b = broadcaster.clone();
@@ -525,31 +542,30 @@ async fn concurrent_send_or_queue_never_double_spawns() {
     );
     assert_eq!(queued, 1, "the other must be queued");
 
-    // Exactly one agent-start event must exist in the log. The crate mock
-    // emits `Started` from its own turn thread after `send_or_queue`
-    // returns, so wait for the first one, then give a would-be second
-    // spawn time to land before counting.
-    let count_starts = || async {
-        db.events_tail("s7", 100)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|e| e.kind == "agent-start")
-            .count()
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while count_starts().await == 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let agent_starts = count_starts().await;
-    assert_eq!(
-        agent_starts, 1,
-        "concurrent send_or_queue must not double-spawn (got {agent_starts} agent-start events)"
-    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.session_id == "s7" && event.data["kind"] == "agent-start" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the admitted turn never persisted a start");
 
     manager.interrupt("s7").await;
     let _ = wait_for_completion(&mut rx, "s7").await;
+    let agent_starts = db
+        .events_tail("s7", 100)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == "agent-start")
+        .count();
+    assert_eq!(
+        agent_starts, 1,
+        "the settled turn must have exactly one start"
+    );
 }
 
 // ── 5. Watchdog grace + per-session lock ───────────────────────────────
@@ -585,7 +601,6 @@ mod midstream {
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     use async_trait::async_trait;
     use peckboard::db::Db;
@@ -742,9 +757,6 @@ mod midstream {
             .await
             .unwrap();
         assert_eq!(first, SendOutcome::Started);
-
-        // Brief settle so the provider's turn_active flag flips.
-        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(manager.is_running("mid").await);
 
         // Second send while running with the Inject policy: the
@@ -796,7 +808,6 @@ mod midstream {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(manager.is_running("mid").await);
 
         let second = manager

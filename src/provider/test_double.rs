@@ -5,18 +5,22 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::provider::agent::{AgentProvider, ProcessCompletion, SendMessageContext, emit_event};
 use crate::provider::registry::{ProviderInfo, ProviderRegistry, standard_effort_levels};
 use crate::provider::stream::{CrashKind, ModelInfo, ProviderEvent};
 
+struct BlockedRun {
+    stop: Option<oneshot::Sender<()>>,
+    terminated: watch::Receiver<()>,
+}
+
 pub struct NoopProvider {
-    blocked: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    blocked: Arc<Mutex<HashMap<String, BlockedRun>>>,
 }
 
 impl NoopProvider {
@@ -68,17 +72,18 @@ impl AgentProvider for NoopProvider {
         .await;
 
         if matches!(scenario, "block" | "ask") {
-            let stop = Arc::new(AtomicBool::new(false));
-            self.blocked
-                .lock()
-                .await
-                .insert(ctx.session_id.clone(), stop.clone());
+            let (stop, cancelled) = oneshot::channel();
+            let (terminated, termination) = watch::channel(());
+            self.blocked.lock().await.insert(
+                ctx.session_id.clone(),
+                BlockedRun {
+                    stop: Some(stop),
+                    terminated: termination,
+                },
+            );
             let blocked = self.blocked.clone();
             tokio::spawn(async move {
-                while !stop.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                blocked.lock().await.remove(&ctx.session_id);
+                let _ = cancelled.await;
                 emit_event(
                     &ctx.db,
                     &ctx.broadcaster,
@@ -91,6 +96,11 @@ impl AgentProvider for NoopProvider {
                     },
                 )
                 .await;
+                {
+                    let mut runs = blocked.lock().await;
+                    runs.remove(&ctx.session_id);
+                    drop(terminated);
+                }
                 let _ = ctx
                     .completion_tx
                     .send(ProcessCompletion {
@@ -140,8 +150,14 @@ impl AgentProvider for NoopProvider {
         Ok(())
     }
     async fn cancel(&self, session_id: &str) {
-        if let Some(stop) = self.blocked.lock().await.get(session_id) {
-            stop.store(true, Ordering::SeqCst);
+        if let Some(stop) = self
+            .blocked
+            .lock()
+            .await
+            .get_mut(session_id)
+            .and_then(|run| run.stop.take())
+        {
+            let _ = stop.send(());
         }
     }
     async fn interrupt(&self, session_id: &str) {
@@ -153,17 +169,19 @@ impl AgentProvider for NoopProvider {
     async fn is_running(&self, session_id: &str) -> bool {
         self.blocked.lock().await.contains_key(session_id)
     }
-    /// Block until a cancelled `block`/`ask` run has actually wound down.
-    /// Without this, `SessionManager::cancel_and_wait` fell through to the
-    /// trait's no-op default and returned while the run's 20 ms stop-poll
-    /// loop still had the session registered, so `is_running` kept
-    /// reporting a run that was already cancelled.
+    /// Cancellation is settled after the terminal event reaches the transcript and gate.
     async fn wait_for_termination(&self, session_id: &str) {
-        for _ in 0..500 {
-            if !self.blocked.lock().await.contains_key(session_id) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let termination = self
+            .blocked
+            .lock()
+            .await
+            .get(session_id)
+            .map(|run| run.terminated.clone());
+        if let Some(mut termination) = termination {
+            tokio::time::timeout(Duration::from_secs(5), termination.changed())
+                .await
+                .expect("mock run never settled after cancellation")
+                .expect_err("termination signal must close");
         }
     }
     async fn cleanup(&self) {}

@@ -1,3 +1,4 @@
+import { setFixtureDates } from './fixture-dates'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -77,17 +78,16 @@ test('same-priority cards queue oldest first; newly-created cards go to the back
   const { token, auth } = await authenticate(request)
   const { projectId } = await seedProject(request, auth, 'created-at')
 
-  // Three cards at the same priority. Sleep briefly so the rfc3339
-  // timestamps are distinct (resolution is sub-millisecond, but a
-  // tiny gap removes any chance of the assertion racing).
+  const orderedIds: string[] = []
   for (const title of ['First', 'Second', 'Third']) {
     const res = await request.post(`/api/projects/${projectId}/cards`, {
       headers: auth,
       data: { title, description: '', step: 'backlog', priority: 2 },
     })
     expect(res.ok(), `seed ${title} failed: ${await res.text()}`).toBeTruthy()
-    await new Promise((r) => setTimeout(r, 15))
+    orderedIds.push(((await res.json()) as { id: string }).id)
   }
+  setFixtureDates('created_at', orderedIds)
 
   // API order: priority ASC, then created_at ASC. Older cards lead.
   const listRes = await request.get(`/api/projects/${projectId}/cards`, { headers: auth })
@@ -124,8 +124,11 @@ test('cards with unmet dependencies sink to the bottom of the column', async ({
     expect(res.ok(), `seed ${title} failed: ${await res.text()}`).toBeTruthy()
     const card = (await res.json()) as { id: string }
     ids[title] = card.id
-    await new Promise((r) => setTimeout(r, 15))
   }
+  setFixtureDates(
+    'created_at',
+    titles.map((title) => ids[title]),
+  )
 
   // Make Dependent depend on Blocker.
   const depRes = await request.put(`/api/projects/${projectId}/cards/${ids['Dependent']}`, {

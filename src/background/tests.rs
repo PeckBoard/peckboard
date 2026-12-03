@@ -12,6 +12,7 @@ use crate::provider::manager::SendOutcome;
 #[derive(Default)]
 struct RecordingDispatcher {
     resumed: Mutex<Vec<(String, String)>>,
+    reported: tokio::sync::Notify,
 }
 
 impl ExpertDispatcher for RecordingDispatcher {
@@ -40,6 +41,7 @@ impl ExpertDispatcher for RecordingDispatcher {
             .lock()
             .unwrap()
             .push((session_id.to_string(), text.to_string()));
+        self.reported.notify_one();
         Box::pin(async { Ok(SendOutcome::Started) })
     }
 }
@@ -121,16 +123,15 @@ async fn try_start(f: &Fixture, program: &str, args: &[&str]) -> Result<TaskInfo
 
 /// Wait for the report to land: the persisted user event AND the wake-up.
 async fn wait_for_report(f: &Fixture) -> serde_json::Value {
-    for _ in 0..200 {
-        let events = f.db.events_tail("s-1", 20).await.unwrap();
-        if let Some(ev) = events.iter().find(|e| e.kind == "user")
-            && !f.dispatcher.resumed.lock().unwrap().is_empty()
-        {
-            return serde_json::from_str(&ev.data).unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("no background report was delivered");
+    tokio::time::timeout(Duration::from_secs(10), f.dispatcher.reported.notified())
+        .await
+        .expect("no background report was delivered");
+    let events = f.db.events_tail("s-1", 20).await.unwrap();
+    let event = events
+        .iter()
+        .find(|e| e.kind == "user")
+        .expect("report must be persisted before dispatch");
+    serde_json::from_str(&event.data).unwrap()
 }
 
 #[tokio::test]
@@ -178,6 +179,15 @@ async fn nonzero_exit_reports_failed() {
     assert_eq!(data["background_task"]["exit_code"], 3);
     assert_eq!(f.registry.get(&info.id).unwrap().status, TaskStatus::Failed);
 }
+
+async fn wait_for_supervisor(f: &Fixture) {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        f.registry.supervisor_settled.notified(),
+    )
+    .await
+    .expect("task supervisor never settled");
+}
 async fn start_attached(f: &Fixture, script: &str, window: Duration) -> Attached {
     let db = f.db.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -211,12 +221,12 @@ async fn attached_finish_inside_window_returns_inline_without_report() {
     else {
         panic!("a quick command must finish inline");
     };
+    wait_for_supervisor(&f).await;
     assert_eq!(info.exit_code, Some(2));
     assert!(lines.iter().any(|l| l.contains("inline-out")), "{lines:?}");
     // Consumed inline: forgotten, never listed, no report.
     assert!(f.registry.get(&info.id).is_none());
     assert!(f.registry.list_for_session("s-1").is_empty());
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(f.dispatcher.resumed.lock().unwrap().is_empty());
     assert!(f.db.events_tail("s-1", 20).await.unwrap().is_empty());
 }
@@ -347,18 +357,12 @@ async fn silent_session_stop_ends_tasks_without_waking_the_session() {
     assert!(!f.registry.has_running_for_session("other"));
 
     f.registry.stop_session_silently("s-1");
-    for _ in 0..200 {
-        if !f.registry.has_running_for_session("s-1") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_supervisor(&f).await;
     assert!(!f.registry.has_running_for_session("s-1"));
     assert_eq!(
         f.registry.get(&info.id).unwrap().status,
         TaskStatus::Stopped
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(f.dispatcher.resumed.lock().unwrap().is_empty());
     assert!(f.db.events_tail("s-1", 20).await.unwrap().is_empty());
     // Not a tombstone: the session can still start tasks.
@@ -391,7 +395,7 @@ async fn task_lost_to_restart_is_reported_to_its_session() {
     assert!(log_dir.join(format!("{}{META_SUFFIX}", info.id)).exists());
 
     f.registry.shutdown_all().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_supervisor(&f).await;
     assert!(
         f.dispatcher.resumed.lock().unwrap().is_empty(),
         "shutdown itself reports nothing"

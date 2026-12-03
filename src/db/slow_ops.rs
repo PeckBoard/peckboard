@@ -132,21 +132,42 @@ mod tests {
             "a fast call leaves no trace"
         );
 
-        let holder = db.with_conn(|_| {
-            std::thread::sleep(Duration::from_millis(250));
+        let (locked, acquire) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn(db.with_conn(move |_| {
+            locked.send(()).unwrap();
+            let _ = held.blocking_recv();
             Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), acquire)
+            .await
+            .expect("writer never acquired the connection")
+            .unwrap();
+
+        let (waiting, started_waiting) = tokio::sync::oneshot::channel();
+        let waiter_db = db.clone();
+        let waiter = tokio::task::spawn_blocking(move || {
+            waiting.send(()).unwrap();
+            waiter_db.with_conn_blocking(|_| Ok(()))
         });
-        let holder = tokio::spawn(holder);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let waiter = db.with_conn_blocking(|_| Ok(()));
+        tokio::time::timeout(Duration::from_secs(5), started_waiting)
+            .await
+            .expect("reader never attempted the shared connection")
+            .unwrap();
+        // Cross the real recorder threshold while the writer owns the lock.
+        tokio::time::sleep(Duration::from_millis(SLOW_MS * 2)).await;
+        release.send(()).unwrap();
         holder.await.unwrap().unwrap();
-        waiter.unwrap();
+        waiter.await.unwrap().unwrap();
 
         let ops = db.slow_ops().top(10);
         assert_eq!(ops.len(), 2, "{ops:?}");
         assert!(ops.iter().all(|o| o.site.starts_with(file!())), "{ops:?}");
         // Sorted by time held: the holder first, then the one that waited.
-        assert!(ops[0].max_run_ms >= 250 && ops[0].count == 1, "{ops:?}");
+        assert!(
+            ops[0].max_run_ms >= SLOW_MS * 2 && ops[0].count == 1,
+            "{ops:?}"
+        );
         assert!(
             ops[1].max_wait_ms >= SLOW_MS && ops[1].max_run_ms < SLOW_MS,
             "{ops:?}"
@@ -171,30 +192,42 @@ mod tests {
         .await
         .unwrap();
 
-        let holder = tokio::spawn(db.with_conn(|_| {
-            std::thread::sleep(Duration::from_millis(600));
+        let (locked, acquire) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn(db.with_conn(move |_| {
+            locked.send(()).unwrap();
+            let _ = held.blocking_recv();
             Ok(())
         }));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let started = std::time::Instant::now();
-        let folders: i64 = db
-            .read(|conn| {
-                crate::db::schema::folders::table
-                    .count()
-                    .get_result(conn)
-                    .map_err(Into::into)
-            })
+        tokio::time::timeout(Duration::from_secs(5), acquire)
             .await
+            .expect("writer never acquired the connection")
             .unwrap();
-        assert_eq!(folders, 1, "the read sees the committed folder");
-        assert!(db.list_sessions().await.unwrap().is_empty());
-        assert!(db.get_session_blocking("nope").unwrap().is_none());
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "reads waited for the write connection: {:?}",
-            started.elapsed()
-        );
+
+        let reads = tokio::time::timeout(Duration::from_secs(5), async {
+            let folders: i64 = db
+                .read(|conn| {
+                    crate::db::schema::folders::table
+                        .count()
+                        .get_result(conn)
+                        .map_err(Into::into)
+                })
+                .await
+                .unwrap();
+            assert_eq!(folders, 1, "the read sees the committed folder");
+            assert!(db.list_sessions().await.unwrap().is_empty());
+            let reader_db = db.clone();
+            let missing =
+                tokio::task::spawn_blocking(move || reader_db.get_session_blocking("nope"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(missing.is_none());
+        })
+        .await;
+        release.send(()).unwrap();
         holder.await.unwrap().unwrap();
+        reads.expect("reads waited for the write connection");
 
         let write = db
             .read(|conn| {

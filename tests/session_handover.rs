@@ -39,6 +39,9 @@ use peckboard::state::AppState;
 use peckboard::ws::broadcaster::Broadcaster;
 use tower::ServiceExt;
 
+#[path = "common/rejected_dispatch.rs"]
+mod rejected_dispatch;
+
 async fn seed() -> (Db, String) {
     let db = Db::in_memory().unwrap();
     let ts = chrono::Utc::now().to_rfc3339();
@@ -1376,20 +1379,18 @@ async fn finalize_compaction_with_empty_doc_aborts() {
 /// of the pre-reset conversation) was already gone, so the user's retry went
 /// out with no context at all.
 ///
-/// Here the session's model names a provider that isn't registered, which is
-/// the same shape as the real-world trigger (a deleted account making
-/// dispatch fail with "claude account not found"): dispatch must fail with
-/// the doc still parked, and the retry -- once the model resolves again --
-/// must inject it exactly once and only then clear it.
+/// The fixture's eligible provider rejects the dispatch after the pending
+/// context is read. A retry on the echo model must inject it exactly once.
 #[tokio::test]
 async fn failed_dispatch_keeps_the_handover_doc_for_the_retry() {
     let (state, _token) = build_state("mock:echo").await;
+    rejected_dispatch::register(&state.provider_registry).await;
     state
         .db
         .update_session(
             "s1",
             UpdateSession {
-                model: Some(Some("nosuchprovider:whatever".into())),
+                model: Some(Some(rejected_dispatch::MODEL.into())),
                 pending_handover_doc: Some(Some("## Carried context\nremember the plan".into())),
                 ..Default::default()
             },
@@ -1408,11 +1409,8 @@ async fn failed_dispatch_keeps_the_handover_doc_for_the_retry() {
             SpawnConfig::default(),
         )
         .await
-        .expect_err("unknown provider must fail the dispatch");
-    assert!(
-        err.to_string().contains("unknown agent provider"),
-        "err was: {err}"
-    );
+        .expect_err("fixture provider must reject the dispatch");
+    assert_eq!(err.to_string(), rejected_dispatch::ERROR);
     drop(lock);
 
     let s = state.db.get_session("s1").await.unwrap().unwrap();
@@ -1637,6 +1635,7 @@ async fn a_plan_review_switch_delivers_the_plan_without_a_handover_doc() {
 #[tokio::test]
 async fn a_failed_dispatch_keeps_the_plan_and_doc_review_armed() {
     let (state, _token) = build_state("mock:echo").await;
+    rejected_dispatch::register(&state.provider_registry).await;
     let review = state
         .db
         .create_doc_review("Doc", "file", "f1:docs/doc.md", Some("f1"), None, "# Doc\n")
@@ -1662,7 +1661,7 @@ async fn a_failed_dispatch_keeps_the_plan_and_doc_review_armed() {
         .update_session(
             "s1",
             UpdateSession {
-                model: Some(Some("nosuchprovider:whatever".into())),
+                model: Some(Some(rejected_dispatch::MODEL.into())),
                 pending_plan_review: Some(true),
                 ..Default::default()
             },
@@ -1681,11 +1680,8 @@ async fn a_failed_dispatch_keeps_the_plan_and_doc_review_armed() {
             SpawnConfig::default(),
         )
         .await
-        .expect_err("unknown provider must fail the dispatch");
-    assert!(
-        err.to_string().contains("unknown agent provider"),
-        "err was: {err}"
-    );
+        .expect_err("fixture provider must reject the dispatch");
+    assert_eq!(err.to_string(), rejected_dispatch::ERROR);
     drop(lock);
 
     let s = state.db.get_session("s1").await.unwrap().unwrap();

@@ -236,7 +236,7 @@ mod tests {
 
     /// The scheduled restart only fires once the activity list drains, and
     /// fires through the injected action — never by exiting the test.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn idle_restart_waits_for_the_activity_list_to_drain() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());

@@ -82,6 +82,7 @@ test('ui_open and the view tools drive the user’s open tab', async ({ request,
   const targetId = await createSession(request, auth, folderId, targetName)
   const agentId = await createSession(request, auth, folderId, agentName, 'mock:mcp')
 
+  await page.clock.install()
   await openApp(page, token)
   const startPath = new URL(page.url()).pathname
 
@@ -142,8 +143,10 @@ test('ui_open and the view tools drive the user’s open tab', async ({ request,
   // 4. A local edit still being saved + an agent edit → "Changed elsewhere",
   //    and nothing is silently overwritten until the user picks.
   let releaseSave: () => void = () => {}
+  let saveIntercepted = false
   await page.route(`**/api/me/views/${viewId}`, async (route) => {
     if (route.request().method() !== 'PUT') return route.continue()
+    saveIntercepted = true
     await new Promise<void>((resolve) => (releaseSave = resolve))
     await route.abort().catch(() => {})
   })
@@ -154,8 +157,7 @@ test('ui_open and the view tools drive the user’s open tab', async ({ request,
   await page.getByTestId('widget-remove').click()
   await expect(page.getByTestId('view-widget')).toHaveCount(1)
   await expect(page.getByTestId('view-save-state')).toHaveAttribute('data-state', 'saving')
-  // Let the debounce fire so the (held) save is in flight.
-  await page.waitForTimeout(800)
+  await expect.poll(() => saveIntercepted).toBe(true)
   await agentCalls(request, auth, agentId, 'add_view_widget', {
     id: viewId,
     widget: { id: 'w-third', kind: 'note', body: 'third note from agent' },
@@ -170,7 +172,7 @@ test('ui_open and the view tools drive the user’s open tab', async ({ request,
   // so it can't be overwritten by that save landing afterwards.
   await page.getByTestId('view-stale-reload').click()
   await expect(notice).toHaveCount(0)
-  await page.waitForTimeout(500)
+  await page.clock.runFor(500)
   await expect(page.getByText('third note from agent')).toHaveCount(0)
   releaseSave()
   await expect(page.getByText('third note from agent')).toBeVisible({ timeout: 15_000 })

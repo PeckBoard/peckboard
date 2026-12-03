@@ -725,13 +725,8 @@ mod tests {
             .unwrap();
         assert_eq!(user_texts(&state).await, vec!["from another session"]);
 
-        // Wait out that turn so the next send also hits an idle target.
-        for _ in 0..200 {
-            if !state.session_manager.is_running("target").await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // The echo fixture completes before returning, so the next send also hits an idle target.
+        assert!(!state.session_manager.is_running("target").await);
         d.resume_session("target", "plugin follow-up")
             .await
             .unwrap();

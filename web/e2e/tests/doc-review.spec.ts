@@ -3,7 +3,7 @@ import { execSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { collectTurnEvents, type SessionEvent } from './ws-compat'
 
 /**
  * Document Review, desktop, end to end on the mock provider.
@@ -50,86 +50,6 @@ async function authenticate(request: APIRequestContext): Promise<Auth> {
   expect(res.ok(), `login failed: ${await res.text()}`).toBeTruthy()
   const { token } = (await res.json()) as { token: string }
   return { token, auth: { Authorization: `Bearer ${token}` } }
-}
-
-type WsEvent = { kind: string; data: Record<string, unknown>; seq: number }
-
-/**
- * Open a WS connection, authenticate, subscribe, and collect every event
- * for `sessionId` until `untilKind` is observed. Copied from
- * mock-provider.spec.ts — the canonical event-wait for scripted runs.
- */
-async function collectEventsUntil(
-  baseURL: string,
-  token: string,
-  sessionId: string,
-  untilKind: string,
-  timeoutMs: number,
-): Promise<WsEvent[]> {
-  const wsUrl = baseURL.replace(/^http/, 'ws') + '/ws'
-  const ws = new WebSocketImpl(wsUrl)
-  const collected: WsEvent[] = []
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`WS handshake timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      )
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      ws.addEventListener('error', (err) => {
-        clearTimeout(timer)
-        reject(new Error(`WS error: ${String(err)}`))
-      })
-    })
-
-    ws.send(JSON.stringify({ type: 'auth', token }))
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS auth_ok not received')), timeoutMs)
-      const handler = (msg: WsMessageEvent) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type === 'auth_ok') {
-          clearTimeout(timer)
-          ws.removeEventListener('message', handler)
-          resolve()
-        }
-      }
-      ws.addEventListener('message', handler)
-    })
-
-    ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `Did not see '${untilKind}' within ${timeoutMs}ms; got: ${collected
-                .map((e) => e.kind)
-                .join(', ')}`,
-            ),
-          ),
-        timeoutMs,
-      )
-      ws.addEventListener('message', (msg) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type !== 'event' || frame.session_id !== sessionId) return
-        const ev = frame.event as WsEvent
-        collected.push(ev)
-        if (ev.kind === untilKind) {
-          clearTimeout(timer)
-          resolve()
-        }
-      })
-    })
-  } finally {
-    ws.close()
-  }
-
-  return collected
 }
 
 /** A registered workspace folder with `docs/onboarding.md` inside it. */
@@ -195,7 +115,7 @@ async function getReview(request: APIRequestContext, auth: Record<string, string
 
 /**
  * Create the review's AI session pinned to the mock reviewer and wait for
- * that first (chat-only) turn to land, so a later `collectEventsUntil`
+ * that first (chat-only) turn to land, so a later `collectTurnEvents`
  * can't catch this turn's `agent-end` by mistake.
  */
 async function armReviewer(
@@ -226,7 +146,8 @@ async function armReviewer(
           headers: auth,
         })
         if (!events.ok()) return 0
-        return ((await events.json()) as WsEvent[]).filter((e) => e.kind === 'agent-end').length
+        return ((await events.json()) as SessionEvent[]).filter((e) => e.kind === 'agent-end')
+          .length
       },
       { timeout: 20_000, message: 'the warm-up turn never finished' },
     )
@@ -399,9 +320,9 @@ test.describe('document review — desktop', () => {
     ).toHaveCount(3)
 
     // Run the pass and watch the reviewer's real MCP calls come back.
-    const events = collectEventsUntil(baseURL!, token, sessionId, 'agent-end', 30_000)
-    await page.getByTestId('review-run-pass').click()
-    const turn = await events
+    const turn = await collectTurnEvents(baseURL!, token, sessionId, 30_000, async () => {
+      await page.getByTestId('review-run-pass').click()
+    })
     const tools = turn
       .filter((e) => e.kind === 'agent-tool-start')
       .map((e) => String(e.data.name ?? ''))
@@ -507,9 +428,9 @@ test.describe('document review — desktop', () => {
     await annotate(page, 3, 'suggest', '[mock:insert] name the day')
     await annotate(page, 7, 'comment', 'who covers the weekend?')
 
-    const events = collectEventsUntil(baseURL!, token, sessionId, 'agent-end', 30_000)
-    await page.getByTestId('review-run-pass').click()
-    await events
+    await collectTurnEvents(baseURL!, token, sessionId, 30_000, async () => {
+      await page.getByTestId('review-run-pass').click()
+    })
     await expect(page.getByTestId('review-version')).toHaveText('v2', { timeout: 15_000 })
     await expect(page.getByTestId('review-doc')).toContainText('Mock reviewer opener, pass 2.')
 

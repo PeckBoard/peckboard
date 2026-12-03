@@ -78,19 +78,28 @@ test('subagent transcript streams live over WS instead of polling', async ({
 
   // Count every request that hits the child's events-backfill endpoint so
   // we can prove there's exactly one — the old code refetched every 5s.
-  let eventsFetchCount = 0
-  await page.route(`**/api/sessions/${child.id}/events*`, async (route) => {
-    eventsFetchCount += 1
-    await route.continue()
-  })
+  await page.addInitScript((childId) => {
+    const fetch = window.fetch
+    window.fetch = function (input, init) {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href)
+      if (url.pathname === `/api/sessions/${childId}/events`) {
+        const root = document.documentElement
+        root.dataset.childBackfills = String(Number(root.dataset.childBackfills ?? 0) + 1)
+      }
+      return fetch.call(window, input, init)
+    }
+  }, child.id)
 
+  await page.clock.install()
   await loadAt(page, token, `/sessions/${parent.id}`)
 
   const toggle = page.locator('.subagent-toggle')
   await expect(toggle).toBeVisible({ timeout: 15_000 })
   await toggle.click()
 
-  await expect.poll(() => eventsFetchCount, { timeout: 10_000 }).toBe(1)
+  await expect(page.locator('html')).toHaveAttribute('data-child-backfills', '1', {
+    timeout: 10_000,
+  })
 
   // Drive the child session's own agent turn AFTER the backfill fetch —
   // every row that appears from here on must come from the WS push.
@@ -109,8 +118,11 @@ test('subagent transcript streams live over WS instead of polling', async ({
   })
 
   // Wait past the old 5s poll interval; the fetch count must still be 1.
-  await page.waitForTimeout(6_000)
-  expect(eventsFetchCount, 'no periodic re-poll after the initial backfill').toBe(1)
+  await page.clock.fastForward(6_000)
+  expect(
+    await page.locator('html').getAttribute('data-child-backfills'),
+    'no periodic re-poll after the initial backfill',
+  ).toBe('1')
 })
 
 /**

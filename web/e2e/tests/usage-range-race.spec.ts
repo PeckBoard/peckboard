@@ -1,3 +1,4 @@
+import { observeJsonPaint } from './response-consumption'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 
 /**
@@ -18,12 +19,9 @@ const E2E_PASS = 'e2e-password-1234'
 
 const DAY_MS = 86_400_000
 const WEEK_MS = 7 * DAY_MS
-/** Long enough that the 24h batch always commits first, short enough to keep
- *  the spec well inside the default timeout. */
 /** `OPERATION_KINDS` in `store/usage.ts` — one `/api/usage/operations` request
  *  per kind, fired as the batch's last leg. */
 const OPERATION_LEG_COUNT = 4
-const SLOW_BATCH_MS = 2_500
 
 async function authenticate(request: APIRequestContext): Promise<string> {
   const res = await request.post('/api/auth/login', {
@@ -58,17 +56,17 @@ test('a slow 30d batch cannot overwrite the 24h window selected after it', async
   expect(baseURL, 'baseURL configured').toBeTruthy()
   const token = await authenticate(request)
 
-  // `fetchUsage` fans out the panel endpoints first and the four
-  // `/api/usage/operations` legs only after those resolve, so the operations
-  // count is what says the whole 30d batch has been released.
-  let slowOperationLegs = 0
-  await page.route(/\/api\/usage\//, async (route) => {
-    const url = new URL(route.request().url())
-    const from = Number(url.searchParams.get('from'))
-    const to = Number(url.searchParams.get('to'))
-    if (from && to && to - from > WEEK_MS) {
-      await new Promise((resolve) => setTimeout(resolve, SLOW_BATCH_MS))
-      if (url.pathname.endsWith('/api/usage/operations')) slowOperationLegs += 1
+  await observeJsonPaint(page, '/api/usage/operations', WEEK_MS)
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let intercepted = 0
+  await page.route('**/api/usage/operations?**', async (route) => {
+    const params = new URL(route.request().url()).searchParams
+    if (Number(params.get('to')) - Number(params.get('from')) > WEEK_MS) {
+      intercepted++
+      await held
     }
     await route.continue()
   })
@@ -87,18 +85,19 @@ test('a slow 30d batch cannot overwrite the 24h window selected after it', async
   // Two range changes back to back: the 30d requests are still in flight when
   // the 24h ones are issued.
   await page.getByTestId('usage-range-30d').click()
+  await expect.poll(() => intercepted).toBe(OPERATION_LEG_COUNT)
   await page.getByTestId('usage-range-24h').click()
 
   // The 24h batch is fast, so it commits first.
   await expect(caption).toContainText(`Showing ${day24h} –`, { timeout: 15_000 })
 
   // Then let the held-back 30d batch land in full and assert it changed nothing.
-  await expect
-    .poll(() => slowOperationLegs, { timeout: 30_000 })
-    .toBeGreaterThanOrEqual(OPERATION_LEG_COUNT)
-  await page.waitForTimeout(2_000)
+  release()
+  await expect(page.locator('html')).toHaveAttribute(
+    'data-json-paint-count',
+    String(OPERATION_LEG_COUNT),
+  )
   await expect(caption).toContainText(`Showing ${day24h} –`)
-  await expect(caption).not.toContainText(day30)
   await expect(caption).not.toContainText(day30)
   await expect(page.getByTestId('usage-range-24h')).toHaveAttribute('aria-pressed', 'true')
 })

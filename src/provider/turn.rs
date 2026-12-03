@@ -1012,12 +1012,16 @@ mod tests {
         conversation_id: Option<String>,
         error: Option<String>,
         seen: Vec<String>,
+        notify_on_first_text: Option<Arc<Notify>>,
     }
 
     impl TurnStream for EchoStream {
         fn on_line(&mut self, json: &serde_json::Value) -> Vec<ProviderEvent> {
             if let Some(text) = json.get("text").and_then(|v| v.as_str()) {
                 self.seen.push(text.to_string());
+                if let Some(notify) = self.notify_on_first_text.take() {
+                    notify.notify_one();
+                }
                 return vec![ProviderEvent::Text {
                     text: text.to_string(),
                     parent_tool_use_id: None,
@@ -1295,15 +1299,13 @@ mod tests {
         let db = session_db().await;
         let broadcaster = Broadcaster::new();
         let env = HashMap::new();
-        let script = "trap '' INT\nsleep 3\n";
+        let script = "trap '' INT\nprintf '{\"text\":\"ready\"}\\n'\nexec sleep 30\n";
         let args = vec!["-c".to_string(), script.to_string()];
-        let mut stream = EchoStream::default();
         let cancel = Arc::new(Notify::new());
-        let notifier = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            notifier.notify_one();
-        });
+        let mut stream = EchoStream {
+            notify_on_first_text: Some(cancel.clone()),
+            ..Default::default()
+        };
 
         let started = std::time::Instant::now();
         let result = run_turn(
@@ -1386,13 +1388,11 @@ mod tests {
         let env = HashMap::new();
         let script = "printf '{\"text\":\"still-working\"}\\n'\nwhile :; do :; done\n";
         let args = vec!["-c".to_string(), script.to_string()];
-        let mut stream = EchoStream::default();
         let retire = Arc::new(Notify::new());
-        let notifier = retire.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            notifier.notify_one();
-        });
+        let mut stream = EchoStream {
+            notify_on_first_text: Some(retire.clone()),
+            ..Default::default()
+        };
 
         let result = run_turn(
             TurnSpec {

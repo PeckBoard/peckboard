@@ -337,6 +337,7 @@ test.describe('website sign-in', () => {
 
   test('the ?code= link prefills and checks, but does not approve', async ({ request, page }) => {
     const token = await login(request)
+    await page.clock.install()
     // The old /settings/websites link still lands here, and the code carries
     // over (the page drops `?code=` from the address once it has read it).
     await openWebsites(page, token, `?code=${LINK_CODE.toLowerCase()}`, 'websites')
@@ -346,7 +347,7 @@ test.describe('website sign-in', () => {
     await expect(page.getByTestId('websites-who-site')).toHaveText(SITE)
     await expect(page.getByTestId('websites-approve')).toBeEnabled()
     // Give a stray auto-approve time to happen, then prove it didn't.
-    await page.waitForTimeout(500)
+    await page.clock.runFor(500)
     expect(hub.approved.size).toBe(0)
     expect(hub.seen.some((s) => s.path.endsWith('/approve'))).toBe(false)
 

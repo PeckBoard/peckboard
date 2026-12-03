@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { collectTurnEvents } from './ws-compat'
 
 /**
  * End-to-end smoke test for the mock agent provider.
@@ -37,87 +37,6 @@ async function authenticate(request: APIRequestContext): Promise<AuthBundle> {
   return { token, authHeader: { Authorization: `Bearer ${token}` } }
 }
 
-type WsEvent = { kind: string; data: Record<string, unknown>; seq: number }
-
-/**
- * Open a WS connection, authenticate, subscribe, and collect every event
- * for `sessionId` until `untilKind` is observed (typically `agent-end`).
- *
- * Resolves with the ordered list of `{ kind, data, seq }` for assertions.
- */
-async function collectEventsUntil(
-  baseURL: string,
-  token: string,
-  sessionId: string,
-  untilKind: string,
-  timeoutMs: number,
-): Promise<WsEvent[]> {
-  const wsUrl = baseURL.replace(/^http/, 'ws') + '/ws'
-  const ws = new WebSocketImpl(wsUrl)
-  const collected: WsEvent[] = []
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`WS handshake timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      )
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      ws.addEventListener('error', (err) => {
-        clearTimeout(timer)
-        reject(new Error(`WS error: ${String(err)}`))
-      })
-    })
-
-    // Auth frame, then wait for auth_ok before subscribing.
-    ws.send(JSON.stringify({ type: 'auth', token }))
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS auth_ok not received')), timeoutMs)
-      const handler = (msg: WsMessageEvent) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type === 'auth_ok') {
-          clearTimeout(timer)
-          ws.removeEventListener('message', handler)
-          resolve()
-        }
-      }
-      ws.addEventListener('message', handler)
-    })
-
-    ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
-
-    // Drain events until the terminal kind shows up.
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `Did not see '${untilKind}' within ${timeoutMs}ms; got: ${collected.map((e) => e.kind).join(', ')}`,
-            ),
-          ),
-        timeoutMs,
-      )
-      ws.addEventListener('message', (msg) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type !== 'event' || frame.session_id !== sessionId) return
-        const ev = frame.event as WsEvent
-        collected.push(ev)
-        if (ev.kind === untilKind) {
-          clearTimeout(timer)
-          resolve()
-        }
-      })
-    })
-  } finally {
-    ws.close()
-  }
-
-  return collected
-}
-
 test('mock:happy-path streams the scripted event sequence over WS', async ({
   request,
   baseURL,
@@ -145,18 +64,13 @@ test('mock:happy-path streams the scripted event sequence over WS', async ({
 
   // Open WS + start collecting BEFORE sending the message so we can't
   // miss the agent-start event.
-  const collectorPromise = collectEventsUntil(baseURL!, token, session.id, 'agent-end', 15_000)
-
-  // Tiny delay to let the WS subscribe before the agent starts emitting.
-  await new Promise((r) => setTimeout(r, 250))
-
-  const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
-    headers: authHeader,
-    data: { text: 'go', model: 'mock:happy-path' },
+  const events = await collectTurnEvents(baseURL!, token, session.id, 15_000, async () => {
+    const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
+      headers: authHeader,
+      data: { text: 'go', model: 'mock:happy-path' },
+    })
+    expect(sendRes.ok(), `send message failed: ${await sendRes.text()}`).toBeTruthy()
   })
-  expect(sendRes.ok(), `send message failed: ${await sendRes.text()}`).toBeTruthy()
-
-  const events = await collectorPromise
   const kinds = events.map((e) => e.kind)
 
   // The user event lands in the log too, but the order between the user

@@ -135,8 +135,7 @@ async function shots(page: Page, name: string) {
   // Colours and layout animate on a theme or size change; let them settle
   // so the picture shows the end state.
   const shot = async (file: string) => {
-    await page.waitForTimeout(600)
-    await page.screenshot({ path: path.join(SHOTS, file) })
+    await page.screenshot({ path: path.join(SHOTS, file), animations: 'disabled' })
   }
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme })
@@ -330,14 +329,8 @@ test('a review with a hidden default stops visibly before any agent is started',
   expect(projectRes.ok()).toBeTruthy()
   const project = (await projectRes.json()) as { id: string }
   createdProjects.push(project.id)
-  expect(
-    (
-      await request.patch(`/api/projects/${project.id}`, {
-        headers: auth,
-        data: { status: 'paused' },
-      })
-    ).ok(),
-  ).toBeTruthy()
+  const pause = await request.post(`/api/projects/${project.id}/pause`, { headers: auth })
+  expect(pause.ok(), `pause project failed (${pause.status()}): ${await pause.text()}`).toBeTruthy()
   const cardRes = await request.post(`/api/projects/${project.id}/cards`, {
     headers: auth,
     data: {
@@ -360,13 +353,10 @@ test('a review with a hidden default stops visibly before any agent is started',
     ).ok(),
   ).toBeTruthy()
   try {
+    const resume = await request.post(`/api/projects/${project.id}/resume`, { headers: auth })
     expect(
-      (
-        await request.patch(`/api/projects/${project.id}`, {
-          headers: auth,
-          data: { status: 'active' },
-        })
-      ).ok(),
+      resume.ok(),
+      `resume project failed (${resume.status()}): ${await resume.text()}`,
     ).toBeTruthy()
     await loadAppAt(page, token, `/projects/${project.id}`)
     const readCard = async () => {

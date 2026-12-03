@@ -621,6 +621,7 @@ test('needs attention kind chips and search filter rows and persist across reloa
     )
     .toEqual({ kind: ['question', 'blocked'], q: 'alpha' })
 
+  await page.clock.install()
   await page.reload()
   // Active filters reopen the bar and still apply.
   await expect(attn.getByTestId('widget-filter-bar')).toBeVisible({ timeout: 15_000 })
@@ -636,7 +637,7 @@ test('needs attention kind chips and search filter rows and persist across reloa
   await expect(list).toContainText(beta)
   await expect(attn.getByTestId('widget-filter-q')).toHaveValue('')
   // Outlast the 200ms debounce: what's checked is that nothing arrives late.
-  await page.waitForTimeout(600)
+  await page.clock.fastForward(600)
   await expectSaved(page)
   await expect
     .poll(

@@ -39,6 +39,7 @@ async function navigateToProviders(page: Page) {
   const settingsPage = page.getByTestId('settings-page')
   await expect(settingsPage).toBeVisible()
   await settingsPage.getByTestId('settings-nav-providers').click()
+  await expect(settingsPage.getByTestId('provider-setup')).toBeVisible({ timeout: 30_000 })
   return settingsPage
 }
 

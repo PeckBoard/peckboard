@@ -280,7 +280,7 @@ mod tests {
             "web",
             ManagedServer {
                 // Emit a line, then idle so it stays "running".
-                command: "echo booted; sleep 30".to_string(),
+                command: "echo booted; exec sleep 30".to_string(),
                 cwd: None,
                 health_command: None,
             },
@@ -297,16 +297,25 @@ mod tests {
             .unwrap();
         assert_eq!(status["running"], true);
 
-        // Give the reader a moment to capture the first line.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let logs = call(&exec, json!({"action": "logs", "name": "web"}))
-            .await
-            .unwrap();
-        let lines = logs["lines"].as_array().unwrap();
-        assert!(
-            lines.iter().any(|l| l == "booted"),
-            "expected 'booted' in {lines:?}"
-        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                poll.tick().await;
+                let logs = call(&exec, json!({"action": "logs", "name": "web"}))
+                    .await
+                    .unwrap();
+                if logs["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line == "booted")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("expected 'booted' in managed server logs");
 
         let stopped = call(&exec, json!({"action": "stop", "name": "web"}))
             .await
@@ -357,7 +366,7 @@ mod tests {
         let cfg = config_with(
             "db",
             ManagedServer {
-                command: "sleep 30".to_string(),
+                command: String::new(),
                 cwd: None,
                 health_command: Some("true".to_string()),
             },
@@ -375,7 +384,7 @@ mod tests {
         let cfg = config_with(
             "cache",
             ManagedServer {
-                command: "sleep 30".to_string(),
+                command: String::new(),
                 cwd: None,
                 health_command: None,
             },

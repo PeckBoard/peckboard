@@ -531,18 +531,23 @@ async fn backups_rotate() {
         StatusCode::CREATED
     );
     let dir = t.hub.cfg.data_dir.join("backups");
-    for _ in 0..9 {
-        let p = peckboard_skills_hub::backup::backup_if_due(
-            &t.hub.store,
-            &t.hub.repos,
-            &dir,
-            std::time::Duration::ZERO,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(p.exists());
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Give the historical pairs explicit names so rotation does not rely on
+    // creating actual backups in different wall-clock milliseconds.
+    for day in 1..=8 {
+        let stem = format!("hub-200001{day:02}-000000.000");
+        std::fs::write(dir.join(format!("{stem}.sqlite")), []).unwrap();
+        std::fs::write(dir.join(format!("{stem}.repos.tar")), []).unwrap();
     }
+    let backup = peckboard_skills_hub::backup::backup_if_due(
+        &t.hub.store,
+        &t.hub.repos,
+        &dir,
+        std::time::Duration::ZERO,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(backup.exists());
     let names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -551,7 +556,8 @@ async fn backups_rotate() {
     let tars: Vec<&String> = names.iter().filter(|n| n.ends_with(".repos.tar")).collect();
     assert_eq!(tars.len(), 7, "{names:?}");
     // The tarball holds the skill's repo.
-    let mut ar = tar::Archive::new(std::fs::File::open(dir.join(tars[0])).unwrap());
+    let mut ar =
+        tar::Archive::new(std::fs::File::open(backup.with_extension("repos.tar")).unwrap());
     let paths: Vec<String> = ar
         .entries()
         .unwrap()

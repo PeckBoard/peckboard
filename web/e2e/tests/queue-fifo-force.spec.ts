@@ -215,6 +215,8 @@ test('the chip ✕ removes a queued message without sending it', async ({ reques
   await expect(
     page.locator('.chat-agent-start-label').filter({ hasText: 'Agent interrupted' }),
   ).toBeVisible({ timeout: 10_000 })
-  await page.waitForTimeout(1_000)
-  expect(await echoedTexts(request, authHeader, sessionId)).toEqual([])
+  // Interrupt can still be settling when the sentinel arrives. Both paths must deliver it.
+  const dispatch = await send(request, authHeader, sessionId, 'drain-sentinel', 'mock:echo')
+  expect(['started', 'queued']).toContain(dispatch)
+  await expect.poll(() => echoedTexts(request, authHeader, sessionId)).toEqual(['drain-sentinel'])
 })

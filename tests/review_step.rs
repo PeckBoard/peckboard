@@ -15,7 +15,9 @@ use peckboard::db::models::{
 use peckboard::plugin::builtin::BuiltinPluginRegistry;
 use peckboard::plugin::manager::PluginManager;
 use peckboard::provider::manager::SessionManager;
-use peckboard::provider::registry::ProviderRegistry;
+use peckboard::provider::registry::{ProviderInfo, ProviderRegistry, standard_effort_levels};
+use peckboard::provider::stream::ModelInfo;
+use peckboard::provider::test_double::NoopProvider;
 use peckboard::service::mcp_server::{McpTokenRegistry, McpToolRegistry, ToolCallContext};
 use peckboard::service::push::PushService;
 use peckboard::state::AppState;
@@ -36,9 +38,28 @@ async fn build_state() -> Arc<AppState> {
 
     let db = Db::in_memory().unwrap();
     let plugins = Arc::new(PluginManager::new(&config.data_dir, db.clone()));
-    // Empty registry: dispatch fails, but the spawned session row (model,
-    // effort, step) is still created — which is all these tests inspect.
     let provider_registry = Arc::new(ProviderRegistry::new());
+    // Both fixture models must pass worker dispatch preflight.
+    provider_registry
+        .register(
+            Arc::new(NoopProvider::new()),
+            ProviderInfo {
+                id: "mock".into(),
+                display_name: "Review fixture".into(),
+                models: ["worker", "reviewer"]
+                    .into_iter()
+                    .map(|id| ModelInfo {
+                        id: id.into(),
+                        display_name: id.into(),
+                        capabilities: vec!["tools".into(), "reasoning".into()],
+                        tier: 1,
+                    })
+                    .collect(),
+                effort_levels: standard_effort_levels(),
+                capabilities: Default::default(),
+            },
+        )
+        .await;
     let session_manager = SessionManager::new(provider_registry.clone());
     let push_service = PushService::new(&config.data_dir);
 
@@ -71,7 +92,7 @@ async fn build_state() -> Arc<AppState> {
     })
 }
 
-/// Project p1 (task workflow, worker model `deadprovider:worker`) with card
+/// Project p1 (task workflow, worker model `mock:worker`) with card
 /// c1 on `in_progress`, claimed by worker session w1 whose conversation is
 /// resumable — so only the review-step rule keeps the orchestrator from
 /// resuming it.
@@ -94,7 +115,7 @@ async fn seed(state: &AppState, review: UpdateProject) {
         worker_count: 1,
         status: "active".into(),
         workflow: "task".into(),
-        model: Some("deadprovider:worker".into()),
+        model: Some("mock:worker".into()),
         effort: Some("low".into()),
         budget_usd_cents: None,
         budget_period: None,
@@ -130,7 +151,7 @@ async fn seed(state: &AppState, review: UpdateProject) {
         id: "w1".into(),
         name: "worker: Ship the thing".into(),
         folder_id: "f1".into(),
-        model: Some("deadprovider:worker".into()),
+        model: Some("mock:worker".into()),
         is_worker: true,
         project_id: Some("p1".into()),
         card_id: Some("c1".into()),
@@ -182,7 +203,7 @@ async fn finish_goes_to_review_and_review_spawns_a_fresh_session_on_the_reviewer
     seed(
         &state,
         UpdateProject {
-            review_model: Some(Some("deadprovider:reviewer".into())),
+            review_model: Some(Some("mock:reviewer".into())),
             review_effort: Some(Some("high".into())),
             ..Default::default()
         },
@@ -209,7 +230,7 @@ async fn finish_goes_to_review_and_review_spawns_a_fresh_session_on_the_reviewer
         .find(|s| s.worker_step.as_deref() == Some("review"))
         .expect("the review step must spawn a reviewer session");
     assert_ne!(reviewer.id, "w1", "the implementer must never be resumed");
-    assert_eq!(reviewer.model.as_deref(), Some("deadprovider:reviewer"));
+    assert_eq!(reviewer.model.as_deref(), Some("mock:reviewer"));
     assert_eq!(reviewer.effort.as_deref(), Some("high"));
     assert!(reviewer.name.starts_with("review: "));
     // The implementer's session is kept (card history) and still findable
@@ -239,7 +260,7 @@ async fn review_falls_back_to_the_project_model_and_effort() {
         .find(|s| s.worker_step.as_deref() == Some("review"))
         .expect("the review step must spawn a reviewer session");
     assert_ne!(reviewer.id, "w1");
-    assert_eq!(reviewer.model.as_deref(), Some("deadprovider:worker"));
+    assert_eq!(reviewer.model.as_deref(), Some("mock:worker"));
     assert_eq!(reviewer.effort.as_deref(), Some("low"));
 }
 

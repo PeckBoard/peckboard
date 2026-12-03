@@ -2196,14 +2196,6 @@ mod tests {
         // The user interrupts T2: done, once.
         state.session_manager.interrupt(&voice.id).await;
         state.session_manager.cancel_and_wait(&voice.id).await;
-        // The turn's end reaches the gate from the provider's event task,
-        // a moment after the cancel returns.
-        for _ in 0..250 {
-            if !conversation_state(&voice.id).answering {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
         assert!(!conversation_state(&voice.id).answering);
         tick(db, bc, None).await;
         assert!(db.list_voice_relays().await.unwrap().is_empty());

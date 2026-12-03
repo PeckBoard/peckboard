@@ -66,9 +66,9 @@ async function loadAppAt(page: Page, token: string, route: string) {
 }
 
 /** Reject every request matching `pattern` with a human-readable body. */
-async function failWith(page: Page, pattern: string, message: string, delayMs = 0) {
+async function failWith(page: Page, pattern: string, message: string, held?: Promise<void>) {
   await page.route(pattern, async (route) => {
-    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+    await held
     await route.fulfill({
       status: 500,
       contentType: 'application/json',
@@ -208,11 +208,15 @@ test('a refused Interrupt surfaces a banner and locks the button while in flight
   })
   expect(sendRes.ok(), `send failed: ${await sendRes.text()}`).toBeTruthy()
 
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
   await failWith(
     page,
     `**/api/sessions/${sessionId}/interrupt`,
     'Interrupt refused: no process is attached.',
-    600,
+    held,
   )
 
   // The question mock:ask raises opens as a centered modal over the chat.
@@ -229,6 +233,7 @@ test('a refused Interrupt surfaces a banner and locks the button while in flight
 
   // In flight: locked, so a second click can't stack another interrupt.
   await expect(interrupt).toBeDisabled()
+  release()
 
   // Failure lands in the chat error banner, in plain words…
   const banner = page.getByTestId('chat-patch-error')

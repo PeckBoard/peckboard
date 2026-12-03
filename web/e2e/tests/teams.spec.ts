@@ -283,9 +283,11 @@ async function shots(page: Page, name: string, focus?: Locator) {
     await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme)
     for (const width of [1280, 380]) {
       await page.setViewportSize({ width, height: 900 })
-      await page.waitForTimeout(250)
       if (focus) await focus.evaluate((el) => el.scrollIntoView({ block: 'center' }))
-      await page.screenshot({ path: path.join(SHOTS, `${name}-${theme}-${width}.png`) })
+      await page.screenshot({
+        animations: 'disabled',
+        path: path.join(SHOTS, `${name}-${theme}-${width}.png`),
+      })
     }
   }
   await page.setViewportSize(original)

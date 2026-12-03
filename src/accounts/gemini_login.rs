@@ -729,6 +729,30 @@ exit 7
     }
 
     #[cfg(unix)]
+    async fn wait_for_terminal_attempt(manager: &GeminiLoginManager) {
+        let attempt = manager
+            .state
+            .lock()
+            .await
+            .attempt
+            .as_ref()
+            .unwrap()
+            .shared
+            .clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = attempt.changed.notified();
+                if attempt.phase().error().is_some() {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("sign-in attempt never reached a terminal error");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn waiting_attempt_timeout_is_terminal() {
         let dir = tempfile::tempdir().unwrap();
@@ -740,7 +764,7 @@ exit 7
             .start(cli.to_str().unwrap(), dir.path())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        wait_for_terminal_attempt(&manager).await;
         assert_eq!(
             manager.login_error().await.as_deref(),
             Some("Gemini CLI sign-in timed out. Start again.")
@@ -760,7 +784,7 @@ exit 7
             .start(exiting.to_str().unwrap(), dir.path())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_terminal_attempt(&manager).await;
         assert!(
             manager
                 .login_error()

@@ -114,6 +114,12 @@ test.describe('first-run setup wizard', () => {
       const wizard = page.getByTestId('setup-wizard')
       await expect(wizard).toBeVisible({ timeout: 10_000 })
 
+      await expect(wizard.getByTestId('setup-progress-step-1')).toHaveAttribute(
+        'aria-current',
+        'step',
+        { timeout: 30_000 },
+      )
+
       // Progress labels match the step headings.
       await expect(page.getByTestId('setup-progress')).toContainText('Welcome')
       await expect(page.getByTestId('setup-progress')).toContainText('Connect your AI')

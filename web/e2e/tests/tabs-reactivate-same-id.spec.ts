@@ -137,13 +137,14 @@ test.describe('tabs-reactivate-same-id', () => {
     await expect(restoredChip).toHaveClass(/tab-active/)
 
     // (f) Assert the row is present server-side.
-    await page.waitForTimeout(300)
-    const tabsAfter = await request.get('/api/me/tabs', { headers: auth })
-    expect(tabsAfter.ok()).toBeTruthy()
-    const listAfter = (await tabsAfter.json()) as Array<{ item_type: string; item_id: string }>
-    expect(
-      listAfter.find((t) => t.item_type === 'session' && t.item_id === sessionId),
-      `session tab must be present server-side after re-activation; got: ${JSON.stringify(listAfter)}`,
-    ).toBeDefined()
+    await expect(async () => {
+      const tabsAfter = await request.get('/api/me/tabs', { headers: auth })
+      expect(tabsAfter.ok()).toBeTruthy()
+      const listAfter = (await tabsAfter.json()) as Array<{ item_type: string; item_id: string }>
+      expect(
+        listAfter.find((t) => t.item_type === 'session' && t.item_id === sessionId),
+        `session tab must be present server-side after re-activation; got: ${JSON.stringify(listAfter)}`,
+      ).toBeDefined()
+    }).toPass({ timeout: 5_000 })
   })
 })

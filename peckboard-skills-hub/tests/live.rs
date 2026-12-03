@@ -346,7 +346,6 @@ fn rename_action(t: &T, sk: &SigningKey, csrf: &str) -> String {
     .to_string()
 }
 
-
 /// A `POST /web/actions` body approving a join request as admin.
 fn admin_approve_action(sk: &SigningKey, csrf: &str) -> String {
     let payload = json!({
@@ -731,6 +730,12 @@ async fn website_actions_show_in_the_activity_pane_with_escaped_server_text() {
         "{page}"
     );
     wait_for(&mut server, |v| v["type"] == "action").await;
+    let origin = t.origin();
+    let mut activity_events = t
+        .browser_socket(Some(&origin), Some(&browser.session))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut activity_events).await["type"], "hello");
     say(
         &mut server,
         json!({"type": "action_result", "result": {
@@ -739,15 +744,12 @@ async fn website_actions_show_in_the_activity_pane_with_escaped_server_text() {
         }}),
     )
     .await;
-    // The frame is read by the socket task: poll the page for the change.
-    let mut page = String::new();
-    for _ in 0..50 {
-        page = t.get("/web/me/activity", &browser.session).await.2;
-        if page.contains("Could not rename an assistant") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // The hub records the activity before publishing the action result.
+    wait_for(&mut activity_events, |event| {
+        event["event"]["topic"] == "action" && event["event"]["result"]["id"] == id.as_str()
+    })
+    .await;
+    let (_, _, page) = t.get("/web/me/activity", &browser.session).await;
     assert!(page.contains("Could not rename an assistant"), "{page}");
     assert!(page.contains("&lt;script&gt;alert(1)"), "{page}");
     assert!(!page.contains("<script>alert(1)"), "{page}");

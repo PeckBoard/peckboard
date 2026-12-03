@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { sendResumeFence, WebSocketImpl, type WsMessageEvent } from './ws-compat'
 
 /**
  * E2E for the `queue` WS frame's per-session gate.
@@ -113,6 +113,8 @@ function openSocket(baseURL: string, token: string, sessionId: string): Promise<
       frames.push(frame)
       if (frame.type === 'auth_ok') {
         ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
+        sendResumeFence(ws, sessionId)
+      } else if (frame.type === 'resume_complete' && frame.session_id === sessionId) {
         clearTimeout(timer)
         resolve({ frames, close: () => ws.close() })
       }
@@ -135,8 +137,6 @@ test("a non-admin never sees another user's queue frames", async ({ request, bas
   // connected non-admin socket, subscribed only to a session it owns.
   const owner = await openSocket(baseURL!, (await authenticateAdmin(request)).token, adminSessionId)
   const bystander = await openSocket(baseURL!, userToken, userSessionId)
-  // Let both subscribes register server-side before the turn starts.
-  await new Promise((r) => setTimeout(r, 500))
 
   try {
     // `mock:ask` parks waiting on stdin — the session stays busy.
@@ -175,8 +175,22 @@ test("a non-admin never sees another user's queue frames", async ({ request, bas
       })
       .toBeGreaterThan(0)
 
-    // Give any (buggy) global fan-out time to reach the bystander.
-    await new Promise((r) => setTimeout(r, 1_000))
+    // A later positive event on the bystander's own subscription fences the queue broadcast.
+    const sentinel = await request.post(`/api/sessions/${userSessionId}/message`, {
+      headers: userAuth,
+      data: { text: 'queue isolation complete', model: 'mock:echo' },
+    })
+    expect(sentinel.ok(), await sentinel.text()).toBeTruthy()
+    await expect
+      .poll(() =>
+        bystander.frames.some(
+          (frame) =>
+            frame.type === 'event' &&
+            frame.session_id === userSessionId &&
+            JSON.stringify(frame.event).includes('queue isolation complete'),
+        ),
+      )
+      .toBe(true)
 
     const leaked = queueFrames(bystander, adminSessionId)
     expect(leaked, `queue frame leaked: ${JSON.stringify(leaked)}`).toHaveLength(0)

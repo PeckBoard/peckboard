@@ -11,7 +11,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -260,7 +259,6 @@ async fn delete_mid_turn_cancels_agent_and_clears_queued_messages() {
         .await
         .unwrap();
     assert_eq!(outcome, SendOutcome::Started);
-    tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
         state.session_manager.is_running("s-del").await,
         "turn must be in flight before the delete"

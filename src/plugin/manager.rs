@@ -3480,23 +3480,35 @@ mod tests {
     /// instead of failing the dispatch.
     #[tokio::test]
     async fn pool_build_failure_falls_back_to_waiting() {
+        let (failed, attempted) = tokio::sync::oneshot::channel();
+        let failed = std::sync::Mutex::new(Some(failed));
         let pool = PluginPool::new(
             2,
             stub_instance(),
-            Arc::new(|| Err(anyhow::anyhow!("boom"))),
+            Arc::new(move || {
+                failed.lock().unwrap().take().unwrap().send(()).unwrap();
+                Err(anyhow::anyhow!("boom"))
+            }),
         );
         let held = pool.checkout().await;
+        let original = held.instance();
         let waiter = {
             let pool = pool.clone();
             tokio::spawn(async move { pool.checkout().await })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), attempted)
+            .await
+            .expect("growth was never attempted")
+            .unwrap();
         assert!(!waiter.is_finished(), "failed build must wait, not error");
         drop(held);
-        let got = tokio::time::timeout(Duration::from_millis(500), waiter).await;
+        let got = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("waiter never got the returned instance")
+            .unwrap();
         assert!(
-            got.is_ok_and(|j| j.is_ok()),
-            "waiter gets the returned instance"
+            Arc::ptr_eq(&original, &got.instance()),
+            "waiter must reuse the returned instance"
         );
     }
 

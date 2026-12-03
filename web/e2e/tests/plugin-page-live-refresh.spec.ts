@@ -70,22 +70,35 @@ test('plugin page picks up an API-side change via pushed plugin-data event', asy
   expect(folderRes.ok(), `create folder failed: ${await folderRes.text()}`).toBeTruthy()
   const folder = (await folderRes.json()) as { id: string }
 
+  const markerName = `Initial list ${Date.now()}`
+  const marker = await request.post('/api/plugin-ui/session-control/orchestrators', {
+    headers: auth,
+    data: { name: markerName, folder_id: folder.id, goal: 'Identify the initial snapshot' },
+  })
+  expect(marker.ok(), await marker.text()).toBeTruthy()
+  let listResponses = 0
+  page.on('response', (response) => {
+    if (
+      response.ok() &&
+      response.request().method() === 'GET' &&
+      new URL(response.url()).pathname === '/api/plugin-ui/session-control/orchestrators'
+    ) {
+      listResponses++
+    }
+  })
   await loginUi(page, baseURL!)
   await page.getByTestId('plugin-sidebar-session-control-orchestrators').click()
   const frame = page.frameLocator('[data-testid="plugin-fullpage-frame"]')
 
-  // Page booted: its initial fetch ran and the (static) header rendered.
   await expect(frame.getByTestId('orch-new')).toBeVisible({ timeout: 20_000 })
-  // Let the page's boot() refresh land before creating anything, so the card
-  // below cannot be explained by the initial fetch racing the POST — after
-  // this point only the pushed event (or the 60s fallback poll) can surface
-  // it. Other specs may have left orchestrators behind (shared e2e server),
-  // so all assertions filter by this test's own name.
-  await page.waitForTimeout(2000)
+  await expect(
+    frame.locator('[data-testid="orch-card"]').filter({ hasText: markerName }),
+  ).toBeVisible({ timeout: 20_000 })
+  // The initial list and the socket-open catch-up both read the server.
+  // Create the new row only after neither response can contain it.
+  await expect.poll(() => listResponses, { timeout: 20_000 }).toBeGreaterThanOrEqual(2)
 
-  // Create an orchestrator directly through the API — the page knows nothing
-  // about it. Its fallback poll is 60s, so appearing within the assertion
-  // window below proves the pushed event path end to end.
+  // The next refresh must come from the notification for the new row.
   const name = `Pushed into view ${Date.now()}`
   const created = await request.post('/api/plugin-ui/session-control/orchestrators', {
     headers: auth,

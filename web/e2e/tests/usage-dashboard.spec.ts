@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { collectTurnEvents } from './ws-compat'
 
 /**
  * E2E for the Usage Dashboard.
@@ -34,83 +34,6 @@ async function authenticate(request: APIRequestContext): Promise<AuthBundle> {
   expect(res.ok(), `login failed: ${await res.text()}`).toBeTruthy()
   const { token } = (await res.json()) as { token: string }
   return { token, authHeader: { Authorization: `Bearer ${token}` } }
-}
-
-type WsEvent = { kind: string; data: Record<string, unknown>; seq: number }
-
-/**
- * Open a WS connection, authenticate, subscribe, and collect every event
- * for `sessionId` until `untilKind` is observed (typically `agent-end`).
- */
-async function collectEventsUntil(
-  baseURL: string,
-  token: string,
-  sessionId: string,
-  untilKind: string,
-  timeoutMs: number,
-): Promise<WsEvent[]> {
-  const wsUrl = baseURL.replace(/^http/, 'ws') + '/ws'
-  const ws = new WebSocketImpl(wsUrl)
-  const collected: WsEvent[] = []
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`WS handshake timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      )
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      ws.addEventListener('error', (err) => {
-        clearTimeout(timer)
-        reject(new Error(`WS error: ${String(err)}`))
-      })
-    })
-
-    ws.send(JSON.stringify({ type: 'auth', token }))
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS auth_ok not received')), timeoutMs)
-      const handler = (msg: WsMessageEvent) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type === 'auth_ok') {
-          clearTimeout(timer)
-          ws.removeEventListener('message', handler)
-          resolve()
-        }
-      }
-      ws.addEventListener('message', handler)
-    })
-
-    ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `Did not see '${untilKind}' within ${timeoutMs}ms; got: ${collected.map((e) => e.kind).join(', ')}`,
-            ),
-          ),
-        timeoutMs,
-      )
-      ws.addEventListener('message', (msg) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type !== 'event' || frame.session_id !== sessionId) return
-        const ev = frame.event as WsEvent
-        collected.push(ev)
-        if (ev.kind === untilKind) {
-          clearTimeout(timer)
-          resolve()
-        }
-      })
-    })
-  } finally {
-    ws.close()
-  }
-
-  return collected
 }
 
 /** Load a route in the browser already authenticated, by seeding the token
@@ -172,20 +95,17 @@ test('usage dashboard reflects mock:usage activity with non-zero rollups, costs,
   // Subscribe BEFORE sending so we can't miss agent-start. The Usage event
   // (and its usage_events row) is emitted before Completed, so by the time
   // agent-end arrives the dashboard data is persisted.
-  const collectorPromise = collectEventsUntil(baseURL!, token, session.id, 'agent-end', 15_000)
-  await new Promise((r) => setTimeout(r, 250))
-
   // A deliberately long single-line prompt: the turns list must truncate it
   // instead of letting the row blow out of its panel.
   const longPrompt =
     'go refactor the authentication middleware so the token validation, refresh rotation, audit logging, and rate limiter share one config struct and update every call site in the routes module plus the websocket handler without breaking the integration tests'
-  const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
-    headers: authHeader,
-    data: { text: longPrompt, model: 'mock:usage' },
+  const events = await collectTurnEvents(baseURL!, token, session.id, 15_000, async () => {
+    const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
+      headers: authHeader,
+      data: { text: longPrompt, model: 'mock:usage' },
+    })
+    expect(sendRes.ok(), `send message failed: ${await sendRes.text()}`).toBeTruthy()
   })
-  expect(sendRes.ok(), `send message failed: ${await sendRes.text()}`).toBeTruthy()
-
-  const events = await collectorPromise
   // Backend sanity: the scenario emitted the usage + operation events the
   // dashboard derives from.
   expect(

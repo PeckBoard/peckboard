@@ -444,17 +444,21 @@ mod tests {
         for _ in 0..5 {
             let server = Arc::new(Registry::open_in(&d).unwrap());
             server.add(victim).unwrap();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            // Open the CLI handle before the writes begin. Revoke and add
+            // then contend using independent handles to the same registry.
+            let cli = Registry::open_in(&d).unwrap();
             let adder = {
                 let server = server.clone();
+                let start = start.clone();
                 std::thread::spawn(move || {
+                    start.wait();
                     for _ in 0..40 {
                         server.add(BoxIdentity::generate().public_key()).unwrap();
                     }
                 })
             };
-            // A separate handle, like the admin CLI process.
-            let cli = Registry::open_in(&d).unwrap();
-            std::thread::sleep(Duration::from_millis(2));
+            start.wait();
             assert!(cli.revoke(&victim).unwrap());
             adder.join().unwrap();
             let fresh = Registry::open_in(&d).unwrap();

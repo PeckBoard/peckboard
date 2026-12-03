@@ -1,3 +1,4 @@
+import { mock } from 'node:test'
 import { test, expect } from '../harness'
 
 /**
@@ -138,11 +139,13 @@ function remountLikeStrictMode() {
 test('a superseded socket close leaves exactly one live socket and no reconnect', async () => {
   const { first, second } = remountLikeStrictMode()
 
-  first.fireClose() // the late close event lands
-
-  // The first backoff is 1s ±25%, so 2s is long enough to catch a reconnect
-  // that the stale handler should never have scheduled.
-  await new Promise((resolve) => setTimeout(resolve, 2000))
+  const scheduled = mock.method(globalThis, 'setTimeout')
+  try {
+    first.fireClose()
+    expect(scheduled.mock.callCount(), 'stale close scheduled a reconnect').toBe(0)
+  } finally {
+    scheduled.mock.restore()
+  }
 
   expect(FakeWebSocket.instances).toHaveLength(2)
   expect(second.readyState).toBe(FakeWebSocket.OPEN)

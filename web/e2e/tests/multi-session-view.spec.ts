@@ -80,19 +80,17 @@ async function loadAt(page: Page, token: string, route: string, paneMode?: 'off'
  *  page load backfills over HTTP while the socket is still authenticating, so
  *  a turn sent in between would be missed by the live feed. */
 async function openSession(page: Page, token: string, sessionId: string) {
-  const subscribed = new Promise<void>((resolve) => {
+  const caughtUp = new Promise<void>((resolve) => {
     page.on('websocket', (ws) => {
-      ws.on('framesent', (frame) => {
-        const text = typeof frame.payload === 'string' ? frame.payload : ''
-        if (text.includes('"subscribe"') && text.includes(sessionId)) resolve()
+      ws.on('framereceived', (frame) => {
+        const msg = JSON.parse(String(frame.payload)) as { type?: string; session_id?: string }
+        if (msg.type === 'resume_complete' && msg.session_id === sessionId) resolve()
       })
     })
   })
   await loadAt(page, token, `/sessions/${sessionId}`)
-  await subscribed
+  await caughtUp
   await expect(page.getByTestId('session-workspace')).toBeVisible({ timeout: 15_000 })
-  // Let the server register the subscription before a turn starts.
-  await page.waitForTimeout(300)
 }
 
 test.describe('session view subagent panes', () => {

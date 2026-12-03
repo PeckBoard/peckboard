@@ -304,9 +304,8 @@ test('completed session does not spontaneously restart', async ({ request, baseU
       'agent-end status=complete',
     )
 
-    // Watch for 3 seconds — strictly longer than the orchestrator's
-    // 5s tick AND any reasonable handler reschedule window. No new
-    // agent-start should appear.
+    // Observe immediate restarts for three seconds. A five-second orchestrator
+    // tick can fall outside this window.
     const startsSoFar = events.filter((e) => e.kind === 'agent-start').length
     await new Promise((r) => setTimeout(r, 3_000))
     const startsAfter = events.filter((e) => e.kind === 'agent-start').length

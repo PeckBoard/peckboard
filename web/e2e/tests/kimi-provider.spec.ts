@@ -72,6 +72,7 @@ test('kimi provider is registered with its config-default model and settings sur
   const settingsPage = page.getByTestId('settings-page')
   await expect(settingsPage).toBeVisible()
   await settingsPage.getByTestId('settings-nav-providers').click()
+  await expect(settingsPage.getByTestId('provider-setup')).toBeVisible({ timeout: 30_000 })
   const toggle = settingsPage.getByTestId('provider-toggle-kimi')
   await expect(toggle).toBeVisible()
   await expect(toggle).not.toBeChecked()

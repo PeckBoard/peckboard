@@ -480,17 +480,27 @@ mod tests {
         let mut buf = [0u8; 2];
         io.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hi");
-        // Blocked mid-read when the tunnel goes, like a WebSocket handler.
-        let reader = tokio::spawn(async move {
-            let n = io.read(&mut [0u8; 8]).await.unwrap();
-            (n, io.write_all(b"late").await.is_err())
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        drop(alive);
+        // Poll a read to Pending before closing the tunnel.
         let t = std::time::Duration::from_secs(2);
-        let (n, write_failed) = tokio::time::timeout(t, reader).await.unwrap().unwrap();
+        let n = {
+            let mut buf = [0u8; 8];
+            let mut reader = std::pin::pin!(io.read(&mut buf));
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(reader.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(alive);
+            tokio::time::timeout(t, reader).await.unwrap().unwrap()
+        };
         assert_eq!(n, 0);
-        assert!(write_failed);
+        assert!(
+            tokio::time::timeout(t, io.write_all(b"late"))
+                .await
+                .unwrap()
+                .is_err()
+        );
         let n = tokio::time::timeout(t, peer.read(&mut [0u8; 8]))
             .await
             .unwrap()

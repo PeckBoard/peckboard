@@ -431,13 +431,15 @@ async fn relay_rate_limit_per_id() {
     let bdata = boxc.take_data().unwrap();
     let mut ddata = dev.take_data().unwrap();
     let t0 = Instant::now();
-    for i in 0..300u32 {
-        let mut pkt = vec![0x40; 1000];
-        pkt[..4].copy_from_slice(&i.to_be_bytes());
-        while bdata.tx.try_send(pkt.clone()).is_err() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::timeout(T, async {
+        for i in 0..300u32 {
+            let mut pkt = vec![0x40; 1000];
+            pkt[..4].copy_from_slice(&i.to_be_bytes());
+            bdata.tx.send(pkt).await.expect("relay data channel closed");
         }
-    }
+    })
+    .await
+    .expect("relay data queue stopped accepting packets");
     let mut got = 0usize;
     while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(500), ddata.rx.recv()).await
     {

@@ -1,3 +1,4 @@
+import { observeJsonPaint } from './response-consumption'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -136,28 +137,32 @@ test('events arriving over WS during the initial fetch are not dropped', async (
     releaseFetch = resolve
   })
   const eventsPattern = `**/api/sessions/${sessionId}/events*`
+  let snapshotCaptured = false
   await page.route(eventsPattern, async (route) => {
     const snapshot = await route.fetch()
     const body = await snapshot.text()
+    snapshotCaptured = true
     await released
     await route.fulfill({ response: snapshot, body })
   })
 
+  await observeJsonPaint(page, `/api/sessions/${sessionId}/events`)
   await loadAppAt(page, token, `/sessions/${sessionId}`)
 
   // Wait for the WS to be live (rail status dot) so the broadcast below
   // definitely reaches this client while the fetch is still held.
   await expect(page.locator('.rail-status.online')).toBeVisible({ timeout: 10_000 })
 
+  await expect.poll(() => snapshotCaptured).toBe(true)
   const postRes = await request.post(`/api/sessions/${sessionId}/events`, {
     headers: authHeader,
     data: { kind: 'user', data: { text: 'arrived mid-fetch' } },
   })
   expect(postRes.ok(), `event post failed: ${await postRes.text()}`).toBeTruthy()
 
-  // Let the WS frame land in the store, then release the stale snapshot.
-  await page.waitForTimeout(800)
+  await expect(page.locator('.chat-bubble-user')).toContainText('arrived mid-fetch')
   releaseFetch()
+  await expect(page.locator('html')).toHaveAttribute('data-json-paint-count', '1')
 
   await expect(page.locator('.chat-bubble-user')).toContainText('arrived mid-fetch', {
     timeout: 10_000,

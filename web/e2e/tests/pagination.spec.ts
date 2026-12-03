@@ -1,3 +1,4 @@
+import { setFixtureDates } from './fixture-dates'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -51,9 +52,7 @@ test('sessions endpoint returns paginated shape and cursor walks to the next pag
   const { authHeader } = await authenticate(request)
   const folder = await uniqueFolder(request, authHeader)
 
-  // Seed 5 sessions one second apart so last_activity timestamps are
-  // distinct (no need to test the tie-break path here — DB unit tests
-  // cover that).
+  // Keep this cursor walk independent of the host's timestamp resolution.
   const ids: string[] = []
   for (let i = 0; i < 5; i++) {
     const res = await request.post('/api/sessions', {
@@ -63,8 +62,8 @@ test('sessions endpoint returns paginated shape and cursor walks to the next pag
     expect(res.ok()).toBeTruthy()
     const s = (await res.json()) as { id: string }
     ids.push(s.id)
-    await new Promise((r) => setTimeout(r, 25))
   }
+  setFixtureDates('last_activity', ids)
 
   // Page 1: ask for 2 of our 5. The folder filter scopes the response
   // so other tests' sessions can't leak in.

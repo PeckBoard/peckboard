@@ -1,3 +1,4 @@
+import { setFixtureDates } from './fixture-dates'
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -68,15 +69,14 @@ test('done column sorts by most-recently-finished first; live updates re-order',
   }
 
   // Finish two cards in a specific order: Alpha first, then Bravo.
-  // Sleep between to guarantee the rfc3339 timestamps are distinct.
   for (const idx of [0, 1]) {
     const res = await request.put(`/api/projects/${project.id}/cards/${cardIds[idx]}`, {
       headers: auth,
       data: { step: 'done' },
     })
     expect(res.ok(), `move card ${idx} to done failed: ${await res.text()}`).toBeTruthy()
-    await new Promise((r) => setTimeout(r, 30))
   }
+  setFixtureDates('completed_at', cardIds.slice(0, 2))
 
   await loadAt(page, token, `/projects/${project.id}`)
 
@@ -89,7 +89,6 @@ test('done column sorts by most-recently-finished first; live updates re-order',
 
   // Now move Charlie into Done via the API — the WS broadcast must
   // re-order the rendered column in place, putting Charlie at the top.
-  await new Promise((r) => setTimeout(r, 30))
   const finishCharlie = await request.put(`/api/projects/${project.id}/cards/${cardIds[2]}`, {
     headers: auth,
     data: { step: 'done' },

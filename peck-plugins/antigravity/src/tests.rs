@@ -63,11 +63,7 @@ impl Mock {
             }),
             "peckboard_provider_read_line" => {
                 if self.frames.is_empty() && self.permission_frame_read {
-                    if self.permission_interrupt == Some("deadline") {
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            input["timeout_ms"].as_u64().unwrap(),
-                        ));
-                    }
+                    assert_eq!(input["timeout_ms"], 200);
                     return json!({"timeout": true});
                 }
                 let frame = self.frames.pop_front().expect("unexpected read");

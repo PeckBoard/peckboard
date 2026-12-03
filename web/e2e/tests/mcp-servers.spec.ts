@@ -155,8 +155,10 @@ async function githubEditShot(page: Page) {
   await expect(page.getByTestId('mcp-server-modal')).toBeVisible()
   // Viewport shot (fullPage stitching washes out the fixed-position modal),
   // after the backdrop fade-in settles so the capture isn't mid-animation.
-  await page.waitForTimeout(400)
-  await page.screenshot({ path: 'e2e/test-results/mcp-server-edit-modal.png' })
+  await page.screenshot({
+    animations: 'disabled',
+    path: 'e2e/test-results/mcp-server-edit-modal.png',
+  })
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('mcp-server-modal')).toHaveCount(0)
 }

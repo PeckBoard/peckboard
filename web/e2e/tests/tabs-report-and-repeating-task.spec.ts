@@ -210,11 +210,12 @@ test.describe('tabs for reports and repeating tasks', () => {
     // Server-side: both the task row and its user_tabs row must be
     // gone. This is the cross-device guarantee — refetching from
     // another browser must not resurrect either.
-    await page.waitForTimeout(200)
-    const tabsRes = await request.get('/api/me/tabs', { headers: auth })
-    expect(tabsRes.ok()).toBeTruthy()
-    const tabs = (await tabsRes.json()) as Array<{ item_id: string }>
-    expect(tabs.find((t) => t.item_id === taskId)).toBeUndefined()
+    await expect(async () => {
+      const tabsRes = await request.get('/api/me/tabs', { headers: auth })
+      expect(tabsRes.ok()).toBeTruthy()
+      const tabs = (await tabsRes.json()) as Array<{ item_id: string }>
+      expect(tabs.find((t) => t.item_id === taskId)).toBeUndefined()
+    }).toPass({ timeout: 5_000 })
 
     const taskRes = await request.get(`/api/repeating-tasks/${taskId}`, { headers: auth })
     expect(taskRes.status()).toBe(404)
@@ -306,11 +307,12 @@ test.describe('tabs for reports and repeating tasks', () => {
       await expect(tab).toHaveCount(0)
 
       // Server-side the row must be gone — this is what used to fail.
-      await page.waitForTimeout(200)
-      const listed = await request.get('/api/me/tabs', { headers: auth })
-      expect(listed.ok()).toBeTruthy()
-      const tabs = (await listed.json()) as Array<{ item_type: string; item_id: string }>
-      expect(tabs.find((t) => t.item_type === 'report')).toBeUndefined()
+      await expect(async () => {
+        const listed = await request.get('/api/me/tabs', { headers: auth })
+        expect(listed.ok()).toBeTruthy()
+        const tabs = (await listed.json()) as Array<{ item_type: string; item_id: string }>
+        expect(tabs.find((t) => t.item_type === 'report')).toBeUndefined()
+      }).toPass({ timeout: 5_000 })
 
       // A reload must not resurrect the chip…
       await page.reload()

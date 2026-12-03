@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { openVoicePanel } from './voice-harness'
+import { holdNextVoiceReply, openVoicePanel } from './voice-harness'
 
 /**
  * "Thinking" feedback in the voice assistant: a soft Web Audio cue from the
@@ -230,14 +230,6 @@ async function stubKokoro(page: Page, fillerBase = 0.6) {
   })
 }
 
-/** The reply is slow: hold every message POST for `ms`. */
-async function delayReplies(page: Page, ms: number) {
-  await page.route('**/api/sessions/*/message', async (r) => {
-    await new Promise((res) => setTimeout(res, ms))
-    await r.continue()
-  })
-}
-
 const clips = (page: Page) => page.evaluate(() => (window as unknown as StubWindow).__clips)
 const oscs = (page: Page) => page.evaluate(() => (window as unknown as StubWindow).__oscs)
 
@@ -269,6 +261,7 @@ test('a quick reply: the cue plays from the send and stops as the reply starts; 
 }) => {
   const token = await authenticate(request)
   await setVoiceModel(request, token, 'mock:echo')
+  await page.clock.install()
   await primePage(page, token)
   await stubKokoro(page)
   await openPanel(page)
@@ -276,7 +269,7 @@ test('a quick reply: the cue plays from the send and stops as the reply starts; 
   await say(page, 'Quick question.')
   await expect.poll(async () => (await oscs(page)).length, { timeout: 10_000 }).toBe(1)
   await expect.poll(async () => (await clips(page)).length, { timeout: 15_000 }).toBeGreaterThan(0)
-  await page.waitForTimeout(2500)
+  await page.clock.runFor(2500)
 
   const [cue] = await oscs(page)
   const all = await clips(page)
@@ -296,18 +289,24 @@ test('a slow reply gets one filler, never overlapping the reply or repeating nex
 }) => {
   const token = await authenticate(request)
   const voice = await setVoiceModel(request, token, 'mock:echo')
+  await page.clock.install()
   await primePage(page, token)
   await stubKokoro(page)
-  await delayReplies(page, 3500)
   await openPanel(page)
 
   const turn = async (text: string, before: number) => {
+    const gate = await holdNextVoiceReply(page)
     await say(page, text)
+    await gate.intercepted
+    await expect
+      .poll(async () => (await clips(page)).slice(before).some((clip) => fillerIndex(clip) >= 0))
+      .toBe(true)
+    gate.release()
     // Filler, then the reply.
     await expect
       .poll(async () => (await clips(page)).length, { timeout: 20_000 })
       .toBeGreaterThanOrEqual(before + 2)
-    await page.waitForTimeout(800)
+    await page.clock.runFor(800)
     const mine = (await clips(page)).slice(before)
     const fillers = mine.filter((c) => fillerIndex(c) >= 0)
     expect(fillers, JSON.stringify(mine)).toHaveLength(1)
@@ -348,7 +347,7 @@ test('talking over the filler silences it and the cue at once', async ({ request
   await primePage(page, token)
   // Long fillers, so the user can talk over one.
   await stubKokoro(page, 3)
-  await delayReplies(page, 6000)
+  const gate = await holdNextVoiceReply(page)
   await openPanel(page)
 
   await say(page, 'Tell me a long story.')
@@ -366,6 +365,8 @@ test('talking over the filler silences it and the cue at once', async ({ request
   const [stopped] = await clips(page)
   // Cut off well before its ~3 s end.
   expect(stopped.end! - stopped.start).toBeLessThan(2500)
+  await gate.intercepted
+  gate.release()
   const [cue] = await oscs(page)
   expect(cue.stop).not.toBeNull()
 })
@@ -373,14 +374,18 @@ test('talking over the filler silences it and the cue at once', async ({ request
 test('with both toggles off, no cue and no filler play', async ({ request, page }) => {
   const token = await authenticate(request)
   await setVoiceModel(request, token, 'mock:echo')
+  await page.clock.install()
   await primePage(page, token, { thinkingCue: false, thinkingFiller: false })
   await stubKokoro(page)
-  await delayReplies(page, 3000)
+  const gate = await holdNextVoiceReply(page)
   await openPanel(page)
 
   await say(page, 'Anything there?')
+  await gate.intercepted
+  await page.clock.runFor(3_000)
+  gate.release()
   await expect.poll(async () => (await clips(page)).length, { timeout: 15_000 }).toBeGreaterThan(0)
-  await page.waitForTimeout(500)
+  await page.clock.runFor(500)
   const all = await clips(page)
   expect(
     all.every((c) => fillerIndex(c) === -1),

@@ -2,7 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { WebSocketImpl, type WsMessageEvent } from './ws-compat'
+import { collectTurnEvents } from './ws-compat'
 
 /**
  * E2E for the Usage Dashboard's date range, refresh, and as-of stamp.
@@ -28,83 +28,6 @@ async function authenticate(request: APIRequestContext): Promise<AuthBundle> {
   expect(res.ok(), `login failed: ${await res.text()}`).toBeTruthy()
   const { token } = (await res.json()) as { token: string }
   return { token, authHeader: { Authorization: `Bearer ${token}` } }
-}
-
-type WsEvent = { kind: string; data: Record<string, unknown>; seq: number }
-
-/**
- * Open a WS connection, authenticate, subscribe, and collect every event
- * for `sessionId` until `untilKind` is observed (typically `agent-end`).
- */
-async function collectEventsUntil(
-  baseURL: string,
-  token: string,
-  sessionId: string,
-  untilKind: string,
-  timeoutMs: number,
-): Promise<WsEvent[]> {
-  const wsUrl = baseURL.replace(/^http/, 'ws') + '/ws'
-  const ws = new WebSocketImpl(wsUrl)
-  const collected: WsEvent[] = []
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`WS handshake timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      )
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      ws.addEventListener('error', (err) => {
-        clearTimeout(timer)
-        reject(new Error(`WS error: ${String(err)}`))
-      })
-    })
-
-    ws.send(JSON.stringify({ type: 'auth', token }))
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS auth_ok not received')), timeoutMs)
-      const handler = (msg: WsMessageEvent) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type === 'auth_ok') {
-          clearTimeout(timer)
-          ws.removeEventListener('message', handler)
-          resolve()
-        }
-      }
-      ws.addEventListener('message', handler)
-    })
-
-    ws.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }))
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `Did not see '${untilKind}' within ${timeoutMs}ms; got: ${collected.map((e) => e.kind).join(', ')}`,
-            ),
-          ),
-        timeoutMs,
-      )
-      ws.addEventListener('message', (msg) => {
-        const frame = JSON.parse(String(msg.data))
-        if (frame.type !== 'event' || frame.session_id !== sessionId) return
-        const ev = frame.event as WsEvent
-        collected.push(ev)
-        if (ev.kind === untilKind) {
-          clearTimeout(timer)
-          resolve()
-        }
-      })
-    })
-  } finally {
-    ws.close()
-  }
-
-  return collected
 }
 
 /** Load a route in the browser already authenticated, and start from the
@@ -140,14 +63,13 @@ test('usage dashboard range picker scopes every panel and refresh moves the as-o
   expect(sessionRes.ok(), `create session failed: ${await sessionRes.text()}`).toBeTruthy()
   const session = (await sessionRes.json()) as { id: string }
 
-  const collectorPromise = collectEventsUntil(baseURL!, token, session.id, 'agent-end', 15_000)
-  await new Promise((r) => setTimeout(r, 250))
-  const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
-    headers: authHeader,
-    data: { text: 'spend some tokens', model: 'mock:usage' },
+  await collectTurnEvents(baseURL!, token, session.id, 15_000, async () => {
+    const sendRes = await request.post(`/api/sessions/${session.id}/message`, {
+      headers: authHeader,
+      data: { text: 'spend some tokens', model: 'mock:usage' },
+    })
+    expect(sendRes.ok(), `send message failed: ${await sendRes.text()}`).toBeTruthy()
   })
-  expect(sendRes.ok(), `send message failed: ${await sendRes.text()}`).toBeTruthy()
-  await collectorPromise
 
   await loadAt(page, token, '/usage')
   await expect(page.getByTestId('usage-view')).toBeVisible()
@@ -186,8 +108,8 @@ test('usage dashboard range picker scopes every panel and refresh moves the as-o
 
   // ── Refresh moves the as-of stamp. ──
   const before = await page.getByTestId('usage-updated').textContent()
-  // The stamp has second resolution; wait past a tick so the change is real.
-  await page.waitForTimeout(1100)
+  // The refresh stamp uses the browser clock at second resolution.
+  await page.clock.setFixedTime(new Date(await page.evaluate(() => Date.now() + 1_100)))
   await page.getByTestId('usage-refresh').click()
   await expect(page.getByTestId('usage-updated')).not.toHaveText(before ?? '')
   // Figures survive the refresh — it refetched the same window.

@@ -357,7 +357,7 @@ test('a sentence skipped on a stalled output never plays after a barge-in', asyn
   await expect
     .poll(() => requested.some((t) => t.includes('PANGOLIN')), { timeout: 15_000 })
     .toBe(true)
-  await page.waitForTimeout(500)
+  await expect(page.getByTestId('voice-status')).toHaveText('Listening')
   expect(
     requested.filter((t) => t.startsWith('Fair enough')).length,
     JSON.stringify(requested),

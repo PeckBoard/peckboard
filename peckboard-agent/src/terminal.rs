@@ -270,28 +270,55 @@ mod tests {
         assert_eq!(out["stderr"], "oops");
     }
 
+    async fn interrupt_running_child(cancel: bool) -> String {
+        let (ctx, mut events) = collecting_ctx();
+        let args = json!({
+            "command": "echo $$; exec sleep 60",
+            "timeout_secs": 30,
+        });
+        let execute = TerminalExecutor.execute(&ctx, args);
+        let interrupt = async {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("child did not report readiness")
+                .expect("terminal event channel closed");
+            let AgentFrame::Event { kind, data } = event else {
+                panic!("expected child output, got {event:?}");
+            };
+            assert_eq!(kind, "terminal_output");
+            let pid: u32 = data["line"].as_str().unwrap().parse().unwrap();
+            if cancel {
+                ctx.cancel.cancel();
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(30)).await;
+                tokio::time::resume();
+            }
+            pid
+        };
+        let (result, pid) = tokio::time::timeout(Duration::from_secs(45), async {
+            tokio::join!(execute, interrupt)
+        })
+        .await
+        .expect("child was not reaped");
+        let err = result.unwrap_err();
+        let status = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status;
+        assert!(!status.success(), "child {pid} survived");
+        err
+    }
+
     #[tokio::test]
     async fn cancel_kills_the_child() {
-        let (ctx, _events) = collecting_ctx();
-        let cancel = ctx.cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            cancel.cancel();
-        });
-        let err = TerminalExecutor
-            .execute(&ctx, json!({"command": "sleep 30"}))
-            .await
-            .unwrap_err();
-        assert_eq!(err, "cancelled");
+        assert_eq!(interrupt_running_child(true).await, "cancelled");
     }
 
     #[tokio::test]
     async fn timeout_kills_the_child() {
-        let (ctx, _events) = collecting_ctx();
-        let err = TerminalExecutor
-            .execute(&ctx, json!({"command": "sleep 30", "timeout_secs": 1}))
-            .await
-            .unwrap_err();
+        let err = interrupt_running_child(false).await;
         assert!(err.contains("timed out"), "got: {err}");
     }
 
