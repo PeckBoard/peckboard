@@ -17,6 +17,9 @@ const ID: &str = "antigravity";
 const DISPLAY_NAME: &str = "Google Antigravity";
 const DEFAULT_MODEL: &str = "auto";
 
+/// Maximum UTF-8 bytes of serialized, escaped details shown for an ACP approval.
+pub const PERMISSION_DETAILS_LIMIT: usize = 8_192;
+
 pub fn registration() -> Value {
     json!({
         "id": ID,

@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.186",
+    "date": "2026-12-03",
+    "highlights": [
+      "Antigravity can now ask you to approve longer messages. You can review the full recipient and text, and see why a request was automatically cancelled."
+    ]
+  },
+  {
     "version": "0.1.185",
     "date": "2026-12-02",
     "highlights": [

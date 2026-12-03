@@ -5,13 +5,12 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::events::Events;
-use crate::host;
+use crate::{PERMISSION_DETAILS_LIMIT, host};
 
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PERMISSION_TITLE_LIMIT: usize = 160;
-const PERMISSION_DETAILS_LIMIT: usize = 4_000;
 const PERMISSION_DETAIL_FIELDS: [&str; 6] =
     ["kind", "name", "rawInput", "locations", "content", "_meta"];
 
@@ -328,9 +327,13 @@ impl<'a> Client<'a> {
                     Some("in_progress" | "completed" | "failed")
                 ) || tool_field(update, None, "title")
                     .is_some_and(|title| title != &pending.title)
-                    || PERMISSION_DETAIL_FIELDS.iter().any(|field| {
-                        tool_field(update, None, field)
-                            .is_some_and(|value| value != &pending.context[field])
+                    || PERMISSION_DETAIL_FIELDS.iter().any(|&field| {
+                        let value = if field == "rawInput" {
+                            update.get(field)
+                        } else {
+                            tool_field(update, None, field)
+                        };
+                        value.is_some_and(|value| value != &pending.context[field])
                     }));
             if changed {
                 self.cancel_permission_at(index)?;
@@ -346,31 +349,49 @@ impl<'a> Client<'a> {
         let call_id = call["toolCallId"]
             .as_str()
             .filter(|id| !id.trim().is_empty());
-        if matches!(call["status"].as_str(), Some("completed" | "failed"))
-            || call_id.is_some_and(|id| self.events.tool_ended(id))
+        if let Some(index) = self
+            .permissions
+            .iter()
+            .position(|pending| Some(pending.tool_call_id.as_str()) == call_id)
+        {
+            self.cancel_permission_at(index)?;
+        }
+        let previous = call_id.and_then(|id| self.events.tool(id));
+        if matches!(
+            tool_field(call, previous, "status").and_then(Value::as_str),
+            Some("in_progress" | "completed" | "failed")
+        ) || call_id.is_some_and(|id| self.events.tool_ended(id))
         {
             return self.write(&permission_response(id, None));
         }
-        let previous = call_id.and_then(|id| self.events.tool(id));
         let title = tool_field(call, previous, "title")
             .and_then(Value::as_str)
-            .filter(|title| !title.trim().is_empty());
+            .filter(|title| {
+                !title.trim().is_empty()
+                    && title.len() <= PERMISSION_TITLE_LIMIT
+                    && !title.chars().any(invisible_control)
+            });
         let options = &params["options"];
-        let reject_once = once_option(options, "reject_once");
-        if let (Some(tool_call_id), Some(title), Some(allow_once)) =
-            (call_id, title, once_option(options, "allow_once"))
-            && title.len() <= PERMISSION_TITLE_LIMIT
-            && !title.chars().any(invisible_control)
-            && let Some(context) = permission_context(call, previous)
-            && let Some(details) = display_permission_context(&context)
-            && let Ok(reply) = host::permission_call(
+        let registered = (|| {
+            let (Some(tool_call_id), Some(title)) = (call_id, title) else {
+                return Err("the tool identity could not be displayed");
+            };
+            let allow_once = once_option(options, "allow_once")
+                .ok_or("Antigravity did not offer an unambiguous Approve once option")?;
+            let context = permission_context(call, previous)
+                .ok_or("the tool arguments could not be displayed in full")?;
+            let details = display_permission_context(&context)
+                .ok_or("the full tool details exceed the approval display limit")?;
+            let unavailable = "interactive approval is unavailable";
+            let reply = host::permission_call(
                 "peckboard_provider_request_permission",
                 &json!({"session_id": self.session_id, "title": title, "details": details}),
             )
-            && let Some(request_id) = reply["request_id"]
+            .map_err(|_| unavailable)?;
+            let request_id = reply["request_id"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty())
-        {
+                .ok_or(unavailable)?;
             self.permissions.push(PendingPermission {
                 acp_request_id: id.clone(),
                 host_request_id: request_id.to_owned(),
@@ -378,12 +399,15 @@ impl<'a> Client<'a> {
                 context,
                 title: title.to_owned(),
                 allow_once: allow_once.to_owned(),
-                reject_once: reject_once.map(str::to_owned),
+                reject_once: once_option(options, "reject_once").map(str::to_owned),
             });
-            return Ok(());
+            Ok(())
+        })();
+        if let Err(reason) = registered {
+            self.write(&permission_response(id, None))?;
+            self.emit_permission_rejected(title, reason)?;
         }
-        self.write(&permission_response(id, reject_once))?;
-        self.emit_permission_denied(title)
+        Ok(())
     }
 
     fn poll_permissions(
@@ -416,8 +440,8 @@ impl<'a> Client<'a> {
                     continue;
                 }
                 Some("approve") => Some(pending.allow_once.as_str()),
-                Some("expired") => None,
-                _ => pending.reject_once.as_deref(),
+                Some("deny") => pending.reject_once.as_deref(),
+                _ => None,
             };
             let unavailable = !matches!(status, Some("approve" | "deny" | "expired"));
             if unavailable {
@@ -426,7 +450,10 @@ impl<'a> Client<'a> {
             self.write(&permission_response(&pending.acp_request_id, option))?;
             let pending = self.permissions.remove(index);
             if unavailable {
-                self.emit_permission_denied(Some(&pending.title))?;
+                self.emit_permission_rejected(
+                    Some(&pending.title),
+                    "interactive approval is unavailable",
+                )?;
             }
         }
         Ok(())
@@ -456,15 +483,13 @@ impl<'a> Client<'a> {
         }
     }
 
-    fn emit_permission_denied(&self, title: Option<&str>) -> Result<(), String> {
-        let text = match title {
-            Some(title) => {
-                let title: String = title.chars().take(160).collect();
-                format!("Antigravity requested permission for “{title}”. Peckboard denied the request because interactive approval is unavailable.")
-            }
-            None => "Peckboard denied an Antigravity tool request because interactive approval is unavailable.".to_owned(),
-        };
-        self.emit(json!({"kind": "system", "subtype": "permission_denied", "text": text}))
+    fn emit_permission_rejected(&self, title: Option<&str>, reason: &str) -> Result<(), String> {
+        let title = title.map_or_else(
+            || "the Antigravity tool request".to_owned(),
+            |title| format!("“{title}”"),
+        );
+        let text = format!("Peckboard automatically rejected {title} because {reason}.");
+        self.emit(json!({"kind": "system", "subtype": "permission_rejected", "text": text}))
     }
 }
 
@@ -486,6 +511,13 @@ fn once_option<'a>(options: &'a Value, kind: &str) -> Option<&'a str> {
 }
 
 fn tool_field<'a>(call: &'a Value, previous: Option<&'a Value>, field: &str) -> Option<&'a Value> {
+    if field == "rawInput" {
+        // An explicit null clears the input. Only an omitted input inherits it.
+        return call
+            .get(field)
+            .or_else(|| previous.and_then(|tool| tool.get(field)))
+            .filter(|value| !value.is_null());
+    }
     call.get(field)
         .filter(|value| !value.is_null())
         .or_else(|| {

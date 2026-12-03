@@ -74,7 +74,7 @@ impl PluginProviderRuntime {
             let request: Request = serde_json::from_str(input).map_err(|e| e.to_string())?;
             if request.title.trim().is_empty()
                 || request.title.len() > 512
-                || request.details.len() > 8192
+                || request.details.len() > peckboard_antigravity_plugin::PERMISSION_DETAILS_LIMIT
             {
                 return Err("tool permission request exceeds display limits".into());
             }

@@ -118,7 +118,10 @@ impl Events {
 
 fn merge_tool(tool: &mut Value, update: &Value) {
     if let Some(fields) = update.as_object() {
-        for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+        for (key, value) in fields {
+            if value.is_null() && key != "rawInput" {
+                continue;
+            }
             tool[key] = value.clone();
         }
     }

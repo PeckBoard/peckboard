@@ -1,6 +1,14 @@
 import { test, expect, type Page } from '../harness'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { SERVER_BIN, freePort, login } from './ssh-harness'
@@ -20,6 +28,16 @@ import { SERVER_BIN, freePort, login } from './ssh-harness'
 const ADMIN = 'setup-admin'
 const FIRST_PASS = 'first-password-1234'
 const NEW_PASS = 'second-password-5678'
+
+const messagePrefix = 'Synthetic approval with "quotes", a newline, and café.\n'
+const messageSuffix = ' End of synthetic message.'
+const approvalMessage = {
+  session_id: '00000000-0000-4000-8000-000000000001',
+  text:
+    messagePrefix +
+    'x'.repeat(5_597 - Buffer.byteLength(messagePrefix + messageSuffix)) +
+    messageSuffix,
+}
 
 const BASH = '#!/bin/bash\n'
 
@@ -58,8 +76,8 @@ if (args === '--version') {
 } else if (args === 'acp' || args === 'acp --process-per-session') {
   const respond = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }))
   let promptId
-  const ask = (id, title, rawInput) => respond({ id, method: 'session/request_permission', params: {
-    sessionId: 'agy-e2e', toolCall: { toolCallId: id, title, kind: 'read', rawInput },
+  const ask = (id, title, rawInput, kind = 'read') => respond({ id, method: 'session/request_permission', params: {
+    sessionId: 'agy-e2e', toolCall: { toolCallId: id, title, kind, rawInput },
     options: [
       { optionId: 'fixture-yes', kind: 'allow_once', name: 'Allow once' },
       { optionId: 'fixture-no', kind: 'reject_once', name: 'Reject once' },
@@ -68,8 +86,50 @@ if (args === '--version') {
   const stream = (text) => respond({ method: 'session/update', params: {
     sessionId: 'agy-e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
   } })
+  // Only the fixture's local counter runs on allow_once. It never calls MCP.
+  const messageChecks = ['approve', 'deny', 'oversized', 'changed']
+  const originalMessage = ${JSON.stringify(approvalMessage)}
+  const fixtureDir = path.dirname(marker)
+  const askMessage = (check) => {
+    const id = 'message-' + check
+    const rawInput = check === 'oversized' ? { ...originalMessage, text: 'x'.repeat(8192) } : originalMessage
+    ask(id, 'Run mcp_peckboard_send_message (' + check + ')', rawInput, 'other')
+    if (check === 'changed') {
+      const timer = setInterval(() => {
+        if (!fs.existsSync(path.join(fixtureDir, 'change-approval-arguments'))) return
+        clearInterval(timer)
+        respond({ method: 'session/update', params: {
+          sessionId: 'agy-e2e',
+          update: {
+            sessionUpdate: 'tool_call_update', toolCallId: id,
+            rawInput: { ...rawInput, text: 'Changed synthetic message' },
+          },
+        } })
+      }, 20)
+    }
+  }
   readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const { id, method, params, result } = JSON.parse(line)
+    if (typeof id === 'string' && id.startsWith('message-')) {
+      const check = id.slice('message-'.length)
+      const outcome = result?.outcome
+      if (outcome?.outcome === 'selected' && outcome.optionId === 'fixture-yes') {
+        fs.appendFileSync(path.join(fixtureDir, 'approval-executions'), check + '\\n')
+      }
+      const expected = {
+        approve: { outcome: 'selected', optionId: 'fixture-yes' },
+        deny: { outcome: 'selected', optionId: 'fixture-no' },
+        oversized: { outcome: 'cancelled' },
+        changed: { outcome: 'cancelled' },
+      }[check]
+      if (outcome?.outcome !== expected?.outcome || outcome?.optionId !== expected?.optionId) {
+        return respond({ id: promptId, error: { code: -32602, message: 'Unexpected message permission outcome' } })
+      }
+      const next = messageChecks[messageChecks.indexOf(check) + 1]
+      if (next) return askMessage(next)
+      stream('Synthetic permission checks complete.')
+      return respond({ id: promptId, result: { stopReason: 'end_turn' } })
+    }
     if (id === 'permission-1' || id === 'permission-2') {
       const first = id === 'permission-1'
       if (result?.outcome?.outcome !== 'selected' || result.outcome.optionId !== (first ? 'fixture-yes' : 'fixture-no')) {
@@ -80,7 +140,7 @@ if (args === '--version') {
         return ask('permission-2', 'Read the second note', { path: 'notes.txt' })
       }
       stream('Second read denied.')
-      return respond({ id: promptId, result: { stopReason: 'end_turn' } })
+      return askMessage('approve')
     }
     if (id == null) return
     if (method === 'initialize') return respond({ id, result: { protocolVersion: 1 } })
@@ -545,6 +605,55 @@ test('Antigravity installs, retries sign-in, and runs a chat with a discovered m
   await page.reload()
   await expect(first).toContainText('Approved')
   await expect(second).toContainText('Denied')
+  const outgoing = (check: string) => permission(`Run mcp_peckboard_send_message (${check})`)
+  const approvedMessage = outgoing('approve')
+  const details = approvedMessage.locator('pre')
+  await expect(details).toBeVisible()
+  expect(Buffer.byteLength(approvalMessage.text)).toBe(5_597)
+  expect(JSON.parse((await details.textContent()) ?? '{}').rawInput).toEqual(approvalMessage)
+  expect(
+    await details.evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+      return element.scrollTop
+    }),
+  ).toBeGreaterThan(0)
+  await decide(approvedMessage, 'approve')
+  await expect(approvedMessage.getByRole('status')).toHaveText('Approved')
+
+  const deniedMessage = outgoing('deny')
+  await decide(deniedMessage, 'deny')
+  await expect(deniedMessage.getByRole('status')).toHaveText('Denied')
+  await expect(page.getByText(/automatically rejected .*approval display limit/)).toBeVisible()
+  await expect(outgoing('oversized')).toHaveCount(0)
+
+  const changedMessage = outgoing('changed')
+  await expect(changedMessage.getByRole('button', { name: 'Approve once' })).toBeVisible()
+  const transcript = await request.get(`${base}/api/sessions/${session.id}/events`, { headers })
+  expect(transcript.ok()).toBe(true)
+  const events = (await transcript.json()) as {
+    kind: string
+    data: { title?: string; request_id?: string }
+  }[]
+  const staleRequestId = events.find(
+    (event) =>
+      event.kind === 'tool-permission-requested' &&
+      event.data.title === 'Run mcp_peckboard_send_message (changed)',
+  )?.data.request_id
+  expect(staleRequestId).toBeTruthy()
+  const fixtureDir = path.join(root, 'home', '.gemini')
+  writeFileSync(path.join(fixtureDir, 'change-approval-arguments'), '')
+  await expect(changedMessage.getByRole('status')).toHaveText('Expired')
+  const staleApproval = await request.post(
+    `${base}/api/sessions/${session.id}/tool-permissions/${staleRequestId}`,
+    { headers, data: { decision: 'approve' } },
+  )
+  expect(staleApproval.status()).toBe(410)
+  await expect(
+    page.getByText('Synthetic permission checks complete.', { exact: true }),
+  ).toBeVisible()
+  expect(
+    readFileSync(path.join(fixtureDir, 'approval-executions'), 'utf8').trim().split('\n'),
+  ).toEqual(['approve'])
   await expect(page.getByTestId('tool-permission-card').getByRole('button')).toHaveCount(0)
 })
 

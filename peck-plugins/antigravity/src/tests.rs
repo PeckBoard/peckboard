@@ -175,10 +175,21 @@ impl Mock {
                     Some("end") => self.frames.push_back(json!({
                         "jsonrpc": "2.0", "id": frame["id"], "result": {"stopReason": "end_turn"}
                     })),
-                    Some("changed_input") => self.frames.push_back(update(json!({
-                        "sessionUpdate": "tool_call_update", "toolCallId": "call",
-                        "rawInput": {"path": "different.json"}
-                    }))),
+                    Some("changed_input" | "changed_recipient" | "cleared_input") => {
+                        let raw_input = match self.permission_interrupt {
+                            Some("changed_input") => send_message_tool("Different message")["rawInput"].clone(),
+                            Some("changed_recipient") => {
+                                let mut input = tool_call["rawInput"].clone();
+                                input["session_id"] = json!("00000000-0000-4000-8000-000000000002");
+                                input
+                            }
+                            _ => Value::Null,
+                        };
+                        self.frames.push_back(update(json!({
+                            "sessionUpdate": "tool_call_update", "toolCallId": "call",
+                            "rawInput": raw_input
+                        })));
+                    }
                     _ => {}
                 }
                 return;
@@ -262,7 +273,7 @@ fn initializes_selects_the_advertised_model_and_streams_a_turn() {
     let (result, mock) = Mock::run(Mock::default(), || send_turn(&payload()));
     result.unwrap();
     assert_eq!(
-        mock.spawned.unwrap()["args"],
+        mock.spawned.as_ref().unwrap()["args"],
         json!(["acp", "--process-per-session"])
     );
     assert!(mock.killed);
@@ -277,8 +288,8 @@ fn initializes_selects_the_advertised_model_and_streams_a_turn() {
         mock.writes[4]["params"]["prompt"][2],
         json!({"type": "image", "mimeType": "image/png", "data": "AQI="})
     );
-    assert_eq!(mock.writes[5]["result"]["outcome"]["optionId"], "deny");
-    assert_eq!(mock.events[3]["subtype"], "permission_denied");
+    assert_eq!(permission_outcome(&mock), &json!({"outcome": "cancelled"}));
+    assert_eq!(mock.events[3]["subtype"], "permission_rejected");
     assert!(
         mock.events[3]["text"]
             .as_str()
@@ -357,19 +368,126 @@ fn permission_waits_for_an_explicit_once_decision_with_the_prior_input() {
         assert!(
             mock.events
                 .iter()
-                .all(|event| event["subtype"] != "permission_denied")
+                .all(|event| event["subtype"] != "permission_rejected")
         );
         assert_eq!(mock.events.last().unwrap()["kind"], "completed");
     }
 }
 
+fn send_message_tool(text: &str) -> Value {
+    json!({
+        "toolCallId": "call",
+        "title": "Run mcp_peckboard_send_message",
+        "kind": "other",
+        "name": "mcp_peckboard_send_message",
+        "rawInput": {
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "text": text,
+            "toolSummary": "Synthetic approval check"
+        }
+    })
+}
+
+fn send_message_details(tool: &Value) -> Value {
+    json!({
+        "kind": tool["kind"],
+        "name": tool["name"],
+        "rawInput": tool["rawInput"]
+    })
+}
+
+#[test]
+fn permission_shows_the_complete_send_message_arguments() {
+    for bytes in [19, 5_597] {
+        let message = "x".repeat(bytes);
+        let tool = send_message_tool(&message);
+        let details = send_message_details(&tool);
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from(["approve"]),
+                permission_tool: Some(tool),
+                ..Default::default()
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        assert_eq!(
+            mock.permission_requests.len(),
+            1,
+            "input: {bytes} bytes, details: {} bytes, options: allow_always/allow_once/reject_once, ACP outcome: {}",
+            details.to_string().len(),
+            permission_outcome(&mock)
+        );
+        let display = mock.permission_requests[0]["details"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(display).unwrap(), details);
+        assert_eq!(permission_outcome(&mock)["optionId"], "one");
+    }
+}
+
+#[test]
+fn permission_counts_escaped_utf8_bytes_at_the_host_limit() {
+    use crate::PERMISSION_DETAILS_LIMIT;
+
+    let prefix = format!("\"\\\n\u{202e}{}", "é".repeat(100));
+    let escaped = |tool: &Value| {
+        send_message_details(tool)
+            .to_string()
+            .replace('\u{202e}', "\\u202e")
+    };
+    let base_len = escaped(&send_message_tool(&prefix)).len();
+    for bytes in [
+        PERMISSION_DETAILS_LIMIT - 1,
+        PERMISSION_DETAILS_LIMIT,
+        PERMISSION_DETAILS_LIMIT + 1,
+    ] {
+        let tool = send_message_tool(&format!("{prefix}{}", "x".repeat(bytes - base_len)));
+        let expected_display = escaped(&tool);
+        assert_eq!(expected_display.len(), bytes);
+        let (_, mock) = Mock::run(
+            Mock {
+                permission_statuses: VecDeque::from(["approve"]),
+                permission_tool: Some(tool.clone()),
+                ..Default::default()
+            },
+            || send_turn(&payload()).unwrap(),
+        );
+        if bytes <= PERMISSION_DETAILS_LIMIT {
+            let display = mock.permission_requests[0]["details"].as_str().unwrap();
+            assert_eq!(display, expected_display);
+            assert_eq!(
+                serde_json::from_str::<Value>(display).unwrap()["rawInput"],
+                tool["rawInput"]
+            );
+            assert_eq!(permission_outcome(&mock)["optionId"], "one");
+        } else {
+            assert!(mock.permission_requests.is_empty());
+            assert_eq!(permission_outcome(&mock), &json!({"outcome": "cancelled"}));
+            assert!(mock.events.iter().any(|event| {
+                event["subtype"] == "permission_rejected"
+                    && event["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("exceed the approval display limit")
+            }));
+        }
+    }
+}
+
 #[test]
 fn permission_cancels_the_host_request_when_the_request_or_turn_is_invalidated() {
-    for interrupt in ["rpc", "end", "stop", "stop_after_status", "changed_input"] {
+    for interrupt in [
+        "rpc",
+        "end",
+        "stop",
+        "stop_after_status",
+        "changed_input",
+        "changed_recipient",
+        "cleared_input",
+    ] {
         let (_, mock) = Mock::run(
             Mock {
                 permission_statuses: VecDeque::from(["approve"]),
                 permission_interrupt: Some(interrupt),
+                permission_tool: Some(send_message_tool("Original message")),
                 ..Default::default()
             },
             || send_turn(&payload()).unwrap(),
@@ -390,7 +508,10 @@ fn permission_cancels_the_host_request_when_the_request_or_turn_is_invalidated()
                 .iter()
                 .all(|frame| frame["result"]["outcome"]["optionId"] != "one")
         );
-        if matches!(interrupt, "rpc" | "changed_input") {
+        if matches!(
+            interrupt,
+            "rpc" | "changed_input" | "changed_recipient" | "cleared_input"
+        ) {
             assert_eq!(permission_outcome(&mock)["outcome"], "cancelled");
         }
     }
@@ -492,7 +613,7 @@ fn permission_rejects_ambiguous_options_and_unshowable_context() {
         },
         Mock {
             permission_tool: Some(
-                json!({"toolCallId": "unknown", "title": "List files", "rawInput": null}),
+                json!({"toolCallId": "call", "title": "List files", "rawInput": null}),
             ),
             ..Default::default()
         },
@@ -505,7 +626,12 @@ fn permission_rejects_ambiguous_options_and_unshowable_context() {
             || send_turn(&payload()).unwrap(),
         );
         assert!(mock.permission_requests.is_empty());
-        assert_eq!(permission_outcome(&mock)["optionId"], "deny");
+        assert_eq!(permission_outcome(&mock), &json!({"outcome": "cancelled"}));
+        assert!(
+            mock.events
+                .iter()
+                .any(|event| event["subtype"] == "permission_rejected")
+        );
     }
 }
 
@@ -529,14 +655,8 @@ fn pending_permission_is_cancelled_when_the_prompt_times_out() {
 }
 
 #[test]
-fn permission_expiry_cancels_and_unavailable_status_denies() {
-    for (status, outcome) in [
-        ("expired", json!({"outcome": "cancelled"})),
-        (
-            "unknown",
-            json!({"outcome": "selected", "optionId": "deny"}),
-        ),
-    ] {
+fn permission_expiry_cancels_and_unavailable_status_rejects_automatically() {
+    for status in ["expired", "unknown"] {
         let (_, mock) = Mock::run(
             Mock {
                 permission_statuses: VecDeque::from([status]),
@@ -544,11 +664,11 @@ fn permission_expiry_cancels_and_unavailable_status_denies() {
             },
             || send_turn(&payload()).unwrap(),
         );
-        assert_eq!(permission_outcome(&mock), &outcome);
+        assert_eq!(permission_outcome(&mock), &json!({"outcome": "cancelled"}));
         assert_eq!(
             mock.events
                 .iter()
-                .any(|event| event["subtype"] == "permission_denied"),
+                .any(|event| event["subtype"] == "permission_rejected"),
             status == "unknown",
         );
     }
