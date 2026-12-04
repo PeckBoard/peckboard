@@ -1,0 +1,11 @@
+{
+  "provider_releases": [
+    {
+      "id": "mock",
+      "version": "0.1.0",
+      "min_peckboard": "0.1.189",
+      "manifest_url": "https://github.com/PeckBoard/peckboard/releases/download/provider-mock-0.1.0/provider-release.json",
+      "signature_url": "https://github.com/PeckBoard/peckboard/releases/download/provider-mock-0.1.0/provider-release.json.sig"
+    }
+  ]
+}
