@@ -2,7 +2,7 @@ name: Build macOS x86_64
 
 on:
   push:
-    tags: ["*"]
+    tags: ["*", "!provider-*"]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +14,7 @@ jobs:
     runs-on: macos-15 # ARM host; the build cross-compiles the x86_64 target
 
     env:
+      PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY: ${{ vars.PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       # Ride out transient runner network/DNS failures (0.1.46 lost a

@@ -187,6 +187,7 @@ pub fn status() -> Status {
 pub struct SpawnScope {
     rw: Vec<PathBuf>,
     account_dirs: Vec<PathBuf>,
+    provider_executable: Option<PathBuf>,
     mcp_configs: Vec<PathBuf>,
 }
 
@@ -239,6 +240,11 @@ impl SpawnScope {
         self
     }
 
+    /// The verified runner executable. Only this file gets execute access.
+    pub(crate) fn provider_executable(mut self, path: &Path) -> Self {
+        self.provider_executable = Some(path.to_owned());
+        self
+    }
     /// This session's own MCP config file (read-only). Honoured only under
     /// `<data_dir>/worker-mcp/`.
     pub fn mcp_config(mut self, path: impl Into<PathBuf>) -> Self {
@@ -345,6 +351,13 @@ pub(crate) fn policy_inputs(cfg: &SandboxConfig, scope: &SpawnScope) -> policy::
             .filter(|d| valid_account_dir(&cfg.data_dir, d))
             .cloned(),
     );
+    let packages = cfg.data_dir.join("provider-packages");
+    if let Some(path) = scope.provider_executable.as_ref()
+        && path.is_file()
+        && is_under_canon(path, &packages)
+    {
+        inputs.ro_files.push(path.clone());
+    }
     let mcp_dir = cfg.data_dir.join("worker-mcp");
     inputs.ro_files.extend(
         scope
@@ -550,10 +563,29 @@ pub fn git_command(repo: impl AsRef<Path>) -> SandboxedCommand {
 pub fn git_command_tokio(repo: impl AsRef<Path>) -> tokio::process::Command {
     tokio::process::Command::from(git_command(repo).into_inner())
 }
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_runner_scope_grants_only_the_selected_executable() {
+        let f = fixture();
+        let packages = f.data.join("provider-packages");
+        std::fs::create_dir(&packages).unwrap();
+        let selected = packages.join("selected");
+        let other = packages.join("other");
+        std::fs::write(&selected, "runner").unwrap();
+        std::fs::write(&other, "runner").unwrap();
+
+        let scope = SpawnScope::none().provider_executable(&selected);
+        let rules = policy::plan(&policy_inputs(&f.cfg, &scope), &policy::read_children);
+        assert!(
+            rules
+                .iter()
+                .any(|rule| { rule.path == selected && rule.access == policy::Access::ReadOnly })
+        );
+        assert!(rules.iter().all(|rule| rule.path != other));
+    }
 
     struct Fixture {
         _tmp: tempfile::TempDir,

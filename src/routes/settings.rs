@@ -1369,15 +1369,28 @@ async fn set_provider_hidden(
     }
 }
 /// One provider's base-prompt state for the settings UI.
-fn provider_prompt_json(
+async fn provider_prompt_json(
+    registry: &crate::provider::registry::ProviderRegistry,
     id: &str,
     label: &str,
     overrides: &std::collections::BTreeMap<String, String>,
 ) -> serde_json::Value {
+    let provider = registry.get_provider(id).await;
+    let default = match provider
+        .as_ref()
+        .and_then(|provider| provider.provider_release())
+    {
+        Some((_, description)) => format!(
+            "{}{}",
+            description.base_prompt.as_deref().unwrap_or_default(),
+            crate::provider::WORKING_STYLE
+        ),
+        None => base_prompt::default_base_prompt(id),
+    };
     serde_json::json!({
         "provider": id,
         "label": label,
-        "default": base_prompt::default_base_prompt(id),
+        "default": default,
         "override": overrides.get(id).filter(|s| !s.trim().is_empty()),
     })
 }
@@ -1391,12 +1404,19 @@ async fn get_provider_prompts(State(state): State<Arc<AppState>>) -> impl IntoRe
     providers.retain(|p| show_mock || p.id != "mock");
     providers.sort_by(|a, b| a.display_name.cmp(&b.display_name));
     let overrides = base_prompt::overrides(&state.db).await;
-    Json(
-        providers
-            .iter()
-            .map(|p| provider_prompt_json(&p.id, &p.display_name, &overrides))
-            .collect::<Vec<_>>(),
-    )
+    let mut values = Vec::with_capacity(providers.len());
+    for provider in providers {
+        values.push(
+            provider_prompt_json(
+                &state.provider_registry,
+                &provider.id,
+                &provider.display_name,
+                &overrides,
+            )
+            .await,
+        );
+    }
+    Json(values)
 }
 
 #[derive(serde::Deserialize)]
@@ -1425,11 +1445,15 @@ async fn set_provider_prompt(
         ));
     }
     let overrides = base_prompt::overrides(&state.db).await;
-    Ok(Json(provider_prompt_json(
-        &id,
-        &info.display_name,
-        &overrides,
-    )))
+    Ok(Json(
+        provider_prompt_json(
+            &state.provider_registry,
+            &id,
+            &info.display_name,
+            &overrides,
+        )
+        .await,
+    ))
 }
 
 /// One tier row, in both directions of `/api/settings/provider-tiers/{id}`.

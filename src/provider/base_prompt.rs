@@ -75,7 +75,7 @@ pub async fn set_override(db: &Db, provider_id: &str, text: Option<String>) -> a
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bundled-providers"))]
 mod tests {
     use super::*;
 

@@ -1,9 +1,7 @@
-//! In-process AgentProvider for first-party crate plugins.
+//! AgentProvider shared by first-party bundled and separately released providers.
 //!
-//! Reuses each plugin crate's `send` loop (the same code the WASM build
-//! runs) by installing a thread-local host dispatcher for the duration of
-//! one `spawn_blocking` turn. Third-party providers still go through
-//! [`super::plugin_provider::PluginProviderAdapter`].
+//! The provider hooks run either in a trusted crate or in a signed native runner.
+//! Peckboard handles persistence, approval and supervised CLI processes for both.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,8 +12,10 @@ use async_trait::async_trait;
 use crate::db::Db;
 use crate::plugin::host;
 use crate::plugin::manager::PluginManager;
+use crate::plugin::provider_packages::StagedProvider;
 use crate::plugin::settings::SettingsSchema;
 use crate::provider::agent::{AgentProvider, ProcessCompletion, SendMessageContext, emit_event};
+use crate::provider::packaged_provider::PackagedProvider;
 use crate::provider::plugin_provider::{
     LingerSignal, PluginProviderRuntime, ProviderRegistration, SessionSnapshot, Terminal,
     TurnState, effective_capabilities, list_accounts_json, message_payload, probe_cli_json,
@@ -24,9 +24,6 @@ use crate::provider::plugin_provider::{
 use crate::provider::registry::{ProviderInfo, ProviderRegistry};
 use crate::provider::stream::{CrashKind, ModelInfo, ProviderEvent};
 use crate::provider::turn::compose_system_prompt;
-/// Grace the CLI gets to settle an in-band interrupt with a real `result`
-/// before the hard kill (mirrors the pre-plugin claude provider's window).
-const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Function pointers into one first-party provider crate.
 #[derive(Clone, Copy)]
@@ -50,9 +47,15 @@ pub struct CrateHooks {
 /// Settings schema declared in the crate's plugin manifest, or empty when
 /// the manifest has no `settings` array.
 pub fn settings_schema(hooks: CrateHooks) -> SettingsSchema {
-    let json = (hooks.manifest_json)();
-    let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let fields = v.get("settings").cloned().unwrap_or(serde_json::json!([]));
+    let manifest = serde_json::from_str(&(hooks.manifest_json)()).unwrap_or_default();
+    manifest_settings_schema(&manifest)
+}
+
+pub(crate) fn manifest_settings_schema(manifest: &serde_json::Value) -> SettingsSchema {
+    let fields = manifest
+        .get("settings")
+        .cloned()
+        .unwrap_or(serde_json::json!([]));
     serde_json::from_value(fields)
         .map(SettingsSchema::new)
         .unwrap_or_default()
@@ -66,7 +69,7 @@ pub async fn register_crate_provider(
     db: &Db,
     hooks: CrateHooks,
 ) {
-    register(provider_registry, plugins, db, hooks, false).await;
+    register_bundled(provider_registry, plugins, db, hooks, false).await;
 }
 
 /// Register the Mock crate in demo-only mode, for installs where the Mock
@@ -80,10 +83,98 @@ pub async fn register_demo_only_provider(
     db: &Db,
     hooks: CrateHooks,
 ) {
-    register(provider_registry, plugins, db, hooks, true).await;
+    register_bundled(provider_registry, plugins, db, hooks, true).await;
 }
 
-async fn register(
+#[derive(Clone)]
+enum ProviderHooks {
+    Bundled(CrateHooks),
+    Installed(Arc<PackagedProvider>),
+}
+
+impl ProviderHooks {
+    fn refresh_models(&self, host: peck_plugin_native_host::HostFn) -> Option<serde_json::Value> {
+        match self {
+            Self::Bundled(hooks) => peck_plugin_native_host::with_host(host, hooks.refresh_models),
+            Self::Installed(package) => package.models(host),
+        }
+    }
+
+    fn send(
+        &self,
+        payload: serde_json::Value,
+        host: peck_plugin_native_host::HostFn,
+    ) -> Result<(), String> {
+        match self {
+            Self::Bundled(hooks) => {
+                peck_plugin_native_host::with_host(host, || (hooks.send)(&payload))
+            }
+            Self::Installed(package) => {
+                let stop_input =
+                    serde_json::json!({"session_id": payload["session_id"]}).to_string();
+                let control = host.clone();
+                package.send(payload, host, || {
+                    let response = control("peckboard_provider_should_stop", &stop_input);
+                    serde_json::from_str::<serde_json::Value>(&response)
+                        .ok()
+                        .and_then(|value| value["stop"].as_bool())
+                        .unwrap_or(true)
+                })
+            }
+        }
+    }
+
+    fn interrupt_frame(&self) -> Option<String> {
+        match self {
+            Self::Bundled(hooks) => hooks.interrupt_frame.map(|frame| frame()),
+            Self::Installed(package) => package.description.interrupt_frame.clone(),
+        }
+    }
+}
+
+/// A verified package that successfully started and returned a valid registration.
+pub(crate) struct PreparedProvider {
+    registration: ProviderRegistration,
+    package: Arc<PackagedProvider>,
+}
+
+impl PreparedProvider {
+    pub(crate) async fn probe(staged: StagedProvider) -> anyhow::Result<Self> {
+        let id = staged.id.clone();
+        let package = PackagedProvider::probe(staged).await?;
+        let registration: ProviderRegistration =
+            serde_json::from_value(package.description.registration.clone())?;
+        anyhow::ensure!(
+            registration.id == id,
+            "provider package registration ID does not match {id}"
+        );
+        validate_registration(&registration).map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            registration,
+            package: Arc::new(package),
+        })
+    }
+
+    pub(crate) async fn register(
+        self,
+        registry: &ProviderRegistry,
+        plugins: Arc<PluginManager>,
+        db: &Db,
+        demo_only: bool,
+    ) {
+        register(
+            registry,
+            plugins,
+            db,
+            ProviderHooks::Installed(self.package),
+            self.registration,
+            demo_only,
+        )
+        .await;
+    }
+}
+
+async fn register_bundled(
     provider_registry: &ProviderRegistry,
     plugins: Arc<PluginManager>,
     db: &Db,
@@ -102,6 +193,25 @@ async fn register(
         tracing::error!(provider = %reg.id, "crate provider registration invalid: {e}");
         return;
     }
+    register(
+        provider_registry,
+        plugins,
+        db,
+        ProviderHooks::Bundled(hooks),
+        reg,
+        demo_only,
+    )
+    .await;
+}
+
+async fn register(
+    provider_registry: &ProviderRegistry,
+    plugins: Arc<PluginManager>,
+    db: &Db,
+    hooks: ProviderHooks,
+    reg: ProviderRegistration,
+    demo_only: bool,
+) {
     let adapter = Arc::new(CrateAgentProvider::new(
         &reg,
         plugins,
@@ -135,7 +245,7 @@ struct CrateAgentProvider {
     runtime: Arc<PluginProviderRuntime>,
     plugins: Arc<PluginManager>,
     db: Db,
-    hooks: CrateHooks,
+    hooks: ProviderHooks,
     pricing: HashMap<String, (f64, f64)>,
     mid_stream: bool,
     /// Demo-only mode (see [`register_demo_only_provider`]): every turn
@@ -149,7 +259,7 @@ impl CrateAgentProvider {
         registration: &ProviderRegistration,
         plugins: Arc<PluginManager>,
         db: Db,
-        hooks: CrateHooks,
+        hooks: ProviderHooks,
         demo_only: bool,
     ) -> Self {
         Self {
@@ -186,6 +296,12 @@ impl AgentProvider for CrateAgentProvider {
         &self.provider_id
     }
 
+    fn provider_release(&self) -> Option<(&str, &peck_provider_protocol::Description)> {
+        match &self.hooks {
+            ProviderHooks::Bundled(_) => None,
+            ProviderHooks::Installed(package) => Some((package.version(), &package.description)),
+        }
+    }
     fn model_price(&self, model_id: &str) -> Option<(f64, f64)> {
         self.pricing.get(model_id).copied()
     }
@@ -195,11 +311,10 @@ impl AgentProvider for CrateAgentProvider {
     /// inside it is cached (host-side, in `probe_cli_json`).
     async fn dynamic_models(&self) -> Option<Vec<ModelInfo>> {
         let host = self.host_fn();
-        let refresh = self.hooks.refresh_models;
-        let raw =
-            tokio::task::spawn_blocking(move || peck_plugin_native_host::with_host(host, refresh))
-                .await
-                .ok()??;
+        let hooks = self.hooks.clone();
+        let raw = tokio::task::spawn_blocking(move || hooks.refresh_models(host))
+            .await
+            .ok()??;
         let models: Vec<ModelInfo> = serde_json::from_value(raw).ok()?;
         if let Err(e) = validate_refresh_models(&models) {
             tracing::warn!(
@@ -260,6 +375,7 @@ impl AgentProvider for CrateAgentProvider {
                 &ctx.session_id,
                 TurnState {
                     plugin_id: self.plugin_id.clone(),
+                    interrupt_frame: self.hooks.interrupt_frame(),
                     stop: AtomicBool::new(false),
                     tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
@@ -297,7 +413,7 @@ impl AgentProvider for CrateAgentProvider {
         });
 
         let host = self.host_fn();
-        let send = self.hooks.send;
+        let hooks = self.hooks.clone();
         let runtime = self.runtime.clone();
         let session_id = ctx.session_id.clone();
         let db = ctx.db.clone();
@@ -315,8 +431,7 @@ impl AgentProvider for CrateAgentProvider {
             let spawned = std::thread::Builder::new()
                 .name("crate-provider-turn".into())
                 .spawn(move || {
-                    let _ =
-                        done_tx.send(peck_plugin_native_host::with_host(host, || send(&payload)));
+                    let _ = done_tx.send(hooks.send(payload, host));
                 });
             let result = match spawned {
                 Ok(_) => done_rx
@@ -361,7 +476,8 @@ impl AgentProvider for CrateAgentProvider {
                         },
                     )
                     .await;
-                    (false, Some(reason), Some(error_kind))
+                    let error = (!matches!(error_kind, CrashKind::Interrupted)).then_some(reason);
+                    (false, error, Some(error_kind))
                 }
             };
             let _ = completion_tx
@@ -383,16 +499,7 @@ impl AgentProvider for CrateAgentProvider {
     }
 
     async fn interrupt(&self, session_id: &str) {
-        // In-band first: give the CLI a grace window to settle the turn
-        // with a real `result` (usage included) before the hard kill.
-        if let Some(frame) = self.hooks.interrupt_frame
-            && self
-                .runtime
-                .soft_interrupt(session_id, &frame(), INTERRUPT_GRACE)
-        {
-            return;
-        }
-        self.runtime.request_stop(session_id);
+        self.runtime.interrupt_owned(&self.plugin_id, session_id);
     }
 
     async fn shutdown_after_turn(&self, session_id: &str) {

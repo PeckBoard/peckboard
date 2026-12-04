@@ -1740,6 +1740,7 @@ mod tests {
         assert_eq!(compose_system_prompt(&config, None), base);
     }
 
+    #[cfg(feature = "bundled-providers")]
     #[tokio::test]
     async fn provider_base_prompt_override_replaces_default_and_reset_restores() {
         use crate::provider::base_prompt;

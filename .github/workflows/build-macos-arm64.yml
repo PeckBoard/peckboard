@@ -15,6 +15,7 @@ jobs:
     runs-on: macos-15
 
     env:
+      PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY: ${{ vars.PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       # Ride out transient runner network/DNS failures (0.1.46 lost a

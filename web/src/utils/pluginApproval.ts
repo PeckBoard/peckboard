@@ -216,8 +216,8 @@ export interface RegistryPlugin {
   name: string
   description: string
   author: string
-  /** Bundled crate plugin compiled into Peckboard — not a WASM download. */
-  kind?: 'wasm' | 'crate'
+  /** Package type supplied by the registry. Older WASM entries omit it. */
+  kind?: 'wasm' | 'crate' | 'provider'
   homepage?: string | null
   version: string
   hooks: string[]
@@ -243,6 +243,10 @@ export interface RegistryPlugin {
   installed_permissions?: string[] | null
   /** Version of the loaded plugin, when installed (for the upgrade delta). */
   installed_version?: string | null
+  /** Whether the active implementation shipped with Peckboard. */
+  installed_bundled?: boolean
+  /** Active provider's rollback target, either a release version or "bundled". */
+  previous_version?: string | null
   /** Minimum Peckboard version this entry declares, if any. */
   min_peckboard?: string | null
   /** Whether the running Peckboard satisfies `min_peckboard`. */
@@ -334,14 +338,15 @@ export function removeRepository(url: string): Promise<Response> {
   })
 }
 
-/**
- * Install a registry plugin by id from a specific repository (downloads +
- * SHA-256-verifies server-side, then loads it inert).
- */
+/** Install or upgrade a plugin from its registry repository. */
 export function installRegistryPlugin(id: string, repository: string): Promise<Response> {
   return authedFetch('/api/plugins/registry/install', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id, repository }),
   })
+}
+
+export function rollbackProvider(id: string): Promise<Response> {
+  return authedFetch(`/api/plugins/${encodeURIComponent(id)}/rollback`, { method: 'POST' })
 }

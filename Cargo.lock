@@ -4624,8 +4624,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "peck-provider-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "peckboard"
-version = "0.1.188"
+version = "0.1.189"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4663,6 +4671,7 @@ dependencies = [
  "ort",
  "p256 0.13.2",
  "peck-plugin-native-host",
+ "peck-provider-protocol",
  "peckboard-agent-protocol",
  "peckboard-antigravity-plugin",
  "peckboard-claude-plugin",

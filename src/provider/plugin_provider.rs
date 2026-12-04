@@ -242,6 +242,8 @@ pub(crate) struct TurnState {
     /// The plugin executing this turn — the ONLY plugin allowed to emit
     /// events into the session while the turn is active.
     pub(crate) plugin_id: String,
+    /// The interrupt frame supplied by the provider version that started this turn.
+    pub(crate) interrupt_frame: Option<String>,
     pub(crate) stop: AtomicBool,
     pub(crate) tool_permissions: tokio::sync::Mutex<tool_permissions::ToolPermissions>,
     /// Set by [`PluginProviderRuntime::retire_turn`]: let the current turn
@@ -544,30 +546,32 @@ impl PluginProviderRuntime {
         self.kill_child(session_id);
     }
 
-    /// Soft interrupt: hand `frame` to the CLI child's stdin so the CLI can
-    /// settle the turn with a real `result` (usage included), then hard-stop
-    /// the SAME turn if it hasn't wound down within `grace`. `false` when
-    /// there is no live child to signal — the caller falls back to a hard
-    /// [`Self::request_stop`].
-    pub fn soft_interrupt(
-        self: &Arc<Self>,
-        session_id: &str,
-        frame: &str,
-        grace: Duration,
-    ) -> bool {
-        let wrote = {
-            let Ok(mut children) = self.children.lock() else {
-                return false;
-            };
-            match children.get_mut(session_id).and_then(|c| c.stdin.as_mut()) {
-                Some(stdin) => stdin.write_all(frame.as_bytes()).is_ok() && stdin.flush().is_ok(),
-                None => false,
-            }
-        };
-        if !wrote {
+    /// SessionManager broadcasts interrupts. Only the owner may signal the
+    /// child, using the protocol of the provider version that started it.
+    pub(crate) fn interrupt_owned(self: &Arc<Self>, plugin_id: &str, session_id: &str) -> bool {
+        let Ok(mut children) = self.children.lock() else {
             return false;
+        };
+        let Ok(turn) = self.owned_turn(plugin_id, session_id) else {
+            return false;
+        };
+        if let Some(frame) = &turn.interrupt_frame
+            && let Some(stdin) = children.get_mut(session_id).and_then(|c| c.stdin.as_mut())
+            && stdin
+                .write_all(frame.as_bytes())
+                .and_then(|_| stdin.flush())
+                .is_ok()
+        {
+            drop(children);
+            self.stop_turn_after(session_id, &turn, Duration::from_secs(10));
+        } else {
+            turn.stop.store(true, Ordering::SeqCst);
+            let child = children.remove(session_id);
+            drop(children);
+            if let Some(child) = child {
+                Self::reap_killed_child(child);
+            }
         }
-        self.stop_turn_after(session_id, grace);
         true
     }
 
@@ -606,20 +610,25 @@ impl PluginProviderRuntime {
     /// Hard-stop the turn currently running for `session_id` after `grace`,
     /// unless it already ended. Guarded by turn identity so a NEW turn that
     /// starts inside the grace window is never killed by a stale timer.
-    pub fn stop_turn_after(self: &Arc<Self>, session_id: &str, grace: Duration) {
-        let Some(turn) = self.turn(session_id) else {
-            return;
-        };
-        let guard = Arc::downgrade(&turn);
+    fn stop_turn_after(self: &Arc<Self>, session_id: &str, turn: &Arc<TurnState>, grace: Duration) {
+        let guard = Arc::downgrade(turn);
         let runtime = Arc::clone(self);
         let sid = session_id.to_string();
         std::thread::spawn(move || {
             std::thread::sleep(grace);
+            let Ok(mut children) = runtime.children.lock() else {
+                return;
+            };
             let Some(current) = runtime.turn(&sid) else {
                 return;
             };
             if guard.upgrade().is_some_and(|g| Arc::ptr_eq(&g, &current)) {
-                runtime.request_stop(&sid);
+                current.stop.store(true, Ordering::SeqCst);
+                let child = children.remove(&sid);
+                drop(children);
+                if let Some(child) = child {
+                    Self::reap_killed_child(child);
+                }
             }
         });
     }
@@ -648,13 +657,18 @@ impl PluginProviderRuntime {
         let Ok(mut children) = self.children.lock() else {
             return None;
         };
-        let mut child = children.remove(session_id)?;
+        let child = children.remove(session_id)?;
+        drop(children);
+        Some(Self::reap_killed_child(child))
+    }
+
+    fn reap_killed_child(mut child: ProviderChild) -> serde_json::Value {
         let _ = child.child.kill();
         let status = child.child.wait();
         if let Some(handle) = child.stderr_thread.take() {
             let _ = handle.join();
         }
-        Some(reaped_child_json(&status, &child.stderr))
+        reaped_child_json(&status, &child.stderr)
     }
 
     /// Write `text` to the CLI child's stdin for `session_id`. Used by both
@@ -2208,6 +2222,7 @@ impl AgentProvider for PluginProviderAdapter {
                 &ctx.session_id,
                 TurnState {
                     plugin_id: self.plugin_id.clone(),
+                    interrupt_frame: None,
                     stop: AtomicBool::new(false),
                     tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
@@ -2311,7 +2326,9 @@ impl AgentProvider for PluginProviderAdapter {
         // stop flag goes first — the optional `provider.interrupt` hook is
         // only a cleanup signal and cannot preempt the in-flight call (one
         // extism instance per plugin).
-        self.runtime.request_stop(session_id);
+        if !self.runtime.interrupt_owned(&self.plugin_id, session_id) {
+            return;
+        }
         self.manager
             .dispatch_provider_interrupt(&self.plugin_id, session_id, &self.provider_id);
     }
@@ -2491,13 +2508,15 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let runtime = PluginProviderRuntime::new();
+        let runtime = Arc::new(PluginProviderRuntime::new());
+        let dir = tempfile::tempdir().unwrap();
         let db = Db::in_memory().unwrap();
         runtime
             .begin_turn(
                 "s1",
                 TurnState {
                     plugin_id: "p1".into(),
+                    interrupt_frame: Some("original-interrupt\n".into()),
                     stop: AtomicBool::new(false),
                     tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),
@@ -2512,7 +2531,7 @@ mod tests {
                     broadcaster: Broadcaster::new(),
                     rt: rt.handle().clone(),
                     snapshot: SessionSnapshot {
-                        folder_path: "/tmp/x".into(),
+                        folder_path: dir.path().to_str().unwrap().into(),
                         folder_id: String::new(),
                         card_id: Some("c1".into()),
                         project_id: None,
@@ -2530,6 +2549,7 @@ mod tests {
                     "s1",
                     TurnState {
                         plugin_id: "p1".into(),
+                        interrupt_frame: None,
                         stop: AtomicBool::new(false),
                         tool_permissions: Default::default(),
                         retire: AtomicBool::new(false),
@@ -2566,7 +2586,7 @@ mod tests {
         let snap: serde_json::Value =
             serde_json::from_str(&runtime.get_session_json("p1", r#"{"session_id":"s1"}"#))
                 .unwrap();
-        assert_eq!(snap["folder_path"], "/tmp/x");
+        assert_eq!(snap["folder_path"], dir.path().to_str().unwrap());
         assert_eq!(snap["card_id"], "c1");
         assert_eq!(snap["is_worker"], true);
         let mcp: serde_json::Value =
@@ -2584,7 +2604,28 @@ mod tests {
             serde_json::from_str(&runtime.should_stop_json("p1", r#"{"session_id":"s1"}"#))
                 .unwrap();
         assert_eq!(owned["stop"], false);
-        runtime.request_stop("s1");
+        assert!(!runtime.interrupt_owned("p2", "s1"));
+        assert!(!runtime.turn("s1").unwrap().stop.load(Ordering::SeqCst));
+        #[cfg(unix)]
+        {
+            let spawned = runtime.spawn_json(
+                "p1",
+                &serde_json::json!({
+                    "session_id": "s1", "command": "/bin/cat", "cwd": dir.path()
+                })
+                .to_string(),
+            );
+            assert!(spawned.contains("\"ok\":true"), "{spawned}");
+            assert!(runtime.interrupt_owned("p1", "s1"));
+            let echoed: serde_json::Value = serde_json::from_str(
+                &runtime.read_line_json("p1", r#"{"session_id":"s1","timeout_ms":2000}"#),
+            )
+            .unwrap();
+            assert_eq!(echoed["line"], "original-interrupt");
+            assert!(!runtime.turn("s1").unwrap().stop.load(Ordering::SeqCst));
+            runtime.kill_child("s1");
+        }
+        assert!(runtime.interrupt_owned("p1", "s1"));
         let owned: serde_json::Value =
             serde_json::from_str(&runtime.should_stop_json("p1", r#"{"session_id":"s1"}"#))
                 .unwrap();
@@ -2671,6 +2712,7 @@ mod tests {
                     "s1",
                     TurnState {
                         plugin_id: "p1".into(),
+                        interrupt_frame: None,
                         stop: AtomicBool::new(false),
                         tool_permissions: Default::default(),
                         retire: AtomicBool::new(false),
@@ -2771,6 +2813,7 @@ mod tests {
                 "s1",
                 TurnState {
                     plugin_id: "p1".into(),
+                    interrupt_frame: None,
                     stop: AtomicBool::new(false),
                     tool_permissions: Default::default(),
                     retire: AtomicBool::new(false),

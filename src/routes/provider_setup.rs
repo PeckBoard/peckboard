@@ -485,7 +485,13 @@ async fn start_install(
             provider.install_script,
             provider.home_dirs,
             check,
-            super::plugins::activate_crate_plugin(&task_state, provider.id),
+            async {
+                if let Err(error) =
+                    super::plugins::activate_crate_plugin(&task_state, provider.id).await
+                {
+                    tracing::warn!(provider = provider.id, "could not enable provider: {error}");
+                }
+            },
         )
         .await;
         if !ok {

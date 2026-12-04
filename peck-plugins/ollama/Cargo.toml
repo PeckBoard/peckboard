@@ -7,6 +7,13 @@ repository = "https://github.com/PeckBoard/ollama"
 license = "MIT"
 publish = false
 
+[[bin]]
+name = "peckboard-provider-ollama"
+path = "src/bin/provider.rs"
+required-features = ["provider-executable"]
+
+[features]
+provider-executable = ["dep:peck-provider-runner"]
 [lib]
 # Extism loads plugins as WASM cdylibs. The compiled artifact is
 # `target/wasm32-unknown-unknown/release/peckboard_ollama_plugin.wasm`.
@@ -20,6 +27,7 @@ serde_json = "1"
 extism-pdk = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+peck-provider-runner = { path = "../provider-runner", optional = true }
 peck-plugin-native-host = { path = "../native-host" }
 
 [profile.release]

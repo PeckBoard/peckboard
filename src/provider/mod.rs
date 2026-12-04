@@ -11,6 +11,7 @@ pub mod generated_images;
 pub mod limit_recovery;
 pub mod manager;
 pub mod message;
+pub(crate) mod packaged_provider;
 pub mod plugin_provider;
 pub mod rate_limits;
 pub mod registry;

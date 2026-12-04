@@ -35,7 +35,7 @@ jobs:
           - asset: peckboard-linux-x86_64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            cargo_flags: --no-default-features
+            cargo_flags: --no-default-features --features bundled-providers
             cache_key: linux-x86_64-cli
             webkit: false
           - asset: peckboard-linux-x86_64-desktop
@@ -52,6 +52,7 @@ jobs:
             webkit: false
 
     env:
+      PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY: ${{ vars.PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       # Ride out transient runner network/DNS failures (0.1.46 lost a

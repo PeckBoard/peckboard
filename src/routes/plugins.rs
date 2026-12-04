@@ -27,6 +27,9 @@ use axum::{
 };
 
 use crate::auth::middleware::{AuthUser, require_admin, require_auth};
+use crate::plugin::crates;
+use crate::plugin::provider_packages::PackageStore;
+use crate::plugin::provider_releases;
 use crate::plugin::registry;
 use crate::plugin::settings::{apply_updates, redact_for_wire};
 use crate::state::AppState;
@@ -47,6 +50,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 fn admin_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/plugins/{plugin_id}", delete(uninstall_plugin))
+        .route("/api/plugins/{plugin_id}/rollback", post(rollback_provider))
         .route("/api/plugins/{plugin_id}/approval", post(decide_approval))
         .route(
             "/api/plugins/repositories",
@@ -106,7 +110,7 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let installed_crates = crate::plugin::crates::installed_set(&state.db)
         .await
         .unwrap_or_default();
-    let entries: Vec<_> = state
+    let mut entries: Vec<_> = state
         .builtin_plugins
         .list()
         .await
@@ -116,6 +120,18 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 || installed_crates.contains(&e.metadata.id)
         })
         .collect();
+    for entry in &mut entries {
+        if let Some(provider) = state
+            .provider_registry
+            .get_provider(&entry.metadata.id)
+            .await
+            && let Some((version, description)) = provider.provider_release()
+        {
+            entry.metadata.version = version.into();
+            entry.settings_schema =
+                crate::provider::crate_provider::manifest_settings_schema(&description.manifest);
+        }
+    }
     let ui_panels = state.plugins.ui_panels().await;
     // Left-rail entries declared by active WASM plugins (same validation +
     // inert-plugin exclusion as ui_panels).
@@ -200,6 +216,7 @@ async fn uninstall_plugin(
     Path(plugin_id): Path<String>,
 ) -> impl IntoResponse {
     if crate::plugin::crates::is_crate_plugin_id(&plugin_id) {
+        let _lock = crates::INSTALL_LOCK.lock().await;
         let mut set = crate::plugin::crates::installed_set(&state.db)
             .await
             .unwrap_or_default();
@@ -263,6 +280,13 @@ pub(crate) async fn settings_schema_for(
     state: &AppState,
     plugin_id: &str,
 ) -> Option<crate::plugin::settings::SettingsSchema> {
+    if let Some(provider) = state.provider_registry.get_provider(plugin_id).await
+        && let Some((_, description)) = provider.provider_release()
+    {
+        return Some(crate::provider::crate_provider::manifest_settings_schema(
+            &description.manifest,
+        ));
+    }
     if let Some(schema) = state.builtin_plugins.settings_schema_for(plugin_id).await
         && !schema.is_empty()
     {
@@ -478,6 +502,7 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let client = crate::http_client::client();
     let mut repo_statuses = Vec::new();
     let mut plugins = Vec::new();
+    let mut releases = std::collections::HashMap::new();
     let mut mcp_servers = Vec::new();
     for (label, url, removable) in repos {
         match registry::fetch_index(&client, &url).await {
@@ -485,6 +510,15 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
                 repo_statuses.push(serde_json::json!({
                     "label": label, "url": url, "removable": removable, "ok": true,
                 }));
+                if registry::provider_release_source(&url) {
+                    for entry in index.provider_releases {
+                        if crates::is_crate_provider_id(&entry.id) {
+                            releases
+                                .entry(entry.id.clone())
+                                .or_insert_with(|| (entry, url.clone(), label.clone()));
+                        }
+                    }
+                }
                 for e in index.plugins {
                     if crate::plugin::crates::is_crate_plugin_id(&e.id) {
                         continue;
@@ -569,38 +603,126 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             }
         }
     }
-    let installed_crates = crate::plugin::crates::installed_set(&state.db)
+    if crate::plugin::provider_packages::signing_key_configured()
+        && let Ok(Ok(index)) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            registry::fetch_index(&client, registry::PROVIDER_CATALOG_URL),
+        )
         .await
+    {
+        for entry in index.provider_releases {
+            if crates::is_crate_provider_id(&entry.id) {
+                releases.entry(entry.id.clone()).or_insert_with(|| {
+                    (
+                        entry,
+                        registry::PROVIDER_CATALOG_URL.into(),
+                        "Peckboard".into(),
+                    )
+                });
+            }
+        }
+    }
+    use futures_util::StreamExt;
+    let package_store = PackageStore::new(&state.plugins.data_dir());
+    let mut releases =
+        futures_util::stream::iter(releases.into_values().map(|(entry, url, label)| {
+            let store = &package_store;
+            async move {
+                let info = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    store.inspect(&entry.id, &entry.source),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                if info.version != entry.version || info.min_peckboard != entry.min_peckboard {
+                    return None;
+                }
+                Some((entry.id, (info, url, label)))
+            }
+        }))
+        .buffer_unordered(8)
+        .filter_map(futures_util::future::ready)
+        .collect::<std::collections::HashMap<_, _>>()
+        .await;
+    let installed_crates = crates::installed_config(&state.db)
+        .await
+        .unwrap_or_default()
         .unwrap_or_default();
     for p in state.builtin_plugins.list().await {
-        let is_installed = installed_crates.contains(&p.metadata.id);
+        let id = &p.metadata.id;
+        let is_installed = installed_crates.ids.contains(id);
+        let active = if is_installed {
+            state.provider_registry.get_provider(id).await
+        } else {
+            None
+        };
+        let active_release = active
+            .as_ref()
+            .and_then(|provider| provider.provider_release());
+        let available = releases.remove(id);
+        if crates::is_crate_provider_id(id)
+            && crates::hooks_for(id).is_none()
+            && available.is_none()
+            && active_release.is_none()
+        {
+            continue;
+        }
+        let package_row = available.is_some() || active_release.is_some();
+        let (version, minimum, repository, label) = match available.as_ref() {
+            Some((entry, url, label)) => (
+                entry.version.as_str(),
+                Some(entry.min_peckboard.as_str()),
+                url.as_str(),
+                label.as_str(),
+            ),
+            None => (
+                active_release.map_or(p.metadata.version.as_str(), |(version, _)| version),
+                None,
+                "bundled",
+                "Peckboard",
+            ),
+        };
+        let is_installed = is_installed && (!crates::is_crate_provider_id(id) || active.is_some());
+        let installed_version = is_installed
+            .then(|| active_release.map_or(p.metadata.version.as_str(), |(version, _)| version));
+        let previous = installed_crates
+            .provider_releases
+            .get(id)
+            .filter(|selection| active_release.is_some_and(|(v, _)| v == selection.current))
+            .and_then(|selection| selection.previous.as_deref());
+        let upgrade = available.is_some()
+            && is_installed
+            && active_release.is_none_or(|(active, _)| registry::is_newer(version, active));
+        let permissions = p.permissions.iter().map(|perm| perm.id).collect::<Vec<_>>();
         plugins.insert(
             0,
             serde_json::json!({
-                "id": p.metadata.id,
+                "id": id,
                 "name": p.metadata.display_name,
                 "description": p.metadata.description,
                 "author": p.metadata.author,
                 "homepage": serde_json::Value::Null,
-                "version": p.metadata.version,
+                "version": version,
                 "hooks": [],
-                "permissions": p.permissions.iter().map(|perm| perm.id).collect::<Vec<_>>(),
-                "tags": ["bundled", "crate"],
-                "category": "bundled",
-                "kind": "crate",
-                "repository": "bundled",
-                "repository_label": "Peckboard",
+                "permissions": permissions,
+                "tags": if package_row { &["provider"][..] } else { &["bundled", "crate"][..] },
+                "category": if package_row { "providers" } else { "bundled" },
+                "kind": if package_row { "provider" } else { "crate" },
+                "repository": repository,
+                "repository_label": label,
                 "installed": is_installed,
-                "installed_version": if is_installed { serde_json::json!(p.metadata.version) } else { serde_json::Value::Null },
-                "installed_status": if is_installed { serde_json::json!("approved") } else { serde_json::Value::Null },
-                "installed_permissions": if is_installed { serde_json::json!(p.permissions.iter().map(|perm| perm.id).collect::<Vec<_>>()) } else { serde_json::Value::Null },
-                "min_peckboard": serde_json::Value::Null,
-                "compatible": true,
-                "upgrade_available": false,
+                "installed_version": installed_version,
+                "installed_status": is_installed.then_some("approved"),
+                "installed_permissions": is_installed.then_some(permissions),
+                "min_peckboard": minimum,
+                "compatible": available.as_ref().is_none_or(|(info, _, _)| info.compatible),
+                "upgrade_available": upgrade,
+                "installed_bundled": package_row && is_installed && active_release.is_none(),
+                "previous_version": previous,
             }),
         );
     }
-
     Ok(Json(serde_json::json!({
         "repositories": repo_statuses,
         "plugins": plugins,
@@ -609,24 +731,83 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     })))
 }
 
-/// Turn on a compiled-in plugin, persisting the choice. A no-op when it is
-/// already on.
-pub(crate) async fn activate_crate_plugin(state: &AppState, id: &str) {
-    let mut set = crate::plugin::crates::installed_set(&state.db)
-        .await
-        .unwrap_or_default();
-    if set.insert(id.to_string()) {
-        crate::plugin::crates::write_installed(&state.db, &set).await;
-        crate::plugin::crates::activate(id, &state.provider_registry, &state.db, &state.plugins)
-            .await;
-        state
-            .broadcaster
-            .broadcast(crate::ws::broadcaster::WsEvent {
-                event_type: "plugin-approval".into(),
-                session_id: String::new(),
-                data: serde_json::json!({ "plugin": id, "status": "approved" }),
-            });
+/// Enable a built-in plugin or an independent provider on a core-only build.
+pub(crate) async fn activate_crate_plugin(state: &Arc<AppState>, id: &str) -> anyhow::Result<()> {
+    if crates::is_crate_provider_id(id) && crates::hooks_for(id).is_none() {
+        let config = crates::installed_config(&state.db)
+            .await?
+            .unwrap_or_default();
+        if config.ids.contains(id) && state.provider_registry.get_provider(id).await.is_some() {
+            return Ok(());
+        }
+        if let Some(selection) = config.provider_releases.get(id)
+            && let Ok(staged) = PackageStore::new(&state.plugins.data_dir())
+                .local(id, &selection.current)
+                .await
+        {
+            provider_releases::install(state.clone(), staged).await?;
+        } else {
+            install_provider_release(state.clone(), id, None).await?;
+        }
+        return Ok(());
     }
+
+    let _lock = crates::INSTALL_LOCK.lock().await;
+    let mut config = crates::installed_config(&state.db)
+        .await?
+        .unwrap_or_default();
+    if config.ids.insert(id.to_string()) {
+        crates::save_config(&state.db, &config).await?;
+        crates::activate(id, &state.provider_registry, &state.db, &state.plugins).await;
+        provider_releases::changed(state, id);
+    }
+    Ok(())
+}
+
+async fn install_provider_release(
+    state: Arc<AppState>,
+    id: &str,
+    repository: Option<&str>,
+) -> anyhow::Result<String> {
+    let sources = if let Some(url) = repository {
+        anyhow::ensure!(
+            registry::provider_release_source(url),
+            "unknown provider registry"
+        );
+        vec![url.to_owned()]
+    } else {
+        all_repositories(&state)
+            .await?
+            .into_iter()
+            .map(|(_, url, _)| url)
+            .filter(|url| registry::provider_release_source(url))
+            .chain(std::iter::once(registry::PROVIDER_CATALOG_URL.to_owned()))
+            .collect()
+    };
+    let client = crate::http_client::client();
+    for source in sources {
+        let index = match registry::fetch_index(&client, &source).await {
+            Ok(index) => index,
+            Err(error) if repository.is_some() => return Err(error),
+            Err(_) => continue,
+        };
+        let Some(release) = index
+            .provider_releases
+            .into_iter()
+            .find(|entry| entry.id == id)
+        else {
+            continue;
+        };
+        let staged = PackageStore::new(&state.plugins.data_dir())
+            .stage(id, &release.source)
+            .await?;
+        anyhow::ensure!(
+            staged.version == release.version,
+            "provider release version does not match the registry"
+        );
+        return provider_releases::install(state, staged).await;
+    }
+    anyhow::bail!("no provider release listed for '{id}'")
 }
 
 /// POST /api/plugins/registry/install — install a registry plugin. Body:
@@ -649,9 +830,23 @@ async fn install_registry(
             ));
         }
     };
+    let requested_repository = body.get("repository").and_then(|v| v.as_str());
+    if crates::is_crate_provider_id(&id)
+        && let Some(source) =
+            requested_repository.filter(|url| registry::provider_release_source(url))
+    {
+        let version = install_provider_release(state, &id, Some(source))
+            .await
+            .map_err(provider_release_error)?;
+        return Ok(Json(serde_json::json!({
+            "installed": id, "kind": "provider", "status": "approved", "version": version,
+        })));
+    }
     if crate::plugin::crates::is_crate_plugin_id(&id) {
         // Compiled in — "install" activates the bundled code, no download.
-        activate_crate_plugin(&state, &id).await;
+        activate_crate_plugin(&state, &id)
+            .await
+            .map_err(provider_release_error)?;
         return Ok(Json(serde_json::json!({
             "installed": id,
             "kind": "crate",
@@ -748,4 +943,28 @@ async fn install_registry(
             Json(serde_json::json!({ "error": e.to_string() })),
         )),
     }
+}
+
+fn provider_release_error(error: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"error": error.to_string()})),
+    )
+}
+
+async fn rollback_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !crates::is_crate_provider_id(&id) {
+        return Err(provider_release_error(anyhow::anyhow!(
+            "unknown provider '{id}'"
+        )));
+    }
+    let version = provider_releases::rollback(state, id.clone())
+        .await
+        .map_err(provider_release_error)?;
+    Ok(Json(
+        serde_json::json!({"installed": id, "version": version}),
+    ))
 }

@@ -117,6 +117,11 @@ pub trait AgentProvider: Send + Sync + 'static {
     /// fully-qualified model IDs like `"claude:claude-opus-4-7"`.
     fn id(&self) -> &str;
 
+    /// Signed first-party provider package version and its discovered metadata.
+    fn provider_release(&self) -> Option<(&str, &peck_provider_protocol::Description)> {
+        None
+    }
+
     /// Settings-derived model catalog that overrides the static list
     /// registered with the provider in `ProviderInfo`.
     ///

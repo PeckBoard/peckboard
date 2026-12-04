@@ -2,13 +2,14 @@ name: Build Windows ARM64
 
 on:
   push:
-    tags: ["*"]
+    tags: ["*", "!provider-*"]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 env:
+  PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY: ${{ vars.PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY }}
   CARGO_TERM_COLOR: always
   # Ride out transient runner network/DNS failures (0.1.46 lost a
   # release to one "Could not resolve host: index.crates.io").

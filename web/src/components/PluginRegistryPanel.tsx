@@ -3,6 +3,7 @@ import HookList from './HookList'
 import PermissionList from './PermissionList'
 import { uuid } from '../lib/uuid'
 import Modal from './Modal'
+import ConfirmDialog from './ConfirmDialog'
 import ExperimentalBadge from './ExperimentalBadge'
 import { MenuButton } from './Dropdown'
 import {
@@ -10,6 +11,7 @@ import {
   fetchRegistry,
   installRegistryPlugin,
   removeRepository,
+  rollbackProvider,
   type RegistryData,
   type RegistryMcpServer,
   type RegistryPlugin,
@@ -52,8 +54,11 @@ export default function PluginRegistryPanel({
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
 
+  // A local provider change also refreshes the app's plugin catalog. Its caller
+  // already awaits load(), so only external approval events need another fetch.
+  const providerChanged = useMemo(() => new Event('peckboard:plugin-approval'), [])
   const load = useCallback(() => {
-    fetchRegistry()
+    return fetchRegistry()
       .then((d) => {
         setData(d)
         setError(null)
@@ -63,10 +68,12 @@ export default function PluginRegistryPanel({
 
   useEffect(() => {
     load()
-    const onApproval = () => load()
+    const onApproval = (event: Event) => {
+      if (event !== providerChanged) void load()
+    }
     window.addEventListener('peckboard:plugin-approval', onApproval)
     return () => window.removeEventListener('peckboard:plugin-approval', onApproval)
-  }, [load])
+  }, [load, providerChanged])
 
   return (
     <div className="registry-panel-page" data-testid="plugin-registry-panel">
@@ -101,7 +108,10 @@ export default function PluginRegistryPanel({
           data={data}
           query={query}
           setQuery={setQuery}
-          onChanged={load}
+          onChanged={(notifyPlugins) => {
+            if (notifyPlugins) window.dispatchEvent(providerChanged)
+            return load()
+          }}
           onManagePlugins={onManagePlugins}
         />
       )}
@@ -250,11 +260,12 @@ function detailPermissions(p: RegistryPlugin): string[] {
  */
 function renderAction(
   p: RegistryPlugin,
-  isBusy: boolean,
+  busy: string | null,
   install: (p: RegistryPlugin) => void,
   testidPrefix = 'registry-install-',
   isAdmin = true,
 ) {
+  const isBusy = busy === p.id
   const compatible = p.compatible !== false
   const testid = `${testidPrefix}${p.id}`
   const needs = `Requires Peckboard ≥ ${p.min_peckboard ?? '?'}`
@@ -277,17 +288,19 @@ function renderAction(
   }
 
   if (p.installed && p.upgrade_available && compatible) {
+    const pending = p.installed_bundled ? 'Installing…' : 'Upgrading…'
+    const label = p.installed_bundled ? `Install v${p.version}` : `Upgrade to v${p.version}`
     return (
       <button
         type="button"
         className="plugin-approval-approve"
         data-testid={testid}
         data-action="upgrade"
-        disabled={isBusy || !isAdmin}
+        disabled={busy !== null || !isAdmin}
         title={isAdmin ? undefined : 'Only an admin can install or upgrade plugins'}
         onClick={() => install(p)}
       >
-        {isBusy ? 'Upgrading…' : `Upgrade to v${p.version}`}
+        {isBusy ? pending : label}
       </button>
     )
   }
@@ -301,7 +314,7 @@ function renderAction(
         disabled
         title={needs}
       >
-        Update needs Peckboard ≥ {p.min_peckboard}
+        {p.installed_bundled ? 'Package' : 'Update'} needs Peckboard ≥ {p.min_peckboard}
       </button>
     )
   }
@@ -344,7 +357,7 @@ function renderAction(
       className="plugin-approval-approve"
       data-testid={testid}
       data-action="install"
-      disabled={isBusy || !isAdmin}
+      disabled={busy !== null || !isAdmin}
       title={isAdmin ? undefined : 'Only an admin can install or upgrade plugins'}
       onClick={() => install(p)}
     >
@@ -420,6 +433,7 @@ function RegistryDetailModal({
   activeTags,
   onClose,
   onInstall,
+  onRollback,
   onAdd,
   onTag,
   onCategory,
@@ -432,6 +446,7 @@ function RegistryDetailModal({
   activeTags: Set<string>
   onClose: () => void
   onInstall: (p: RegistryPlugin) => void
+  onRollback: (p: RegistryPlugin) => void
   onAdd: (m: RegistryMcpServer) => void
   onTag: (t: string) => void
   onCategory: (c: string) => void
@@ -454,10 +469,14 @@ function RegistryDetailModal({
         <header className="plugin-details-head">
           <h2>{p.name}</h2>
           <div className="registry-detail-badges">
-            <span className="registry-kind-badge">Plugin</span>
+            <span className="registry-kind-badge">
+              {p.kind === 'provider' ? 'Provider' : 'Plugin'}
+            </span>
             <ExperimentalBadge stability={p.stability} testId="registry-detail-experimental" />
             {p.upgrade_available ? (
-              <span className="plugin-badge plugin-badge--pending">Update available</span>
+              <span className="plugin-badge plugin-badge--pending">
+                {p.installed_bundled ? 'Provider package available' : 'Update available'}
+              </span>
             ) : p.installed ? (
               <span className={`plugin-badge plugin-badge--${p.installed_status ?? 'approved'}`}>
                 {installedLabel(p)}
@@ -467,12 +486,17 @@ function RegistryDetailModal({
         </header>
         <div className="plugin-card-meta">
           <span>v{p.version}</span>
-          {p.installed && p.installed_version && p.installed_version !== p.version && (
-            <>
-              <span>·</span>
-              <span>installed v{p.installed_version}</span>
-            </>
-          )}
+          {p.installed &&
+            p.installed_version &&
+            (p.installed_bundled || p.installed_version !== p.version) && (
+              <>
+                <span>·</span>
+                <span>
+                  {p.installed_bundled ? 'bundled with Peckboard' : 'installed'} v
+                  {p.installed_version}
+                </span>
+              </>
+            )}
           <span>·</span>
           <span>{p.author}</span>
           {p.homepage && (
@@ -495,7 +519,9 @@ function RegistryDetailModal({
           onCategory={onCategory}
         />
         <HookList hooks={p.hooks} title="Hooks" />
-        {perms.length > 0 ? (
+        {p.kind === 'provider' ? (
+          perms.length > 0 && <PermissionList permissions={perms} title="Permissions" />
+        ) : perms.length > 0 ? (
           <>
             <PermissionList
               permissions={perms}
@@ -532,7 +558,20 @@ function RegistryDetailModal({
           </p>
         )}
         <div className="form-actions">
-          {renderAction(p, busy === p.id, onInstall, 'registry-modal-install-', isAdmin)}
+          {renderAction(p, busy, onInstall, 'registry-modal-install-', isAdmin)}
+          {p.kind === 'provider' && p.installed && p.previous_version && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={!isAdmin || busy !== null}
+              title={isAdmin ? undefined : 'Only an admin can roll back providers'}
+              onClick={() => onRollback(p)}
+            >
+              {p.previous_version === 'bundled'
+                ? 'Roll back to bundled version'
+                : `Roll back to v${p.previous_version}`}
+            </button>
+          )}
           {p.installed && p.installed_status === 'pending' && onManagePlugins && (
             <button
               type="button"
@@ -630,7 +669,7 @@ function BrowseTab({
   data: RegistryData
   query: string
   setQuery: (q: string) => void
-  onChanged: () => void
+  onChanged: (notifyPlugins: boolean) => Promise<void>
   onManagePlugins?: () => void
 }) {
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin')
@@ -640,6 +679,7 @@ function BrowseTab({
   const [category, setCategory] = useState('')
   const [selTags, setSelTags] = useState<Set<string>>(new Set())
   const [detail, setDetail] = useState<Detail | null>(null)
+  const [rollbackTarget, setRollbackTarget] = useState<RegistryPlugin | null>(null)
 
   // The user's configured MCP servers — powers the "Added" state and the
   // save target of the add flow. Same endpoint Settings → MCP Servers uses.
@@ -721,24 +761,29 @@ function BrowseTab({
   const shown = visiblePlugins.length + visibleMcp.length
   const filtersActive = query.trim() !== '' || kind !== 'all' || category !== '' || selTags.size > 0
 
-  const install = (p: RegistryPlugin) => {
+  const changePlugin = async (p: RegistryPlugin, action: 'install' | 'rollback') => {
+    if (!isAdmin || busy !== null) return
     setBusy(p.id)
     setInstallError(null)
-    installRegistryPlugin(p.id, p.repository)
-      .then((res) =>
-        res.ok
-          ? res.json()
-          : res
-              .json()
-              .catch(() => null)
-              .then((b: { error?: string } | null) =>
-                Promise.reject(new Error(b?.error ?? `HTTP ${res.status}`)),
-              ),
-      )
-      .then(() => onChanged())
-      .catch((e: Error) => setInstallError(e.message))
-      .finally(() => setBusy(null))
+    try {
+      const res =
+        action === 'rollback'
+          ? await rollbackProvider(p.id)
+          : await installRegistryPlugin(p.id, p.repository)
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        throw new Error(body?.error ?? `HTTP ${res.status}`)
+      }
+      if (p.kind === 'provider') void fetchModels()
+      await onChanged(p.kind === 'provider')
+      setRollbackTarget(null)
+    } catch (e) {
+      setInstallError(e instanceof Error ? e.message : 'Plugin update failed.')
+    } finally {
+      setBusy(null)
+    }
   }
+  const install = (p: RegistryPlugin) => changePlugin(p, 'install')
 
   /** Open the prefilled MCP editor (closes the details modal if open). */
   const beginAdd = (m: RegistryMcpServer) => {
@@ -906,7 +951,9 @@ function BrowseTab({
                   data-testid={`registry-open-${p.id}`}
                   onClick={() => setDetail({ kind: 'plugin', plugin: p })}
                 >
-                  <span className="registry-kind-badge">Plugin</span>
+                  <span className="registry-kind-badge">
+                    {p.kind === 'provider' ? 'Provider' : 'Plugin'}
+                  </span>
                   <span className="wasm-plugin-name">
                     {p.name} <span className="wasm-plugin-version">v{p.version}</span>
                   </span>
@@ -919,13 +966,13 @@ function BrowseTab({
                       className="plugin-badge plugin-badge--pending"
                       data-testid={`registry-update-badge-${p.id}`}
                     >
-                      Update available
+                      {p.installed_bundled ? 'Provider package available' : 'Update available'}
                     </span>
                   )}
                   <span className="plugin-row-summary">{p.description}</span>
                 </button>
                 <div className="registry-row-action">
-                  {renderAction(p, busy === p.id, install, 'registry-install-', isAdmin)}
+                  {renderAction(p, busy, install, 'registry-install-', isAdmin)}
                 </div>
               </li>
             ))}
@@ -978,6 +1025,10 @@ function BrowseTab({
             setInstallError(null)
           }}
           onInstall={install}
+          onRollback={(p) => {
+            setInstallError(null)
+            setRollbackTarget(p)
+          }}
           onAdd={beginAdd}
           onManagePlugins={onManagePlugins}
           onTag={(t) => {
@@ -988,6 +1039,27 @@ function BrowseTab({
             setCategory(c)
             setDetail(null)
           }}
+        />
+      )}
+
+      {rollbackTarget && (
+        <ConfirmDialog
+          title={`Roll back ${rollbackTarget.name}?`}
+          message={`Switch ${rollbackTarget.name} to ${rollbackTarget.previous_version === 'bundled' ? 'the bundled version' : `v${rollbackTarget.previous_version}`}?`}
+          confirmLabel="Roll back"
+          busyLabel="Rolling back…"
+          busy={busy !== null}
+          confirmDisabled={
+            !isAdmin ||
+            liveDetail?.kind !== 'plugin' ||
+            liveDetail.plugin.previous_version !== rollbackTarget.previous_version
+          }
+          error={installError}
+          onCancel={() => {
+            setRollbackTarget(null)
+            setInstallError(null)
+          }}
+          onConfirm={() => void changePlugin(rollbackTarget, 'rollback')}
         />
       )}
 

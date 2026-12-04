@@ -5,7 +5,7 @@ name = "peckboard"
 # 0.1.1 jumped the 0.0.x line on purpose: the 0.0.191 binaries shipped
 # stamped "0.1.0" (see build.rs), and only a release that compares newer
 # than that could wake their self-updater again.
-version = "0.1.188"
+version = "0.1.189"
 edition = "2024"
 
 [dependencies]
@@ -147,16 +147,17 @@ open = { version = "5", optional = true }
 peckboard-agent-protocol = { path = "peckboard-agent-protocol" }
 # First-party provider crates: native AgentProvider, same send loops as WASM.
 peck-plugin-native-host = { path = "peck-plugins/native-host" }
-peckboard-claude-plugin = { path = "peck-plugins/claude" }
-peckboard-grok-plugin = { path = "peck-plugins/grok" }
-peckboard-gemini-plugin = { path = "peck-plugins/gemini" }
-peckboard-antigravity-plugin = { path = "peck-plugins/antigravity" }
-peckboard-cursor-plugin = { path = "peck-plugins/cursor" }
-peckboard-kimi-plugin = { path = "peck-plugins/kimi" }
-peckboard-codex-plugin = { path = "peck-plugins/codex" }
-peckboard-ollama-plugin = { path = "peck-plugins/ollama" }
-peckboard-openai-compat-plugin = { path = "peck-plugins/openai-compat" }
-peckboard-mock-plugin = { path = "peck-plugins/mock" }
+peck-provider-protocol = { path = "peck-plugins/provider-protocol" }
+peckboard-claude-plugin = { path = "peck-plugins/claude", optional = true }
+peckboard-grok-plugin = { path = "peck-plugins/grok", optional = true }
+peckboard-gemini-plugin = { path = "peck-plugins/gemini", optional = true }
+peckboard-antigravity-plugin = { path = "peck-plugins/antigravity", optional = true }
+peckboard-cursor-plugin = { path = "peck-plugins/cursor", optional = true }
+peckboard-kimi-plugin = { path = "peck-plugins/kimi", optional = true }
+peckboard-codex-plugin = { path = "peck-plugins/codex", optional = true }
+peckboard-ollama-plugin = { path = "peck-plugins/ollama", optional = true }
+peckboard-openai-compat-plugin = { path = "peck-plugins/openai-compat", optional = true }
+peckboard-mock-plugin = { path = "peck-plugins/mock", optional = true }
 # Remote access: rendezvous + hole punch + QUIC tunnel to paired devices
 # (service::remote_access).
 peckboard-relay = { path = "peckboard-relay", features = ["tunnel"] }
@@ -168,7 +169,19 @@ peckboard-skill-format = { path = "peckboard-skill-format" }
 peckboard-team-format = { path = "peckboard-team-format" }
 
 [features]
-default = ["desktop"]
+default = ["desktop", "bundled-providers"]
+bundled-providers = [
+    "dep:peckboard-claude-plugin",
+    "dep:peckboard-grok-plugin",
+    "dep:peckboard-gemini-plugin",
+    "dep:peckboard-antigravity-plugin",
+    "dep:peckboard-cursor-plugin",
+    "dep:peckboard-kimi-plugin",
+    "dep:peckboard-codex-plugin",
+    "dep:peckboard-ollama-plugin",
+    "dep:peckboard-openai-compat-plugin",
+    "dep:peckboard-mock-plugin",
+]
 desktop = ["dep:wry", "dep:tao", "dep:image", "dep:open"]
 
 [dev-dependencies]

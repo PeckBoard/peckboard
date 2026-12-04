@@ -4,6 +4,8 @@ pub mod hooks;
 pub mod host;
 pub mod manager;
 pub mod notify;
+pub(crate) mod provider_packages;
+pub(crate) mod provider_releases;
 pub mod registry;
 pub mod session_control_auth;
 pub mod settings;

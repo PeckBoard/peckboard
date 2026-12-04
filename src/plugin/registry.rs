@@ -17,6 +17,13 @@ use sha2::{Digest, Sha256};
 /// the registry's own validator. Real plugins are well under a megabyte.
 const DOWNLOAD_CAP: u64 = 64 * 1024 * 1024;
 
+pub(crate) const PROVIDER_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/PeckBoard/peckboard/provider-catalog/provider-index.json";
+
+pub(crate) fn provider_release_source(url: &str) -> bool {
+    url == PROVIDER_CATALOG_URL || env_repository().is_some_and(|(_, source)| source == url)
+}
+
 /// An extra registry source injected via `PECKBOARD_PLUGIN_REGISTRY_URL`.
 /// Always included in the aggregate alongside the operator's configured
 /// repositories, and not removable through the UI — it's a dev/ops
@@ -64,14 +71,21 @@ pub struct RegistryIndex {
     pub schema_version: u32,
     #[serde(default)]
     pub plugins: Vec<RegistryEntry>,
-    /// Installable MCP server templates (Settings → MCP Servers entries with
-    /// one-click add). Older cores ignore this field entirely.
-    /// Bundled crate plugins (compiled into Peckboard). Older indexes omit
-    /// this; new cores also inject the live crate catalog in `/api/plugins/registry`.
     #[serde(default)]
     pub crate_plugins: Vec<CrateRegistryEntry>,
     #[serde(default)]
     pub mcp_servers: Vec<McpRegistryEntry>,
+    #[serde(default)]
+    pub(crate) provider_releases: Vec<ProviderReleaseEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ProviderReleaseEntry {
+    pub id: String,
+    pub version: String,
+    pub min_peckboard: String,
+    #[serde(flatten)]
+    pub source: super::provider_packages::ReleaseSource,
 }
 
 /// One installable plugin in the index. Mirrors the registry schema; extra

@@ -35,7 +35,7 @@ name: Publish Release
 # publish a server release.
 on:
   push:
-    tags: ["*", "!mobile-*"]
+    tags: ["*", "!mobile-*", "!provider-*"]
 
 permissions:
   contents: write

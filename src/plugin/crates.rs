@@ -1,14 +1,10 @@
-//! Trusted crate plugins compiled into the Peckboard binary.
+//! First-party provider catalog and activation.
 //!
-//! These are not WASM downloads: the code ships inside the binary, and
-//! "installing" one just activates it — providers register a native
-//! [`crate::provider::agent::AgentProvider`], session-control approves its
-//! embedded wasm. Nothing is active on a fresh install; the user picks
-//! plugins from the registry (which lists them as `kind: "crate"` with no
-//! download). Upgrades of working installs seed everything installed so
-//! existing sessions keep their providers.
+//! Providers can run from signed packages or their bundled implementations
+//! during rollout. Both register under the same AgentProvider ID. The separate
+//! session-control plugin uses the embedded WASM artifact.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,9 +14,11 @@ use crate::plugin::builtin::{
     BuiltinPlugin, BuiltinPluginRegistry, Permission, PluginInitContext, PluginMetadata,
 };
 use crate::plugin::manager::PluginManager;
+use crate::plugin::provider_packages::PackageStore;
 use crate::plugin::settings::SettingsSchema;
 use crate::provider::crate_provider::{self, CrateHooks};
 use crate::provider::registry::ProviderRegistry;
+use serde::{Deserialize, Serialize};
 
 /// Ids that ship as crates. WASM files of the same stem are hidden from the
 /// installed-plugins list; the registry lists these ids as installable
@@ -69,8 +67,24 @@ pub fn all_ids() -> HashSet<String> {
     CRATE_PLUGIN_IDS.iter().map(|s| s.to_string()).collect()
 }
 
-/// The persisted installed set, or `None` when it has never been seeded.
-pub async fn installed_set(db: &Db) -> Option<HashSet<String>> {
+pub(crate) static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) const BUNDLED_VERSION: &str = "bundled";
+
+/// Stored together so activation and the rollback target survive a restart.
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct InstalledCrates {
+    pub(crate) ids: HashSet<String>,
+    #[serde(default)]
+    pub(crate) provider_releases: HashMap<String, ProviderSelection>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct ProviderSelection {
+    pub(crate) current: String,
+    pub(crate) previous: Option<String>,
+}
+
+pub(crate) async fn installed_config(db: &Db) -> anyhow::Result<Option<InstalledCrates>> {
     let db = db.clone();
     let raw = tokio::task::spawn_blocking(move || {
         db.plugin_store_get_blocking(
@@ -79,36 +93,58 @@ pub async fn installed_set(db: &Db) -> Option<HashSet<String>> {
             INSTALLED_KEY,
         )
     })
-    .await
-    .ok()?
-    .ok()??;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    Some(
-        v.get("ids")?
-            .as_array()?
-            .iter()
-            .filter_map(|x| x.as_str())
-            .filter(|id| is_crate_plugin_id(id))
-            .map(str::to_string)
-            .collect(),
-    )
+    .await??;
+    raw.map(|value| {
+        let mut config: InstalledCrates = serde_json::from_str(&value)?;
+        config.ids.retain(|id| is_crate_plugin_id(id));
+        config
+            .provider_releases
+            .retain(|id, _| is_crate_provider_id(id));
+        Ok(config)
+    })
+    .transpose()
 }
 
-/// Persist the installed set.
-pub async fn write_installed(db: &Db, set: &HashSet<String>) {
-    let mut ids: Vec<&str> = set.iter().map(String::as_str).collect();
+pub(crate) async fn save_config(db: &Db, config: &InstalledCrates) -> anyhow::Result<()> {
+    let mut ids: Vec<&str> = config.ids.iter().map(String::as_str).collect();
     ids.sort_unstable();
-    let json = serde_json::json!({ "ids": ids }).to_string();
+    let value = serde_json::json!({
+        "ids": ids,
+        "provider_releases": config.provider_releases,
+    })
+    .to_string();
     let db = db.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         db.plugin_store_put_blocking(
             crate::routes::settings::SETTINGS_NS,
             crate::routes::settings::SETTINGS_COLLECTION,
             INSTALLED_KEY,
-            &json,
+            &value,
         )
     })
-    .await;
+    .await??;
+    Ok(())
+}
+/// The persisted installed set, or `None` when it has never been seeded.
+pub async fn installed_set(db: &Db) -> Option<HashSet<String>> {
+    installed_config(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|config| config.ids)
+}
+
+/// Persist the activation set, retaining any cached package selections.
+pub async fn write_installed(db: &Db, set: &HashSet<String>) {
+    let mut config = installed_config(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    config.ids.clone_from(set);
+    if let Err(error) = save_config(db, &config).await {
+        tracing::warn!("could not persist provider activation: {error}");
+    }
 }
 
 /// Resolve the installed set at boot, seeding it on first evaluation and
@@ -143,12 +179,23 @@ pub async fn resolve_installed(db: &Db, fresh_install: bool) -> HashSet<String> 
 
 /// The provider hooks for a crate plugin id (`None` for session-control).
 pub fn hooks_for(id: &str) -> Option<CrateHooks> {
-    SPECS.iter().find(|s| s.id == id).and_then(|s| s.hooks)
+    #[cfg(feature = "bundled-providers")]
+    {
+        bundled::hooks_for(id)
+    }
+    #[cfg(not(feature = "bundled-providers"))]
+    {
+        let _ = id;
+        None
+    }
 }
 
 /// Ids of the crate plugins that are AI providers (everything with hooks).
 pub fn provider_ids() -> impl Iterator<Item = &'static str> {
-    SPECS.iter().filter(|s| s.hooks.is_some()).map(|s| s.id)
+    SPECS
+        .iter()
+        .map(|s| s.id)
+        .filter(|id| is_crate_provider_id(id))
 }
 
 /// A crate plugin's display name.
@@ -164,15 +211,58 @@ pub async fn activate(
     db: &Db,
     plugins: &Arc<PluginManager>,
 ) {
-    match hooks_for(id) {
-        Some(hooks) => {
+    if is_crate_provider_id(id) {
+        if !activate_cached_package(id, provider_registry, db, plugins, false).await
+            && let Some(hooks) = hooks_for(id)
+        {
             crate_provider::register_crate_provider(provider_registry, plugins.clone(), db, hooks)
                 .await;
         }
-        None => {
-            let _ = plugins.decide(id, true).await;
+    } else if id == "session-control" {
+        let _ = plugins.decide(id, true).await;
+    }
+}
+
+async fn activate_cached_package(
+    id: &str,
+    registry: &ProviderRegistry,
+    db: &Db,
+    plugins: &Arc<PluginManager>,
+    demo_only: bool,
+) -> bool {
+    let Some(selection) = installed_config(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|mut config| config.provider_releases.remove(id))
+    else {
+        return false;
+    };
+    let store = PackageStore::new(&plugins.data_dir());
+    for version in std::iter::once(selection.current.as_str())
+        .chain(selection.previous.as_deref())
+        .filter(|version| *version != BUNDLED_VERSION)
+    {
+        let loaded = async {
+            let package = store.local(id, version).await?;
+            crate_provider::PreparedProvider::probe(package).await
+        }
+        .await;
+        match loaded {
+            Ok(provider) => {
+                provider
+                    .register(registry, plugins.clone(), db, demo_only)
+                    .await;
+                return true;
+            }
+            Err(error) => tracing::warn!(
+                provider = id,
+                version,
+                "could not load provider release: {error}"
+            ),
         }
     }
+    false
 }
 
 /// Live-deactivate one crate plugin after an uninstall: providers leave the
@@ -207,7 +297,9 @@ async fn register_mock_demo_only(
     plugins: &Arc<PluginManager>,
     db: &Db,
 ) {
-    if let Some(hooks) = hooks_for(MOCK_ID) {
+    if !activate_cached_package(MOCK_ID, provider_registry, db, plugins, true).await
+        && let Some(hooks) = hooks_for(MOCK_ID)
+    {
         crate_provider::register_demo_only_provider(provider_registry, plugins.clone(), db, hooks)
             .await;
     }
@@ -288,13 +380,7 @@ pub async fn register_all(
             }
             continue;
         }
-        if let Some(hooks) = spec.hooks {
-            crate_provider::register_crate_provider(&provider_registry, plugins.clone(), db, hooks)
-                .await;
-        } else {
-            // session-control: approve the embedded wasm so its hooks run.
-            let _ = plugins.decide(spec.id, true).await;
-        }
+        activate(spec.id, &provider_registry, db, &plugins).await;
     }
     // An uninstalled session-control may still be approved from an earlier
     // life (approval persists); deny it so its hooks stay off.
@@ -308,7 +394,6 @@ struct Spec {
     display_name: &'static str,
     description: &'static str,
     perms: &'static [Permission],
-    hooks: Option<CrateHooks>,
 }
 
 struct CratePlugin(&'static Spec);
@@ -337,8 +422,7 @@ impl BuiltinPlugin for CratePlugin {
     }
 
     fn settings_schema(&self) -> SettingsSchema {
-        self.0
-            .hooks
+        hooks_for(self.0.id)
             .map(crate_provider::settings_schema)
             .unwrap_or_default()
     }
@@ -376,95 +460,116 @@ const SESSION_CONTROL_PERMS: &[Permission] = &[
     Permission::ContributeSidebar,
 ];
 
-const CLAUDE: CrateHooks = CrateHooks {
-    send: peckboard_claude_plugin::send_turn,
-    refresh_models: peckboard_claude_plugin::refresh_models,
-    registration: peckboard_claude_plugin::registration,
-    manifest_json: peckboard_claude_plugin::manifest_json,
-    interrupt_frame: Some(peckboard_claude_plugin::interrupt_frame),
-    base_prompt: Some(peckboard_claude_plugin::base_prompt),
-};
-const GROK: CrateHooks = CrateHooks {
-    send: peckboard_grok_plugin::send_turn,
-    refresh_models: peckboard_grok_plugin::refresh_models,
-    registration: peckboard_grok_plugin::registration,
-    manifest_json: peckboard_grok_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
-const GEMINI: CrateHooks = CrateHooks {
-    send: peckboard_gemini_plugin::send_turn,
-    refresh_models: peckboard_gemini_plugin::refresh_models,
-    registration: peckboard_gemini_plugin::registration,
-    manifest_json: peckboard_gemini_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
-fn antigravity_models() -> Option<serde_json::Value> {
-    peckboard_antigravity_plugin::refresh_models(|executable, cwd| {
-        let scope = crate::sandbox::SpawnScope::folder(cwd);
-        let mut command = crate::sandbox::SandboxedCommand::new(executable, &scope);
-        command.arg("acp");
-        command.into_inner()
-    })
-}
+#[cfg(feature = "bundled-providers")]
+mod bundled {
+    use super::CrateHooks;
 
-const ANTIGRAVITY: CrateHooks = CrateHooks {
-    send: peckboard_antigravity_plugin::send_turn,
-    refresh_models: antigravity_models,
-    registration: peckboard_antigravity_plugin::registration,
-    manifest_json: peckboard_antigravity_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
-const CURSOR: CrateHooks = CrateHooks {
-    send: peckboard_cursor_plugin::send_turn,
-    refresh_models: peckboard_cursor_plugin::refresh_models,
-    registration: peckboard_cursor_plugin::registration,
-    manifest_json: peckboard_cursor_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: Some(peckboard_cursor_plugin::base_prompt),
-};
-const KIMI: CrateHooks = CrateHooks {
-    send: peckboard_kimi_plugin::send_turn,
-    refresh_models: peckboard_kimi_plugin::refresh_models,
-    registration: peckboard_kimi_plugin::registration,
-    manifest_json: peckboard_kimi_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
-const CODEX: CrateHooks = CrateHooks {
-    send: peckboard_codex_plugin::send_turn,
-    refresh_models: peckboard_codex_plugin::refresh_models,
-    registration: peckboard_codex_plugin::registration,
-    manifest_json: peckboard_codex_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
-const OLLAMA: CrateHooks = CrateHooks {
-    send: peckboard_ollama_plugin::send_turn,
-    refresh_models: peckboard_ollama_plugin::refresh_models,
-    registration: peckboard_ollama_plugin::registration,
-    manifest_json: peckboard_ollama_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
-const OPENAI_COMPAT: CrateHooks = CrateHooks {
-    send: peckboard_openai_compat_plugin::send_turn,
-    refresh_models: peckboard_openai_compat_plugin::refresh_models,
-    registration: peckboard_openai_compat_plugin::registration,
-    manifest_json: peckboard_openai_compat_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: Some(peckboard_openai_compat_plugin::base_prompt),
-};
-const MOCK: CrateHooks = CrateHooks {
-    send: peckboard_mock_plugin::send_turn,
-    refresh_models: peckboard_mock_plugin::refresh_models,
-    registration: peckboard_mock_plugin::registration,
-    manifest_json: peckboard_mock_plugin::manifest_json,
-    interrupt_frame: None,
-    base_prompt: None,
-};
+    pub(super) fn hooks_for(id: &str) -> Option<CrateHooks> {
+        Some(match id {
+            "claude" => CLAUDE,
+            "grok" => GROK,
+            "gemini" => GEMINI,
+            "antigravity" => ANTIGRAVITY,
+            "cursor" => CURSOR,
+            "kimi" => KIMI,
+            "codex" => CODEX,
+            "ollama" => OLLAMA,
+            "openai-compat" => OPENAI_COMPAT,
+            "mock" => MOCK,
+            _ => return None,
+        })
+    }
+
+    const CLAUDE: CrateHooks = CrateHooks {
+        send: peckboard_claude_plugin::send_turn,
+        refresh_models: peckboard_claude_plugin::refresh_models,
+        registration: peckboard_claude_plugin::registration,
+        manifest_json: peckboard_claude_plugin::manifest_json,
+        interrupt_frame: Some(peckboard_claude_plugin::interrupt_frame),
+        base_prompt: Some(peckboard_claude_plugin::base_prompt),
+    };
+    const GROK: CrateHooks = CrateHooks {
+        send: peckboard_grok_plugin::send_turn,
+        refresh_models: peckboard_grok_plugin::refresh_models,
+        registration: peckboard_grok_plugin::registration,
+        manifest_json: peckboard_grok_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+    const GEMINI: CrateHooks = CrateHooks {
+        send: peckboard_gemini_plugin::send_turn,
+        refresh_models: peckboard_gemini_plugin::refresh_models,
+        registration: peckboard_gemini_plugin::registration,
+        manifest_json: peckboard_gemini_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+    fn antigravity_models() -> Option<serde_json::Value> {
+        peckboard_antigravity_plugin::refresh_models(|executable, cwd| {
+            let scope = crate::sandbox::SpawnScope::folder(cwd);
+            let mut command = crate::sandbox::SandboxedCommand::new(executable, &scope);
+            command.arg("acp");
+            command.into_inner()
+        })
+    }
+
+    const ANTIGRAVITY: CrateHooks = CrateHooks {
+        send: peckboard_antigravity_plugin::send_turn,
+        refresh_models: antigravity_models,
+        registration: peckboard_antigravity_plugin::registration,
+        manifest_json: peckboard_antigravity_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+    const CURSOR: CrateHooks = CrateHooks {
+        send: peckboard_cursor_plugin::send_turn,
+        refresh_models: peckboard_cursor_plugin::refresh_models,
+        registration: peckboard_cursor_plugin::registration,
+        manifest_json: peckboard_cursor_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: Some(peckboard_cursor_plugin::base_prompt),
+    };
+    const KIMI: CrateHooks = CrateHooks {
+        send: peckboard_kimi_plugin::send_turn,
+        refresh_models: peckboard_kimi_plugin::refresh_models,
+        registration: peckboard_kimi_plugin::registration,
+        manifest_json: peckboard_kimi_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+    const CODEX: CrateHooks = CrateHooks {
+        send: peckboard_codex_plugin::send_turn,
+        refresh_models: peckboard_codex_plugin::refresh_models,
+        registration: peckboard_codex_plugin::registration,
+        manifest_json: peckboard_codex_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+    const OLLAMA: CrateHooks = CrateHooks {
+        send: peckboard_ollama_plugin::send_turn,
+        refresh_models: peckboard_ollama_plugin::refresh_models,
+        registration: peckboard_ollama_plugin::registration,
+        manifest_json: peckboard_ollama_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+    const OPENAI_COMPAT: CrateHooks = CrateHooks {
+        send: peckboard_openai_compat_plugin::send_turn,
+        refresh_models: peckboard_openai_compat_plugin::refresh_models,
+        registration: peckboard_openai_compat_plugin::registration,
+        manifest_json: peckboard_openai_compat_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: Some(peckboard_openai_compat_plugin::base_prompt),
+    };
+    const MOCK: CrateHooks = CrateHooks {
+        send: peckboard_mock_plugin::send_turn,
+        refresh_models: peckboard_mock_plugin::refresh_models,
+        registration: peckboard_mock_plugin::registration,
+        manifest_json: peckboard_mock_plugin::manifest_json,
+        interrupt_frame: None,
+        base_prompt: None,
+    };
+}
 
 const SPECS: &[Spec] = &[
     Spec {
@@ -472,77 +577,66 @@ const SPECS: &[Spec] = &[
         display_name: "Claude",
         description: "Drives sessions via the Claude CLI in stream-json mode.",
         perms: PROVIDER_PERMS,
-        hooks: Some(CLAUDE),
     },
     Spec {
         id: "grok",
         display_name: "Grok",
         description: "Drives sessions via the Grok CLI in streaming-json mode.",
         perms: PROVIDER_PERMS,
-        hooks: Some(GROK),
     },
     Spec {
         id: "gemini",
         display_name: "Gemini CLI",
         description: "Drives sessions through Google's Gemini CLI in stream-json mode.",
         perms: PROVIDER_PERMS,
-        hooks: Some(GEMINI),
     },
     Spec {
         id: "antigravity",
         display_name: "Google Antigravity",
         description: "Drives sessions through the Antigravity CLI using Agent Client Protocol.",
         perms: PROVIDER_PERMS,
-        hooks: Some(ANTIGRAVITY),
     },
     Spec {
         id: "cursor",
         display_name: "Cursor",
         description: "Drives sessions through the cursor-agent CLI in print mode.",
         perms: PROVIDER_PERMS,
-        hooks: Some(CURSOR),
     },
     Spec {
         id: "kimi",
         display_name: "Kimi Code",
         description: "Drives sessions through Moonshot AI's Kimi Code CLI in prompt mode.",
         perms: PROVIDER_PERMS,
-        hooks: Some(KIMI),
     },
     Spec {
         id: "codex",
         display_name: "Codex",
         description: "Drives sessions through the Codex CLI (ChatGPT sign-in).",
         perms: PROVIDER_PERMS,
-        hooks: Some(CODEX),
     },
     Spec {
         id: "ollama",
         display_name: "Ollama",
         description: "Drives sessions through an Ollama server's /api/chat endpoint.",
         perms: OLLAMA_PERMS,
-        hooks: Some(OLLAMA),
     },
     Spec {
         id: "openai-compat",
         display_name: "OpenAI-Compatible",
         description: "Drives sessions through any OpenAI-compatible /v1/chat/completions server (vLLM, llama.cpp, LM Studio, LocalAI, TGI, SGLang).",
         perms: OLLAMA_PERMS,
-        hooks: Some(OPENAI_COMPAT),
     },
     Spec {
         id: "mock",
         display_name: "Mock",
-        description: "Scripted in-process provider for dev/test scenarios.",
+        description: "Scripted provider for development and tests.",
         perms: MOCK_PERMS,
-        hooks: Some(MOCK),
     },
     Spec {
         id: "session-control",
         display_name: "Session Control",
         description: "Control and orchestrate sessions: interrupt, terminate, clear, send messages, plus goal-driven orchestrators.",
         perms: SESSION_CONTROL_PERMS,
-        hooks: None,
     },
 ];
 
@@ -574,6 +668,7 @@ mod tests {
     /// validation boot applies — a failure there is only a log line, and the
     /// provider silently never registers.
     #[test]
+    #[cfg(feature = "bundled-providers")]
     fn every_crate_provider_registration_is_valid() {
         use crate::provider::plugin_provider::{ProviderRegistration, validate_registration};
         for id in super::provider_ids() {
@@ -595,10 +690,13 @@ mod tests {
             .unwrap();
         assert_eq!(spec.display_name, "Gemini CLI");
         assert_eq!(spec.perms, super::PROVIDER_PERMS);
-        assert!(spec.hooks.is_some());
+        assert_eq!(
+            super::hooks_for("gemini").is_some(),
+            cfg!(feature = "bundled-providers")
+        );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "bundled-providers"))]
     #[test]
     fn antigravity_model_discovery_sandboxes_the_acp_child() {
         use crate::sandbox::{self, Mode, SandboxConfig};

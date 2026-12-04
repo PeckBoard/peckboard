@@ -1,0 +1,144 @@
+name: Provider Release
+
+on:
+  push:
+    tags: ['provider-*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Provider tag to dry-run against the selected ref
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PROVIDER_TAG: ${{ inputs.tag || github.ref_name }}
+  # First core release supporting independent provider executables.
+  MIN_PECKBOARD: '0.1.189'
+  ASSET_DIR: assets
+
+jobs:
+  identify:
+    runs-on: ubuntu-24.04
+    outputs:
+      provider: ${{ steps.tag.outputs.provider }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - id: tag
+        run: python3 scripts/provider_release.py identify >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: identify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            suffix: ''
+          - os: macos-15
+            target: aarch64-apple-darwin
+            suffix: ''
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            suffix: .exe
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            suffix: ''
+          - os: macos-15
+            target: x86_64-apple-darwin
+            suffix: ''
+          - os: windows-2025
+            target: aarch64-pc-windows-msvc
+            suffix: .exe
+    env:
+      PROVIDER: ${{ needs.identify.outputs.provider }}
+      TARGET: ${{ matrix.target }}
+      BINARY: peckboard-provider-${{ needs.identify.outputs.provider }}
+      SUFFIX: ${{ matrix.suffix }}
+      # Bundle the MSVC runtime in standalone Windows executables.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/provider-build
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Build provider executable
+        shell: bash
+        run: |
+          cargo build --manifest-path "peck-plugins/$PROVIDER/Cargo.toml" --release --locked \
+            --target "$TARGET" --features provider-executable --bin "$BINARY"
+          mkdir -p assets
+          cp "provider-build/$TARGET/release/$BINARY$SUFFIX" "assets/$BINARY-$TARGET$SUFFIX"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: provider-bin-${{ matrix.target }}
+          path: assets/*
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: provider-bin-*
+          merge-multiple: true
+          path: assets
+      - name: Sign dry run with an ephemeral key
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 scripts/provider_release.py dry-run
+      - name: Sign tagged release
+        if: github.event_name == 'push'
+        env:
+          PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY: ${{ vars.PECKBOARD_PROVIDER_SIGNING_PUBLIC_KEY }}
+          PECKBOARD_PROVIDER_SIGNING_PRIVATE_KEY: ${{ secrets.PECKBOARD_PROVIDER_SIGNING_PRIVATE_KEY }}
+        run: python3 scripts/provider_release.py sign
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: provider-release
+          path: assets/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    concurrency: provider-release-${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: provider-release
+          path: assets
+      - name: Publish provider assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$PROVIDER_TAG" --json isDraft > release.json; then
+            gh release create "$PROVIDER_TAG" --verify-tag --latest=false --title "$PROVIDER_TAG" --notes "$PROVIDER_TAG" assets/*
+          elif jq -e '.isDraft' release.json >/dev/null; then
+            gh release upload "$PROVIDER_TAG" --clobber assets/*
+            gh release edit "$PROVIDER_TAG" --draft=false --latest=false
+          fi
+          gh release view "$PROVIDER_TAG" --json isDraft,assets > release.json
+          for asset in assets/*; do
+            jq -e --arg name "${asset##*/}" '.isDraft == false and any(.assets[]; .name == $name and .state == "uploaded")' release.json >/dev/null
+          done
+          gh release download "$PROVIDER_TAG" --pattern provider-registry-entry.json --dir published
+          cmp assets/provider-registry-entry.json published/provider-registry-entry.json
+      - name: Update official provider catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_DIR: published
+        run: python3 scripts/provider_release.py catalog

@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.189",
+    "date": "2026-12-04",
+    "highlights": [
+      "Install, update, or roll back separately released AI providers in Settings → Plugins while keeping your chats and provider settings."
+    ]
+  },
+  {
     "version": "0.1.187",
     "date": "2026-12-03",
     "highlights": [

@@ -7,6 +7,17 @@ repository = "https://github.com/PeckBoard/peckboard"
 license = "MIT"
 publish = false
 
+[[bin]]
+name = "peckboard-provider-antigravity"
+path = "src/bin/provider.rs"
+required-features = ["provider-executable"]
+
+[[test]]
+name = "executable_models"
+required-features = ["provider-executable"]
+harness = false
+[features]
+provider-executable = ["dep:peck-provider-runner"]
 [lib]
 crate-type = ["cdylib", "rlib"]
 
@@ -19,6 +30,7 @@ serde_json = "1"
 extism-pdk = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+peck-provider-runner = { path = "../provider-runner", optional = true }
 peck-plugin-native-host = { path = "../native-host" }
 tempfile = "3"
 

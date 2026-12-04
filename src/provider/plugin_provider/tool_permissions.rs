@@ -12,6 +12,7 @@ use crate::db::{events::insert_event_next_seq, models::Event};
 use crate::ws::broadcaster::WsEvent;
 
 const TTL: Duration = Duration::from_secs(120);
+const MAX_DETAILS_BYTES: usize = 8_192;
 const MAX_PENDING: usize = 16;
 pub(crate) const REQUESTED: &str = "tool-permission-requested";
 pub(crate) const RESOLVED: &str = "tool-permission-resolved";
@@ -74,7 +75,7 @@ impl PluginProviderRuntime {
             let request: Request = serde_json::from_str(input).map_err(|e| e.to_string())?;
             if request.title.trim().is_empty()
                 || request.title.len() > 512
-                || request.details.len() > peckboard_antigravity_plugin::PERMISSION_DETAILS_LIMIT
+                || request.details.len() > MAX_DETAILS_BYTES
             {
                 return Err("tool permission request exceeds display limits".into());
             }
@@ -301,6 +302,7 @@ mod tests {
                 "s1",
                 TurnState {
                     plugin_id: "antigravity".into(),
+                    interrupt_frame: None,
                     stop: AtomicBool::new(false),
                     tool_permissions: tokio::sync::Mutex::new(permissions),
                     retire: AtomicBool::new(false),

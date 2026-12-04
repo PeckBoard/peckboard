@@ -73,6 +73,32 @@ pub fn refresh_models(
     Some(Value::Array(models))
 }
 
+/// Standalone model hooks run in fresh processes. Ask the package host for
+/// the raw ACP session so catalog settings and the stored fallback stay fresh.
+#[cfg(all(not(target_arch = "wasm32"), feature = "provider-executable"))]
+pub fn refresh_packaged_models(
+    command: impl FnOnce(&str, &std::path::Path) -> std::process::Command,
+) -> Option<Value> {
+    let models = models::catalog(|cli| {
+        let executable = host::cli_executable(cli);
+        let key = json!({"executable": executable});
+        if let Ok(mut cached) = peck_plugin_native_host::call_json(
+            "peckboard_provider_antigravity_probe_cache_get",
+            &key,
+        ) && let Some(session) = cached.get_mut("session")
+        {
+            return session.is_object().then(|| session.take());
+        }
+
+        let session = probe::session(&executable, command);
+        let _ = peck_plugin_native_host::call_json(
+            "peckboard_provider_antigravity_probe_cache_put",
+            &json!({"executable": executable, "session": session}),
+        );
+        session
+    });
+    Some(Value::Array(models))
+}
 #[cfg(target_arch = "wasm32")]
 mod entry {
     use super::*;

@@ -187,11 +187,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "peck-provider-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "peck-provider-runner"
+version = "0.1.0"
+dependencies = [
+ "peck-plugin-native-host",
+ "peck-provider-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "peckboard-kimi-plugin"
 version = "0.1.0"
 dependencies = [
  "extism-pdk",
  "peck-plugin-native-host",
+ "peck-provider-runner",
  "serde",
  "serde_json",
 ]
