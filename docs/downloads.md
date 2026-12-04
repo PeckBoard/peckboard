@@ -5,14 +5,16 @@ nav_order: 3
 
 # Downloads
 
-Everything PeckBoard ships is a standalone binary attached to a GitHub
-release, each with a `.sha256` checksum file next to it. There are two release
-streams:
+PeckBoard publishes binaries in three release streams.
 
-- **Server and remote agent** — tags like `0.1.65`, on every release. The
-  links below always fetch the newest one.
+- **Server and remote agent** — tags like `0.1.189`. The latest-release
+  links below follow this stream.
+- **Providers** — tags like `provider-antigravity-0.1.0`. On PeckBoard
+  `0.1.189` or later, open **Plugins → Browse Plugins** to install or update
+  a provider. PeckBoard verifies its signed manifest and binary checksum
+  before activation. See the [provider catalog](https://github.com/PeckBoard/peckboard/blob/provider-catalog/provider-index.json).
 - **Phone and desktop apps** — tags like `mobile-0.1.9`. Direct links below
-  point at the current app release; newer ones appear on the
+  point at the current app release. Newer ones appear on the
   [releases page](https://github.com/PeckBoard/peckboard/releases) under
   `mobile-*` tags.
 
@@ -27,10 +29,10 @@ Download, make it executable, run it — see
 | Linux x86_64         | [peckboard-linux-x86_64](https://github.com/PeckBoard/peckboard/releases/latest/download/peckboard-linux-x86_64)                 | [sha256](https://github.com/PeckBoard/peckboard/releases/latest/download/peckboard-linux-x86_64.sha256)         | Server/CLI, no desktop deps                                 |
 | Linux x86_64 desktop | [peckboard-linux-x86_64-desktop](https://github.com/PeckBoard/peckboard/releases/latest/download/peckboard-linux-x86_64-desktop) | [sha256](https://github.com/PeckBoard/peckboard/releases/latest/download/peckboard-linux-x86_64-desktop.sha256) | Adds `--desktop` native window; needs `libwebkit2gtk-4.1-0` |
 | macOS Apple Silicon  | [peckboard-macos-arm64](https://github.com/PeckBoard/peckboard/releases/latest/download/peckboard-macos-arm64)                   | [sha256](https://github.com/PeckBoard/peckboard/releases/latest/download/peckboard-macos-arm64.sha256)          | Server + desktop window                                     |
-| Windows x86_64       | [peckboard-windows-x86_64.exe](https://github.com/PeckBoard/peckboard/releases/download/0.1.153/peckboard-windows-x86_64.exe)    | [sha256](https://github.com/PeckBoard/peckboard/releases/download/0.1.153/peckboard-windows-x86_64.exe.sha256)  | Server + desktop window (WebView2). Last build: 0.1.153     |
+| Windows x86_64       | [peckboard-windows-x86_64.exe](https://github.com/PeckBoard/peckboard/releases/download/0.1.189/peckboard-windows-x86_64.exe)    | [sha256](https://github.com/PeckBoard/peckboard/releases/download/0.1.189/peckboard-windows-x86_64.exe.sha256)  | Server + desktop window (WebView2). Last build 0.1.189      |
 
 The Windows server build is made on demand rather than with every release:
-the latest Windows build is 0.1.153. The remote agent and the app are built
+the latest Windows build is 0.1.189. The remote agent and the app are built
 for every platform.
 On Linux and macOS, mark the download executable before the first run:
 
@@ -70,8 +72,8 @@ release: **mobile-0.1.9**.
 
 ## Verifying a Download
 
-Every file's `.sha256` holds the expected checksum. Compare it to the file you
-downloaded:
+The server, remote agent, and app downloads listed here come with `.sha256`
+files. Compare the expected checksum to the file you downloaded.
 
 ```bash
 # Linux
