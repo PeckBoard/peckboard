@@ -601,13 +601,26 @@ async fn handle_rpc(
                         "type": "text",
                         "text": serde_json::to_string(&result).unwrap_or_default(),
                     });
-                    let content = match image {
-                        Some((data, mime)) => serde_json::json!([
-                            { "type": "image", "data": data, "mimeType": mime },
+                    let mut content = match image {
+                        Some((data, mime)) => vec![
+                            serde_json::json!({ "type": "image", "data": data, "mimeType": mime }),
                             text_block,
-                        ]),
-                        None => serde_json::json!([text_block]),
+                        ],
+                        None => vec![text_block],
                     };
+                    // A per-turn provider can't take input mid-turn; its tool
+                    // calls are the only channel that reaches it before the
+                    // turn ends. Hand over anything queued meanwhile.
+                    let delivered = state
+                        .session_manager
+                        .take_queued_for_tool_result(&ctx.session_id, &state.db, &state.broadcaster)
+                        .await;
+                    if !delivered.is_empty() {
+                        content.push(serde_json::json!({
+                            "type": "text",
+                            "text": queued_delivery_note(&delivered),
+                        }));
+                    }
                     (
                         StatusCode::OK,
                         rpc_json(JsonRpcResponse::success(
@@ -631,6 +644,17 @@ async fn handle_rpc(
             )),
         ),
     }
+}
+
+/// The note a busy per-turn agent reads in a tool result when messages
+/// arrived for its session while it worked.
+fn queued_delivery_note(messages: &[String]) -> String {
+    format!(
+        "[Peckboard] New message(s) for this session arrived while you were working. \
+         They are delivered here because your turn is still running; read them now \
+         and act on them before you continue:\n\n{}",
+        messages.join("\n\n---\n\n")
+    )
 }
 
 /// Extract bearer token from the Authorization header.

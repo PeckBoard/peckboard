@@ -1496,6 +1496,110 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Hand the queue to a busy per-turn run through the Peckboard tool
+    /// result it is waiting on, and return the delivered texts (FIFO).
+    ///
+    /// A provider without mid-stream injection (Codex, Antigravity, …)
+    /// can't take input once a turn has started, so a message sent while it
+    /// works would otherwise wait for the whole turn — and an agent that
+    /// keeps polling its subagents can keep one turn going for many
+    /// minutes. Its Peckboard tool calls are the one channel that reaches
+    /// it mid-turn, so the caller appends these texts to the tool result.
+    ///
+    /// Delivers nothing — leaving the rows for the turn-end drain — when
+    /// the session lock is busy, no non-injecting run is live, or any row
+    /// carries attachments or a model this run isn't using (only a fresh
+    /// turn can honour those, and skipping one row would break FIFO).
+    /// Each row is deleted before it counts as delivered, so a racing
+    /// "send now" or drain can't deliver it twice.
+    pub async fn take_queued_for_tool_result(
+        &self,
+        session_id: &str,
+        db: &Db,
+        broadcaster: &Arc<Broadcaster>,
+    ) -> Vec<String> {
+        let Some(_lock) = self.try_lock_session(session_id).await else {
+            return Vec::new();
+        };
+        let Some(provider) = self.running_provider(session_id).await else {
+            return Vec::new();
+        };
+        if provider.supports_mid_stream_injection() || self.is_lingering(session_id).await {
+            return Vec::new();
+        }
+        let queued = match db.list_queued_messages(session_id).await {
+            Ok(rows) if !rows.is_empty() => rows,
+            _ => return Vec::new(),
+        };
+        let run_model = self.last_dispatched_turn(session_id).await.map(|t| t.model);
+        let deliverable = queued.iter().all(|row| {
+            let no_attachments = row
+                .attachment_ids
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .is_none_or(|ids| ids.is_empty());
+            no_attachments
+                && row
+                    .model
+                    .as_deref()
+                    .is_none_or(|m| model_fits_run(m, run_model.as_deref(), provider.id()))
+        });
+        if !deliverable {
+            return Vec::new();
+        }
+
+        let mut texts = Vec::with_capacity(queued.len());
+        for row in queued {
+            match db.delete_queued_message_by_id(session_id, row.id).await {
+                Ok(true) => {}
+                // Gone already: a "send now" claimed it first.
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        queued_id = row.id,
+                        "mid-turn delivery: failed to claim queued row: {e}"
+                    );
+                    continue;
+                }
+            }
+            // Same transcript rule as the drain: machine-queued rows get
+            // their `user` event at delivery.
+            if !row.user_event_appended {
+                let user_data = serde_json::json!({ "text": row.text });
+                match db.append_event(session_id, "user", user_data.clone()).await {
+                    Ok(ev) => broadcaster.broadcast(WsEvent {
+                        event_type: "event".into(),
+                        session_id: session_id.to_string(),
+                        data: serde_json::json!({
+                            "id": ev.id,
+                            "seq": ev.seq,
+                            "ts": ev.ts,
+                            "kind": ev.kind,
+                            "data": user_data,
+                        }),
+                    }),
+                    Err(e) => tracing::error!(
+                        session_id = %session_id,
+                        "mid-turn delivery: failed to append user event: {e}"
+                    ),
+                }
+            }
+            broadcaster.broadcast(WsEvent {
+                event_type: "queue".into(),
+                session_id: session_id.to_string(),
+                data: serde_json::json!({ "action": "drained", "id": row.id }),
+            });
+            tracing::info!(
+                session_id = %session_id,
+                queued_id = row.id,
+                "Delivered queued message mid-turn through a tool result"
+            );
+            texts.push(row.text);
+        }
+        texts
+    }
+
     /// Shared delivery tail for `drain_queued` / `force_queued`: append
     /// the `user` event for each row the enqueuer didn't record, merge
     /// the rows (FIFO) into one message, rebuild attachments from their
@@ -1969,6 +2073,22 @@ pub async fn terminate_after_turn_via_registry(registry: &ProviderRegistry, sess
         if let Some(p) = registry.get_provider(&info.id).await {
             p.shutdown_after_turn(session_id).await;
             p.wait_for_termination(session_id).await;
+        }
+    }
+}
+
+/// Whether a queued row's model can ride along in the live run: no model
+/// preference, a placeholder, the run's exact model, or — when the run's
+/// model isn't recorded — the same provider.
+fn model_fits_run(row_model: &str, run_model: Option<&str>, running_provider: &str) -> bool {
+    if crate::provider::is_auto_model(row_model) {
+        return true;
+    }
+    match run_model {
+        Some(run) => run == row_model,
+        None => {
+            let (provider, _) = ProviderRegistry::parse_model_id(row_model, DEFAULT_PROVIDER);
+            provider == running_provider
         }
     }
 }
@@ -2809,5 +2929,112 @@ mod tests {
         })
         .await
         .expect("partial cache must prompt the owner");
+    }
+
+    /// A session `s1` with queued rows `(text, user_event_appended, attachment_ids)`.
+    async fn session_with_queue(rows: &[(&str, bool, Option<&str>)]) -> crate::db::Db {
+        let db = crate::db::Db::in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.create_folder(crate::db::models::NewFolder {
+            id: "f1".into(),
+            name: "f1".into(),
+            path: "/tmp/f1".into(),
+            created_at: now.clone(),
+        })
+        .await
+        .unwrap();
+        db.create_session(crate::db::models::NewSession {
+            id: "s1".into(),
+            name: "s1".into(),
+            folder_id: "f1".into(),
+            created_at: now.clone(),
+            last_activity: now.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (text, appended, attachments) in rows {
+            db.enqueue_message(crate::db::models::NewQueuedMessage {
+                session_id: "s1".into(),
+                text: (*text).into(),
+                queued_at: now.clone(),
+                user_event_appended: *appended,
+                attachment_ids: attachments.map(str::to_string),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn busy_per_turn_run_takes_the_queue_through_a_tool_result() {
+        let m = manager_with(vec![claude_stub(false), mock_stub(true)]).await;
+        let db = session_with_queue(&[("a", true, None), ("b", false, None)]).await;
+        let broadcaster = crate::ws::broadcaster::Broadcaster::new();
+
+        let delivered = m.take_queued_for_tool_result("s1", &db, &broadcaster).await;
+
+        assert_eq!(delivered, vec!["a".to_string(), "b".to_string()]);
+        assert!(db.list_queued_messages("s1").await.unwrap().is_empty());
+        let user_events = db
+            .list_events_by_session("s1", None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "user")
+            .count();
+        assert_eq!(user_events, 1, "only the unrecorded row appends");
+        // Delivered once: a second tool call finds nothing left.
+        assert!(
+            m.take_queued_for_tool_result("s1", &db, &broadcaster)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_result_delivery_leaves_the_queue_when_it_cannot_apply() {
+        let broadcaster = crate::ws::broadcaster::Broadcaster::new();
+        // Claude takes messages mid-stream already.
+        let claude = manager_with(vec![claude_stub(true)]).await;
+        // An idle session gets the normal drain.
+        let idle = manager_with(vec![claude_stub(false), mock_stub(false)]).await;
+        // A busy per-turn run, but a row carries an image only a fresh turn can send.
+        let busy = manager_with(vec![claude_stub(false), mock_stub(true)]).await;
+
+        for (m, rows) in [
+            (&claude, vec![("a", true, None)]),
+            (&idle, vec![("a", true, None)]),
+            (
+                &busy,
+                vec![("a", true, None), ("pic", true, Some("[\"att-1\"]"))],
+            ),
+        ] {
+            let db = session_with_queue(&rows).await;
+            assert!(
+                m.take_queued_for_tool_result("s1", &db, &broadcaster)
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                db.list_queued_messages("s1").await.unwrap().len(),
+                rows.len()
+            );
+        }
+    }
+
+    #[test]
+    fn queued_model_must_match_the_live_run() {
+        assert!(model_fits_run("default", Some("codex:gpt@a"), "codex"));
+        assert!(model_fits_run("codex:gpt@a", Some("codex:gpt@a"), "codex"));
+        assert!(!model_fits_run(
+            "codex:other@a",
+            Some("codex:gpt@a"),
+            "codex"
+        ));
+        assert!(model_fits_run("codex:gpt", None, "codex"));
+        assert!(!model_fits_run("claude:opus", None, "codex"));
     }
 }

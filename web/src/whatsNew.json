@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.190",
+    "date": "2026-12-05",
+    "highlights": [
+      "Messages you send to a busy Codex or Antigravity chat now reach it at its next step, instead of waiting until it finishes the whole task."
+    ]
+  },
+  {
     "version": "0.1.189",
     "date": "2026-12-04",
     "highlights": [

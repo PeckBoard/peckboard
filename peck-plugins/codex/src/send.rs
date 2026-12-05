@@ -107,12 +107,13 @@ pub fn run(payload: &Value) -> Result<(), String> {
         .unwrap_or_default();
     let (image_paths, dropped) = stage_image_attachments(session_id, &attachments);
 
+    let standing = standing_instructions(&system_prompt, wiring.is_some());
     let args = argv::build_cli_args(
         model,
         &prompt,
         conversation_id.as_deref(),
         cfg.get("effort").and_then(|v| v.as_str()),
-        &system_prompt,
+        &standing,
         &image_paths,
         &overrides,
     );
@@ -278,6 +279,30 @@ pub fn run(payload: &Value) -> Result<(), String> {
         for ev in events {
             emit(session_id, &ev)?;
         }
+    }
+}
+
+/// How a `codex exec` turn hears from the rest of Peckboard. One `exec`
+/// can't take input after it starts, so anything sent meanwhile reaches
+/// it only inside a Peckboard tool result or as the next turn — and a
+/// turn spent polling subagents holds every one of those messages back.
+const TURN_RULES: &str = "## Turns in Peckboard\n\
+- Subagent results, background-task completions and new user messages \
+ reach you automatically: as a new message after your turn ends, or \
+ inside a Peckboard tool result while you work. Act on any message a \
+ tool result delivers.\n\
+- Do not poll subagents or background tasks in a loop (repeated \
+ read_worker_session, background_status or sleep calls). Once you are \
+ only waiting on them, end your turn with a short status; their results \
+ will start your next turn.";
+
+/// The session's standing prompt plus [`TURN_RULES`] when Peckboard's MCP
+/// tools are wired in (the rules name them).
+fn standing_instructions(system_prompt: &str, peckboard_tools: bool) -> String {
+    match (system_prompt.trim(), peckboard_tools) {
+        (_, false) => system_prompt.to_string(),
+        ("", true) => TURN_RULES.to_string(),
+        (_, true) => format!("{}\n\n{TURN_RULES}", system_prompt.trim_end()),
     }
 }
 
@@ -535,6 +560,14 @@ fn map_env(v: Option<&Value>) -> std::collections::HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turn_rules_ride_along_only_with_peckboard_tools() {
+        assert_eq!(standing_instructions("Be brief.", false), "Be brief.");
+        let with = standing_instructions("Be brief.\n", true);
+        assert!(with.starts_with("Be brief.\n\n## Turns in Peckboard"));
+        assert!(with.contains("Do not poll subagents"));
+        assert_eq!(standing_instructions("  ", true), TURN_RULES);
+    }
 
     #[test]
     fn failed_exit_classification_matches_the_old_markers() {

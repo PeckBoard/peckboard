@@ -1,6 +1,6 @@
 [package]
 name = "peckboard-codex-plugin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Drives sessions via the OpenAI Codex CLI (`codex exec --json`). Sign in with ChatGPT under Settings → Codex Accounts."
 repository = "https://github.com/PeckBoard/codex"
