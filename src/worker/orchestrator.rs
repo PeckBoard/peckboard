@@ -226,6 +226,9 @@ pub async fn check_and_spawn_workers(state: &Arc<AppState>) {
 
 pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::DateTime<chrono::Utc>) {
     let _gate = SPAWN_GATE.lock().await;
+    // Forget handoff records that ended or expired, for every project
+    // (paused and deleted ones too), before any slot is counted.
+    crate::worker::handoff::prune(&state.session_manager).await;
     let projects = state.db.list_projects().await.unwrap_or_default();
     for project in &projects {
         if project.status != "active" {
@@ -265,10 +268,19 @@ pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::Date
             .await
             .unwrap_or_default();
 
-        // Count currently active workers
+        // Count currently active workers. A card handed on from inside its
+        // implementer's live turn (`complete_step` / `finish_card` /
+        // `wont_do_card`) has no `worker_session_id` for a moment while that
+        // run winds down; its open handoff keeps it counted, once, so a
+        // backlog card cannot take the slot before the reviewer does.
+        let handed_off =
+            crate::worker::handoff::live_card_ids(&state.session_manager, &project.id).await;
         let active_workers = cards
             .iter()
-            .filter(|c| c.worker_session_id.is_some() && c.step != "done" && c.step != "wont_do")
+            .filter(|c| {
+                (c.worker_session_id.is_some() && c.step != "done" && c.step != "wont_do")
+                    || (c.worker_session_id.is_none() && handed_off.contains(&c.id))
+            })
             .count();
 
         // `worker_count` is an i32; a negative value must not cast to a huge
@@ -403,14 +415,36 @@ pub async fn check_and_spawn_workers_at(state: &Arc<AppState>, now: chrono::Date
             if started >= slots {
                 break;
             }
+            // A card whose handoff was counted in `active_workers` already
+            // holds a slot. Starting its next worker (the reviewer, once the
+            // old run is gone) hands that slot over instead of taking the
+            // spare one a second time; this stays correct if the old run
+            // exited after the occupancy snapshot above.
+            let holds_slot = handed_off.contains(&card.id);
             match spawn_worker_for_card(state, project, card).await {
-                Ok(true) => started += 1,
+                Ok(true) => {
+                    if holds_slot {
+                        crate::worker::handoff::release(
+                            state.session_manager.handoff_scope(),
+                            &card.id,
+                        );
+                    } else {
+                        started += 1;
+                    }
+                }
                 Ok(false) => {}
                 // A failed dispatch still used the slot for this tick: it
                 // made a session and counts toward the crash block, and
                 // moving on would do the same for every other card at once.
                 Err(e) => {
-                    started += 1;
+                    if holds_slot {
+                        crate::worker::handoff::release(
+                            state.session_manager.handoff_scope(),
+                            &card.id,
+                        );
+                    } else {
+                        started += 1;
+                    }
                     tracing::error!(
                         project_id = %project.id,
                         card_id = %card.id,
@@ -1255,16 +1289,18 @@ async fn spawn_worker_for_card(
     {
         tracing::warn!(card_id = %card.id, session_id = %session_id, "Failed to record card run: {e}");
     }
-    let dispatched = state
-        .session_manager
-        .send_message_locked(
+    let dispatched = crate::worker::handoff::launching(
+        &card.project_id,
+        &card.id,
+        state.session_manager.send_message_locked(
             &lock,
             crate::provider::message::UserMessage::from_text(prompt),
             &state.db,
             &state.broadcaster,
             config,
-        )
-        .await;
+        ),
+    )
+    .await;
     drop(lock);
     if let Err(e) = dispatched {
         // No agent is running — release the claim so the next tick can

@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.1.191",
+    "date": "2026-12-05",
+    "highlights": [
+      "Cards moving into automatic review keep their worker slot while the implementer finishes, so backlog cards wait their turn."
+    ]
+  },
+  {
     "version": "0.1.190",
     "date": "2026-12-05",
     "highlights": [

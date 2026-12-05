@@ -60,6 +60,32 @@ fn broadcast_card_update(ctx: &ToolCallContext, card: &Card) {
     });
 }
 
+/// Capture the caller's live run as a slot handoff BEFORE a terminal tool
+/// clears the card's `worker_session_id`, so the orchestrator keeps counting
+/// the card until that run ends (see `worker::handoff`). Only a session that
+/// holds the claim opens one. The guard cancels itself when the write fails;
+/// call `keep()` once it went through.
+async fn open_handoff(
+    ctx: &ToolCallContext,
+    card_id: &str,
+) -> crate::worker::handoff::HandoffGuard {
+    // The provider registry names the orchestrator instance the run belongs to.
+    let Some(registry) = ctx.provider_registry.as_ref() else {
+        return crate::worker::handoff::HandoffGuard::none();
+    };
+    match ctx.db.get_card(card_id).await {
+        Ok(Some(card)) if card.worker_session_id.as_deref() == Some(ctx.session_id.as_str()) => {
+            crate::worker::handoff::open(
+                crate::worker::handoff::scope_of(registry),
+                &card.project_id,
+                card_id,
+                &ctx.session_id,
+            )
+        }
+        _ => crate::worker::handoff::HandoffGuard::none(),
+    }
+}
+
 /// Fire-and-forget request to tear down the current worker's underlying
 /// process *after* its in-flight turn finishes. The card has already
 /// been transitioned by the time we get here, so the worker has no more
@@ -340,6 +366,7 @@ impl McpToolRegistry {
         let handoff_for_update = handoff_context.clone();
         let prev_step_cell = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         let prev_step_writer = prev_step_cell.clone();
+        let handoff = open_handoff(ctx, card_id).await;
         let updated = ctx
             .db
             .update_card_atomic(card_id, move |card| {
@@ -390,6 +417,7 @@ impl McpToolRegistry {
             .await?;
 
         let card = updated.ok_or_else(|| anyhow::anyhow!("card not found: {card_id}"))?;
+        handoff.keep();
 
         // Audit/replay event, written only once the move went through: a
         // refused call must leave no intent behind, or `handle_worker_done`
@@ -532,6 +560,7 @@ impl McpToolRegistry {
         let prev_step_writer = prev_step_cell.clone();
         let target_cell = std::sync::Arc::new(std::sync::Mutex::new("done".to_string()));
         let target_writer = target_cell.clone();
+        let handoff = open_handoff(ctx, card_id).await;
         let updated = ctx
             .db
             .update_card_atomic(card_id, move |card| {
@@ -575,6 +604,7 @@ impl McpToolRegistry {
             .await?;
 
         let card = updated.ok_or_else(|| anyhow::anyhow!("card not found: {card_id}"))?;
+        handoff.keep();
 
         // Written only once the move went through (see `complete_step`).
         ctx.db
@@ -691,6 +721,7 @@ impl McpToolRegistry {
         let reason_for_update = reason.clone();
         let prev_step_cell = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         let prev_step_writer = prev_step_cell.clone();
+        let handoff = open_handoff(ctx, card_id).await;
         let updated = ctx
             .db
             .update_card_atomic(card_id, move |card| {
@@ -711,6 +742,7 @@ impl McpToolRegistry {
             .await?;
 
         let card = updated.ok_or_else(|| anyhow::anyhow!("card not found: {card_id}"))?;
+        handoff.keep();
 
         // Written only once the move went through (see `complete_step`).
         ctx.db

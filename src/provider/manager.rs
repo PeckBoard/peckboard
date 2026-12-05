@@ -258,6 +258,12 @@ impl SessionManager {
         }
     }
 
+    /// The `worker::handoff` scope of this manager: its provider registry,
+    /// shared with `AppState`, the MCP tool context and the watchdog's copy.
+    pub(crate) fn handoff_scope(&self) -> crate::worker::handoff::Scope {
+        crate::worker::handoff::scope_of(&self.registry)
+    }
+
     /// Wire the sudo-askpass bridge so dispatched sessions can run
     /// `sudo -A` (masked password dialog in the UI, see `service::askpass`).
     pub fn with_askpass(mut self, askpass: Option<crate::service::askpass::AskpassEnv>) -> Self {
@@ -939,6 +945,7 @@ impl SessionManager {
             }
         };
         let run_id = crate::provider::agent::next_run_id();
+        crate::worker::handoff::on_dispatch(self.handoff_scope(), session_id, run_id);
         let replay = DispatchedTurn {
             text: message.text.clone(),
             attachment_ids: message.attachment_ids.clone(),
@@ -978,6 +985,7 @@ impl SessionManager {
         if let Err(error) = self.send_eligible(eligible, ctx).await {
             crate::service::voice_gate::note_dispatch_failed(session_id, &relays);
             self.last_dispatched.lock().await.remove(session_id);
+            crate::worker::handoff::on_dispatch_failed(self.handoff_scope(), session_id, run_id);
             let message = error.to_string();
             let capacity = crate::provider::rate_limits::is_capacity_failure(&message);
             if capacity
