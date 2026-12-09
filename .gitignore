@@ -24,6 +24,7 @@ peck-plugins/_registry/
 peck-plugins/graphify/
 peck-plugins/pr-review/
 peck-plugins/project-planner/
+peck-plugins/release-testing/
 peck-plugins/session-control/
 peck-plugins/ssh-fleet/
 peck-plugins/ui-gauge/
