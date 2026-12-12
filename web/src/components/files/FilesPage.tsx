@@ -580,6 +580,7 @@ function FilesBrowser({ folderId, onBack }: Props) {
     git,
     onSwitchTree,
     notify,
+    listingOf: (p: string) => listing.dir(p)?.data,
   })
 
   if (folderMissing) {

@@ -1,0 +1,306 @@
+/* ─── Folder file browser: live-update indicator and popover ───
+   Card 7 of `design/file-browser/BUILD-PLAN.md`, ported from the mockup's
+   `.sb-live` / `.live-pop` rules. Classes are `.fbl-` prefixed. The popover
+   portals to <body> (out of `.fb-page`), so it re-declares the surface
+   tokens it uses. Row highlights use card 4's `.fb-item-new`. */
+
+.fbl-pop {
+  --fbl-panel: #ffffff;
+  --fbl-hover: rgba(15, 23, 42, 0.05);
+  --fbl-git-m: #b7791f;
+  --fbl-git-a: #0f9a6a;
+  --fbl-git-c: #c93636;
+}
+:root[data-theme='dark'] .fbl-pop {
+  --fbl-panel: #1a1d27;
+  --fbl-hover: rgba(255, 255, 255, 0.05);
+  --fbl-git-m: #fbbf24;
+  --fbl-git-a: #34d399;
+  --fbl-git-c: #f87171;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']):not([data-theme='dark']) .fbl-pop {
+    --fbl-panel: #1a1d27;
+    --fbl-hover: rgba(255, 255, 255, 0.05);
+    --fbl-git-m: #fbbf24;
+    --fbl-git-a: #34d399;
+    --fbl-git-c: #f87171;
+  }
+}
+
+/* ── Status bar button ── */
+.fbl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  margin-left: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text2);
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  transition:
+    background var(--transition, 0.15s ease),
+    border-color var(--transition, 0.15s ease);
+}
+.fbl-btn:hover {
+  background: var(--fb-hover);
+  color: var(--text);
+}
+.fbl-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+.fbl-btn[aria-expanded='true'] {
+  border-color: var(--accent);
+}
+
+/* ── State dot ── */
+.fbl-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+}
+[data-state='live'] > .fbl-dot,
+.fbl-dot[data-state='live'] {
+  background: var(--success);
+  animation: fbl-pulse 2.4s ease-out infinite;
+}
+[data-state='polling'] > .fbl-dot,
+.fbl-dot[data-state='polling'] {
+  background: var(--warning);
+}
+[data-state='reconnecting'] > .fbl-dot,
+.fbl-dot[data-state='reconnecting'] {
+  background: var(--warning);
+  animation: fbl-blink 1s steps(2) infinite;
+}
+[data-state='paused'] > .fbl-dot,
+.fbl-dot[data-state='paused'] {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--text3);
+}
+[data-state='off'] > .fbl-dot,
+.fbl-dot[data-state='off'] {
+  background: var(--text3);
+}
+@keyframes fbl-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+@keyframes fbl-blink {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+/* ── Popover ── */
+.fbl-pop {
+  position: fixed;
+  z-index: 72;
+  width: 330px;
+  max-width: calc(100vw - 16px);
+  padding: 10px 12px 12px;
+  background: var(--fbl-panel);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-overlay);
+  animation: fbl-in 0.14s ease;
+}
+@keyframes fbl-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.fbl-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fbl-head h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.fbl-grow {
+  flex: 1;
+}
+.fbl-iconbtn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text2);
+  cursor: pointer;
+}
+.fbl-iconbtn:hover {
+  background: var(--fbl-hover);
+  color: var(--text);
+}
+.fbl-iconbtn svg {
+  width: 14px;
+  height: 14px;
+}
+.fbl-reason {
+  margin: 4px 0 10px;
+  font-size: 12px;
+  color: var(--text2);
+}
+.fbl-acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fbl-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.fbl-act:hover {
+  background: var(--surface2);
+  border-color: var(--border-strong);
+}
+.fbl-act:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.fbl-act.fbl-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.fbl-act.fbl-primary:hover {
+  filter: brightness(1.06);
+}
+.fbl-act svg,
+.fbl-ic {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.fbl-ic {
+  fill: currentColor;
+}
+.fbl-h {
+  margin: 14px 0 2px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text3);
+}
+.fbl-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.fbl-log li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.fbl-log li:first-child {
+  border-top: 0;
+}
+.fbl-k {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  font: 700 10px var(--font-mono, ui-monospace, monospace);
+  color: var(--text2);
+  background: var(--fbl-hover);
+  flex: none;
+}
+.fbl-k-A {
+  color: var(--fbl-git-a);
+}
+.fbl-k-M {
+  color: var(--fbl-git-m);
+}
+.fbl-k-D {
+  color: var(--fbl-git-c);
+}
+.fbl-k-G,
+.fbl-k-N {
+  color: var(--accent);
+}
+.fbl-p {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11.5px var(--font-mono, ui-monospace, monospace);
+}
+.fbl-t {
+  color: var(--text3);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.fbl-empty {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--text3);
+}
+
+/* ── Phones ── */
+@media (max-width: 768px) {
+  .fbl-pop {
+    width: auto;
+  }
+  .fbl-btn {
+    height: 28px;
+    padding: 0 11px;
+  }
+  .fbl-act {
+    height: 38px;
+  }
+}
+@media (max-width: 480px) {
+  .fbl-btn .fbl-label {
+    max-width: 9em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fbl-dot,
+  .fbl-pop {
+    animation: none !important;
+  }
+}

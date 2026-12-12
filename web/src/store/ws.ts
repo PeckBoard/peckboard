@@ -11,6 +11,15 @@ import { useMarketplaceStore, type ActivityRow } from './marketplace'
 
 const SEQ_KEY = 'peckboard_last_seq'
 
+/** Topics of the folder file browser's live-update leases. They carry no
+ *  stored chat events, so they are never `resume`d, and their frames are
+ *  re-dispatched as window events for `useLiveListing`. */
+const FILES_LEASE_PREFIX = 'files-lease:'
+
+export function isFilesLeaseTopic(id: unknown): id is string {
+  return typeof id === 'string' && id.startsWith(FILES_LEASE_PREFIX)
+}
+
 type EventListener = (event: Event) => void
 
 function loadLastSeqs(): Record<string, number> {
@@ -44,6 +53,10 @@ interface WsState {
   disconnect: () => void
   subscribe: (sessionId: string) => void
   unsubscribe: (sessionId: string) => void
+  /** Send the `subscribe` frame of a topic this tab already holds again,
+   *  without taking another reference (the file browser's ready-frame
+   *  retry). No-op for a topic nobody holds. */
+  resubscribe: (sessionId: string) => void
   resume: (sessionId: string, lastSeq: number) => void
   /** Replay what was broadcast after an HTTP events snapshot (`snapshotSeq`
    *  = its highest seq, 0 if empty). `subscribe` has no replay, so events
@@ -146,6 +159,7 @@ export const useWsStore = create<WsState>((set, get) => ({
         const { subscribedSessions, lastSeqBySession } = get()
         for (const sid of subscribedSessions) {
           sendJson({ type: 'subscribe', session_id: sid })
+          if (isFilesLeaseTopic(sid)) continue
           // No live seq yet (first connect): catch up from the snapshot the
           // chat already holds, so nothing broadcast before this subscribe
           // registers is lost.
@@ -164,6 +178,18 @@ export const useWsStore = create<WsState>((set, get) => ({
         // deliver. Dropping the subscription too stops the reconnect path
         // from re-requesting a stream we know is refused.
         const sessionId = msg.session_id as string
+        if (isFilesLeaseTopic(sessionId)) {
+          // A refused lease topic (lease expired, or another login's): the
+          // file browser asks for a fresh lease. No chat error state.
+          const { subscribedSessions } = get()
+          if (subscribedSessions.delete(sessionId)) {
+            set({ subscribedSessions: new Set(subscribedSessions) })
+          }
+          window.dispatchEvent(
+            new CustomEvent('peckboard:files-lease-denied', { detail: { session_id: sessionId } }),
+          )
+          return
+        }
         if (sessionId) {
           const { subscribedSessions, deniedSessions } = get()
           subscribedSessions.delete(sessionId)
@@ -189,11 +215,35 @@ export const useWsStore = create<WsState>((set, get) => ({
         const named = msg.session_id as string | undefined
         const targets = named ? [named] : [...subscribedSessions]
         for (const sid of targets) {
+          // Lease topics have no replay log: the file browser reconciles.
+          if (isFilesLeaseTopic(sid)) {
+            window.dispatchEvent(
+              new CustomEvent('peckboard:files-resync', { detail: { session_id: sid } }),
+            )
+            continue
+          }
           sendJson({ type: 'resume', session_id: sid, last_seq: lastSeqBySession[sid] ?? 0 })
         }
+        // A resync named for one lease topic dropped nothing else.
+        if (isFilesLeaseTopic(named)) return
         // Global frames (card updates, announcements) were dropped too and
         // have no replay log — let listeners refetch.
         window.dispatchEvent(new CustomEvent('peckboard:resync', { detail: msg }))
+        return
+      }
+
+      if (msg.type === 'folder-files-changed') {
+        // A live-update lease's change frame (folder file browser).
+        window.dispatchEvent(
+          new CustomEvent('peckboard:folder-files-changed', { detail: msg.data ?? msg.event }),
+        )
+        return
+      }
+      if (msg.type === 'files-lease-ready') {
+        // The server registered this connection's lease subscription.
+        window.dispatchEvent(
+          new CustomEvent('peckboard:files-lease-ready', { detail: msg.data ?? msg.event }),
+        )
         return
       }
 
@@ -602,6 +652,15 @@ export const useWsStore = create<WsState>((set, get) => ({
     subscribedSessions.delete(sessionId)
     set({ subscribedSessions: new Set(subscribedSessions) })
     sendJson({ type: 'unsubscribe', session_id: sessionId })
+  },
+  resubscribe: (sessionId: string) => {
+    if ((subRefCounts.get(sessionId) ?? 0) === 0) return
+    const { subscribedSessions } = get()
+    if (!subscribedSessions.has(sessionId)) {
+      subscribedSessions.add(sessionId)
+      set({ subscribedSessions: new Set(subscribedSessions) })
+    }
+    sendJson({ type: 'subscribe', session_id: sessionId })
   },
   resume: (sessionId: string, lastSeq: number) => {
     sendJson({ type: 'resume', session_id: sessionId, last_seq: lastSeq })
