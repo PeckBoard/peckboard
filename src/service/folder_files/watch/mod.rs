@@ -566,7 +566,9 @@ impl Registry {
     }
 
     /// Re-resolve every directory whose coverage was lost, missing or
-    /// over budget, so the reply's `mode` is the coverage that exists now.
+    /// over budget, or whose kernel watch no longer sits on the directory
+    /// at its leased path, so the reply's `mode` is the coverage that
+    /// exists now.
     fn repair(&mut self, lease_id: &str) {
         let Some(l) = self.leases.get_mut(lease_id) else {
             return;
@@ -575,10 +577,22 @@ impl Registry {
         let mut dirs = std::mem::take(&mut l.dirs);
         let git_broken = l.git.iter().any(|g| !matches!(g.slot, Slot::Covered(_)))
             || (l.git.is_empty() && l.repo.is_some());
+        let mut moved = Vec::new();
         for d in &mut dirs {
-            if !matches!(d.slot, Slot::Covered(_)) {
+            let redo = match d.slot {
+                Slot::Covered(cid) => self.native_moved(cid, &tree, &d.label),
+                _ => true,
+            };
+            if redo {
+                let old = d.slot;
                 d.slot = self.acquire_dir(lease_id, &tree, &d.label);
+                if matches!(old, Slot::Covered(_)) {
+                    moved.push((old, d.label.clone()));
+                }
             }
+        }
+        for (slot, label) in moved {
+            self.release(lease_id, slot, Some(&label));
         }
         let new_git = git_broken.then(|| self.acquire_git(lease_id, &tree));
         let old_git = match (new_git, self.leases.get_mut(lease_id)) {
@@ -590,6 +604,23 @@ impl Registry {
         }
         for g in old_git.into_iter().flatten() {
             self.release(lease_id, g.slot, None);
+        }
+    }
+
+    /// Whether a native cover no longer sits on the directory at the
+    /// leased path. Renaming an ancestor moves the watched directory
+    /// without `IN_MOVE_SELF` on its own watch, so renewal checks the
+    /// identity again. Polled covers re-resolve on every pass already.
+    fn native_moved(&self, cid: u64, tree: &ValidatedTree, label: &str) -> bool {
+        let Some(c) = self.covers.get(&cid) else {
+            return true;
+        };
+        if !matches!(c.kind, CoverKind::Native(_)) {
+            return false;
+        }
+        match tree.folder_dir().resolve(&join_rel(tree.rel(), label)) {
+            Ok(Resolved::Dir(d)) => ident_of(&d) != c.ident,
+            _ => true,
         }
     }
 

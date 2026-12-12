@@ -5,9 +5,10 @@
 //! - `GET /api/folder-files/raw/{grant}` — NO JWT: an opaque in-memory
 //!   media grant (minted by `POST .../grants`) is the credential, so
 //!   `<img>`, `<video>` and downloads work. Range support for seeking.
+//!   `<img>`, `<video>` and downloads work. Range support for seeking.
 //!
-//! `trees` / `changes` (card 2) and `watch` (card 3) answer 501 until their
-//! cards land.
+//! `trees` / `changes` are card 2 (`trees.rs`); the `watch` lease routes
+//! are card 3 (`watch.rs`).
 
 pub mod read;
 pub mod trees;

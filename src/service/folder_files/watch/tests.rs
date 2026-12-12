@@ -534,6 +534,32 @@ async fn folder_files_watch_replaced_directory_is_stale_until_leased_again() {
     assert_eq!(dirs_of(&f), vec!["d"]);
 }
 
+/// Renaming an ancestor of a leased directory moves its watch away with no
+/// `IN_MOVE_SELF`; the next renewal re-resolves the leased path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_files_watch_renewal_follows_an_ancestor_rename() {
+    let mut h = H::new().await;
+    mkdir(&h.p("a/b"));
+    let r = h.lease(None, 1, "", &["a/b"]).await;
+    assert_eq!(r.mode, Mode::Live);
+    let id = r.lease_id.clone();
+    let baseline = h.w().counts();
+    std::fs::rename(h.p("a"), h.p("a-old")).unwrap();
+    mkdir(&h.p("a/b"));
+    h.settle(&id, Duration::from_millis(400)).await;
+    let r2 = h.lease(Some(&id), 1, "", &["a/b"]).await;
+    assert_eq!(r2.mode, Mode::Live);
+    assert_eq!(h.w().counts(), baseline, "old watch released");
+    write(&h.p("a-old/b/old.txt"), "x");
+    assert!(h.frame(&id, NONE).await.is_none(), "moved-away directory");
+    write(&h.p("a/b/new.txt"), "x");
+    let f = h
+        .frame(&id, LIVE)
+        .await
+        .expect("frame from the new directory");
+    assert_eq!(dirs_of(&f), vec!["a/b"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn folder_files_watch_symlink_swap_before_add_watch_is_not_followed() {
     let mut h = H::new().await;
