@@ -315,3 +315,14 @@ SQLite table list, file hashes, PDF thumbnails, changed-line markers in code (pl
 - Added "Check for changes" in the viewer header (not in the plan). It is the manual form of `revalidate()`, useful while live updates are off, and the spec's handle on `revalidate`.
 - PDF: the canvas is drawn on the main thread, because pdf.js 6 renders there unless `rendererSrc` is set. Parsing runs in the worker.
 - MP4 fixture: H.264, 7.6 KB, made with ffmpeg on this box (Playwright's Chromium loads its metadata).
+
+### Review (Card 5)
+
+Reviewer re-ran `PECKBOARD_E2E_PORT_BASE=27340 scripts/e2e-shards.sh 1 e2e/tests/file-browser-viewers.spec.ts` (6 passed, before and after fixes), prettier, eslint and `npx tsc -b` (clean). Checked: `src/security.rs`, `vite.config.ts` and `FilesPage.tsx` untouched; `package.json` adds only `pdfjs-dist`; the pdf.js 6.5.438 bundle has no `eval` / `new Function` path; Markdown links pass react-markdown's `urlTransform`, remote images become links, code/HTML source is fenced text.
+
+Fixed in `5bf4b98f` (`file-browser card 5: review fixes`):
+
+- `ArchiveViewer`: an archive the server cannot list (`entries:[]` with a `note`) showed "0 entries (list cut at 5,000)"; it now shows the note plus Download. Rows are keyed by index, so duplicate entry paths in a zip no longer collide as React keys.
+- `FilePreviewPane`: Copy Path used `navigator.clipboard` directly (silent no-op without it); it now uses the shared `copyText` helper, like the viewer.
+
+Not changed, noted: the preview pane fetches and parses a whole PDF (up to 64 MiB) on a single click to draw page 1; images in the pane have no size cap.
