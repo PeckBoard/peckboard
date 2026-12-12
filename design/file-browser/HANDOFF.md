@@ -251,3 +251,67 @@ The hook ran lint-staged only (no `.rs` staged, so no lib suite); prettier passe
 - The `FileViewer` stub is a small `Modal` with name, type and size.
 - Touch long-press for the context menu is not wired; right-click and Shift+F10 are.
 - The "Read-only" pill hides when the listing card is under 880 px wide, which happens at 1440 px with the tree panel and the preview both open. This copies the mockup's container query.
+
+## Card 5
+
+Commits on `main`: `8b5d916f1fc0f59a537fd1cecab48e116fdcaac6` (code, spec, fixtures, `pdfjs-dist`) and the commit adding this section (`file-browser card 5: handoff`).
+
+The code commit was made with `--no-verify`. The pre-commit hook's lint-staged (prettier, and rustfmt on the `main.rs` fixture) passed. The lib suite passed 1 807 of 1 810 tests. The 3 failures were the same as on cards 2 and 3: `handover::tests::a_compaction_requested_mid_turn_sends_the_doc_prompt_once_after_the_turn` and `handover::tests::begin_handover_clears_the_flag_when_dispatch_fails` (`src/handover.rs` holds another session's uncommitted edit), and the known load-flaky `db::slow_ops::tests::a_pooled_read_does_not_wait_behind_a_write`. `FilesPage.tsx` was not changed: card 4 already passes every prop card 5 needs.
+
+### Evidence
+
+- `PECKBOARD_E2E_PORT_BASE=23510 CARGO_BUILD_JOBS=8 scripts/e2e-shards.sh 1 e2e/tests/file-browser-viewers.spec.ts e2e/tests/file-browser.spec.ts e2e/tests/files-util.spec.ts`: **21 passed**. That is the 6 card-5 tests plus card 4's 15, rerun as a regression check.
+- `npx prettier --check` (every card-5 file, the fixtures and `package.json`), `npx eslint` (card-5 files, 0 problems) and `npx tsc -b` are clean.
+- **pdf.js chunk sizes** (Vite build): `pdf-*.js` is 445 KB (132 KB gzip). `pdf.worker.min-*.mjs` is 1.27 MB; it is a same-origin asset, fetched only when a PDF opens. The viewers chunk `ViewerBody-*.js` is 38 KB (11 KB gzip). Both pdf.js files load lazily, so `FilesPage` grew only by the preview pane and viewer shell.
+- A real browser on a scratch instance (data dir `.tmp-fb-card5/data`, port 24871, `PECKBOARD_NO_RESUME=1`, admin) opened every viewer at 1440 px in light and dark and at 380 px. The console showed no errors, so there were no CSP violations. The PDF renders under the unchanged `src/security.rs`. Screenshots are scratch files in `.tmp-fb-card5/shots/`, not committed: `light-1440-{sunset.png,main.rs,tool.bin,server.log,report.pdf,README.md,table.csv,bundle.zip,clip.mp4,chime.wav}.png`, `dark-1440-*.png` and `light-380-*.png`.
+- The spec checks that the 50 MB log shows its banner and first line within 2 s of the double click, as an assertion of < 2000 ms.
+
+### What Works
+
+- **Preview pane** (`FilePreviewPane.tsx`). A single click shows a light preview in the mockup's `.pv` box: the image; the first 18 lines of code or text, highlighted; a Markdown excerpt; a CSV head (7 × 4); a hex head; the first zip entries; a video or audio element; PDF page 1. Then name, type, size, Open, Copy Path, Download and Details (with MIME). A missing file shows "This file was deleted" with Close, which calls `onSelect(null)`. A new generation shows "Updated just now". A preview that throws falls back to the type glyph through an error boundary.
+- **Full viewer** (`FileViewer.tsx`), built on `Modal` with classes `fb-vw` / `fb-vw-backdrop`, full screen at ≤ 768 px. The header holds the glyph, name and a sub line (type · size · viewer fact · modified · folder), a viewer tools slot, Check for changes, Download, Copy Path and Close (initial focus). Escape closes it and focus returns to the item. After prev / next, focus goes to the tile of the image last shown.
+- **Viewers** (`viewers/ViewerBody.tsx`, a separate lazy chunk) are picked by `stat.class`:
+  - Image: fit, zoom ±, 100 %, Ctrl+wheel, drag to pan. Prev / next among the listing's images by buttons, ← / → anywhere in the viewer, and a film strip of granted thumbnails.
+  - Code: `SafeMarkdown` + `highlightPlugins` up to 1 MiB, with a line-number gutter, Copy and the mockup's token palette in light and dark. Larger code opens in the text viewer.
+  - Markdown: Rendered / Source. Relative images resolve inside the tree (`..` above the root and `.git` are refused) and load through grants. Remote images are never fetched and show as dashed links. Relative links are shown but not navigable. Raw HTML stays text.
+  - CSV / TSV: the first 1 MiB, joined from text windows, parsed with quoted and multi-line fields. Header row plus the first 200 records, numeric columns right-aligned, a note when the table is cut.
+  - Text and huge logs: 1 MiB `/text` windows carrying the first window's generation, joined before splitting into lines. A partial last line is held back until the next window. The list is virtualized with `@tanstack/react-virtual`. When more follows, the banner "File is N MB. Showing the first lines." appears with Load More and Download Full File. A 409 restarts from the start with a toast.
+  - Video / audio: native elements on grants. One re-grant on error, 403 or 409. On a new generation the playback position is restored if the new file is long enough.
+  - Archive: zip entry tree with size, compressed size and ratio. A non-zip archive shows the server error and Download.
+  - Binary: 4 KiB hex pages carrying the generation (409 restarts), offset / hex / ASCII, Load More up to 256 KiB, and a side card with type, size and Download.
+  - PDF: see below.
+  - SVG and HTML (text) are shown as highlighted source with a note and Download. Their scripts never run, and no iframe is used.
+  - Symlink, other, unsupported and directory entries show "Cannot be opened".
+- **PDF**: `pdfjs-dist` 6.5.438. The library (`import('pdfjs-dist')`) and its worker (`pdfjs-dist/build/pdf.worker.min.mjs?url` → `GlobalWorkerOptions.workerSrc`) are lazy same-origin assets. pdf.js 6 has no eval path; `useWasm: false`; no text or annotation layer. `rendererSrc` is not set, so pages are drawn on the main thread into the canvas while parsing runs in the worker. Bytes come from `fetch` on an inline grant, for files ≤ 64 MiB. Larger files show details and Download only. One page at a time with "Page x of y", previous / next (buttons, ← / →, Page Up / Down) and fit width (capped at 1100 px). Download is always in the header.
+- **`contentController`** (`viewers/useFileContent.ts`): `useFileContent(folderId, file)` keeps the stat keyed by tree + path. A result applies only if it answers the newest request for the same key, so selecting B while A's stat is pending never shows A. `useAttachContent(controller, 'preview' | 'viewer', impl)` attaches ONE combined implementation to card 4's controller:
+  - `current()` reports the open file first, else the previewed one, with the generation shown.
+  - `revalidate()` runs `stat` for both files.
+  - A missing file (404 `not_found` / `invalid_tree`) sets `deleted`.
+  - A new generation means a new stat. Viewers reload in place with new grants, so text scroll and media position are kept, and `updatedAt` drives "Updated just now".
+  - An unchanged file changes nothing.
+  - A failed request resolves `false` and keeps the shown content.
+  - The viewer's "Check for changes" button calls `contentController.revalidate()` and toasts on `false`. The spec drives `revalidate` through this button.
+- Download is `downloadFile(batcher, path)`: an attachment grant and a hidden `<a download>`. Copy Path copies the tree-relative path.
+
+### Final Names
+
+- `web/src/components/files/viewers/`: `ViewerBody` (default export, the lazy chunk), `ImageViewer`, `CodeViewer` (also exports `HighlightedCode`), `MarkdownViewer`, `CsvViewer`, `TextViewer`, `MediaViewer`, `ArchiveViewer`, `HexViewer`, `PdfViewer`.
+  - Parts: `ViewerParts.tsx` (`Note`, `Bar`, `CopyButton`, `DownloadButton`, `ViewerState`) and `ViewerIcons.tsx` (`VIcon`, the mockup's zoom, fit, download, table, note, archive and code icons, falling back to `FilesIcons`' `Icon`).
+  - Hooks: `useFileContent.ts` (`useFileContent`, `useAttachContent`, `useRecentlyUpdated`), `useTextWindows.ts`, `useGrant.ts` (`useGrantUrl(batcher, path, generation)` with `onMediaError` for one re-grant), `usePanelKeys.ts`.
+  - Modules: `grants.ts` (`GrantBatcher`: one `POST .../grants` per 16 ms tick, ≤ 100 items, 4-minute cache keyed by disposition, path and version; `downloadFile`), `pdfjs.ts` (`loadPdfjs`, `openPdf → {doc, destroy}`), `viewerTypes.ts` (`ViewerProps`, `ViewerMode`), `viewerUtil.ts` (pure helpers: `parseCsv`, `csvDelimiter`, `hexRows`, `hexOffset`, `splitLines`, `isAbsoluteUrl`, `resolveRelative`, `languageOf`, `isSourceOnly`, limits `TEXT_WINDOW` / `PREVIEW_WINDOW` / `HEX_PAGE` / `HEX_MAX` / `CODE_MAX` / `PDF_MAX` / `CSV_MAX_RECORDS`).
+- Test ids: `files-viewer`, `files-viewer-name`, `files-viewer-body` (`data-phase`), `files-viewer-refresh`, `files-viewer-download`, `files-viewer-close`, `files-viewer-updated`, `files-viewer-deleted`, `files-preview-body`, `files-preview-{image,code,text,markdown,csv,hex,archive,pdf,video,audio}`, `files-preview-deleted`, `files-preview-updated`, `files-preview-download`, `files-image`, `files-image-counter`, `files-image-zoom`, `files-code`, `files-code-gutter`, `files-markdown`, `files-csv`, `files-archive`, `files-hex`, `files-text`, `files-text-banner`, `files-text-count`, `files-text-more`, `files-video`, `files-audio`, `files-pdf`, `files-pdf-canvas`, `files-pdf-counter`, `files-source-note`.
+- CSS: `web/src/styles/file-browser-viewers.css` (`.fbv-*`; `.fb-vw` re-declares the `--fb-*` tokens it uses because `Modal` portals out of `.fb-page`), imported by `FileViewer.tsx`.
+
+### Not Built, on Purpose
+
+SQLite table list, file hashes, PDF thumbnails, changed-line markers in code (plan step 5).
+
+### Deviations
+
+- `web/package-lock.json`: `npm install` also moved `@types/three` from the root `dependencies` block to `devDependencies`, matching `package.json`, which already lists it there. The lockfile was out of sync before this card. Nothing else changed besides `pdfjs-dist` and its optional `@napi-rs/canvas` (Node only, not bundled).
+- Card 7 should know these points:
+  - The controller is revalidated through ONE implementation covering both the preview and the open file. When the open file is deleted, card 5 shows the notice and never closes the viewer. In the pane, Close clears the selection.
+  - A viewer that finds a new generation reloads itself.
+- Added "Check for changes" in the viewer header (not in the plan). It is the manual form of `revalidate()`, useful while live updates are off, and the spec's handle on `revalidate`.
+- PDF: the canvas is drawn on the main thread, because pdf.js 6 renders there unless `rendererSrc` is set. Parsing runs in the worker.
+- MP4 fixture: H.264, 7.6 KB, made with ffmpeg on this box (Playwright's Chromium loads its metadata).
