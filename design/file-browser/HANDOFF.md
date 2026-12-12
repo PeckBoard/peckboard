@@ -192,3 +192,62 @@ Client rule: if the ready frame's `seq` is greater than the `seq` from the last 
 ### Review Fix
 
 `44164941ece5b76937e0a402663751407cf231c2` (review): renaming an ancestor of a leased directory moves the watched directory and its own watch gets no `IN_MOVE_SELF` event. Each renewal (equal `epoch`) now re-resolves every natively watched label and moves the watch when `(dev, ino)` has changed. No frame is sent for that case, so a client that keeps a deep directory open catches up at its next renewal (at most 30 s). Test: `folder_files_watch_renewal_follows_an_ancestor_rename`.
+
+## Card 4
+
+Commits on `main`: `7dd08df92462ab5b6e7a546b88eb686be42e67f7` (code and specs) and the commit adding this section (`file-browser card 4: handoff`).
+
+The hook ran lint-staged only (no `.rs` staged, so no lib suite); prettier passed on all 29 files. `web/src/App.tsx` holds another session's large uncommitted refactor: only card 4's six hunks were staged (a blob built from `HEAD` plus those hunks, `git update-index --cacheinfo`). The staged diff and `git show HEAD -- web/src/App.tsx` were read before and after: only card 4's hunks.
+
+**Not committed: `docs/agent-guides/frontend.md`.** The whole `docs/agent-guides/` directory is untracked on `main`; another session created it and has not committed it. Card 4's paragraph is on disk, inside the bullet on `List` ("Deliberate exception — the folder file browser's grid and list"). It must go in with whichever commit first adds that directory. The coordinator could not be messaged from the worker tools; card 8 should check this.
+
+### Evidence
+
+- `PECKBOARD_E2E_PORT_BASE=23470 CARGO_BUILD_JOBS=8 scripts/e2e-shards.sh 1 e2e/tests/files-util.spec.ts e2e/tests/file-browser.spec.ts`: **15 passed** (5 browser tests, 10 pure tests).
+- `npx prettier --check` (all touched files), `npx eslint` (0 errors; 2 warnings `react-hooks/incompatible-library` on `useVirtualizer`, which come from TanStack Virtual's API itself), `npx tsc -b`: clean.
+- Real browser on a scratch instance (data dir `.tmp-fb-card4/data`, port 24358, `PECKBOARD_NO_RESUME=1`, admin): Folders → ⋯ → Files, grid with thumbnail, list view with selection and preview, search, 380 px grid (3 columns) and folder sheet, dark and light. Screenshots: `.tmp-fb-card4/files-1440-light.png`, `files-1440-dark.png`, `files-1440-dark-docs-list.png`, `files-1440-search.png`, `files-380-light.png`, `files-380-sheet.png` (scratch, not committed).
+
+### What Works
+
+- Route `/folders/<id>/files[/<dir…>]`: `'files'` in `SessionSub`, `parseRoute`, `buildPath` and a lazy `FilesPage` render branch in `App.tsx`. "Files" in the folder ⋯ menu (after Repos) for admins only (`ManageFoldersModal.tsx`, prop `onOpenFiles`).
+- `useFilesRoute(folderId)` owns the directory (one URL segment per path component), `?worktree=`, `?q=` and `?view=` (`images`; `changed` / `compare` are reserved for card 6). It does its own `pushState` / `replaceState` / `popstate` handling. Each entry carries `history.state.fbIdx`, which drives the header's Back / Forward buttons without leaving the page.
+- Header: ‹ Folders, panel toggle, worktree switcher slot, Back / Forward / Up, a typeable breadcrumb (click the empty part of the bar; `..` and `.git` are refused) with a chevron `MenuButton` of subfolders after every segment, and search (`/` focuses it). Command bar: Open, Copy Path, Sort (`MenuButton`), Grid / List, Compare slot, Read-only pill, Hidden files, Preview. Like the mockup's container queries, the pill and the two toggle labels hide when the listing card is narrower than 880 px.
+- Tree panel: Quick Access (Home, Images, plus a git slot) and a lazily loaded folder tree whose ancestors expand automatically. It is collapsible on desktop, resizable 168-340 px (pointer, arrow keys, Home / End) and a slide-over sheet at ≤ 768 px. Width and collapse are persisted.
+- Grid (folders and files groups) and list (sortable Name / Modified / Type / Size, location column in results) are virtualized with `@tanstack/react-virtual`. Git markers from `Entry.git` are rendered by card 4: letter badges M / A / U / R / C, and a dot for `changed` folders.
+- States: loading skeleton, empty folder, only-hidden folder, no search results (Clear Search, Include Hidden Files, Refresh), no images, truncated listing note, error with Retry, `invalid_tree` ("Worktree Not Found" → folder root), folder not found, "Admins Only" (no file API call), platform not supported (501 `unsupported_platform`). Symlink, other and unsupported rows show their reason and only toast when opened.
+- Search and Images (`search?class=image`) show "Results don't update live" with Refresh.
+- Thumbnails: grants are batch-requested (≤ 100, one 30 ms debounce) for mounted image tiles of ≤ 5 MiB. Each grant is keyed by tree, path, mtime and size. One re-grant is made on `<img>` error, then the type icon is shown.
+- Per-slot ordering (`SlotOrder` in `filesUtil.ts`): every directory slot (key = tree + path), the search slot and each grant key has its own counter. An answer applies only if it is the newest for that slot and the tree is unchanged. A tree switch cancels all slots and clears the cache.
+- `not_found` on the current directory moves to its parent with a toast (repeated until a directory exists); on the root it shows "Folder Not Found"; on an expanded tree directory it collapses it. `invalid_tree` calls `git.onTreeInvalid()`.
+- Keyboard: a document listener acts only when focus is inside `.fb-page`, and skips inputs, `.modal-backdrop`, `.terminal-pane` and any modifier. Arrows, Home, End and Enter act inside the listing; Backspace (up), `/` and Escape act anywhere on the page. None of `n`, `t`, `g`, `?`, Ctrl/Cmd+K, Alt+arrows or F-keys is used. Shift+F10 / right-click opens a context menu (Open, Copy Path, Show in Folder for results) through `useContextMenu`.
+- Phones: one tap opens, the preview starts closed (bottom sheet when on), the grid has 3 columns, and the tree is a sheet with a scrim.
+
+### Final Slot Props and Handoff Operations (`web/src/components/files/types.ts`)
+
+`FilesSlotProps` (every slot): `folderId`, `folderName`, `tree`, `directory`, `selection: FilesSelection | null` (`{tree, path, entry}`), `onNavigate(dir, {select?, replace?})`, `onSelect(path | null)`, `onSwitchTree(tree, {dir?, replace?})`, `refetchDirectory(path): Promise<boolean>`, `refetchAll(): Promise<boolean>`, `shownDirectories(): string[]`, `notify(message)`.
+
+- `FilePreviewPaneProps` = slot props + `onOpen()`, `onClose()`, `contentController`. Rendered only while the preview is on.
+- `FileViewerProps` = slot props + `file: FilesSelection | null`, `onClose()`, `onOpenFile(file)`, `siblings: FilesSelection[]` (openable files in display order), `contentController`. Always rendered; `file === null` means closed.
+- `WorktreeSwitcherProps`, `WorktreeBannerProps` = slot props + `git: GitState`.
+- `ChangedViewProps` = slot props + `git`, `section: 'changed' | 'compare'`, `onShowSection(section | null)`, `onOpenFile(file)`. Rendered in place of the listing when `?view=changed|compare`.
+- `GitSlotProps` = slot props + `git`, `section`, `onShowSection`. Used by the named exports `ChangedQuickAccess` (tree panel Quick Access), `CompareWithMainButton` (command bar) and `GitStatusSummary` (status bar) from `ChangedView.tsx`. All are stubs that render nothing.
+- `LiveIndicatorProps` = `{ live: LiveListing, refetchAll }` (status bar).
+- `useGitState({folderId, tree, onSwitchTree, notify}): GitState` = `{ trees: TreesResponse | null, refresh(): Promise<boolean>, mainTreeOf(tree): string | null, onTreeInvalid(): void }`. The stub returns `null`, a `refresh` that resolves `true`, `null` and a no-op.
+- `useLiveListing({folderId, tree, enabled, refetchAll, refetchDirectory, shownDirectories, contentController, git, onSwitchTree, notify}): LiveListing` = `{ state: 'live'|'polling'|'off'|'reconnecting'|'paused'|null, reason?, paused, pause(), resume(), recent: LiveChange[], highlighted: ReadonlySet<string> }`. Rows whose id is in `highlighted` get `.fb-item-new` (a short flash). The stub returns `state: null`.
+- `contentController` is created by `createContentController()`: `{ current(): {tree, path, generation} | null, revalidate(): Promise<boolean>, attach(impl): () => void }`. With nothing attached it reports `null` and resolves `true`. Card 5 calls `attach({current, revalidate})` from the preview pane / viewer, and the most recently attached implementation wins.
+- `refetchAll()` reloads the current directory and every visible expanded tree-panel directory (through the slot ordering). It resolves `true` only if all of them succeeded.
+- `shownDirectories()` returns the current directory, then the parents of the selected and the open file, then the visible expanded directories; de-duplicated, at most 64, oldest expanded dropped first.
+- Row ids: `listingRowId(tree, dir, key)` and `searchRowId(tree, path)` in `filesUtil.ts`.
+
+`web/src/lib/folderFiles.ts` holds the types and fetchers for every route: `listDirectory`, `statEntry`, `readText`, `readHex`, `listArchive`, `searchFiles`, `requestGrants`, `listTrees`, `listChanges`, `postLease`, `deleteLease`, plus `leaseTopic`, `FilesApiError {status, code}`, `isFilesError`, `isGrantOk`, and the frame types `FilesChangedFrame` and `LeaseReadyFrame`.
+
+### Deviations From the Plan / Mockup
+
+- Extra card-4 files beyond the Owns list: `FilesIcons.tsx` (the mockup's stroke icons and file / folder glyphs; the app has no icon library) and `itemsView.ts` (helpers and hooks shared by grid and list, kept out of component files for Fast Refresh). The thumbnail logic (`useThumbnails`) lives in `useListing.ts`.
+- `ChangedView.tsx` also exports `ChangedQuickAccess`, `CompareWithMainButton` and `GitStatusSummary` stubs. These give card 6 the Quick Access row, the command-bar button and the status text without touching card-4 files. Git markers on rows are rendered by card 4 from `Entry.git`; card 6 may restyle them in its own CSS.
+- `?view=` names a section (`images`, later `changed` / `compare`). Grid / List, hidden files, sort, preview and the tree width are browser preferences (`peckboard_files_prefs`), not URL state.
+- Search covers the whole tree (as the server does); results show each file's folder. With `?view=images` a name search is limited to images.
+- The folder tile's sub line shows the modified time (the listing has no child count). There is no storage card under the tree. "Recent" is not built, as the plan says.
+- The `FileViewer` stub is a small `Modal` with name, type and size.
+- Touch long-press for the context menu is not wired; right-click and Shift+F10 are.
+- The "Read-only" pill hides when the listing card is under 880 px wide, which happens at 1440 px with the tree panel and the preview both open. This copies the mockup's container query.
