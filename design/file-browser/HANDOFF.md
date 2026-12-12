@@ -381,3 +381,88 @@ Commits on `main`: `0eaf9fd9a68c7bf2244439e38c4ddbfbfba246e4` (code, CSS, spec) 
 - `git.refresh()` also reloads an open Changed / Compare list, so a reconcile covers the compare view.
 - `onTreeInvalid()` is idempotent per tree while running; call it on every `invalid_tree`.
 - The switcher keeps its own open state and active row by key, so a `trees` update while it is open does not close it or move the cursor.
+
+## Card 7
+
+Commits on `main`: `4d66deb63c1e508c9d8baebdd0a5c7d9041fa65e` (code, CSS, spec) and the commit adding this section (`file-browser card 7: handoff`). The hook ran lint-staged only (no `.rs` staged); prettier passed on all 6 files. `web/src/store/ws.ts` had no other session's edits, so it was staged whole; `git show HEAD -- web/src/components/files/FilesPage.tsx` holds only the one props line.
+
+### Evidence
+
+- `PECKBOARD_E2E_PORT_BASE=24730 CARGO_BUILD_JOBS=8 scripts/e2e-shards.sh 1 e2e/tests/file-browser-live.spec.ts e2e/tests/file-browser.spec.ts e2e/tests/file-browser-viewers.spec.ts e2e/tests/file-browser-worktrees.spec.ts e2e/tests/files-util.spec.ts`: **36 passed**. That is card 7's 12 tests plus the 24 tests of cards 4-6, run as a regression check. The first run of card 7's spec alone also passed 12 of 12.
+- **Latency** (from the disk write returning to the DOM change, polled every animation frame, 5 runs each; final combined run):
+
+  | Change                         | Min (ms) | Median (ms) | Max (ms) |
+  | ------------------------------ | -------- | ----------- | -------- |
+  | Create (row appears)           | 259      | 264         | 270      |
+  | Append (size text changes)     | 263      | 269         | 275      |
+  | Delete (row gone)              | 260      | 281         | 284      |
+  | Rename (old gone, new present) | 264      | 271         | 284      |
+  | Write right after Live         | 263      |             |          |
+
+  The earlier standalone run gave medians of 265 / 270 / 272 / 266 ms. No run came near 2 s, so the one-rerun rule was never used. The server's 250 ms quiet window accounts for most of each figure.
+
+- `npx prettier --check`, `npx eslint` (card 7's files, 0 problems) and `npx tsc -b` are clean. The spec was also type-checked with `tsc --ignoreConfig --strict`.
+- Real browser on a scratch instance: data dir `.tmp-fb-card7/data`, port 25917, `PECKBOARD_NO_RESUME=1`, admin. The demo folder `.tmp-fb-card7/demo` holds a repo plus a linked worktree.
+  - Peckboard browser tools: in `src/` at 1440 px, a file was created, `main.rs` was appended to and `lib.rs` was deleted on disk. All three showed in under 1 s: a highlighted row with `U`, the new size with `M`, and the row removed. The popover log showed A / M / D.
+  - Pause froze the listing ("Paused · changes waiting"). "Resume and Apply" applied the waiting changes once.
+  - Checked the 380 px popover sheet.
+  - Screenshots in `.tmp-fb-card7/shots/` (scratch, not committed) were made by `.tmp-fb-card7/shots.mjs`: `1-before-1440-light`, `2-after-create-1440-light` (295 ms), `3-after-append-1440-light`, `4-after-delete-popover-1440-light` (290 ms), `5-popover-1440-dark`, `6-paused-waiting-1440-dark`, `7-after-create-380-light`, `8-popover-380-light`. They were also shared in the card's chat.
+
+### What Works
+
+- **`ws.ts`**:
+  - Frames re-dispatched as window events: `folder-files-changed` → `peckboard:folder-files-changed`, `files-lease-ready` → `peckboard:files-lease-ready` (detail = frame `data`).
+  - Resume exclusions: `files-lease:` topics are never `resume`d, either on reconnect or on `resync`.
+  - Lease resync: a `resync` naming a lease topic → `peckboard:files-resync {session_id}`, and the global `peckboard:resync` is not dispatched. A global resync dispatches `peckboard:files-resync` for every held lease topic, plus the usual global event.
+  - Refused subscribe: `subscribe_denied` for a lease topic → `peckboard:files-lease-denied`, with no chat `deniedSessions` entry.
+  - New store method `resubscribe(id)`: resends the `subscribe` frame without taking a reference (review-7 note 3). New export `isFilesLeaseTopic`.
+- **`useLiveListing.ts`** (`LiveEngine` class plus the hook):
+  - **Lease requests**: serialized, tagged with a request number, and taken only from the latest request. `epoch` starts at 1 and grows when the tree or the sorted directory set changes.
+  - **Sequence** (on mount, visible, reconnect, tree switch): POST → subscribe → ready barrier → reconcile → POST.
+    - The barrier waits 5 s, then resubscribes without a second reference, and repeats.
+    - On a refused subscribe it requests a fresh lease.
+  - **Adoption**: the first reply and any `reset` reply are adopted. The old topic is unsubscribed, the new one subscribed, the watermark goes to 0, and the barrier and reconcile run again.
+  - **Renewal** every 30 s calls `git.refresh()`, except while paused. Hidden, disabled and unmount release the lease (unsubscribe plus `DELETE`, keepalive).
+  - **Reconcile**: `refetchAll()`, `contentController.revalidate()` and `git.refresh()` run in parallel.
+    - The watermark moves only when all three succeed.
+    - Failure → `reconnecting`, retried at the next renewal.
+    - Passes and frame applications share one serial chain. Frames that arrive during a pass, or before the ready frame, are kept and applied afterwards in `seq` order.
+    - A pass or frame from an older lifetime, lease or epoch publishes nothing. A pass that only lost its epoch to navigation reruns, at most 3 times.
+  - **Frames**:
+    - An older epoch, another lease or `seq` ≤ watermark is ignored. A gap, `stale` or a lease resync → reconcile, then renew.
+    - A contiguous frame refetches each shown directory it names once. On `git:true` it refetches every shown directory plus `git.refresh()`. The previewed or open file is revalidated when a shown directory is named.
+    - The watermark moves only after these refetches succeed.
+    - `count > 10` → one toast "N files changed in “dir”" and no row highlight.
+    - `tree_gone` → `git.onTreeInvalid()` regardless of `seq`, held while paused and processed first on Resume (review-7 note 2). A 404 `invalid_tree` from `watch` → `onTreeInvalid()`, never retried.
+  - **New and changed rows**: compared with the listing shown before the refetch. They get `.fb-item-new` for 2.4 s (skipped under reduced motion or for more than 10 rows) and an entry in the last five changes.
+  - **Pause**: frames, replies, resyncs and reconnects only set `dirty` and the pending target. Resume runs one reconcile.
+- **`LiveIndicator.tsx`**: status-bar pill with `data-state` `live` / `polling` / `off` / `reconnecting` / `paused` (the mockup's dot animations), labelled "· changes waiting" when paused and dirty.
+  - The popover is portalled to `<body>`, right-aligned above the pill, and a full-width sheet at ≤ 768 px. It shows the state title, the reason (the server's for polling / off, a client sentence for reconnecting), Pause / Resume ("Resume and Apply" when dirty), Refresh in `off`, and the last five changes (A / M / D / Git badges, relative times).
+  - Escape closes it and refocuses the pill. An outside click closes it.
+
+### Final Names
+
+- `useLiveListing.ts` exports:
+  - Hook and engine constants: `useLiveListing(opts: LiveListingOptions): LiveListingView`, `RENEW_MS` (30 000), `READY_TIMEOUT_MS` (5 000).
+  - Types: `LiveListingOptions` (= `UseLiveListingOptions` + optional `listingOf(dir)`), `LiveListingView` (= `LiveListing` + `waiting`, `leaseId`, `epoch`, `watermark`), `LiveChangeDetail` (`LiveChange` + `kind: 'A'|'M'|'D'|'G'|'N'`).
+- Window events: `peckboard:folder-files-changed`, `peckboard:files-lease-ready`, `peckboard:files-lease-denied`, `peckboard:files-resync`.
+- Test ids:
+  - Indicator: `files-live`, with `data-state`, `data-lease-id`, `data-epoch` and `data-watermark`. The spec reads these to build synthetic frames.
+  - Popover: `files-live-popover`, `files-live-reason`, `files-live-toggle`, `files-live-refresh`, `files-live-log`.
+- CSS: `web/src/styles/file-browser-live.css` (`.fbl-*`), imported by `LiveIndicator.tsx`. The popover re-declares `--fbl-*` surface tokens.
+
+### Deviations
+
+- `FilesPage.tsx`: one added props line, `listingOf: (p) => listing.dir(p)?.data`, passed to `useLiveListing`. It is used to tell new and changed rows apart. `UseLiveListingOptions` in `types.ts` (card 4) is unchanged; card 7 extends it in its own file.
+- After a renewal that added directories (navigation, expanding a tree folder), those directories are refetched once. This covers a change between their listing and their watch registration; the plan does not mention it.
+- A contiguous frame naming a shown directory also starts a non-blocking `git.refresh()`, so the switcher and status-bar counts follow working-tree edits. Only `git:true` frames count it toward the frame's success.
+- Reconcile passes (mount, Resume, reconnect) also log their changes in the popover; rows are highlighted only when there are 10 or fewer.
+- A lease request that fails before any lease is ready (network or 500) is retried after 5 s instead of waiting 30 s.
+- Spec mechanics:
+  - "Blocked dispatch" uses `page.routeWebSocket`, which holds or drops server frames by type.
+  - Renewals are driven with `page.clock.install()` plus `fastForward(31_000)`.
+  - While the viewer modal covers the status bar, Pause / Resume is clicked through the DOM.
+  - Reset adoption is mocked by stripping `lease_id` from the real request (so the new lease is real) and adding `reset:true` to the reply.
+- The lost removal frame (review-7 note 1) is covered in the same spec test as the released frame: frames are held, then dropped, and the next renewal's 404 `invalid_tree` drives the fallback.
+- Not covered by this card: the real forced-polling path (card 8 checks it, per the plan), and a WebSocket reconnect in e2e. The reconnect path is the same sequence code as mount; it was not forced in a test.
+- The scratch instance on port 25917 (`.tmp-fb-card7/`) is still running for the reviewer. Stop it by matching `--data-dir /home/infra/peckboard/.tmp-fb-card7/data`.
