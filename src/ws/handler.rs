@@ -14,6 +14,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Duration, timeout};
 
 use crate::auth::token::validate_token;
+use crate::service::folder_files::watch as folder_watch;
 use crate::state::AppState;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -141,6 +142,47 @@ async fn may_stream_session(
         }
     }
 }
+/// [`may_stream_session`] with the file browser's lease topics checked
+/// first, before the general admin rule: a `files-lease:<id>` topic may be
+/// streamed only by an admin connection whose JWT session (`jti`) is the
+/// auth session that created the lease. Another login of the same admin is
+/// refused like anyone else.
+async fn may_stream(
+    state: &AppState,
+    is_admin: bool,
+    user_id: &str,
+    auth_session_id: &str,
+    id: &str,
+) -> bool {
+    if folder_watch::is_lease_topic(id) {
+        return is_admin && state.folder_watch.may_subscribe(id, auth_session_id);
+    }
+    may_stream_session(state, is_admin, user_id, id).await
+}
+
+/// The `files-lease-ready` frame: sent once a lease subscription is
+/// registered, carrying the lease's current `seq`.
+fn lease_ready_frame(topic: &str, seq: u64) -> String {
+    let data = serde_json::json!({
+        "lease_id": topic.strip_prefix(folder_watch::TOPIC_PREFIX).unwrap_or(topic),
+        "seq": seq,
+    });
+    serde_json::json!({
+        "type": folder_watch::READY_EVENT,
+        "session_id": topic,
+        "event": data,
+        "data": data,
+    })
+    .to_string()
+}
+
+fn denied_frame(session_id: String) -> String {
+    serde_json::to_string(&ServerFrame::SubscribeDenied {
+        session_id,
+        reason: STREAM_DENIED_REASON.to_string(),
+    })
+    .unwrap()
+}
 
 /// WebSocket upgrade handler.
 pub async fn ws_handler(
@@ -182,6 +224,8 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         }
     };
     let is_admin = role == "admin";
+    // The JWT session id; `session_id` is shadowed by frame fields below.
+    let auth_session_id = session_id.clone();
 
     // Send auth ok
     let _ = sender
@@ -298,7 +342,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                                     // admins get blanket access, everyone else
                                     // only their own sessions (or a board-
                                     // attached worker/expert session).
-                                    if !may_stream_session(&state, is_admin, &user_id, &session_id)
+                                    if !may_stream(&state, is_admin, &user_id, &auth_session_id, &session_id)
                                         .await
                                     {
                                         tracing::info!(
@@ -322,12 +366,33 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                                         continue;
                                     }
                                     state.broadcaster.subscribe(client_id, &session_id).await;
+                                    // Lease topics: tell the connection its
+                                    // subscription is in, with the lease's
+                                    // seq read after registering it, so
+                                    // every later frame reaches it (or is
+                                    // followed by a Resync).
+                                    if folder_watch::is_lease_topic(&session_id) {
+                                        let frame = match state.folder_watch.seq_of(&session_id) {
+                                            Some(seq) => lease_ready_frame(&session_id, seq),
+                                            None => {
+                                                // The lease ended in between.
+                                                state
+                                                    .broadcaster
+                                                    .unsubscribe(client_id, &session_id)
+                                                    .await;
+                                                denied_frame(session_id)
+                                            }
+                                        };
+                                        if sender.send(Message::Text(frame.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                                 ClientFrame::Unsubscribe { session_id } => {
                                     state.broadcaster.unsubscribe(client_id, &session_id).await;
                                 }
                                 ClientFrame::Resume { session_id, last_seq } => {
-                                    if !may_stream_session(&state, is_admin, &user_id, &session_id)
+                                    if !may_stream(&state, is_admin, &user_id, &auth_session_id, &session_id)
                                         .await
                                     {
                                         tracing::info!(
@@ -354,6 +419,16 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                                                 session_id,
                                             }).unwrap().into()
                                         )).await;
+                                        continue;
+                                    }
+                                    // Lease topics have no stored events:
+                                    // no replay and no seq lookups.
+                                    if folder_watch::is_lease_topic(&session_id) {
+                                        let done = serde_json::to_string(
+                                            &ServerFrame::ResumeComplete { session_id },
+                                        )
+                                        .unwrap();
+                                        let _ = sender.send(Message::Text(done.into())).await;
                                         continue;
                                     }
                                     // Replay events since last_seq, page by
@@ -533,7 +608,12 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                         let sessions = state.broadcaster.sessions_for_client(client_id).await;
                         let mut frames: Vec<ServerFrame> = Vec::new();
                         for sid in sessions {
-                            let last_seq = state.db.latest_seq(&sid).await.ok().flatten();
+                            // Lease topics have no event log to look up.
+                            let last_seq = if folder_watch::is_lease_topic(&sid) {
+                                None
+                            } else {
+                                state.db.latest_seq(&sid).await.ok().flatten()
+                            };
                             frames.push(ServerFrame::Resync {
                                 session_id: Some(sid),
                                 last_seq,
@@ -780,5 +860,254 @@ mod tests {
             .unwrap();
 
         assert!(may_stream_session(&state, false, "u1", "s-worker").await);
+    }
+
+    /// File browser lease topics over a real socket (Linux: the watcher
+    /// needs inotify and the jail).
+    #[cfg(target_os = "linux")]
+    mod files_lease {
+        use std::net::SocketAddr;
+
+        use axum::{Router, routing::get};
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio_tungstenite::tungstenite::Message as Up;
+
+        use super::*;
+        use crate::auth::token::create_token;
+        use crate::db::models::{NewAuthSession, NewUser};
+        use crate::service::folder_files::git::test_support::{Env, write};
+        use crate::service::folder_files::watch::{LeaseRequest, Owner, topic};
+
+        type Ws = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        const LIVE: Duration = Duration::from_secs(2);
+        const NONE: Duration = Duration::from_millis(1500);
+
+        async fn serve(state: Arc<AppState>) -> SocketAddr {
+            state.folder_watch.start(state.clone());
+            let app = Router::new()
+                .route("/ws", get(ws_handler))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            addr
+        }
+
+        async fn connect(addr: SocketAddr, token: &str) -> Ws {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+                .await
+                .unwrap();
+            send(&mut ws, json!({"type": "auth", "token": token})).await;
+            let ok = next_where(&mut ws, LIVE, |_| true).await.unwrap();
+            assert_eq!(ok["type"], "auth_ok");
+            ws
+        }
+
+        async fn send(ws: &mut Ws, v: Value) {
+            ws.send(Up::Text(v.to_string().into())).await.unwrap();
+        }
+
+        /// The next text frame matching `pred` within `within`; `None` on
+        /// timeout or close.
+        async fn next_where(
+            ws: &mut Ws,
+            within: Duration,
+            pred: impl Fn(&Value) -> bool,
+        ) -> Option<Value> {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                match tokio::time::timeout_at(deadline, ws.next()).await {
+                    Err(_) | Ok(None) | Ok(Some(Err(_))) => return None,
+                    Ok(Some(Ok(Up::Text(t)))) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if pred(&v) {
+                            return Some(v);
+                        }
+                    }
+                    Ok(Some(Ok(Up::Close(_)))) => return None,
+                    Ok(Some(Ok(_))) => {}
+                }
+            }
+        }
+
+        fn is_change(v: &Value) -> bool {
+            v["type"] == "folder-files-changed"
+        }
+
+        async fn lease(env: &Env, auth_session_id: &str) -> String {
+            let tree = env.tree("").await;
+            let w = env.state.folder_watch.clone();
+            let o = Owner {
+                user_id: "u1".into(),
+                auth_session_id: auth_session_id.into(),
+            };
+            let r = LeaseRequest {
+                lease_id: None,
+                epoch: 1,
+                tree: String::new(),
+                dirs: vec![String::new()],
+            };
+            tokio::task::spawn_blocking(move || w.lease(&o, &r, tree))
+                .await
+                .unwrap()
+                .lease_id
+        }
+
+        /// A token for a fresh auth session of `user_id`.
+        async fn login(env: &Env, user_id: &str, role: &str, sid: &str) -> String {
+            env.state
+                .db
+                .create_auth_session(NewAuthSession {
+                    id: sid.into(),
+                    user_id: user_id.into(),
+                    token_hash: format!("hash-{sid}"),
+                    created_at: 0,
+                    expires_at: i64::MAX,
+                    user_agent: None,
+                    ip_address: None,
+                })
+                .await
+                .unwrap();
+            create_token(&env.state.jwt_secret, user_id, role, sid)
+                .unwrap()
+                .0
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn files_lease_own_subscription_gets_ready_then_frames() {
+            let env = Env::new().await;
+            let addr = serve(env.state.clone()).await;
+            let id = lease(&env, "as1").await;
+            let t = topic(&id);
+            let mut ws = connect(addr, &env.token).await;
+            send(&mut ws, json!({"type": "subscribe", "session_id": t})).await;
+            let ready = next_where(&mut ws, LIVE, |_| true).await.unwrap();
+            assert_eq!(ready["type"], "files-lease-ready", "{ready}");
+            assert_eq!(ready["session_id"], t.as_str());
+            assert_eq!(ready["data"]["lease_id"], id.as_str());
+            assert_eq!(ready["data"]["seq"], 0);
+            // Written immediately after the ready frame: delivered.
+            write(&env.folder.join("a.txt"), "x");
+            let f = next_where(&mut ws, LIVE, is_change).await.expect("frame");
+            assert_eq!(f["session_id"], t.as_str());
+            assert_eq!(f["data"]["lease_id"], id.as_str());
+            assert_eq!(f["data"]["seq"], 1);
+            // A second subscribe reports the current seq.
+            send(&mut ws, json!({"type": "subscribe", "session_id": t})).await;
+            let ready = next_where(&mut ws, LIVE, |v| v["type"] == "files-lease-ready")
+                .await
+                .unwrap();
+            assert_eq!(ready["data"]["seq"], 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn files_lease_other_login_and_non_admin_are_denied() {
+            let env = Env::new().await;
+            let addr = serve(env.state.clone()).await;
+            let id = lease(&env, "as1").await;
+            let t = topic(&id);
+            // A second login of the same admin.
+            let token2 = login(&env, "u1", "admin", "as2").await;
+            let mut other = connect(addr, &token2).await;
+            send(&mut other, json!({"type": "subscribe", "session_id": t})).await;
+            let v = next_where(&mut other, LIVE, |_| true).await.unwrap();
+            assert_eq!(v["type"], "subscribe_denied", "{v}");
+            // A non-admin.
+            let now = chrono::Utc::now().to_rfc3339();
+            env.state
+                .db
+                .create_user(NewUser {
+                    id: "u2".into(),
+                    username: "bob".into(),
+                    email: None,
+                    password_hash: "x".into(),
+                    role: "user".into(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            let token3 = login(&env, "u2", "user", "as3").await;
+            let mut user = connect(addr, &token3).await;
+            send(&mut user, json!({"type": "subscribe", "session_id": t})).await;
+            let v = next_where(&mut user, LIVE, |_| true).await.unwrap();
+            assert_eq!(v["type"], "subscribe_denied", "{v}");
+            // The owner subscribes; neither refused connection sees its
+            // frames or a ready frame.
+            let mut own = connect(addr, &env.token).await;
+            send(&mut own, json!({"type": "subscribe", "session_id": t})).await;
+            next_where(&mut own, LIVE, |v| v["type"] == "files-lease-ready")
+                .await
+                .unwrap();
+            write(&env.folder.join("a.txt"), "x");
+            next_where(&mut own, LIVE, is_change)
+                .await
+                .expect("owner frame");
+            let noisy = |v: &Value| is_change(v) || v["type"] == "files-lease-ready";
+            assert!(next_where(&mut other, NONE, noisy).await.is_none());
+            assert!(next_where(&mut user, NONE, noisy).await.is_none());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn files_lease_resume_replays_nothing() {
+            let env = Env::new().await;
+            let addr = serve(env.state.clone()).await;
+            let id = lease(&env, "as1").await;
+            let t = topic(&id);
+            let mut ws = connect(addr, &env.token).await;
+            send(
+                &mut ws,
+                json!({"type": "resume", "session_id": t, "last_seq": 0}),
+            )
+            .await;
+            let v = next_where(&mut ws, LIVE, |_| true).await.unwrap();
+            assert_eq!(v["type"], "resume_complete", "{v}");
+            assert_eq!(v["session_id"], t.as_str());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn files_lease_subscription_stops_with_its_lease_and_login() {
+            let env = Env::new().await;
+            env.state.folder_watch.set_auth_ttl(Duration::ZERO);
+            let addr = serve(env.state.clone()).await;
+            let mut ws = connect(addr, &env.token).await;
+
+            // Lease deleted.
+            let id = lease(&env, "as1").await;
+            send(
+                &mut ws,
+                json!({"type": "subscribe", "session_id": topic(&id)}),
+            )
+            .await;
+            next_where(&mut ws, LIVE, |v| v["type"] == "files-lease-ready")
+                .await
+                .unwrap();
+            write(&env.folder.join("a.txt"), "x");
+            next_where(&mut ws, LIVE, is_change).await.expect("frame");
+            env.state.folder_watch.remove_lease(&id, "as1");
+            write(&env.folder.join("b.txt"), "x");
+            assert!(next_where(&mut ws, NONE, is_change).await.is_none());
+
+            // Auth session deleted.
+            let id = lease(&env, "as1").await;
+            send(
+                &mut ws,
+                json!({"type": "subscribe", "session_id": topic(&id)}),
+            )
+            .await;
+            next_where(&mut ws, LIVE, |v| v["type"] == "files-lease-ready")
+                .await
+                .unwrap();
+            write(&env.folder.join("c.txt"), "x");
+            next_where(&mut ws, LIVE, is_change).await.expect("frame");
+            env.state.db.delete_auth_session("as1").await.unwrap();
+            write(&env.folder.join("d.txt"), "x");
+            assert!(next_where(&mut ws, NONE, is_change).await.is_none());
+            assert!(!env.state.folder_watch.has_lease(&id));
+        }
     }
 }
