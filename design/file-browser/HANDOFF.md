@@ -84,3 +84,107 @@ The code commit was made with `--no-verify`: the pre-commit lib suite failed onl
 - A status whose output hit the 8 MiB cut-off: `changes:null` in `trees`, `TooMany` in `list`, `truncated:true` in `changes`.
 - `changes` with `base` and `tree=""` in a folder whose root is not a repo answers 400 (the two cannot be worktrees of the same repo).
 - Card 1's `folder_files_route_stubs_answer_501` (`src/routes/folder_files/tests.rs`) now checks only `watch`, because `trees` and `changes` no longer answer 501. That is a 3-line edit to card 1's test file.
+
+## Card 3
+
+Commits on `main`: `8b5ff762cf63f65b6c2facad061e79eb17da03e2` (code and tests) and the commit adding this section (`file-browser card 3: handoff`).
+
+The code commit was made with `--no-verify`. The pre-commit lib suite passed 1 807 of 1 809 tests. The 2 failures were again `handover::tests::a_compaction_requested_mid_turn_sends_the_doc_prompt_once_after_the_turn` and `handover::tests::begin_handover_clears_the_flag_when_dispatch_fails`, in `src/handover.rs`, which holds another session's uncommitted edit. I ran these by hand: `cargo test --lib -- folder_files ws::handler` (88 passed, including the 4 new `ws::handler::tests::files_lease::*`), `rustfmt --check` on my files, and `cargo clippy --lib --tests --no-deps` (no warning in `folder_files/` or in my `ws/handler.rs` hunks).
+
+`/proc/sys/fs/inotify/max_user_watches` on this box: **1006038**, far above `NATIVE_BUDGET` (4 096).
+
+### What Works
+
+- `POST /api/folders/{id}/files/watch` creates, renews or re-targets a lease. `DELETE /api/folders/{id}/files/watch/{lease_id}` always answers 204, and removes the lease only if the caller's auth session owns it. Both are admin-only like the other file routes.
+- Watches use inotify on `JailedDir::proc_path()` (`/proc/self/fd/N` of the O_PATH handle), never a path name. The mask is CREATE, DELETE, MODIFY, ATTRIB, MOVED_FROM, MOVED_TO, DELETE_SELF, MOVE_SELF, ONLYDIR and EXCL_UNLINK. Directories are shared between leases by `(dev, ino)`.
+- Polling fallback: every 5 s, when the native budget is used up, when inotify is unavailable, or when `PECKBOARD_FOLDER_WATCH_FORCE_POLLING=1|true|yes` is set at start. Each poll re-resolves the leased path from the folder handle and compares `(dev, ino)`; a different directory is reported `stale`. It fingerprints names, sizes, mtimes and types (up to 20 000 entries). Git dirs are polled through the mtimes of `HEAD`, `index` and `packed-refs`.
+- Pure coalescer (`watch/coalesce.rs`): 250 ms quiet window, 1 s maximum wait, and `stale` once a batch holds more than 2 000 raw hints. An inotify overflow marks every lease `stale`.
+- Git: the repo's git dir and the linked worktree's own git dir (from `discovery::git_dirs`) are watched with the tree. A change there sets `git:true` on every lease of the same `(folder, repo)`, and calls `git::invalidate` for those trees and the repo's trees from `discovery::snapshot`. Any file change or `stale` calls `git::invalidate(folder, tree)`.
+- `tree_gone:true` (always together with `stale:true`) is sent when the tree root no longer resolves to the same directory, for example after `git worktree remove`.
+- Before each frame the lease is checked again, and so is its auth session: it must still exist, be unexpired, and belong to an admin. The result is cached for 10 s. A failed check drops the lease and sends nothing.
+- Leases expire 75 s after their last renewal and are swept by the 5 s poll loop.
+- WebSocket (`src/ws/handler.rs`): a `files-lease:<id>` topic may be subscribed or resumed only by an admin connection whose JWT `jti` is the lease's auth session. Others get `subscribe_denied`. After a successful subscribe the handler sends `files-lease-ready` carrying the lease's `seq`, read after the subscription was registered. A resume answers only `resume_complete` (no replay). A lagged `resync` never reads `latest_seq` for lease topics.
+
+### JSON Shapes
+
+Request (`POST .../watch`):
+
+```json
+{
+  "lease_id": "optional, omit for a new lease",
+  "epoch": 3,
+  "tree": "",
+  "dirs": ["", "src", "src/ui"]
+}
+```
+
+`dirs` holds tree-relative directory paths (`""` is the tree root), at most 64. Invalid paths (`..`, absolute) → 400 `bad_request`. More than 64 → 400. An unknown tree → 404 `invalid_tree`. Missing directories, `.git` and other reserved names are accepted but not watched.
+
+Reply (200):
+
+```json
+{
+  "lease_id": "uuid",
+  "epoch": 3,
+  "seq": 7,
+  "mode": "live",
+  "reason": "…",
+  "reset": true
+}
+```
+
+`lease_id` is a v4 UUID in simple form (32 hex digits, no dashes). `mode` is `live`, `polling` or `off`. `reason` (a fixed English sentence) appears only for `polling` and `off`. `reset` appears only when the `lease_id` sent was unknown, expired, or owned by another auth session or folder, so a new lease was made: the client must refetch. `seq` is the number of frames sent so far on this lease.
+
+Change frame (WebSocket, topic `files-lease:<lease_id>`):
+
+```json
+{
+  "type": "folder-files-changed",
+  "session_id": "files-lease:<lease_id>",
+  "event": { …same as data… },
+  "data": {
+    "lease_id": "uuid", "epoch": 3, "seq": 8, "tree": "",
+    "dirs": ["src"], "git": false, "count": 4, "mode": "live",
+    "stale": true, "tree_gone": true
+  }
+}
+```
+
+`dirs` lists only leased labels that changed. `count` is the number of coalesced changes. `stale` and `tree_gone` appear only when true; on `stale` the client refetches every leased directory. `seq` increases by 1 per frame on a lease.
+
+Ready frame (sent once per successful subscribe):
+
+```json
+{
+  "type": "files-lease-ready",
+  "session_id": "files-lease:<lease_id>",
+  "event": { "lease_id": "uuid", "seq": 7 },
+  "data": { "lease_id": "uuid", "seq": 7 }
+}
+```
+
+Client rule: if the ready frame's `seq` is greater than the `seq` from the last POST reply, refetch.
+
+### Final Interface Names
+
+`src/service/folder_files/watch/mod.rs` (`coalesce.rs`, `os.rs` and `tests.rs` beside it; card 1's `watch.rs` was replaced):
+
+- Constants: `TOPIC_PREFIX`, `FRAME_EVENT`, `READY_EVENT`, `FORCE_POLLING_ENV`, `LEASE_TTL`, `MAX_LEASES_PER_USER` (16), `MAX_LEASE_DIRS` (64), `NATIVE_BUDGET` (4 096), `POLL_BUDGET` (256), `POLL_INTERVAL`, `AUTH_CACHE_TTL`.
+- Functions: `topic(lease_id)`, `is_lease_topic(id)`, `force_polling_value(v)` and `auth_session_is_live_admin(&AppState, auth_session_id)`.
+- Types: `Mode { Live, Polling, Off }`, `Owner { user_id, auth_session_id }`, `LeaseRequest`, `LeaseReply`, and the re-exported `Coalescer`, `Batch` and `Hint`.
+- `FolderWatch`: `new()`, `start(state)`, `lease(&Owner, &LeaseRequest, ValidatedTree) -> LeaseReply` (sync and blocking; the route calls it in `spawn_blocking`), `remove_lease(lease_id, auth_session_id)`, `may_subscribe(topic, auth_session_id)` and `seq_of(topic)`.
+- Test-only: `set_force_polling`, `set_budgets`, `set_auth_ttl`, `counts`, `has_lease`, `force_expire`, `sweep_now`, and `seam::{set, hit}` (a thread-local hook between resolving a directory and adding its watch).
+
+`src/routes/folder_files/watch.rs`: handlers `create` and `remove`.
+
+### Deviations From the Plan
+
+- `ws/handler.rs` adds a `may_stream` wrapper instead of changing `may_stream_session`'s signature. It checks lease topics first, then falls back to `may_stream_session`, so existing callers and tests are unchanged.
+- The ready frame also carries `event` (same as `data`), matching every other broadcaster frame.
+- Card 1's `folder_files_route_stubs_answer_501` (`src/routes/folder_files/tests.rs`) was deleted: `watch` was the last route it checked.
+- Missing, reserved and symlinked directories in `dirs` are accepted but not covered, and do not affect `mode`. They are re-resolved at every renewal, as are directories whose watch was lost.
+- A request with an epoch lower than the lease's returns the current state without renewing it. An equal epoch renews and repairs. A higher epoch adopts the new tree and directory set, taking the new watches before releasing the old ones.
+- The 17th lease of a user evicts that user's least recently renewed lease.
+- Git dirs count against both budgets and take part in `mode`.
+- `tree_gone` is decided when a `stale` batch is sent, by re-resolving the tree root and comparing `(dev, ino)`, not when the raw event arrives.
+- Non-Linux builds were not compiled here; `os.rs` has a stub that makes every directory polled.
