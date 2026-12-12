@@ -466,3 +466,80 @@ Commits on `main`: `4d66deb63c1e508c9d8baebdd0a5c7d9041fa65e` (code, CSS, spec) 
 - The lost removal frame (review-7 note 1) is covered in the same spec test as the released frame: frames are held, then dropped, and the next renewal's 404 `invalid_tree` drives the fallback.
 - Not covered by this card: the real forced-polling path (card 8 checks it, per the plan), and a WebSocket reconnect in e2e. The reconnect path is the same sequence code as mount; it was not forced in a test.
 - The scratch instance on port 25917 (`.tmp-fb-card7/`) is still running for the reviewer. Stop it by matching `--data-dir /home/infra/peckboard/.tmp-fb-card7/data`.
+
+## Card 6b
+
+Fixes for `design/file-browser/review-card-6.md`. Commits on `main`: `bd184352d770c029075797ff87b77a7eb9b7114f` (code, CSS, spec) and the commit adding this section (`file-browser card 6b: handoff`). The pre-commit hook passed. The index was empty before staging. `FilesPage.tsx`, `useFilesRoute.ts` and `Dropdown.tsx` had no edits from other sessions, so they were staged whole. `git show --stat HEAD` lists only the 9 files below.
+
+Files outside card 6's own list:
+
+- `FilesPage.tsx`: only the props passed to `useGitState` (`refetchAll`, `closePreview`).
+- `useFilesRoute.ts`: a guard in `go` (M2, defensive).
+- `web/src/components/Dropdown.tsx`: a new `MenuButton` prop, `popupClassName`, forwarded to `Dropdown`'s existing `className`. The phone bottom sheet needs it. `MenuItem` is unchanged; no row field was missing.
+
+### Evidence
+
+- `PECKBOARD_E2E_PORT_BASE=27340 CARGO_BUILD_JOBS=8 scripts/e2e-shards.sh 1 e2e/tests/file-browser-worktrees.spec.ts e2e/tests/file-browser-live.spec.ts e2e/tests/file-browser.spec.ts`: **23 passed** (worktrees 6, live 12, file-browser 5). The first run failed one new test: it opened at the top folder, where a switch makes no `stat` call to hold. The test now opens in `src`, and the rerun passed.
+- `npx prettier --check` and `npx eslint` on all touched files: clean. `npx tsc -b`: clean. The spec is also clean under `tsc --ignoreConfig --strict`.
+- Real browser (Peckboard browser tools) on a scratch instance: data dir `.tmp-fb-card6b/data`, port 26853, `PECKBOARD_NO_RESUME=1`, demo folder `.tmp-fb-card6b/demo`, started by `.tmp-fb-card6b/start.sh`.
+  - At 1440 px: open, filter "voice", Enter switches. The preview closes, the banner shows, the toast shows, and focus returns to the trigger.
+  - At 380 px: the bottom sheet with its scrim; Escape closes it and refocuses the trigger.
+  - Screenshots (scratch, not committed): `.tmp-fb-card6b/shots/{switcher-1440-light,switcher-1440-dark,switcher-filter-1440-light,linked-1440-light,switcher-380-light,switcher-380-dark}.png`, made by `.tmp-fb-card6b/shots.mjs`.
+  - The instance is still running for the reviewer (login `admin` / `card6b-scratch-pass-2`, scratch only). Stop it by matching `--data-dir /home/infra/peckboard/.tmp-fb-card6b/data`.
+
+### Findings, One by One
+
+- **M1 (switcher hand-rolled).** `WorktreeSwitcher.tsx` is now a `MenuButton searchable` (`haspopup="listbox"`). The 340-line popover and its CSS are gone. Each part of the old switcher maps to the shared component as follows:
+  - Rows are `MenuItem`s, built by `worktreeItems()` in that file. `label` is the branch. `hint` is the changes count, "clean", or a state label (`No commits yet` / `Missing` / `Timed out` / `Git unavailable`). `description` is "Main checkout" · path · short head · "last commit …", with "Card: …" / "Session: …" on a second line.
+  - `group` is one per repo. The heading is the repo path (so `a/app` and `b/app` differ), with an "N linked" tag. Headings appear only when there is more than one group. The "Folder" group with "Folder root" is kept, and the main checkout is listed first.
+  - `searchText` holds the path, owner, repo and short head, so the filter matches branch, path or owner.
+  - `missing` rows are `disabled`. The current tree is `active`.
+  - The footer is the outside count.
+  - Keyboard behaviour comes from the primitive: Enter / Space / ↓ / ↑ open; arrows move; Enter switches; Escape closes and refocuses the trigger. The shared listbox does not wrap at the ends, and Home / End / PageUp / PageDown are not supported (the old popover had both).
+  - The bottom sheet on phones is CSS on `.fbg-switch-menu` in `file-browser-git.css`. Its `!important` rules override `Dropdown`'s inline position. A spread shadow is the scrim, and a tap on it is an outside click, which closes the menu.
+  - Deliberately lost from the mockup: the pills, the owner icon, match highlighting, the "N in M repos" header and the key hints. `docs/agent-guides/frontend.md` (untracked, another session's directory; the edit stays on disk for card 8) gets one sentence about `popupClassName`.
+- **M2 (late switch writes the URL).** `useGitState` now owns every switch. It keeps an `alive` ref (false after unmount) and a monotonically increasing switch token. `begin()` records the token and the address it started from (`pathname + search`), and returns `stillWanted()`. That function is true only while the page is mounted, the token is still the newest, and the address is unchanged.
+  - `switchTo()` (switcher, banner) and `onTreeInvalid()` apply their results only when `stillWanted()` holds, and roster answers are not applied after unmount.
+  - As a second guard, `useFilesRoute.go` ignores calls after unmount or once the address has left `/folders/<id>/files`.
+  - Spec test "a late switch or fallback never rewrites the address after leaving" covers both paths:
+    - A switch whose `stat` is held by `page.route`; the user clicks ‹ Folders; the held request is released; the URL stays `/folders`.
+    - A vanished-worktree fallback whose `trees?refresh=1` is held, with the same steps and result.
+- **m1 (failed roster never retried).** The first load or tree-change load retries after 2, 5 and 15 s. While the roster has never loaded and the last attempt failed, the switcher slot shows "Worktrees unavailable · Retry" (`files-worktree-retry`), and clicking it reloads. A spec test mocks a 500, checks for Retry, then recovers.
+- **m2 (preview not closed on desktop).** `useGitState` takes an optional `closePreview`. `FilesPage` passes it to turn the preview preference off on desktop, and every applied switch or fallback calls it. Covered in the first spec test.
+- **m3 (spec misses retained repo identity and two-repo main selection).** The fixture adds `beta/.peckboard/worktrees/side`. `.git/info/exclude` keeps `beta` clean.
+  - Back to Main from `side` goes to `?worktree=beta`.
+  - `git worktree remove --force` on `side`, followed by a listing reload, falls back to `beta`.
+- **m4 (weak assertions).**
+  - The branch filter now uses `doomed`, and a path filter (`.peckboard`) was added.
+  - `available:false` is mocked on `changes`, and the reason plus Refresh are asserted.
+  - The deleted row asserts `aria-disabled` on its button and a computed opacity below 1.
+  - No switcher (and no Retry) in a folder without a repo, asserted after the `trees` answer.
+  - `refresh()` resolving `false`: there is no card 6 test. Card 7's spec is the coverage (a reconcile with a mocked 500 on `trees` keeps the indicator `reconnecting`).
+- **m5 (`onTreeInvalid` before the first roster).** When no roster was held before, the new `repoByPlace(after, tree)` picks a repo by where the tree sits:
+  1. Inside one of the repo's checkouts (the longest checkout path wins).
+  2. Otherwise next to one of the repo's linked worktrees.
+  3. Otherwise the repo at the folder root.
+
+  Spec: with every plain `trees` request held, opening the removed `side` tree falls back to `beta`.
+
+- **m6 (still-valid tree stays on "Worktree Not Found").** If the refreshed roster lists the tree as usable, `onTreeInvalid` calls the new optional `refetchAll` (passed by `FilesPage`) instead of switching. Spec: the first `list` is mocked to `invalid_tree`; the files then show, the URL is unchanged, and there is no error state.
+
+### Nits
+
+- `aria-label` on spans (`ChangedView`): fixed. The status letter is `aria-hidden`; the visible status text names the status, and at ≤ 768 px it is visually hidden instead of `display:none`. The arrow is `aria-hidden`, and a `sr-only` " renamed to " was added. The spec now asserts `old.txt → ` and `renamed.txt` separately.
+- Group test id collision: fixed. The old ids are gone; headings use the repo path.
+- `${mainPath}` template: partly kept on purpose. `base` is now `undefined` when there is no main, and `run` refuses to request without it, so `base=` can never be sent. The template literal stays because without it the React Compiler cannot preserve `run`'s memoization (`react-hooks/preserve-manual-memoization` error). A comment says so.
+- Popover not repositioned on scroll: now `Dropdown`'s shared behaviour (placed when it opens). Not changed here.
+- No `aria-controls`, `aria-modal` or focus trap: the shared primitive has `aria-haspopup` / `aria-expanded` and a combobox `aria-controls` to the listbox. The phone sheet has no trap; it is a listbox, not a dialog. Any further change belongs in `Dropdown`, not this card.
+- `.fbg-scrim` token set: gone with the old popover.
+- A failed `refresh=1` still switches: intentional, now commented in code. The listing already answered `invalid_tree`, so it falls back using the roster held before. Card 7 must not treat it as transient.
+
+### Interface Changes (Card 7 Contracts Kept)
+
+- `useGitState(opts: FilesGitOptions): FilesGitState`.
+  - `FilesGitOptions` = card 4's `UseGitStateOptions` plus optional `refetchAll` and `closePreview`.
+  - `FilesGitState` = card 4's `GitState` plus `failed`, `retry()` and `switchTo({tree, dir, label, message?})`.
+  - `refresh()` still resolves `false` on any failed request and never rejects. `mainTreeOf` and `onTreeInvalid` keep their contracts. `onTreeInvalid` is still idempotent per tree while it runs.
+- `switchTreeKeepingDir` now requires `stillWanted` and resolves `true` when the switch was applied. New export: `repoByPlace`.
+- `WorktreeSwitcher` and `WorktreeBanner` take `git: FilesGitState`, and no longer use `onSwitchTree` directly.
+- Removed test ids: `files-worktree-popover`, `-list`, `-group-*`, `-state`, `-changes`, `-empty`. Kept: `files-worktree-button`, `-name`, `-search`, `-option-<path|(root)>`, `-outside`. New: `files-worktree-retry`. The popover is `.dropdown-menu.fbg-switch-menu`, and its list is `role=listbox` named "Worktrees".
