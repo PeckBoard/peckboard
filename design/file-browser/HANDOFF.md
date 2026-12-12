@@ -326,3 +326,58 @@ Fixed in `5bf4b98f` (`file-browser card 5: review fixes`):
 - `FilePreviewPane`: Copy Path used `navigator.clipboard` directly (silent no-op without it); it now uses the shared `copyText` helper, like the viewer.
 
 Not changed, noted: the preview pane fetches and parses a whole PDF (up to 64 MiB) on a single click to draw page 1; images in the pane have no size cap.
+
+## Card 6
+
+Commits on `main`: `0eaf9fd9a68c7bf2244439e38c4ddbfbfba246e4` (code, CSS, spec) and the commit adding this section (`file-browser card 6: handoff`). The hook ran lint-staged only (no `.rs` staged); prettier passed on all 6 files. `FilesPage.tsx` was not changed: card 4 already passes every prop card 6 needs.
+
+### Evidence
+
+- `PECKBOARD_E2E_PORT_BASE=26180 CARGO_BUILD_JOBS=8 scripts/e2e-shards.sh 1 e2e/tests/file-browser-worktrees.spec.ts e2e/tests/file-browser.spec.ts`: card 6's 3 tests passed. Card 4's "the 30-file folder, Images, keyboard and the up button" failed once at its `/` focus check (that fixture has no repo, so no card-6 component renders), then passed when `file-browser.spec.ts` was rerun alone (5 passed).
+- `npx prettier --check`, `npx eslint` (card-6 files and spec, 0 problems) and `npx tsc -b`: clean.
+- Real browser (Peckboard browser tools) on a scratch instance: data dir `.tmp-fb-card6/data`, port 25731, `PECKBOARD_NO_RESUME=1`, admin. Demo folder `.tmp-fb-card6/demo` holds two repos (`peckboard` with two linked worktrees inside the folder and one outside, `relay`). Checked: switcher open, choosing a linked worktree, the banner, Compare With Main, the 380 px bottom sheet, dark mode. Screenshots (scratch files, not committed): `.tmp-fb-card6/shots/{switcher-1440-light,switcher-1440-dark,linked-1440-light,linked-1440-dark,compare-1440-dark,changed-1440-light,linked-380-light,switcher-380-dark}.png`, made by `.tmp-fb-card6/shots.mjs`.
+
+### What Works
+
+- **Switcher** (`WorktreeSwitcher.tsx`): header button with an optional repo prefix (nested repo), the branch (`detached 1a2b3c4` for a detached HEAD; "Folder root" when the folder root is not a repo) and "Linked" on linked worktrees. It opens a searchable listbox in a popover (bottom sheet with scrim at ≤ 768 px). The list is grouped by repo when there is more than one group; a "Folder" group with a "Folder root" option is added when the folder root is not a repo. Main checkout comes first. Rows show branch, "Main checkout" pill, state pill (`No commits yet`, `Missing`, `Timed out`, `Git unavailable`), card or session chip, path, short head, last commit time, `N changes` / `clean` and a check on the current tree. The footer shows key hints and "N worktrees outside this folder are not shown". The filter matches branch, path, owner, repo name and short head, and highlights the match. Keyboard: Enter / Space / ↓ on the button open it with focus in the filter; ↑ ↓ (wrapping), PageUp / PageDown / Home / End, Enter switches, Escape closes and refocuses the button. Clicking outside or tabbing out closes it. `missing` rows are `aria-disabled` and cannot be chosen. Not rendered while `trees` is loading or when the folder has no repo.
+- **Switching** goes through `switchTreeKeepingDir`: it `stat`s the current directory in the target tree and walks up to the nearest existing parent. It then calls `onSwitchTree(tree, {dir})` and toasts "Now showing …" or "“dir” isn’t in <tree>, so you’re in … instead." A newer switch cancels an older pending one.
+- **Banner** (`WorktreeBanner.tsx`) on non-main trees: branch, path, owner ("Card <title>" / "Session <name>" / "No session or card owns it"), "Back to Main" (same directory rule) and a dismiss button. Dismissal lasts per tree for the page visit.
+- **Markers**: card 4 already renders the letters and folder dots from `Entry.git`. Card 6 adds `GitStatusSummary` ("branch · N changes", or `clean`, `no commits yet`, `Git timed out`, `missing`, `Git unavailable`) in the status bar, and the change count on the Quick Access row.
+- **ChangedView** (`?view=changed|compare`):
+  - "Changed by Git" lists `changes?tree`. Compare With Main lists `changes?tree&base=<mainTreeOf(tree)>`. Rows show a status letter, file glyph, name and folder, or "old → new" for renames, plus a status label.
+  - Deleted rows are greyed and struck through. They are `aria-disabled` and only toast when clicked.
+  - Clicking another row `stat`s it and opens it through `onOpenFile`; the folder button shows it in its folder.
+  - Refresh button; `available:false` shows the server's reason with Refresh; errors show Retry; `invalid_tree` calls `onTreeInvalid()`.
+  - Compare on a main checkout shows "This Is the Main Checkout"; a tree outside any repo shows "Git Is Not Available Here".
+  - `ChangedQuickAccess` is hidden when the tree is not in a repo. `CompareWithMainButton` is `aria-disabled` on main checkouts and toggles the compare view on linked worktrees; its label stays visible at 769-1100 px while other command labels hide.
+- **`useGitState`**:
+  - `trees` loads on mount and on every tree change; an identical response does not re-render.
+  - `refresh()` reloads `trees` plus every open changed / compare list and resolves `false` if any request failed.
+  - `mainTreeOf(tree)` returns the main worktree of that tree's repo.
+  - `onTreeInvalid()` follows review-7 note 1. It records the current tree's repo from the cached roster, requests `trees?refresh=1`, and does nothing if the tree is still listed and not `missing`. Otherwise it toasts "This worktree is no longer there. Showing …" and switches (`replace`) to that repo's main checkout, or to the folder root when the repo or its main is gone. If the roster request fails, it falls back to the old roster's main. It runs at most once per tree at a time.
+
+### Final Names
+
+- `useGitState.ts` exports: `useGitState`, `findTree(trees, tree) -> {repo,row} | null`, `mainTreeIn`, `branchLabel`, `treeLabel`, `shortHead`, `changesLabel`, `stateLabel`, `nearestDirIn(folderId, tree, dir)`, `switchTreeKeepingDir({folderId, tree, dir, label, onSwitchTree, notify, stillWanted?, replace?, message?})`, `useGitViewRefresher(folderId, load)` (registers a view that `git.refresh()` reloads; module-level registry per folder id).
+- `WorktreeSwitcher.tsx` also exports `GitIcon` (`branch`, `git`, `compare`, `card`, `session`, `check`, `folder`).
+- Test ids:
+  - Switcher: `files-worktree-button`, `files-worktree-name`, `files-worktree-popover`, `files-worktree-search`, `files-worktree-list`, `files-worktree-group-<repo name>`, `files-worktree-option-<tree path | (root)>` (with `data-state`), `files-worktree-state`, `files-worktree-changes`, `files-worktree-outside`, `files-worktree-empty`.
+  - Banner: `files-worktree-banner`, `files-worktree-banner-owner`, `files-worktree-back-to-main`, `files-worktree-banner-dismiss`.
+  - Changes view: `files-changed-view` (`data-section`), `files-changed-meta`, `files-changed-list`, `files-changed-row-<path>` (`data-status`), `files-changed-refresh`, `files-changed-loading`, `files-changed-error`, `files-changed-retry`, `files-changed-not-available`, `files-changed-empty`, `files-changed-unavailable`, `files-compare-main-only`.
+  - Slots: `files-quick-changed`, `files-quick-changed-count`, `files-compare`, `files-git-summary`.
+- CSS: `web/src/styles/file-browser-git.css` (`.fbg-*`), imported by `WorktreeSwitcher.tsx`. The popover portals to `<body>` (the navbar's `backdrop-filter` would trap `position: fixed`), so it re-declares the tokens it needs as `--fbg-*`. At ≤ 768 px, `.fb-navbar:has(.fbg-btn) .fb-address` gets `flex: 1 1 130px`, so the switcher shares the second header row with the address bar as in the mockup.
+
+### Deviations
+
+- The switcher is a page-local combobox + listbox popover, not `MenuButton searchable`. `MenuItem` rows have only label / hint / description and cannot show the mockup's two-line rows with pills, owner chip and change badge. The ARIA model is the same as `Dropdown`'s searchable variant: a combobox input with `aria-activedescendant` and `role="option"` rows.
+- On switch, card 4's `onSwitchTree` clears the selection, closes the viewer and closes the phone preview. On desktop the preview pane stays open, showing nothing selected; closing it would need a non-prop change in `FilesPage.tsx`.
+- The `trees` and `changes` answers share card 2's 2 s status cache. A Refresh within 2 s of a disk change can still show the old list until card 7's watcher calls `git::invalidate`; the spec retries Refresh for that reason.
+- The "Open Repos" footer button from the mockup is not built.
+- Card and session chips (switcher rows, banner) are plain text, not links.
+- `onTreeInvalid` keeps the current directory; if it does not exist in the main checkout, card 4's `not_found` fallback then walks up with its own toast.
+
+### Card 7 Notes
+
+- `git.refresh()` also reloads an open Changed / Compare list, so a reconcile covers the compare view.
+- `onTreeInvalid()` is idempotent per tree while running; call it on every `invalid_tree`.
+- The switcher keeps its own open state and active row by key, so a `trees` update while it is open does not close it or move the cursor.
