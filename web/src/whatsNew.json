@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.1.192",
+    "date": "2026-12-12",
+    "highlights": [
+      "Browse a folder's files inside Peckboard: open Folders, then a folder's menu, then Files. Preview images, code, Markdown, CSV, PDFs, video, audio, zip contents and large logs; other files open in a hex view.",
+      "Switch between a repository's worktrees in the file browser and see which files git reports as changed.",
+      "The file list updates by itself as files change on disk.",
+      "The file browser is for admins and needs a Linux server for now."
+    ]
+  },
+  {
     "version": "0.1.191",
     "date": "2026-12-05",
     "highlights": [
