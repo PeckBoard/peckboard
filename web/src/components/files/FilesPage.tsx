@@ -288,7 +288,16 @@ function FilesBrowser({ folderId, onBack }: Props) {
     [go],
   )
 
-  const git = useGitState({ folderId, tree, onSwitchTree, notify })
+  const git = useGitState({
+    folderId,
+    tree,
+    onSwitchTree,
+    notify,
+    refetchAll: () => listing.refetchAll(),
+    closePreview: () => {
+      if (!isPhone) setPrefs({ previewOpen: false })
+    },
+  })
   const listing = useListing({
     folderId,
     tree,

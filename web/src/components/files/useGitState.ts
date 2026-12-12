@@ -92,6 +92,32 @@ export async function nearestDirIn(folderId: string, tree: string, dir: string):
   return ''
 }
 
+/**
+ * The repo a tree that is no longer in the roster most likely belonged to,
+ * judged by where it sits: inside one of a repo's checkouts (for example
+ * `<repo>/.peckboard/worktrees/x`, longest checkout path wins), else next to
+ * one of a repo's linked worktrees, else the repo at the folder root. Used
+ * only when no roster was loaded before the tree vanished.
+ */
+export function repoByPlace(trees: TreesResponse, tree: string): RepoRow | null {
+  const parent = parentPath(tree)
+  let best: RepoRow | null = null
+  let bestScore = 0
+  for (const repo of trees.repos) {
+    for (const w of repo.worktrees) {
+      let score = 0
+      if (w.path && tree.startsWith(`${w.path}/`)) score = 3 + w.path.length
+      else if (!w.main && w.path !== tree && parentPath(w.path) === parent) score = 2
+      else if (w.path === '') score = 1
+      if (score > bestScore) {
+        best = repo
+        bestScore = score
+      }
+    }
+  }
+  return best
+}
+
 export interface SwitchKeepingDir {
   folderId: string
   /** Target tree. */
@@ -102,18 +128,20 @@ export interface SwitchKeepingDir {
   label: string
   onSwitchTree: (tree: string, opts?: SwitchTreeOptions) => void
   notify: (message: string) => void
-  /** False once a newer switch was asked for; the old one then does nothing. */
-  stillWanted?: () => boolean
+  /** False once the switch is stale (a newer switch or navigation, or the
+   *  page is gone); it then does nothing. */
+  stillWanted: () => boolean
   replace?: boolean
   /** Toast shown when the directory exists in the target (default: "Now showing …"). */
   message?: string
 }
 
 /** Switch worktree, keeping the directory when it exists there and falling
- *  back to its nearest existing parent with a toast otherwise. */
-export async function switchTreeKeepingDir(o: SwitchKeepingDir): Promise<void> {
+ *  back to its nearest existing parent with a toast otherwise. Resolves
+ *  `true` when the switch was applied. */
+export async function switchTreeKeepingDir(o: SwitchKeepingDir): Promise<boolean> {
   const target = await nearestDirIn(o.folderId, o.tree, o.dir)
-  if (o.stillWanted && !o.stillWanted()) return
+  if (!o.stillWanted()) return false
   o.onSwitchTree(o.tree, { dir: target, replace: o.replace })
   if (target !== o.dir) {
     const where = target ? `“${target}”` : 'the top folder'
@@ -121,6 +149,7 @@ export async function switchTreeKeepingDir(o: SwitchKeepingDir): Promise<void> {
   } else {
     o.notify(o.message ?? `Now showing ${o.label}`)
   }
+  return true
 }
 
 // ── Views refreshed by `refresh()` (the open Changed / Compare list) ────────
@@ -158,10 +187,48 @@ export function useGitViewRefresher(folderId: string, load: () => Promise<boolea
 
 // ── The hook ──────────────────────────────────────────────────────────────────────
 
+/** A worktree switch asked for by the switcher or the banner. */
+export interface SwitchRequest {
+  tree: string
+  /** Directory shown now; kept when it exists in `tree`. */
+  dir: string
+  /** Display label of the target tree. */
+  label: string
+  message?: string
+}
+
+/** Card 4's `UseGitStateOptions` plus two optional page operations. */
+export interface FilesGitOptions extends UseGitStateOptions {
+  /** Reload the shown listings (used when `onTreeInvalid` finds the tree
+   *  still usable, so the page leaves its "Worktree Not Found" state). */
+  refetchAll?: () => Promise<boolean>
+  /** Close the desktop preview pane; called after every applied switch. */
+  closePreview?: () => void
+}
+
+/** Card 4's `GitState` plus what card 6's own components use. */
+export interface FilesGitState extends GitState {
+  /** The roster has never loaded and the last attempt failed. */
+  failed: boolean
+  /** Load the roster again now (after `failed`). */
+  retry(): void
+  /** Switch tree keeping the directory (nearest existing parent otherwise).
+   *  Dropped when a newer switch or navigation happened meanwhile, or the
+   *  page is gone. */
+  switchTo(r: SwitchRequest): Promise<void>
+}
+
+/** Delays between automatic retries of a failed first roster load. */
+const RETRY_MS = [2000, 5000, 15000]
+
+const here = () => window.location.pathname + window.location.search
+
 /**
  * Repos, worktrees and git counts of the folder (`GET .../trees`).
  *
- *  - `trees` loads on mount and after every tree switch.
+ *  - `trees` loads on mount and after every tree switch; a failed load is
+ *    retried after 2, 5 and 15 s, and `failed` / `retry()` let the switcher
+ *    offer a manual retry meanwhile.
  *  - `refresh()` reloads the roster and every registered changed / compare
  *    view; `false` if any of those requests failed.
  *  - `mainTreeOf(tree)` is the main checkout of the tree's repo.
@@ -169,25 +236,53 @@ export function useGitViewRefresher(folderId: string, load: () => Promise<boolea
  *    (`refresh=1`). If the selected tree is gone or `missing`, it toasts and
  *    switches to the main checkout of the repo it belonged to (taken from the
  *    roster held BEFORE the refresh, so a tree that vanished from the roster
- *    still finds its repo), or to the folder root when that repo is gone too.
+ *    still finds its repo; without one, from where the tree sits), or to the
+ *    folder root when that repo is gone too. If the tree is still usable it
+ *    reloads the listings instead.
+ *  - Every switch (`switchTo`, `onTreeInvalid`) takes a new switch token and
+ *    remembers the address it started from. Its result is applied only if it
+ *    is still the newest switch, the page is still mounted and the address
+ *    has not changed meanwhile, so a slow answer never rewrites the address
+ *    after the user moved on.
  */
 export function useGitState({
   folderId,
   tree,
   onSwitchTree,
   notify,
-}: UseGitStateOptions): GitState {
+  refetchAll,
+  closePreview,
+}: FilesGitOptions): FilesGitState {
   const [trees, setTrees] = useState<TreesResponse | null>(null)
-  const latest = useRef({ tree, trees, onSwitchTree, notify })
+  const [failed, setFailed] = useState(false)
+  const [retryTick, setRetryTick] = useState(0)
+  const latest = useRef({ tree, trees, onSwitchTree, notify, refetchAll, closePreview })
   useEffect(() => {
-    latest.current = { ...latest.current, tree, onSwitchTree, notify }
+    latest.current = { ...latest.current, tree, onSwitchTree, notify, refetchAll, closePreview }
   })
   const seq = useRef(0)
   const json = useRef('')
+  const alive = useRef(false)
+  const switchToken = useRef(0)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+
+  /** Start a switch: the returned check is true only while this is the
+   *  newest switch, the page is mounted and the address is unchanged. */
+  const begin = useCallback(() => {
+    const n = ++switchToken.current
+    const at = here()
+    return () => alive.current && n === switchToken.current && here() === at
+  }, [])
 
   /** Apply roster response `n` unless a newer request was made since. */
   const apply = useCallback((n: number, t: TreesResponse) => {
-    if (n !== seq.current) return
+    if (n !== seq.current || !alive.current) return
+    setFailed(false)
     const text = JSON.stringify(t)
     if (text === json.current) return
     json.current = text
@@ -211,13 +306,36 @@ export function useGitState({
     [folderId, apply],
   )
 
+  // First load and every tree change; a failure is retried with backoff.
   useEffect(() => {
-    const n = ++seq.current
-    listTrees(folderId).then(
-      (t) => apply(n, t),
-      () => {},
-    )
-  }, [folderId, apply, tree])
+    let cancelled = false
+    let timer: number | undefined
+    let attempt = 0
+    const run = () => {
+      const n = ++seq.current
+      listTrees(folderId).then(
+        (t) => {
+          if (!cancelled) apply(n, t)
+        },
+        () => {
+          if (cancelled) return
+          if (latest.current.trees === null) setFailed(true)
+          const delay = RETRY_MS[attempt++]
+          if (delay !== undefined) timer = window.setTimeout(run, delay)
+        },
+      )
+    }
+    run()
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [folderId, apply, tree, retryTick])
+
+  const retry = useCallback(() => {
+    setFailed(false)
+    setRetryTick((t) => t + 1)
+  }, [])
 
   const refresh = useCallback(async (): Promise<boolean> => {
     const results = await Promise.all([
@@ -227,24 +345,49 @@ export function useGitState({
     return results.every(Boolean)
   }, [loadTrees, folderId])
 
+  const switchTo = useCallback(
+    async (r: SwitchRequest): Promise<void> => {
+      const stillWanted = begin()
+      const done = await switchTreeKeepingDir({
+        folderId,
+        tree: r.tree,
+        dir: r.dir,
+        label: r.label,
+        message: r.message,
+        onSwitchTree: (t, o) => latest.current.onSwitchTree(t, o),
+        notify: (m) => latest.current.notify(m),
+        stillWanted,
+      })
+      if (done) latest.current.closePreview?.()
+    },
+    [folderId, begin],
+  )
+
   const recovering = useRef<string | null>(null)
   const onTreeInvalid = useCallback(() => {
     const cur = latest.current.tree
     if (cur === '' || recovering.current === cur) return
     recovering.current = cur
+    const stillWanted = begin()
     const before = latest.current.trees
     const repoBefore = findTree(before, cur)?.repo.path ?? null
     void (async () => {
       try {
         const after = await loadTrees(true)
+        if (!stillWanted()) return
         const l = latest.current
-        if (l.tree !== cur) return
         let target = ''
         let label = 'the folder root'
         if (after) {
           const hit = findTree(after, cur)
-          if (hit && hit.row.state !== 'missing') return
-          const repoPath = repoBefore ?? hit?.repo.path ?? null
+          if (hit && hit.row.state !== 'missing') {
+            // Still there (e.g. created within discovery's cache window):
+            // no switch, but leave the "Worktree Not Found" state.
+            void l.refetchAll?.()
+            return
+          }
+          const repoPath =
+            repoBefore ?? hit?.repo.path ?? (before ? null : repoByPlace(after, cur)?.path) ?? null
           const repo = after.repos.find((r) => r.path === repoPath)
           const main = repo?.worktrees.find((w) => w.main && w.state !== 'missing')
           if (repo && main && main.path !== cur) {
@@ -252,6 +395,9 @@ export function useGitState({
             label = treeLabel({ repo, row: main })
           }
         } else {
+          // The refresh itself failed. The listing already answered
+          // `invalid_tree`, so this is not a transient failure: fall back
+          // using the roster held before.
           const main = mainTreeIn(before, cur)
           const hit = main !== null ? findTree(before, main) : null
           if (hit && main !== cur) {
@@ -261,11 +407,12 @@ export function useGitState({
         }
         l.notify(`This worktree is no longer there. Showing ${label}.`)
         l.onSwitchTree(target, { replace: true })
+        l.closePreview?.()
       } finally {
-        recovering.current = null
+        if (recovering.current === cur) recovering.current = null
       }
     })()
-  }, [loadTrees])
+  }, [loadTrees, begin])
 
   return useMemo(
     () => ({
@@ -273,7 +420,10 @@ export function useGitState({
       refresh,
       mainTreeOf: (t: string) => mainTreeIn(trees, t),
       onTreeInvalid,
+      failed: failed && trees === null,
+      retry,
+      switchTo,
     }),
-    [trees, refresh, onTreeInvalid],
+    [trees, refresh, onTreeInvalid, failed, retry, switchTo],
   )
 }

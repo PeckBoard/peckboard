@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { Icon } from './FilesIcons'
 import { GitIcon } from './WorktreeSwitcher'
-import { branchLabel, findTree, switchTreeKeepingDir, treeLabel } from './useGitState'
+import { branchLabel, findTree, treeLabel, type FilesGitState } from './useGitState'
 import type { WorktreeBannerProps } from './types'
 
 /**
@@ -12,13 +12,9 @@ import type { WorktreeBannerProps } from './types'
 export default function WorktreeBanner({
   git,
   tree,
-  folderId,
   directory,
-  onSwitchTree,
-  notify,
-}: WorktreeBannerProps) {
+}: Omit<WorktreeBannerProps, 'git'> & { git: FilesGitState }) {
   const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set())
-  const seq = useRef(0)
   const hit = findTree(git.trees, tree)
   if (!hit || hit.row.main || hidden.has(tree)) return null
 
@@ -33,16 +29,7 @@ export default function WorktreeBanner({
 
   const backToMain = () => {
     if (!main) return
-    const n = ++seq.current
-    void switchTreeKeepingDir({
-      folderId,
-      tree: main.row.path,
-      dir: directory,
-      label: treeLabel(main),
-      onSwitchTree,
-      notify,
-      stillWanted: () => n === seq.current,
-    })
+    void git.switchTo({ tree: main.row.path, dir: directory, label: treeLabel(main) })
   }
 
   return (

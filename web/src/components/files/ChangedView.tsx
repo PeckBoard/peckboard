@@ -80,8 +80,11 @@ export default function ChangedView(props: ChangedViewProps) {
       : compare && hit.row.main
         ? 'main'
         : null
-  const base = compare && mainPath !== null ? `${mainPath}` : ''
-  const key = `${tree}\n${section}\n${base}`
+  // Every discovered repo has a main row, so `mainPath` is set whenever
+  // compare is not `blocked`. (The template literal tells the React Compiler
+  // that `base` is a primitive, so `run` below stays memoized.)
+  const base = compare && mainPath !== null ? `${mainPath}` : undefined
+  const key = `${tree}\n${section}\n${base ?? ''}`
 
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   const [busy, setBusy] = useState(false)
@@ -90,8 +93,8 @@ export default function ChangedView(props: ChangedViewProps) {
 
   // One request for the current key; `null` while it cannot run yet.
   const run = useCallback((): Promise<Loaded | null> => {
-    if (blocked) return Promise.resolve(null)
-    return listChanges(folderId, tree, compare ? base : undefined).then(
+    if (blocked || (compare && base === undefined)) return Promise.resolve(null)
+    return listChanges(folderId, tree, base).then(
       (data): Loaded => ({ key, data }),
       (e: unknown): Loaded => ({
         key,
@@ -312,7 +315,7 @@ export default function ChangedView(props: ChangedViewProps) {
                   <span
                     className={`fb-gm fb-git-${f.status} fbg-gm-${f.status}`}
                     title={titles[f.status]}
-                    aria-label={titles[f.status]}
+                    aria-hidden="true"
                   >
                     {LETTER[f.status]}
                   </span>
@@ -323,9 +326,10 @@ export default function ChangedView(props: ChangedViewProps) {
                     {f.status === 'renamed' && f.old_path ? (
                       <>
                         <span className="fbg-old">{f.old_path}</span>
-                        <span className="fbg-arrow" aria-label="renamed to">
+                        <span className="fbg-arrow" aria-hidden="true">
                           {' → '}
                         </span>
+                        <span className="sr-only"> renamed to </span>
                         <span>{f.path}</span>
                       </>
                     ) : (

@@ -52,6 +52,16 @@ export function useFilesRoute(folderId: string): FilesRoute {
   const [maxIdx, setMaxIdx] = useState<number>(() => readIdx() ?? 0)
   const locRef = useRef(loc)
   const idxRef = useRef(idx)
+  // `go` never writes the address once the page is gone or the address has
+  // left this folder's file browser (a late async caller would otherwise
+  // overwrite the page the user moved to).
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   // Stamp the entry we arrived on, so Back knows where the page begins.
   useEffect(() => {
@@ -77,6 +87,9 @@ export function useFilesRoute(folderId: string): FilesRoute {
 
   const go = useCallback<FilesRoute['go']>(
     (patch, opts) => {
+      if (!mounted.current) return
+      const here = parseFilesLocation(window.location.pathname, window.location.search)
+      if (here?.folderId !== folderId) return
       const next: FilesLocation = { ...locRef.current, ...patch, folderId }
       if (sameLocation(next, locRef.current)) return
       const url = buildFilesUrl(next)

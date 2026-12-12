@@ -1,33 +1,8 @@
 /* ─── Folder file browser: worktree switcher, banner, git views ───
    Card 6 of `design/file-browser/BUILD-PLAN.md`, ported from the mockup's
-   `.wt-*` / `.wtb` rules. Classes are `.fbg-` prefixed. The switcher popover
-   portals out of `.fb-page`, so it re-declares the surface tokens it uses. */
-
-.fbg-pop,
-.fbg-scrim {
-  --fbg-panel: #ffffff;
-  --fbg-hover: rgba(15, 23, 42, 0.05);
-  --fbg-sel-bg: hsla(var(--primary-hue), 80%, 55%, 0.12);
-  --fbg-sel-ring: hsla(var(--primary-hue), 70%, 50%, 0.45);
-  --fbg-git-m: #b7791f;
-}
-:root[data-theme='dark'] .fbg-pop {
-  --fbg-panel: #1a1d27;
-  --fbg-hover: rgba(255, 255, 255, 0.05);
-  --fbg-sel-bg: hsla(var(--primary-hue), 70%, 60%, 0.16);
-  --fbg-sel-ring: hsla(var(--primary-hue), 65%, 62%, 0.5);
-  --fbg-git-m: #fbbf24;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']):not([data-theme='dark']) .fbg-pop {
-    --fbg-panel: #1a1d27;
-    --fbg-hover: rgba(255, 255, 255, 0.05);
-    --fbg-sel-bg: hsla(var(--primary-hue), 70%, 60%, 0.16);
-    --fbg-sel-ring: hsla(var(--primary-hue), 65%, 62%, 0.5);
-    --fbg-git-m: #fbbf24;
-  }
-}
-
+   `.wt-*` / `.wtb` rules. Classes are `.fbg-` prefixed. The switcher list is
+   the shared searchable `MenuButton` / `Dropdown`; only its trigger and its
+   phone bottom sheet (`.fbg-switch-menu`) are styled here. */
 /* ── Header button ── */
 .fbg-btn {
   display: inline-flex;
@@ -105,452 +80,34 @@
   transform: rotate(180deg);
 }
 
-/* ── Popover / bottom sheet ── */
-.fbg-pop {
-  position: fixed;
+/* ── Roster could not be loaded ── */
+.fbg-retry {
+  color: var(--text2);
+}
+.fbg-retry-l {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* ── Switcher list: the shared searchable Dropdown, with a class ── */
+.dropdown-menu.fbg-switch-menu {
+  /* Above the page's tree sheet and preview; below the toast (1200). */
   z-index: 1100;
-  width: min(540px, calc(100vw - 16px));
-  max-height: min(560px, calc(100vh - 120px));
-  display: flex;
-  flex-direction: column;
-  background: var(--fbg-panel);
-  color: var(--text);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  box-shadow: var(--shadow-overlay);
-  overflow: hidden;
-  font-size: 13px;
-  line-height: 1.45;
-  animation: fbg-in 0.14s ease;
+  max-height: min(520px, calc(100vh - 120px));
 }
-.fbg-pop svg {
-  display: block;
+.fbg-switch-menu .dropdown-item-hint {
+  white-space: nowrap;
 }
-.fbg-pop button {
-  font: inherit;
-  color: inherit;
-}
-@keyframes fbg-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-}
-.fbg-grab {
-  display: none;
-}
-.fbg-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 10px 0 14px;
-}
-.fbg-title {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.fbg-count {
-  font-size: 11.5px;
-  color: var(--text3);
-}
-.fbg-iconbtn {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text2);
-  cursor: pointer;
-}
-.fbg-iconbtn:hover {
-  background: var(--fbg-hover);
-  color: var(--text);
-}
-.fbg-iconbtn svg {
-  width: 15px;
-  height: 15px;
-}
-.fbg-search {
-  display: flex;
-  align-items: center;
-  margin: 10px 10px 6px;
-  height: 36px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+/* Repo headings carry a neutral "N linked" count, not a warning. */
+.fbg-switch-menu .dropdown-group-tag {
   background: var(--surface2);
-  transition:
-    border-color var(--transition),
-    box-shadow var(--transition);
-}
-.fbg-search:focus-within {
-  border-color: var(--accent);
-  background: var(--surface);
-  box-shadow: 0 0 0 3px var(--fbg-sel-bg);
-}
-.fbg-search svg {
-  width: 15px;
-  height: 15px;
-  margin: 0 2px 0 10px;
-  color: var(--text3);
-  flex: none;
-}
-.fbg-search input {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  border: none;
-  outline: none;
-  background: transparent;
-  padding: 0 8px;
-  font-size: 13px;
-  color: var(--text);
-}
-.fbg-search input::placeholder {
-  color: var(--text3);
-}
-.fbg-list {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 0 6px 6px;
-  overscroll-behavior: contain;
-}
-.fbg-group {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 10px 8px 5px;
-  position: sticky;
-  top: 0;
-  background: var(--fbg-panel);
-  z-index: 1;
-}
-.fbg-gname {
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text2);
-  white-space: nowrap;
-}
-.fbg-gpath {
-  font: 11px var(--font-mono);
-  color: var(--text3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.fbg-gcount {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--text3);
-  white-space: nowrap;
-}
-.fbg-opt {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  cursor: pointer;
-}
-.fbg-opt.fbg-active {
-  background: var(--fbg-hover);
-  border-color: var(--border-strong);
-}
-.fbg-opt.fbg-current {
-  background: var(--fbg-sel-bg);
-}
-.fbg-opt.fbg-current.fbg-active {
-  border-color: var(--fbg-sel-ring);
-}
-.fbg-opt.fbg-disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-.fbg-oic {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  display: grid;
-  place-items: center;
-  background: var(--surface2);
-  color: var(--text2);
-  flex: none;
-}
-.fbg-oic.fbg-main {
-  color: var(--accent);
-}
-.fbg-oic svg {
-  width: 15px;
-  height: 15px;
-}
-.fbg-omain {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.fbg-l1 {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-.fbg-obranch {
-  font: 600 12.5px var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.fbg-pill {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text2);
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  padding: 0 6px;
-  line-height: 16px;
-  white-space: nowrap;
-}
-.fbg-state-missing,
-.fbg-state-timeout,
-.fbg-state-unavailable {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
-}
-.fbg-state-unborn {
-  color: var(--text3);
-  border-style: dashed;
-}
-.fbg-owner {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 220px;
-  font-size: 11px;
-  color: var(--text2);
-  background: var(--surface3);
-  border-radius: 999px;
-  padding: 0 8px 0 6px;
-  line-height: 18px;
-  white-space: nowrap;
-}
-.fbg-owner svg {
-  width: 11px;
-  height: 11px;
-  flex: none;
-  color: var(--accent);
-}
-.fbg-owner span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.fbg-l2 {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text3);
-  min-width: 0;
-  white-space: nowrap;
-}
-.fbg-opath {
-  font: 11px var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-.fbg-sha,
-.fbg-ago {
-  flex: none;
-}
-.fbg-sha {
-  font: 11px var(--font-mono);
-}
-.fbg-oright {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-.fbg-chg {
-  font-size: 11px;
-  color: var(--text3);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.fbg-chg.fbg-dirty {
-  color: var(--fbg-git-m);
-  background: var(--warning-bg);
-  border-radius: 999px;
-  padding: 0 7px;
-  line-height: 18px;
-  font-weight: 600;
-}
-.fbg-check {
-  width: 16px;
-  height: 16px;
-  color: var(--accent);
-}
-.fbg-check svg {
-  width: 16px;
-  height: 16px;
-}
-.fbg-opt mark {
-  background: color-mix(in srgb, var(--warning) 35%, transparent);
-  color: inherit;
-  border-radius: 2px;
-}
-.fbg-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 26px 16px 22px;
-  text-align: center;
-  color: var(--text2);
-  font-size: 12.5px;
-}
-.fbg-empty svg {
-  width: 26px;
-  height: 26px;
-  color: var(--text3);
-  margin-bottom: 2px;
-}
-.fbg-empty b {
-  color: var(--text);
-  font-size: 13px;
-}
-.fbg-empty .fb-btn {
-  margin-top: 6px;
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--surface2);
-  cursor: pointer;
-}
-.fbg-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 6px 12px 6px 14px;
-  border-top: 1px solid var(--border);
-  font-size: 11.5px;
-  color: var(--text3);
-}
-.fbg-foot .fb-sp {
-  flex: 1;
-}
-.fbg-foot kbd {
-  font: 10.5px var(--font-mono);
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  padding: 0 4px;
-  margin-right: 2px;
-  color: var(--text2);
-}
-.fbg-outside {
-  text-align: right;
-}
-.fbg-scrim {
-  position: fixed;
-  inset: 0;
-  background: rgba(6, 8, 12, 0.5);
-  z-index: 1099;
-  animation: fbg-fade 0.14s ease;
-}
-@keyframes fbg-fade {
-  from {
-    opacity: 0;
-  }
-}
-.fbg-pop.fbg-sheet {
-  left: 0;
-  right: 0;
-  top: auto;
-  bottom: 0;
-  width: 100%;
-  max-height: 84vh;
-  border-radius: 16px 16px 0 0;
-  border-width: 1px 0 0;
-  animation: fbg-sheetup 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+  border-color: var(--border);
 }
 @keyframes fbg-sheetup {
   from {
     transform: translateY(40%);
     opacity: 0.4;
   }
-}
-.fbg-sheet .fbg-grab {
-  display: block;
-  width: 36px;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--border-strong);
-  margin: 8px auto 0;
-  flex: none;
-}
-.fbg-sheet .fbg-head {
-  padding: 4px 8px 0 16px;
-}
-.fbg-sheet .fbg-title {
-  font-size: 15px;
-}
-.fbg-sheet .fbg-iconbtn {
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-}
-.fbg-sheet .fbg-search {
-  height: 46px;
-  margin: 8px 12px;
-}
-.fbg-sheet .fbg-search input {
-  font-size: 16px;
-}
-.fbg-sheet .fbg-list {
-  padding: 0 8px 10px;
-}
-.fbg-sheet .fbg-opt {
-  min-height: 66px;
-  padding: 10px 12px;
-}
-.fbg-sheet .fbg-oic {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-}
-.fbg-sheet .fbg-obranch {
-  font-size: 13.5px;
-}
-/* The path gets its own line on phones: it tells two trees on one branch apart. */
-.fbg-sheet .fbg-l2 {
-  flex-wrap: wrap;
-  row-gap: 1px;
-}
-.fbg-sheet .fbg-opath {
-  flex: 1 1 100%;
-}
-.fbg-sheet .fbg-dot1,
-.fbg-sheet .fbg-keys {
-  display: none;
-}
-.fbg-sheet .fbg-foot {
-  padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
 }
 
 /* ── Banner on linked worktrees ── */
@@ -826,11 +383,43 @@
     width: 36px;
     height: 36px;
   }
+  /* Hidden visually only: the status letter is aria-hidden. */
   .fbg-chg-status {
-    display: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .fbg-cmp .fbg-cmp-label {
     display: none;
+  }
+  /* Bottom sheet. The !important rules override Dropdown's inline anchor
+     position and width; the spread shadow is the scrim (a tap on it is an
+     outside click, which closes the list). */
+  .dropdown-menu.fbg-switch-menu {
+    left: 0 !important;
+    right: 0;
+    top: auto !important;
+    bottom: 0;
+    width: 100%;
+    min-width: 0 !important;
+    max-width: none !important;
+    max-height: 80vh;
+    box-sizing: border-box;
+    border-width: 1px 0 0;
+    border-radius: 16px 16px 0 0;
+    padding: 10px 10px calc(10px + env(safe-area-inset-bottom));
+    box-shadow: 0 0 0 100vmax rgba(6, 8, 12, 0.5);
+    animation: fbg-sheetup 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+  }
+  .fbg-switch-menu .model-picker-search {
+    font-size: 16px;
+    padding: 10px 12px;
+  }
+  .fbg-switch-menu .dropdown-item {
+    min-height: 48px;
   }
 }
 @media (max-width: 480px) {
@@ -845,8 +434,7 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .fbg-pop,
-  .fbg-scrim,
+  .fbg-switch-menu,
   .fbg-skel-row {
     animation: none !important;
   }

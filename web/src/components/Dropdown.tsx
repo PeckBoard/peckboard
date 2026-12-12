@@ -526,6 +526,9 @@ interface MenuButtonProps {
   onOpen?: () => void
   /** Pinned under the searchable popup's list — see `DropdownProps.footer`. */
   footer?: ReactNode
+  /** Extra class on the popup, for a caller's own layout (e.g. a bottom
+   *  sheet on phones). Forwarded to `Dropdown`'s `className`. */
+  popupClassName?: string
   /** Trigger glyph. Defaults to the 3-dot SVG. */
   children?: ReactNode
 }
@@ -553,6 +556,7 @@ export function MenuButton({
   minWidth,
   id,
   disabled,
+  popupClassName,
   onOpen,
   children,
 }: MenuButtonProps) {
@@ -625,6 +629,7 @@ export function MenuButton({
           anchor={anchor}
           items={items}
           onClose={close}
+          className={popupClassName}
           align={align}
           searchable={searchable}
           searchPlaceholder={searchPlaceholder}
