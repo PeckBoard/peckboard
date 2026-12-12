@@ -79,6 +79,7 @@ async fn build_fixture() -> Fixture {
     .unwrap();
 
     let state = Arc::new(AppState {
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
         background: Default::default(),
         plugin_ws_tickets: Default::default(),
         device_registry: Default::default(),

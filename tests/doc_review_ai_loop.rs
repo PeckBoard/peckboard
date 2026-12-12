@@ -67,6 +67,7 @@ async fn build_state() -> Arc<AppState> {
         push_service: PushService::new(&std::env::temp_dir()),
         remote_access: peckboard::service::remote_access::RemoteAccess::inert(),
         terminals: peckboard::terminal::TerminalManager::inert(),
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
     })
 }
 

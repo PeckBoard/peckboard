@@ -70,8 +70,9 @@ struct ServeQuery {
 }
 
 /// Types the browser may render inline. Everything else — notably SVG and
-/// HTML, which can carry script — is served as an opaque attachment.
-fn inline_content_type(mime: &str) -> Option<&'static str> {
+/// HTML, which can carry script — is served as an opaque attachment. Also
+/// used by the file browser's raw media route (`routes::folder_files`).
+pub(crate) fn inline_content_type(mime: &str) -> Option<&'static str> {
     Some(match mime {
         "image/png" => "image/png",
         "image/jpeg" => "image/jpeg",

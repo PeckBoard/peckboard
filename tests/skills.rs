@@ -709,6 +709,7 @@ async fn build_state() -> (Arc<peckboard::state::AppState>, String) {
         remote_access: peckboard::service::remote_access::RemoteAccess::inert(),
         terminals: peckboard::terminal::TerminalManager::inert(),
         tls: Arc::new(peckboard::state::TlsState::new()),
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
     });
     std::mem::forget(tmp);
     (state, token)

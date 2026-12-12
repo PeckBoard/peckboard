@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::signal;
-use tower_http::{compression::CompressionLayer, trace::TraceLayer};
+use tower_http::compression::CompressionLayer;
 
 /// Fired after the HTTP listener binds so a desktop window can load a
 /// live URL instead of racing startup.
@@ -265,8 +265,13 @@ pub async fn run_server(
         push_service,
         env_unlock,
         remote_access,
+        folder_watch: crate::service::folder_files::watch::FolderWatch::new(),
         tls: Arc::new(crate::state::TlsState::new()),
     });
+
+    // File browser live updates. Read-only (starts no agents and contacts
+    // nothing), so it runs regardless of PECKBOARD_NO_RESUME.
+    state.folder_watch.start(state.clone());
 
     // Now that `AppState` exists, bind the plugin agent-dispatch bridge. A
     // `Weak<AppState>` inside `AppLiveHost` breaks the otherwise-cyclic
@@ -534,7 +539,9 @@ pub async fn run_server(
         .layer(middleware::from_fn(crate::impact_log::record_route))
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(origin_check))
-        .layer(TraceLayer::new_for_http())
+        // Media-grant ids in `/api/folder-files/raw/{grant}` are bearer
+        // credentials: the span records that route's template instead.
+        .layer(crate::routes::folder_files::http_trace_layer())
         // Outermost: gzip API/static responses when the client asks for it.
         // Event pages are large, highly compressible JSON and the UI is
         // typically remote — transfer time dominates the load, not the query.

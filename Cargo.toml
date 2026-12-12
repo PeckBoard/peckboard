@@ -168,6 +168,11 @@ peckboard-skill-format = { path = "peckboard-skill-format" }
 # judge a team the same way.
 peckboard-team-format = { path = "peckboard-team-format" }
 
+# File browser live updates (service::folder_files::watch): inotify watches
+# attached to jailed directory handles. Linux only, like the jail itself.
+[target.'cfg(target_os = "linux")'.dependencies]
+inotify = "0.11"
+
 [features]
 default = ["desktop", "bundled-providers"]
 bundled-providers = [

@@ -237,6 +237,7 @@ pub(crate) mod tests {
             push_service: crate::service::push::PushService::new(dir),
             remote_access,
             tls: Arc::new(crate::state::TlsState::new()),
+            folder_watch: crate::service::folder_files::watch::FolderWatch::new(),
         })
     }
 

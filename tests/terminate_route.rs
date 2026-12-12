@@ -119,6 +119,7 @@ async fn build_state() -> (Arc<AppState>, String) {
         push_service,
         remote_access: peckboard::service::remote_access::RemoteAccess::inert(),
         terminals: peckboard::terminal::TerminalManager::inert(),
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
     });
 
     std::mem::forget(tmp);

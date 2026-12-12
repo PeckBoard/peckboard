@@ -13,6 +13,7 @@ pub mod db_maintenance;
 pub mod doc_review_sources;
 pub mod doc_reviews;
 pub mod env_vars;
+pub mod folder_files;
 pub mod fs_jail;
 pub mod github_pr;
 pub mod link_preview;

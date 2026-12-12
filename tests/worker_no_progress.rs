@@ -43,6 +43,7 @@ async fn build_state() -> Arc<AppState> {
     let session_manager = SessionManager::new(registry.clone()).with_plugins(plugins.clone());
 
     Arc::new(AppState {
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
         background: Default::default(),
         plugin_ws_tickets: Default::default(),
         device_registry: Default::default(),

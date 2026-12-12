@@ -215,6 +215,7 @@ async fn build_fixture() -> Fixture {
         push_service,
         remote_access: peckboard::service::remote_access::RemoteAccess::inert(),
         terminals: peckboard::terminal::TerminalManager::inert(),
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
         tls: Arc::new(peckboard::state::TlsState::new()),
     });
     // The data dir has to outlive the state; the process is short-lived.

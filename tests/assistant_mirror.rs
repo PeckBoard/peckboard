@@ -75,6 +75,7 @@ async fn build_state() -> (Arc<AppState>, String, String) {
     let user = seed_user(&db, &jwt_secret, "u2", "user", "as2").await;
     let provider_registry = Arc::new(ProviderRegistry::new());
     let state = Arc::new(AppState {
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
         background: Default::default(),
         plugin_ws_tickets: Default::default(),
         device_registry: Default::default(),

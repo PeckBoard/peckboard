@@ -230,6 +230,10 @@ pub struct AppState {
     /// Interactive SSH terminals' live state (connections, scrollback,
     /// reconnect drivers). See [`crate::terminal`].
     pub terminals: Arc<crate::terminal::TerminalManager>,
+    /// File browser live updates (inotify on jailed directory handles,
+    /// per-tab leases). Started once from `server.rs`. See
+    /// [`crate::service::folder_files::watch`].
+    pub folder_watch: Arc<crate::service::folder_files::watch::FolderWatch>,
 }
 
 #[cfg(test)]

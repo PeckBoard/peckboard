@@ -16,6 +16,7 @@ pub mod demo_project;
 pub mod devices;
 pub mod doc_reviews;
 pub mod env_vars;
+pub mod folder_files;
 pub mod folders;
 pub mod grok_accounts;
 pub mod kimi_accounts;
@@ -109,6 +110,9 @@ pub fn api_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(codex_accounts::router(state.clone()))
         .merge(kimi_accounts::router(state.clone()))
         .merge(provider_setup::router(state.clone()))
+        // Read-only file browser: JWT + admin; the raw media route under
+        // /api/folder-files/raw/{grant} is authorised by its opaque grant.
+        .merge(folder_files::router(state.clone()))
         .merge(folders::router(state.clone()))
         .merge(sessions::router(state.clone()))
         .merge(demo_project::router(state.clone()))

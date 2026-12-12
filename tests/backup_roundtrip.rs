@@ -71,6 +71,7 @@ async fn build_state_with_dir(dir: &std::path::Path, role: &str) -> (Arc<AppStat
     .unwrap();
 
     let state = Arc::new(AppState {
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
         background: Default::default(),
         plugin_ws_tickets: Default::default(),
         device_registry: Default::default(),
