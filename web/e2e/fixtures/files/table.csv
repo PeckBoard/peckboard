@@ -1,0 +1,6 @@
+id,name,notes,amount
+1,Alpha,"plain note",10.5
+2,Beta,"first line
+second line",20
+3,"Gamma, Inc.","says ""hello""",30
+4,Delta,,40
