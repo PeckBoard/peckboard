@@ -33,6 +33,7 @@
 @import './styles/onboarding.css';
 @import './styles/first-run.css';
 @import './styles/voice.css';
+@import './styles/file-browser.css';
 @import './styles/mobile.css';
 /* Last: its static, non-!important replacements must win over the
    animated rules above. */

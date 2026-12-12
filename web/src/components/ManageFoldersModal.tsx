@@ -31,6 +31,8 @@ interface Props {
   onOpenPlugin?: (folderId: string, itemId: string) => void
   /** Open the folder's repo browser (`/folders/<id>/repos`). */
   onOpenRepos?: (folderId: string) => void
+  /** Open the folder's file browser (`/folders/<id>/files`, admins only). */
+  onOpenFiles?: (folderId: string) => void
   /** Rendered inside another dialog (New Project's "Manage folders"): a
    *  compact heading instead of the page-level list header. */
   embedded?: boolean
@@ -40,6 +42,7 @@ export default function FoldersPage({
   pluginItems = [],
   onOpenPlugin,
   onOpenRepos,
+  onOpenFiles,
   embedded = false,
 }: Props = {}) {
   const folders = useFoldersStore((s) => s.folders)
@@ -141,6 +144,9 @@ export default function FoldersPage({
     // Repo browser — read-only, so not admin-gated: any authenticated user
     // may already call /api/repos.
     if (onOpenRepos) items.push({ label: 'Repos', onSelect: () => onOpenRepos(f.id) })
+    // File browser: reads any file in the folder, so admins only (the API
+    // refuses everyone else).
+    if (isAdmin && onOpenFiles) items.push({ label: 'Files', onSelect: () => onOpenFiles(f.id) })
     // Folder-scoped plugin pages (manifest `folder_items`). Deliberately
     // outside the isAdmin gate: these are the same pages a non-admin already
     // reaches from a project or session, only aimed at the folder itself.

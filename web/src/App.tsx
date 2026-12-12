@@ -44,6 +44,7 @@ const TerminalView = lazy(() => import('./components/terminal/TerminalView'))
 const NewTerminalModal = lazy(() => import('./components/terminal/NewTerminalModal'))
 const AddToViewModal = lazy(() => import('./components/terminal/AddToViewModal'))
 const AssistantPage = lazy(() => import('./components/assistant/AssistantPage'))
+const FilesPage = lazy(() => import('./components/files/FilesPage'))
 import RepeatingTasksView from './components/RepeatingTasksView'
 import EmptyState from './components/EmptyState'
 import GettingStarted from './components/GettingStarted'
@@ -128,7 +129,7 @@ interface SidebarItem {
  *  /{sessions,projects}/{id}/todos), or `plugin:<itemId>` for a full-page
  *  plugin view contributed via the manifest's project_items/session_items
  *  (reachable at /{sessions,projects}/{id}/plugin/<itemId>). */
-type SessionSub = 'chat' | 'todos' | 'repos' | `plugin:${string}`
+type SessionSub = 'chat' | 'todos' | 'repos' | 'files' | `plugin:${string}`
 
 /** The plugin item id encoded in a `plugin:<itemId>` sub, or null. */
 function pluginSubItemId(sub: SessionSub): string | null {
@@ -193,8 +194,14 @@ function parseRoute(): {
     case 'folders':
       // `/folders` — the folder list; `/folders/<folderId>/plugin/<itemId>` — a
       // folder-scoped plugin page, same shape as the project/session routes;
-      // `/folders/<folderId>/repos` — the folder's repo browser + diff viewers.
-      return { view: 'folders', activeId: id, sub: third === 'repos' ? 'repos' : subFor() }
+      // `/folders/<folderId>/repos` — the folder's repo browser + diff viewers;
+      // `/folders/<folderId>/files[/<dir…>]` — the file browser (FilesPage owns
+      // the rest of the path and the query).
+      return {
+        view: 'folders',
+        activeId: id,
+        sub: third === 'repos' ? 'repos' : third === 'files' ? 'files' : subFor(),
+      }
     case 'settings':
       // `/settings/<sub>` deep-links a specific sub-page; bare `/settings`
       // lands on the default page (SettingsPage validates the id).
@@ -267,6 +274,9 @@ function buildPath(view: View, activeId?: string | null, sub?: SessionSub): stri
   }
   if (view === 'folders' && activeId && sub === 'repos') {
     return `/folders/${activeId}/repos`
+  }
+  if (view === 'folders' && activeId && sub === 'files') {
+    return `/folders/${activeId}/files`
   }
   // A folder id alone is not a route — the Folders page shows the whole list.
   if (view === 'folders') return '/folders'
@@ -2405,6 +2415,16 @@ function App() {
                     navigate('folders', null)
                   }}
                 />
+              ) : activeFolderId && sessionSub === 'files' ? (
+                <Suspense fallback={null}>
+                  <FilesPage
+                    folderId={activeFolderId}
+                    onBack={() => {
+                      setActiveFolderId(null)
+                      navigate('folders', null)
+                    }}
+                  />
+                </Suspense>
               ) : activeFolderId &&
                 pluginSubItemId(sessionSub) &&
                 folderItems.find((i) => i.id === pluginSubItemId(sessionSub)) ? (
@@ -2433,6 +2453,10 @@ function App() {
                   onOpenRepos={(folderId) => {
                     setActiveFolderId(folderId)
                     navigate('folders', folderId, 'repos')
+                  }}
+                  onOpenFiles={(folderId) => {
+                    setActiveFolderId(folderId)
+                    navigate('folders', folderId, 'files')
                   }}
                 />
               ))}
