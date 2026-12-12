@@ -188,3 +188,7 @@ Client rule: if the ready frame's `seq` is greater than the `seq` from the last 
 - Git dirs count against both budgets and take part in `mode`.
 - `tree_gone` is decided when a `stale` batch is sent, by re-resolving the tree root and comparing `(dev, ino)`, not when the raw event arrives.
 - Non-Linux builds were not compiled here; `os.rs` has a stub that makes every directory polled.
+
+### Review Fix
+
+`44164941ece5b76937e0a402663751407cf231c2` (review): renaming an ancestor of a leased directory moves the watched directory and its own watch gets no `IN_MOVE_SELF` event. Each renewal (equal `epoch`) now re-resolves every natively watched label and moves the watch when `(dev, ino)` has changed. No frame is sent for that case, so a client that keeps a deep directory open catches up at its next renewal (at most 30 s). Test: `folder_files_watch_renewal_follows_an_ancestor_rename`.
