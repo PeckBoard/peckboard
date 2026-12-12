@@ -62,8 +62,8 @@ export default function ArchiveViewer({
     return (
       <div className="fb-pv fbv-pv-box" data-testid="files-preview-archive">
         <ul className="fbv-pv-list">
-          {files.slice(0, 7).map((e) => (
-            <li key={e.path}>
+          {files.slice(0, 7).map((e, i) => (
+            <li key={i}>
               <span>{e.path}</span>
               <span>{formatSize(e.size)}</span>
             </li>
@@ -88,6 +88,14 @@ export default function ArchiveViewer({
     )
   }
   const data = res.data
+  if (data && data.entries.length === 0 && data.note) {
+    // The server could not list it (not a zip, ZIP64, too large, damaged).
+    return (
+      <ViewerState kind="empty" action={<DownloadButton onDownload={onDownload} />}>
+        {data.note}. Only zip archives can be listed.
+      </ViewerState>
+    )
+  }
   const total = entries.reduce((n, e) => n + e.size, 0)
   const packed = entries.reduce((n, e) => n + e.compressed, 0)
   return (
@@ -118,7 +126,7 @@ export default function ArchiveViewer({
             </tr>
           </thead>
           <tbody>
-            {entries.map((e) => {
+            {entries.map((e, i) => {
               const n = nameOf(e.path)
               const isDir = e.dir || n.dir
               const ratio =
@@ -126,7 +134,7 @@ export default function ArchiveViewer({
                   ? Math.max(0, Math.round((1 - e.compressed / e.size) * 100))
                   : null
               return (
-                <tr key={e.path}>
+                <tr key={i}>
                   <td>
                     <span className="fbv-zip-name" style={{ paddingLeft: n.depth * 18 }}>
                       {isDir ? (

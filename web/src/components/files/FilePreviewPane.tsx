@@ -10,6 +10,7 @@ import {
   formatStamp,
   typeLabel,
 } from '../../lib/filesUtil'
+import { copyText } from '../../lib/clipboard'
 import { GrantBatcher, downloadFile } from './viewers/grants'
 import { useAttachContent, useFileContent, useRecentlyUpdated } from './viewers/useFileContent'
 import { VIcon } from './viewers/ViewerIcons'
@@ -57,10 +58,9 @@ export default function FilePreviewPane({
 
   const copyPath = () => {
     if (!selection) return
-    void navigator.clipboard
-      ?.writeText(selection.path)
-      .then(() => notify('Path copied'))
-      .catch(() => notify('Could not copy the path'))
+    void copyText(selection.path).then((ok) =>
+      notify(ok ? 'Path copied' : 'Could not copy the path'),
+    )
   }
   const download = () => {
     if (!previewable) return
