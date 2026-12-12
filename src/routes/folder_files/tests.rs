@@ -167,11 +167,9 @@ async fn folder_files_route_invalid_tree_is_404_on_every_route() {
 
 #[tokio::test]
 async fn folder_files_route_stubs_answer_501() {
+    // `trees` and `changes` are implemented by card 2 (tested in
+    // `trees.rs`); `watch` stays a stub until card 3.
     let f = Fixture::new("admin").await;
-    for uri in [f.url("trees", ""), f.url("changes", "tree=")] {
-        let (s, _, _) = f.get(&uri).await;
-        assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{uri}");
-    }
     let (s, _) = f
         .post_json(
             &f.url("watch", ""),
