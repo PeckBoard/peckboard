@@ -42,25 +42,49 @@ jobs:
             peckboard-plugin-sdk/manifest
             peckboard-plugin-sdk/tool
             peckboard-plugin-sdk/rust
+      # Node 22 on every runner (runner images differ); `npm test` relies on
+      # Node expanding its `test/*.test.mjs` glob itself (cmd.exe does not).
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: peckboard-plugin-sdk/ts/package-lock.json
 
+      # Every test step runs even after an earlier one failed, so one run
+      # shows all failures of a platform. `--locked`: the committed
+      # Cargo.lock files are what CI tests.
       - name: Manifest crate tests
-        run: cargo test --manifest-path peckboard-plugin-sdk/manifest/Cargo.toml
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path peckboard-plugin-sdk/manifest/Cargo.toml
 
       - name: Runtime crate tests
-        run: cargo test --manifest-path peckboard-plugin-runtime/Cargo.toml
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path peckboard-plugin-runtime/Cargo.toml
 
       - name: Tool tests
-        run: cargo test --manifest-path peckboard-plugin-sdk/tool/Cargo.toml
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path peckboard-plugin-sdk/tool/Cargo.toml
 
       - name: Rust SDK tests
-        run: cargo test --manifest-path peckboard-plugin-sdk/rust/Cargo.toml
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path peckboard-plugin-sdk/rust/Cargo.toml
+
+      # The SDK's own dependencies (whatwg-url, jco) from the committed
+      # package-lock.json; no lifecycle scripts.
+      - name: TypeScript SDK dependencies
+        if: ${{ !cancelled() }}
+        working-directory: peckboard-plugin-sdk/ts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: TypeScript SDK tests
-        run: node --test peckboard-plugin-sdk/ts/test/sdk.test.mjs
+        if: ${{ !cancelled() }}
+        working-directory: peckboard-plugin-sdk/ts
+        run: npm test
 
       - name: Load examples
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           for f in echo sdk-rust sdk-ts sdk-ts-quickjs; do
-            cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- "peckboard-plugin-runtime/fixtures/$f.wasm"
+            cargo run --locked --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- "peckboard-plugin-runtime/fixtures/$f.wasm"
           done

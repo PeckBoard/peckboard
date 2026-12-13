@@ -27,11 +27,7 @@ pub fn check_repo(dir: &Path) -> Vec<String> {
     collect(dir, &mut files);
     files.sort();
     for path in files {
-        let rel = path
-            .strip_prefix(dir)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
+        let rel = slash_path(path.strip_prefix(dir).unwrap_or(&path));
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
@@ -53,6 +49,14 @@ pub fn check_repo(dir: &Path) -> Vec<String> {
     problems
 }
 
+/// `rel` with `/` between its components on every platform, so a message
+/// reads the same in the CI logs of every OS.
+fn slash_path(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -156,7 +160,9 @@ pub fn check_package_json(text: &str) -> Result<Vec<String>, String> {
                 || spec.starts_with("portal:")
                 || spec.starts_with('.')
                 || spec.starts_with('/')
-                || spec.starts_with('~');
+                || spec.starts_with('\\')
+                || spec.starts_with('~')
+                || is_drive_path(spec);
             if sdk && local {
                 out.push(format!(
                     "{section}.{name} = '{spec}' is a local dependency; use the SDK release tarball URL"
@@ -165,6 +171,12 @@ pub fn check_package_json(text: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+/// `C:\x` or `C:/x`: npm treats a Windows absolute path as a local folder.
+fn is_drive_path(spec: &str) -> bool {
+    let b = spec.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 #[cfg(test)]
@@ -196,8 +208,11 @@ mod tests {
     #[test]
     fn npm_file_dependency_is_refused() {
         let bad = r#"{"dependencies": {"peckboard-plugin-sdk": "file:../sdk/ts"},
-                      "devDependencies": {"sdk": "file:/x/peckboard-plugin-sdk/ts"}}"#;
-        assert_eq!(check_package_json(bad).unwrap().len(), 2);
+                      "devDependencies": {"sdk": "file:/x/peckboard-plugin-sdk/ts"},
+                      "optionalDependencies": {"peckboard-plugin-sdk": "C:\\sdk\\ts"},
+                      "overrides": {"peckboard-plugin-sdk": "\\\\server\\sdk"}}"#;
+        assert_eq!(check_package_json(bad).unwrap().len(), 4);
+        assert!(is_drive_path("d:/sdk") && !is_drive_path("1.0.0") && !is_drive_path("c:"));
         let good = r#"{"dependencies": {"peckboard-plugin-sdk":
             "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.1/peckboard-plugin-sdk.tgz",
             "other": "file:../other"}}"#;
@@ -220,13 +235,37 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
         std::fs::write(
-            dir.path().join(".cargo/config.toml"),
+            dir.path().join(".cargo").join("config.toml"),
             "[patch.\"https://github.com/PeckBoard/peckboard\"]\npeckboard-plugin-sdk = { path = \"/x\" }\n",
         )
         .unwrap();
+        let nested = dir.path().join("plugin").join("ui");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join("package.json"),
+            r#"{"dependencies": {"peckboard-plugin-sdk": "file:../../sdk"}}"#,
+        )
+        .unwrap();
         let p = check_repo(dir.path());
-        assert_eq!(p.len(), 2, "{p:?}");
-        assert!(p[0].starts_with(".cargo/config.toml"), "{p:?}");
-        assert!(p[1].starts_with("Cargo.toml"), "{p:?}");
+        assert_eq!(p.len(), 3, "{p:?}");
+        // `/` on every platform, whatever the host's separator.
+        assert!(p[0].starts_with(".cargo/config.toml: "), "{p:?}");
+        assert!(p[1].starts_with("Cargo.toml: "), "{p:?}");
+        assert!(p[2].starts_with("plugin/ui/package.json: "), "{p:?}");
+    }
+
+    #[test]
+    fn relative_paths_print_with_forward_slashes() {
+        let joined = Path::new("a").join("b").join("Cargo.toml");
+        assert_eq!(slash_path(&joined), "a/b/Cargo.toml");
+        let collected: PathBuf = [".cargo", "config.toml"].iter().collect();
+        assert_eq!(slash_path(&collected), ".cargo/config.toml");
+        assert_eq!(slash_path(Path::new("Cargo.toml")), "Cargo.toml");
+        // A Windows path written with `\` is split into components there.
+        #[cfg(windows)]
+        assert_eq!(
+            slash_path(Path::new(r"a\b\package.json")),
+            "a/b/package.json"
+        );
     }
 }

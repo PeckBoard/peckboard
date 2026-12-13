@@ -1,0 +1,6 @@
+# Text files keep LF in every checkout (Windows included): the WIT, the
+# Rust SDK, the TypeScript SDK and tool/src/wit.rs are inputs of the fixture
+# hashes in ../peckboard-plugin-runtime/fixtures/*SOURCE-HASH.
+* text=auto eol=lf
+*.wasm binary
+*.tgz binary

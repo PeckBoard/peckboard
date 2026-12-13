@@ -1,0 +1,8 @@
+# Text files keep LF in every checkout (Windows included): the fixture
+# hashes in fixtures/SOURCE-HASH and fixtures/SDK-SOURCE-HASH cover sources
+# in this crate and in ../peckboard-plugin-sdk, and the build scripts run
+# under sh. tests/fixture_hash.rs also normalises CRLF, as a second line.
+* text=auto eol=lf
+# Committed guest components: bytes are hashed, never converted or merged.
+*.wasm binary
+*.cwasm binary

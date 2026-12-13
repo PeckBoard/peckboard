@@ -21,17 +21,33 @@ fn loadavg() -> String {
         .unwrap_or_else(|_| "n/a".into())
 }
 
-async fn warm(p: &Arc<Plugin>, n: usize) {
+/// Make `n` instances live. Each call parks in a host operation and so holds
+/// its instance until all `n` are parked, then all are released: `n`
+/// instances whatever the worker count or the epoch thread's timing. (Two
+/// overlapping 50 ms spins are not enough: on one worker thread the second
+/// call only starts at the first call's next epoch yield, and a loaded
+/// macOS runner did not deliver one within 50 ms.)
+async fn warm(l: &Loaded, n: usize) {
+    let parked = l.host.parked.load(std::sync::atomic::Ordering::SeqCst);
     let calls: Vec<_> = (0..n)
         .map(|_| {
-            let p = p.clone();
-            tokio::spawn(async move { call(&p, json!({"op": "spin", "ms": 50})).await })
+            let p = l.plugin.clone();
+            tokio::spawn(
+                async move { call_import(&p, "models", "list-models", json!("park")).await },
+            )
         })
         .collect();
+    l.host.wait_parked(parked + n).await;
+    // `notify_waiters` only wakes calls already waiting: repeat until all
+    // have returned.
+    while !calls.iter().all(|c| c.is_finished()) {
+        l.host.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     for c in calls {
         c.await.unwrap().unwrap();
     }
-    assert_eq!(p.live_instances(), n);
+    assert_eq!(l.plugin.live_instances(), n);
 }
 
 async fn parallel_round(p: &Arc<Plugin>) -> (Duration, HashSet<String>) {
@@ -60,7 +76,7 @@ async fn four_spinning_calls_run_in_parallel_on_several_threads() {
         return;
     }
     let l = load_fixture(|m| m.concurrency = 4).await;
-    warm(&l.plugin, 4).await;
+    warm(&l, 4).await;
     let mut last = String::new();
     for attempt in 1..=2 {
         let before = loadavg();
@@ -119,33 +135,65 @@ async fn one_worker_thread_still_serves_a_second_call_while_a_guest_spins() {
     let l = load_with(&host, fixture_bytes(), Some(m), None)
         .await
         .unwrap();
-    warm(&l.plugin, 2).await;
-    let a = l.plugin.call(
-        "mcp.tool.invoke",
-        &json!({"op": "spin", "ms": 2000}).to_string(),
-        CallOptions::default(),
-    );
-    let b = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let start = Instant::now();
-        call(&l.plugin, json!({"op": "spin", "ms": 10}))
-            .await
-            .unwrap();
-        start.elapsed()
-    };
-    let (ra, b_time) = tokio::join!(a, b);
-    ra.unwrap();
-    println!("10 ms call took {b_time:?} next to a spinning guest on one worker");
-    assert!(b_time < Duration::from_millis(100), "{b_time:?}");
+    warm(&l, 2).await;
+    // A guest that never yielded would hold the only worker for the whole
+    // 2 s spin: the 10 ms call must finish while the guest still spins
+    // (checked on every attempt) and within 100 ms. One retry absorbs a
+    // single scheduling stall of a loaded CI machine; a missing yield fails
+    // the first attempt.
+    let mut times = Vec::new();
+    let mut overtaken = true;
+    for attempt in 1..=2 {
+        let before = loadavg();
+        let a = async {
+            let r = l
+                .plugin
+                .call(
+                    "mcp.tool.invoke",
+                    &json!({"op": "spin", "ms": 2000}).to_string(),
+                    CallOptions::default(),
+                )
+                .await;
+            (r, Instant::now())
+        };
+        let b = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let start = Instant::now();
+            let r = call(&l.plugin, json!({"op": "spin", "ms": 10})).await;
+            (r, start.elapsed(), Instant::now())
+        };
+        let ((ra, a_end), (rb, b_time, b_end)) = tokio::join!(a, b);
+        println!(
+            "attempt {attempt}: 10 ms call took {b_time:?} next to a spinning guest on one worker; \
+             loadavg before {before}, after {}",
+            loadavg()
+        );
+        assert_eq!(ra, Ok("spun".to_string()));
+        assert_eq!(rb, Ok("spun".to_string()));
+        times.push(b_time);
+        overtaken = b_end < a_end;
+        if !overtaken || b_time < Duration::from_millis(100) {
+            break;
+        }
+    }
+    // A runtime may not be dropped inside an async context.
     drop(l);
     rt.shutdown_background();
+    assert!(
+        overtaken,
+        "the 10 ms call only finished after the spinning guest: {times:?}"
+    );
+    assert!(
+        times.iter().any(|t| *t < Duration::from_millis(100)),
+        "10 ms call next to a spinning guest: {times:?}"
+    );
 }
 
 #[tokio::test]
 async fn never_yielding_guest_hits_its_deadline_while_another_call_completes() {
     let _s = SERIAL.lock().await;
     let l = load_fixture(|m| m.concurrency = 2).await;
-    warm(&l.plugin, 2).await;
+    warm(&l, 2).await;
     let long = l.plugin.call(
         "mcp.tool.invoke",
         &json!({"op": "spin", "ms": 2000}).to_string(),
