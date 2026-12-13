@@ -1,0 +1,193 @@
+# Reusable build for Peckboard plugin repositories (Rust or TypeScript).
+#
+# A plugin's `.github/workflows/release.yml` calls it on version tags and on
+# pushes to its working branch:
+#
+#   on:
+#     push:
+#       branches: [component-port]
+#       tags: ["v*"]
+#   permissions:
+#     contents: write          # only needed to create the release on a tag
+#   jobs:
+#     build:
+#       uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.1
+#       with:
+#         sdk-tag: plugin-sdk-v1.0.0-rc.1
+#         language: typescript   # or rust
+#
+# The workflow installs `peck-plugin` from the Peckboard repository at
+# `sdk-tag` (cached per tag), checks that the plugin consumes the SDK at that
+# same tag, builds the component, packs it with `manifest.json`, runs
+# `peck-plugin check --repo`, and uploads `<id>.wasm` and `<id>.wasm.sha256`
+# as the artifact `<id>`. On a tag `v<version>` (which must equal the
+# manifest's version) it also creates a GitHub release with both files.
+name: Build Peckboard plugin
+
+on:
+  workflow_call:
+    inputs:
+      sdk-tag:
+        description: "Peckboard SDK tag, e.g. plugin-sdk-v1.0.0-rc.1"
+        required: true
+        type: string
+      language:
+        description: "rust or typescript"
+        required: true
+        type: string
+      working-directory:
+        description: "Plugin directory inside the repository"
+        required: false
+        type: string
+        default: "."
+      manifest:
+        description: "Manifest path, relative to working-directory"
+        required: false
+        type: string
+        default: "manifest.json"
+      ts-entry:
+        description: "TypeScript entry module, relative to working-directory"
+        required: false
+        type: string
+        default: "src/index.ts"
+      node-version:
+        required: false
+        type: string
+        default: "22"
+    outputs:
+      plugin-id:
+        description: "The manifest's id"
+        value: ${{ jobs.build.outputs.plugin-id }}
+      sha256:
+        description: "SHA-256 of the packed component"
+        value: ${{ jobs.build.outputs.sha256 }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      plugin-id: ${{ steps.meta.outputs.id }}
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      SDK_TAG: ${{ inputs.sdk-tag }}
+      PECK_PLUGIN: ${{ github.workspace }}/../peck-plugin-tool/bin/peck-plugin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Read the manifest
+        id: meta
+        run: |
+          set -euo pipefail
+          case "${{ inputs.language }}" in rust|typescript) ;; *)
+            echo "::error::language must be rust or typescript"; exit 1 ;;
+          esac
+          id=$(jq -r .id "${{ inputs.manifest }}")
+          version=$(jq -r .version "${{ inputs.manifest }}")
+          if [ -z "$id" ] || [ "$id" = null ]; then echo "::error::manifest has no id"; exit 1; fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match manifest version $version"; exit 1
+          fi
+
+      - name: Check the SDK reference
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.language }}" = rust ]; then
+            grep -Eq "peckboard-plugin-sdk.*tag *= *\"${SDK_TAG}\"" Cargo.toml || {
+              echo "::error::Cargo.toml must depend on peckboard-plugin-sdk with tag = \"${SDK_TAG}\""; exit 1; }
+          else
+            jq -r '.dependencies["peckboard-plugin-sdk"] // .devDependencies["peckboard-plugin-sdk"] // ""' package.json \
+              | grep -q "/${SDK_TAG}/" || {
+              echo "::error::package.json must use the peckboard-plugin-sdk tarball of ${SDK_TAG}"; exit 1; }
+          fi
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97"
+          targets: wasm32-wasip2
+
+      - name: Restore peck-plugin
+        id: tool-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ github.workspace }}/../peck-plugin-tool
+          key: peck-plugin-tool-${{ runner.os }}-${{ inputs.sdk-tag }}
+
+      - name: Install peck-plugin
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --git https://github.com/PeckBoard/peckboard --tag "$SDK_TAG" \
+            --root "${{ github.workspace }}/../peck-plugin-tool" peckboard-plugin-tool
+
+      - name: Cache Rust build
+        if: inputs.language == 'rust'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: ${{ inputs.working-directory }}
+          key: ${{ inputs.sdk-tag }}
+
+      - name: Build (Rust)
+        if: inputs.language == 'rust'
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target wasm32-wasip2
+          lib=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '[.packages[].targets[] | select(.crate_types | index("cdylib")) | .name][0]' | tr - _)
+          target_dir=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+          mkdir -p dist
+          "$PECK_PLUGIN" pack "$target_dir/wasm32-wasip2/release/$lib.wasm" "${{ inputs.manifest }}" \
+            -o "dist/${{ steps.meta.outputs.id }}.wasm"
+
+      - name: Node.js
+        if: inputs.language == 'typescript'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Build (TypeScript)
+        if: inputs.language == 'typescript'
+        run: |
+          set -euo pipefail
+          npm ci
+          npx --no-install peck-plugin-build --manifest "${{ inputs.manifest }}" \
+            --entry "${{ inputs.ts-entry }}" --out "dist/${{ steps.meta.outputs.id }}.wasm"
+
+      - name: Check
+        run: |
+          "$PECK_PLUGIN" check --repo . "dist/${{ steps.meta.outputs.id }}.wasm"
+          "$PECK_PLUGIN" inspect "dist/${{ steps.meta.outputs.id }}.wasm"
+
+      - name: SHA-256
+        id: hash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum "${{ steps.meta.outputs.id }}.wasm" > "${{ steps.meta.outputs.id }}.wasm.sha256"
+          echo "sha256=$(cut -d' ' -f1 "${{ steps.meta.outputs.id }}.wasm.sha256")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.meta.outputs.id }}
+          path: |
+            ${{ inputs.working-directory }}/dist/${{ steps.meta.outputs.id }}.wasm
+            ${{ inputs.working-directory }}/dist/${{ steps.meta.outputs.id }}.wasm.sha256
+          if-no-files-found: error
+
+      - name: Release
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/${{ steps.meta.outputs.id }}.wasm" "dist/${{ steps.meta.outputs.id }}.wasm.sha256" \
+            --repo "$GITHUB_REPOSITORY" --title "${{ steps.meta.outputs.id }} $GITHUB_REF_NAME" \
+            --notes "Built against Peckboard SDK ${SDK_TAG}. SHA-256 ${{ steps.hash.outputs.sha256 }}."
