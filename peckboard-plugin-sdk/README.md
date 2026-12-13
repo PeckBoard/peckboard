@@ -18,7 +18,7 @@ Every import is `func(input: string) -> result<string, string>` with the JSON sh
 cargo install --git https://github.com/PeckBoard/peckboard --tag plugin-sdk-v1.0.0-rc.N peckboard-plugin-tool
 peck-plugin pack <component.wasm> manifest.json -o dist/<id>.wasm   # embed the manifest, then check
 peck-plugin check dist/<id>.wasm [--repo .]                         # static checks; --repo: no local SDK dependency
-peck-plugin inspect dist/<id>.wasm [--json]                         # manifest, imports, exports, size, SHA-256
+peck-plugin wit manifest.json -o <dir>                              # contract narrowed to the manifest, plus wasi:random/random (used by the TS build)
 peck-plugin wit manifest.json -o <dir>                              # contract narrowed to the manifest (used by the TS build)
 ```
 
@@ -59,6 +59,8 @@ Build: `cargo build --release --target wasm32-wasip2`, then `peck-plugin pack ta
 
 `host::<name>` exists for every contract import, named after today's host function without `peckboard_` (`host::store_put`, `host::http_request`, `host::list_cards`, …); each takes a serializable input and returns the parsed JSON reply, or `Err(String)` for a denial, a failure or an `{"error": …}` reply. `host::raw::<name>` works on strings. Only the functions a plugin calls become component imports. In `cargo test` (native target) host calls go to the handler set with `host::mock::set`.
 
+Randomness: use the `getrandom` crate (or anything built on it, such as `uuid` with `v4` or `rand`). On `wasm32-wasip2` it reads the host's `wasi:random/random`, which the runtime always links, so every instance gets its own values (`fixtures/sdk-rust`, op `random`; `std`'s `HashMap` keys differ per instance too).
+
 ## TypeScript Plugins
 
 `package.json`:
@@ -90,15 +92,18 @@ Build: `npm ci && PECK_PLUGIN=$(command -v peck-plugin) npm run build` → `dist
 
 Two backends build the same world from the same entry:
 
-| Backend             | Component (SDK fixture) | Web API                                                                                                                                                                                                   |
-| ------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `quickjs` (default) | about 1.6 MB            | ES2023 language; `console`, `URL`, `URLSearchParams` supplied by the SDK and `TextEncoder` / `TextDecoder` by jco when the code names them; no `structuredClone`, `crypto`, `fetch`, `setTimeout`, `Intl` |
-| `starlingmonkey`    | about 12 MB             | SpiderMonkey with most of the Web API (`structuredClone`, `crypto`, `TextEncoder`, `URL`, …; no `Intl`); needs more memory per instance                                                                   |
+| Backend             | Component (SDK fixture) | Web API                                                                                                                                                                                                                                                                                                |
+| ------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `quickjs` (default) | about 5.7 MB            | ES2023 language; from the SDK as real globals: `console`, `URL`, `URLSearchParams`, `crypto.getRandomValues`, `crypto.randomUUID`, a per-instance `Math.random`; `TextEncoder` / `TextDecoder` from jco when the code names them; no `structuredClone`, `crypto.subtle`, `fetch`, `setTimeout`, `Intl` |
+| `starlingmonkey`    | about 12 MB             | SpiderMonkey with most of the Web API (`structuredClone`, `crypto` with `getRandomValues` / `randomUUID`, `TextEncoder`, `URL`, …; no `Intl`); `Math.random` and `crypto` differ per instance natively; needs more memory per instance                                                                 |
 
-QuickJS caveats (A2c review, `design/plugin-runtime/experiments/a2c-review.md`):
+QuickJS notes (A2c review `design/plugin-runtime/experiments/a2c-review.md`, fixed in A2d):
 
-- **`Math.random()` is not reseeded per instance.** Every new instance of a QuickJS component replays the same sequence (StarlingMonkey reseeds). Do not use it for identifiers, nonces or anything that must differ between instances; there is no `crypto.getRandomValues` / `crypto.randomUUID` to fall back on. Until the SDK supplies a seeded source, a plugin that needs unique or unpredictable values builds with `starlingmonkey`.
-- **The SDK's `console`, `URL` and `URLSearchParams` are bundle-time substitutions, not globals.** Code that names them works; `globalThis.console`, `globalThis.URL` and other dynamic lookups are `undefined`.
+- **Randomness comes from the host.** A QuickJS component is a snapshot of the engine taken at build time, so the engine's own `Math.random` would replay one sequence in every instance. The SDK's generated prelude installs `crypto.getRandomValues` and `crypto.randomUUID` (version 4) reading `wasi:random/random` per call, and replaces `Math.random` in `setup` with a generator seeded from 16 host bytes per instance. Use `crypto.randomUUID()` for identifiers and nonces (`Math.random` is not cryptographic on either backend).
+- **No randomness at module top level.** Top-level code runs once at build time. There `crypto.*` throws (its result would be the same in every instance); `Math.random()` works but its value is baked into the snapshot. StarlingMonkey refuses any host randomness at build time. Generate random values in `setup` or `handle`.
+- **The globals are real.** `globalThis.console`, `globalThis.URL`, `globalThis.URLSearchParams` and `globalThis.crypto` are defined before any plugin module is evaluated, so library code that looks them up dynamically finds them. They are always bundled, which costs about 4 MB per component and about 1.2 MiB per idle instance (`URL` carries the IDNA tables; measured in `design/plugin-runtime/experiments/ts-toolchain.md`); code that names `console`, `URL` or `URLSearchParams` still gets the same modules through the bundle-time inject.
+
+Switch with `peck-plugin-build --backend starlingmonkey`, or for every build of the plugin with `"peckPlugin": { "backend": "starlingmonkey" }` in its `package.json` (the flag wins). In CI, the workflow input `backend` passes the flag. Switch when a plugin needs a Web API QuickJS lacks; the build then still checks and packs the same way.
 
 Switch with `peck-plugin-build --backend starlingmonkey`, or for every build of the plugin with `"peckPlugin": { "backend": "starlingmonkey" }` in its `package.json` (the flag wins). In CI, the workflow input `backend` passes the flag. Switch when a plugin needs a Web API QuickJS lacks; the build then still checks and packs the same way.
 

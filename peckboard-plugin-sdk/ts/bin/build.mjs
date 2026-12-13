@@ -9,10 +9,13 @@
 // Steps (all inside `<project>/.peck-build/`, removed afterwards unless
 // `--keep`):
 //   1. `peck-plugin wit <manifest> -o .peck-build/wit`: the contract world
-//      narrowed to the manifest's capabilities, plus `imports.json`.
+//      narrowed to the manifest's capabilities (plus `wasi:random/random`),
+//      and `imports.json`.
 //   2. Generate `.peck-build/entry.ts`: imports exactly those contract
 //      functions, registers them for `hostCall`, and exports `setup`,
-//      `handle`, `shutdown` around the plugin's entry module.
+//      `handle`, `shutdown` around the plugin's entry module. For QuickJS
+//      also `.peck-build/prelude.ts`, imported first: the SDK's globals
+//      (`src/globals.js`) backed by the world's `wasi:random/random`.
 //   3. `jco componentize` with the chosen JavaScript engine (see
 //      `BACKENDS`; the `ts-toolchain` experiment measured both).
 //   4. `peck-plugin pack` (embeds the manifest, runs every static check).
@@ -35,9 +38,10 @@ import {
 import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
-import { BACKENDS, DEFAULT_BACKEND } from "./backends.mjs";
-import { entrySource } from "./entry.mjs";
+import { BACKENDS, DEFAULT_BACKEND, PRELUDE_BACKENDS } from "./backends.mjs";
+import { entrySource, preludeSource } from "./entry.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -147,8 +151,27 @@ function main() {
 
   let rel = path.relative(work, entryPath).split(path.sep).join("/");
   if (!rel.startsWith(".")) rel = `./${rel}`;
+  let prelude = null;
+  if (PRELUDE_BACKENDS.has(backend)) {
+    const witText = readFileSync(path.join(witDir, "plugin.wit"), "utf8");
+    const random = /^\s*import (wasi:random\/random@[0-9.]+);/m.exec(witText);
+    if (!random) {
+      console.error(
+        `peck-plugin-build: ${peckPlugin} wit did not import wasi:random/random; update peck-plugin to the SDK's tag`,
+      );
+      process.exit(1);
+    }
+    const globals = fileURLToPath(new URL("../src/globals.js", import.meta.url))
+      .split(path.sep)
+      .join("/");
+    writeFileSync(
+      path.join(work, "prelude.ts"),
+      preludeSource(random[1], globals),
+    );
+    prelude = "./prelude.ts";
+  }
   const entry = path.join(work, "entry.ts");
-  writeFileSync(entry, entrySource(imports, rel));
+  writeFileSync(entry, entrySource(imports, rel, { prelude }));
 
   const component = path.join(work, "component.wasm");
   run(

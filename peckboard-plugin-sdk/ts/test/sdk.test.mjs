@@ -12,8 +12,13 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { BACKENDS, DEFAULT_BACKEND } from "../bin/backends.mjs";
-import { entrySource } from "../bin/entry.mjs";
+import {
+  BACKENDS,
+  DEFAULT_BACKEND,
+  PRELUDE_BACKENDS,
+} from "../bin/backends.mjs";
+import { entrySource, preludeSource } from "../bin/entry.mjs";
+import { installQuickjsGlobals, uuidV4, xoshiro128 } from "../src/globals.js";
 import {
   HostError,
   Verdict,
@@ -232,4 +237,128 @@ test("peck-plugin-build refuses an unknown backend, from the flag or package.jso
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** A fake global object and a counting host random source. */
+function fakeGlobals() {
+  const calls = [];
+  let next = 1;
+  const target = { Math: { random: () => 0.5 } };
+  const getRandomBytes = (n) => {
+    calls.push(n);
+    return Uint8Array.from({ length: n }, () => next++ & 0xff);
+  };
+  return { target, calls, g: installQuickjsGlobals(getRandomBytes, target) };
+}
+
+test("QuickJS globals: console, URL and URLSearchParams on the global object", async () => {
+  const { target } = fakeGlobals();
+  const { default: con } = await import("../src/console.js");
+  const { default: U } = await import("../src/url.js");
+  const { default: USP } = await import("../src/url-search-params.js");
+  assert.equal(target.console, con);
+  assert.equal(target.URL, U);
+  assert.equal(target.URLSearchParams, USP);
+  assert.equal(typeof target.crypto.getRandomValues, "function");
+  assert.equal(typeof target.crypto.randomUUID, "function");
+  assert.ok(!Object.keys(target).includes("crypto"), "not enumerable");
+});
+
+test("QuickJS globals: no host randomness before live(), so the snapshot holds none", () => {
+  const { target, calls, g } = fakeGlobals();
+  assert.throws(
+    () => target.crypto.randomUUID(),
+    /not available while plugin modules initialise/,
+  );
+  assert.throws(
+    () => target.crypto.getRandomValues(new Uint8Array(4)),
+    /not available while plugin modules initialise/,
+  );
+  assert.equal(target.Math.random(), 0.5, "engine generator until live");
+  assert.deepEqual(calls, []);
+  g.live();
+  assert.deepEqual(calls, [16], "Math.random seeded from 16 host bytes");
+  const r = target.Math.random();
+  assert.ok(r >= 0 && r < 1 && r !== 0.5);
+  g.live();
+  assert.deepEqual(calls, [16], "live() seeds once");
+});
+
+test("QuickJS globals: getRandomValues and randomUUID read host bytes per call", () => {
+  const { target, calls, g } = fakeGlobals();
+  g.live();
+  const a = new Uint16Array(3);
+  assert.equal(target.crypto.getRandomValues(a), a);
+  assert.deepEqual(calls.slice(1), [6]);
+  assert.ok(a.some((x) => x !== 0));
+  const u1 = target.crypto.randomUUID();
+  const u2 = target.crypto.randomUUID();
+  const v4 =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(u1, v4);
+  assert.match(u2, v4);
+  assert.notEqual(u1, u2);
+  assert.throws(
+    () => target.crypto.getRandomValues(new Float64Array(1)),
+    TypeError,
+  );
+  assert.throws(() => target.crypto.getRandomValues([1, 2]), TypeError);
+  assert.throws(
+    () => target.crypto.getRandomValues(new Uint8Array(65537)),
+    (e) => e.name === "QuotaExceededError",
+  );
+  assert.equal(target.crypto.getRandomValues(new Uint8Array(0)).length, 0);
+});
+
+test("uuidV4 sets the version and variant bits", () => {
+  assert.equal(
+    uuidV4(new Uint8Array(16).fill(0xff)),
+    "ffffffff-ffff-4fff-bfff-ffffffffffff",
+  );
+  assert.equal(
+    uuidV4(new Uint8Array(16)),
+    "00000000-0000-4000-8000-000000000000",
+  );
+});
+
+test("xoshiro128 gives doubles in [0, 1) that depend on the seed", () => {
+  const seed = (x) => new Uint8Array(16).fill(x);
+  const a = xoshiro128(seed(1));
+  const b = xoshiro128(seed(2));
+  const xs = Array.from({ length: 1000 }, () => a());
+  assert.ok(xs.every((x) => x >= 0 && x < 1));
+  assert.ok(new Set(xs).size === xs.length);
+  assert.notEqual(xoshiro128(seed(1))(), b());
+  assert.equal(xoshiro128(seed(1))(), xs[0], "deterministic per seed");
+  const zero = xoshiro128(seed(0));
+  assert.notEqual(zero(), zero(), "all-zero seed is not a fixed point");
+});
+
+test("QuickJS prelude is imported first and goes live in setup", () => {
+  assert.ok(PRELUDE_BACKENDS.has("quickjs"));
+  assert.ok(!PRELUDE_BACKENDS.has("starlingmonkey"));
+  const prelude = preludeSource(
+    "wasi:random/random@0.2.12",
+    "/sdk/src/globals.js",
+  );
+  assert.match(
+    prelude,
+    /import \* as random from "wasi:random\/random@0\.2\.12";/,
+  );
+  assert.match(prelude, /random\.getRandomBytes\(BigInt\(n\)\)/);
+  const src = entrySource(
+    [{ module: "peckboard:plugin/log@1.0.0", js: "log", legacy: "log" }],
+    "../src/index.ts",
+    { prelude: "./prelude.ts" },
+  );
+  const firstImport = src.split("\n").find((l) => l.startsWith("import "));
+  assert.equal(
+    firstImport,
+    'import { globals as peckGlobals } from "./prelude.ts";',
+  );
+  assert.match(
+    src,
+    /try \{\n    peckGlobals\.live\(\);\n    if \(typeof p\.setup/,
+  );
+  assert.doesNotMatch(entrySource([], "./p"), /peckGlobals/);
 });

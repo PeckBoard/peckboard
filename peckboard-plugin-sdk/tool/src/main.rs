@@ -55,9 +55,9 @@ enum Cmd {
         repo: Option<PathBuf>,
     },
     /// Write the contract WIT narrowed to a manifest's capabilities
-    /// (`<out>/plugin.wit`) and the matching import table
-    /// (`<out>/imports.json`), for guest toolchains that import every
-    /// function in their world.
+    /// (`<out>/plugin.wit`, plus the `wasi:random` package it imports under
+    /// `<out>/deps/`) and the matching import table (`<out>/imports.json`),
+    /// for guest toolchains that import every function in their world.
     Wit {
         /// The plugin's `manifest.json`.
         manifest: PathBuf,
@@ -203,6 +203,12 @@ fn wit_cmd(manifest: &Path, out: &Path) -> Result<bool, String> {
     let wit_path = out.join("plugin.wit");
     std::fs::write(&wit_path, wit::narrowed_wit(&allowed))
         .map_err(|e| format!("{}: {e}", wit_path.display()))?;
+    let deps_path = out.join(wit::WASI_RANDOM_PACKAGE_PATH);
+    if let Some(dir) = deps_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&deps_path, wit::WASI_RANDOM_PACKAGE)
+        .map_err(|e| format!("{}: {e}", deps_path.display()))?;
     let table_path = out.join("imports.json");
     let table = serde_json::to_string_pretty(&wit::import_table(&allowed)).expect("json");
     std::fs::write(&table_path, table + "\n")

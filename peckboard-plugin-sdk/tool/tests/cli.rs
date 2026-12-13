@@ -164,6 +164,9 @@ fn wit_narrows_the_contract() {
     let wit = std::fs::read_to_string(dir.path().join("plugin.wit")).unwrap();
     assert!(wit.contains("import store;") && wit.contains("import http;"));
     assert!(!wit.contains("import cards;"));
+    assert!(wit.contains("import wasi:random/random@0.2.12;"), "{wit}");
+    let deps = std::fs::read_to_string(dir.path().join("deps/wasi-random/package.wit")).unwrap();
+    assert!(deps.starts_with("package wasi:random@0.2.12;"));
     let table: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("imports.json")).unwrap()).unwrap();
     assert!(

@@ -10,7 +10,9 @@ const config = (name) => fileURLToPath(new URL(name, import.meta.url));
 
 export const BACKENDS = {
   // QuickJS through componentize-qjs, synchronous exports. `console`, `URL`
-  // and `URLSearchParams` come from the SDK (`src/`); see the config.
+  // and `URLSearchParams` come from the SDK (`src/`); see the config. The
+  // generated prelude (`PRELUDE_BACKENDS`) adds them to `globalThis`, with
+  // `crypto` and a per-instance `Math.random`.
   quickjs: [
     "--backend",
     "quickjs",
@@ -35,3 +37,10 @@ export const BACKENDS = {
 
 // A2c: the qualifying backend with the smaller component.
 export const DEFAULT_BACKEND = "quickjs";
+
+// Backends whose generated entry imports the SDK prelude (`src/globals.js`).
+// QuickJS snapshots its engine state at build time, so `Math.random` would
+// replay one sequence in every instance, and it has no `crypto`, no global
+// `console` and no `URL`. StarlingMonkey has all of them and reseeds per
+// instance (A2d: verified by `tests/sdk_fixtures.rs`).
+export const PRELUDE_BACKENDS = new Set(["quickjs"]);

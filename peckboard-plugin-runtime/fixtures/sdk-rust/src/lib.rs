@@ -9,7 +9,10 @@
 //! - `spin` `{ms}`: busy-loop for `ms` milliseconds.
 //! - `alloc` `{bytes}`: allocate and touch `bytes` bytes.
 //! - `setups`: how many times `setup` ran in this instance.
+//! - `random`: 16 bytes from `getrandom` (on `wasm32-wasip2` it reads the
+//!   host's `wasi:random/random`), hex, and a `std` `RandomState` hash.
 
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -63,6 +66,13 @@ impl Plugin for Fixture {
                 Ok(std::hint::black_box(buf).len().to_string())
             }
             "setups" => Ok(SETUPS.load(Ordering::SeqCst).to_string()),
+            "random" => {
+                let mut b = [0u8; 16];
+                getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                let hashed = std::collections::hash_map::RandomState::new().hash_one(0u8);
+                Ok(json!({ "bytes": hex, "hash": hashed.to_string() }).to_string())
+            }
             other => Err(format!("unknown op '{other}'")),
         }
     }

@@ -12,6 +12,8 @@ crate-type = ["cdylib"]
 # A fixture inside the SDK's own repository; plugin repositories use the git tag.
 peckboard-plugin-sdk = { path = "../../../peckboard-plugin-sdk/rust" }
 serde_json = "1"
+# Randomness proof: reads the host's `wasi:random/random` on wasm32-wasip2.
+getrandom = "0.4"
 
 [profile.release]
 opt-level = "s"

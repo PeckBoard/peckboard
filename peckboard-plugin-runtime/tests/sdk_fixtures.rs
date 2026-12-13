@@ -5,7 +5,8 @@
 //!
 //! These are the qualification checks of the `ts-toolchain` experiment:
 //! granted and denied `http`, a store round trip, a deadline and the
-//! memory limit, for each SDK and TypeScript backend.
+//! memory limit, for each SDK and TypeScript backend; plus (A2d)
+//! per-instance randomness and the globals plugin code may rely on.
 
 mod common;
 
@@ -279,4 +280,121 @@ async fn verdicts_and_setup() {
             "{sdk:?}: {r:?}"
         );
     }
+}
+
+/// The fixture's `random` op on a freshly loaded plugin (its own instance).
+async fn random_reply(sdk: Sdk) -> serde_json::Value {
+    let l = load(sdk, |_| {}, |_| {}).await;
+    let r = call(&l.plugin, json!({"op": "random"}))
+        .await
+        .unwrap_or_else(|e| panic!("{sdk:?}: random: {e}"));
+    assert_eq!(l.plugin.instances_created(), 1, "{sdk:?}");
+    serde_json::from_str(&r).unwrap_or_else(|e| panic!("{sdk:?}: {e}: {r}"))
+}
+
+/// RFC 4122 version 4, lowercase: `xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`.
+fn is_uuid_v4(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            14 => *c == b'4',
+            19 => matches!(c, b'8' | b'9' | b'a' | b'b'),
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
+}
+
+/// Two fresh instances of the same component must not replay one random
+/// sequence (a build-time snapshot would, see `experiments/a2c-review.md`).
+async fn fresh_instances_get_distinct_randomness(sdk: Sdk) {
+    let a = random_reply(sdk).await;
+    let b = random_reply(sdk).await;
+    let keys: &[&str] = match sdk {
+        Sdk::Rust => &["bytes", "hash"],
+        Sdk::Ts | Sdk::TsQuickJs => &["math", "uuid", "bytes"],
+    };
+    for key in keys {
+        assert!(!a[key].is_null(), "{sdk:?}: {key} missing: {a}");
+        assert_ne!(a[key], b[key], "{sdk:?}: {key} repeats across instances");
+    }
+    for v in [&a, &b] {
+        let bytes = v["bytes"].as_str().unwrap();
+        assert_eq!(bytes.len(), 32, "{sdk:?}: {bytes}");
+        assert_ne!(bytes, "0".repeat(32), "{sdk:?}");
+    }
+    if matches!(sdk, Sdk::Ts | Sdk::TsQuickJs) {
+        for v in [&a, &b] {
+            let uuid = v["uuid"].as_str().unwrap();
+            assert!(is_uuid_v4(uuid), "{sdk:?}: not a version-4 UUID: {uuid}");
+            let math: Vec<f64> = serde_json::from_value(v["math"].clone()).unwrap();
+            assert!(
+                math.iter().all(|x| (0.0..1.0).contains(x)),
+                "{sdk:?}: {math:?}"
+            );
+            assert_ne!(math[0], math[1], "{sdk:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rust_fresh_instances_get_distinct_randomness() {
+    fresh_instances_get_distinct_randomness(Sdk::Rust).await;
+}
+
+#[tokio::test]
+async fn ts_fresh_instances_get_distinct_randomness() {
+    fresh_instances_get_distinct_randomness(Sdk::Ts).await;
+}
+
+#[tokio::test]
+async fn ts_quickjs_fresh_instances_get_distinct_randomness() {
+    fresh_instances_get_distinct_randomness(Sdk::TsQuickJs).await;
+}
+
+#[test]
+fn uuid_v4_format_check() {
+    assert!(is_uuid_v4("0f8fad5b-d9cb-469f-a165-70867728950e"));
+    assert!(!is_uuid_v4("0f8fad5b-d9cb-169f-a165-70867728950e"));
+    assert!(!is_uuid_v4("0f8fad5b-d9cb-469f-c165-70867728950e"));
+    assert!(!is_uuid_v4("0F8FAD5B-D9CB-469F-A165-70867728950E"));
+    assert!(!is_uuid_v4("0f8fad5bd9cb469fa16570867728950e"));
+}
+
+/// `console`, `URL` and `URLSearchParams` reached through `globalThis`.
+async fn globals_through_global_this(sdk: Sdk) {
+    let l = load(sdk, |_| {}, |_| {}).await;
+    // Create the instance first: its `setup` logs too.
+    call(&l.plugin, json!({"op": "echo"})).await.unwrap();
+    let logs_before = l.host.calls_to(Import::Log);
+    let r = call(&l.plugin, json!({"op": "globals"}))
+        .await
+        .unwrap_or_else(|e| panic!("{sdk:?}: globals: {e}"));
+    let v: serde_json::Value = serde_json::from_str(&r).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "console": "function",
+            "sameConsole": true,
+            "url": "https://example.com/b?c=1#d",
+            "param": "1",
+            "query": "a=x+y&b=%C3%BC",
+            "crypto": "function",
+        }),
+        "{sdk:?}"
+    );
+    if matches!(sdk, Sdk::TsQuickJs) {
+        // The SDK's `console` writes through the always-allowed `log`
+        // import (StarlingMonkey's own `console` writes to stdout).
+        assert_eq!(l.host.calls_to(Import::Log), logs_before + 1, "{sdk:?}");
+    }
+}
+
+#[tokio::test]
+async fn ts_globals_through_global_this() {
+    globals_through_global_this(Sdk::Ts).await;
+}
+
+#[tokio::test]
+async fn ts_quickjs_globals_through_global_this() {
+    globals_through_global_this(Sdk::TsQuickJs).await;
 }
