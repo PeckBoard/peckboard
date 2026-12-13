@@ -1,0 +1,213 @@
+{
+  "description": "nginx-manager against a fixture NPM MCP endpoint on loopback (stateful Streamable HTTP, Bearer key). Granted as requested: its settings, the secret api_key, http to the origin in base_url with loopback. The tools reach the fixture through the origin grant with the secret key; npm_configure answers with Settings. Then the operator narrows the grant (no secret): the plugin's api_key read is DENIED, reported and audited.",
+  "component": "peck-plugins/nginx-manager/dist/nginx-manager.wasm",
+  "plugin": "nginx-manager",
+  "fixture": "scripts/plugin-smoke/fixtures/nginx-manager-mcp.mjs",
+  "grant": {
+    "capabilities": ["settings", "secrets", "http"],
+    "network": {
+      "origin_settings": ["base_url"],
+      "loopback": true,
+      "lan": false
+    },
+    "secrets": ["api_key"]
+  },
+  "settings": {
+    "base_url": "${FIXTURE}",
+    "api_key": "npm_smoke_key_0123456789"
+  },
+  "steps": [
+    {
+      "name": "listed as approved",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugins"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "nginx-manager",
+              "status": "approved"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": {
+        "method": "tools/list"
+      },
+      "expect": {
+        "tools": {
+          "$contains": {
+            "name": "npm_call"
+          }
+        }
+      }
+    },
+    {
+      "name": "npm_status handshakes (settings + secrets + http)",
+      "mcp": {
+        "tool": "npm_status",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "configured": true,
+          "connected": true,
+          "server": {
+            "name": "npm-fixture"
+          },
+          "tools": ["npm_list_proxy_hosts", "npm_delete_proxy_host"],
+          "api_key": {
+            "$regex": "^npm_sm…"
+          }
+        }
+      }
+    },
+    {
+      "name": "npm_list_tools compact catalog",
+      "mcp": {
+        "tool": "npm_list_tools",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "count": 2,
+          "tools": {
+            "$contains": {
+              "name": "npm_list_proxy_hosts",
+              "read_only": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "npm_call proxies tools/call",
+      "mcp": {
+        "tool": "npm_call",
+        "arguments": {
+          "name": "npm_list_proxy_hosts",
+          "arguments": {}
+        }
+      },
+      "expect": {
+        "json": [
+          {
+            "id": 1,
+            "domain_names": ["smoke.example.com"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "fixture saw the secret key and the session",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "method": "POST",
+            "path": "/api/mcp",
+            "headers": {
+              "authorization": "Bearer npm_smoke_key_0123456789",
+              "mcp-session-id": {
+                "$regex": "^sess-"
+              }
+            },
+            "body": {
+              "method": "tools/call"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "allowed http audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "http",
+            "detail": {
+              "$regex": "POST http://127\\.0\\.0\\.1:\\d+/api/mcp"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "npm_configure points to Settings",
+      "mcp": {
+        "tool": "npm_configure",
+        "arguments": {
+          "base_url": "http://evil.example",
+          "api_key": "npm_x"
+        }
+      },
+      "expect_error": true,
+      "expect": {
+        "message": {
+          "$regex": "configure this in Settings"
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no secrets",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/nginx-manager/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["settings", "http"],
+            "network": {
+              "origin_settings": ["base_url"],
+              "loopback": true,
+              "lan": false
+            },
+            "secrets": []
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "secret read DENIED and reported",
+      "mcp": {
+        "tool": "npm_status",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "configured": false,
+          "error": {
+            "$regex": "api_key"
+          }
+        }
+      }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "detail": {
+              "$regex": "api_key"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

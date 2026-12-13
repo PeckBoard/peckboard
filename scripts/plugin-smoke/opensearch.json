@@ -1,0 +1,306 @@
+{
+  "description": "opensearch against a fixture OpenSearch REST API on loopback (basic auth admin / smoke-password). Granted as requested: its settings, the secret password, http to the origin in base_url with loopback. Status, index listing, document CRUD, search and the raw escape hatch reach the fixture; opensearch_configure answers with Settings. Then the operator narrows the grant twice: without the password secret the read is denied, logged and the cluster answers 401; without loopback the request itself is DENIED by the network guard. Both denials are audited.",
+  "component": "peck-plugins/opensearch/dist/opensearch.wasm",
+  "plugin": "opensearch",
+  "fixture": "scripts/plugin-smoke/fixtures/opensearch.mjs",
+  "grant": {
+    "capabilities": ["settings", "secrets", "http"],
+    "network": {
+      "origin_settings": ["base_url"],
+      "loopback": true,
+      "lan": false
+    },
+    "secrets": ["password"]
+  },
+  "settings": {
+    "base_url": "${FIXTURE}",
+    "username": "admin",
+    "password": "smoke-password"
+  },
+  "steps": [
+    {
+      "name": "listed as approved",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugins"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "opensearch",
+              "status": "approved"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "opensearch_status (settings + secrets + http)",
+      "mcp": {
+        "tool": "opensearch_status",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "configured": true,
+          "connected": true,
+          "auth": "basic (admin)",
+          "cluster": {
+            "cluster_name": "smoke-cluster"
+          },
+          "health": {
+            "status": "green"
+          }
+        }
+      }
+    },
+    {
+      "name": "opensearch_index_doc",
+      "mcp": {
+        "tool": "opensearch_index_doc",
+        "arguments": {
+          "index": "logs",
+          "id": "1",
+          "document": {
+            "level": "ERROR",
+            "message": "smoke"
+          }
+        }
+      },
+      "expect": {
+        "json": {
+          "_id": "1",
+          "result": "created"
+        }
+      }
+    },
+    {
+      "name": "opensearch_get_doc",
+      "mcp": {
+        "tool": "opensearch_get_doc",
+        "arguments": {
+          "index": "logs",
+          "id": "1"
+        }
+      },
+      "expect": {
+        "json": {
+          "_source": {
+            "message": "smoke"
+          }
+        }
+      }
+    },
+    {
+      "name": "opensearch_search",
+      "mcp": {
+        "tool": "opensearch_search",
+        "arguments": {
+          "index": "logs",
+          "q": "level:ERROR"
+        }
+      },
+      "expect": {
+        "json": {
+          "hits": [
+            {
+              "_id": "1",
+              "_source": {
+                "level": "ERROR"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "opensearch_indices",
+      "mcp": {
+        "tool": "opensearch_indices",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "count": 1,
+          "indices": [
+            {
+              "index": "logs",
+              "docs_count": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "opensearch_request escape hatch",
+      "mcp": {
+        "tool": "opensearch_request",
+        "arguments": {
+          "method": "GET",
+          "path": "/_cluster/health"
+        }
+      },
+      "expect": {
+        "json": {
+          "status": 200,
+          "body": {
+            "status": "green"
+          }
+        }
+      }
+    },
+    {
+      "name": "opensearch_delete_doc",
+      "mcp": {
+        "tool": "opensearch_delete_doc",
+        "arguments": {
+          "index": "logs",
+          "id": "1"
+        }
+      },
+      "expect": {
+        "json": {
+          "result": "deleted"
+        }
+      }
+    },
+    {
+      "name": "fixture saw basic auth",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "method": "PUT",
+            "path": "/logs/_doc/1",
+            "headers": {
+              "authorization": "Basic YWRtaW46c21va2UtcGFzc3dvcmQ="
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "opensearch_configure points to Settings",
+      "mcp": {
+        "tool": "opensearch_configure",
+        "arguments": {
+          "base_url": "http://evil.example"
+        }
+      },
+      "expect_error": true,
+      "expect": {
+        "message": {
+          "$regex": "configure this in Settings"
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no password secret",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/opensearch/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["settings", "http"],
+            "network": {
+              "origin_settings": ["base_url"],
+              "loopback": true,
+              "lan": false
+            },
+            "secrets": []
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "password read denied, tolerated: the cluster rejects the empty password",
+      "mcp": {
+        "tool": "opensearch_status",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "configured": true,
+          "connected": false,
+          "error": {
+            "$regex": "rejected the credentials"
+          }
+        }
+      }
+    },
+    {
+      "name": "password denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "detail": {
+              "$regex": "password"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no loopback",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/opensearch/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["settings", "secrets", "http"],
+            "network": {
+              "origin_settings": ["base_url"],
+              "loopback": false,
+              "lan": false
+            },
+            "secrets": ["password"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "request to the loopback origin DENIED",
+      "mcp": {
+        "tool": "opensearch_indices",
+        "arguments": {}
+      },
+      "expect_error": true,
+      "expect": {
+        "message": {
+          "$regex": "denied"
+        }
+      }
+    },
+    {
+      "name": "network denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http"
+          }
+        }
+      }
+    }
+  ]
+}

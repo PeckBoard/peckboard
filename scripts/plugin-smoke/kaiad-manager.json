@@ -1,0 +1,181 @@
+{
+  "description": "kaiad-manager against a fixture Kaiad MCP endpoint on loopback (stateless Streamable HTTP, Bearer kop_ credential). Granted as requested: its settings, the secret api_key, http to the origin in base_url with loopback. The tools reach the fixture; kaiad_configure answers with Settings. Then the operator narrows the grant (no loopback): the request to the loopback origin is DENIED by the network guard and audited.",
+  "component": "peck-plugins/kaiad-manager/dist/kaiad-manager.wasm",
+  "plugin": "kaiad-manager",
+  "fixture": "scripts/plugin-smoke/fixtures/kaiad-mcp.mjs",
+  "grant": {
+    "capabilities": ["settings", "secrets", "http"],
+    "network": {
+      "origin_settings": ["base_url"],
+      "loopback": true,
+      "lan": false
+    },
+    "secrets": ["api_key"]
+  },
+  "settings": {
+    "base_url": "${FIXTURE}",
+    "api_key": "kop_smoke_token_0123456789"
+  },
+  "steps": [
+    {
+      "name": "listed as approved",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugins"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "kaiad-manager",
+              "status": "approved"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "kaiad_status talks to a stateless server (settings + secrets + http)",
+      "mcp": {
+        "tool": "kaiad_status",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "configured": true,
+          "connected": true,
+          "server": {
+            "name": "kaiad-fixture"
+          },
+          "tools": ["list_services"]
+        }
+      }
+    },
+    {
+      "name": "kaiad_list_tools full schema by name",
+      "mcp": {
+        "tool": "kaiad_list_tools",
+        "arguments": {
+          "names": ["list_services", "nope"]
+        }
+      },
+      "expect": {
+        "json": {
+          "tools": [
+            {
+              "name": "list_services"
+            }
+          ],
+          "missing": {
+            "names": ["nope"]
+          }
+        }
+      }
+    },
+    {
+      "name": "kaiad_call proxies tools/call",
+      "mcp": {
+        "tool": "kaiad_call",
+        "arguments": {
+          "name": "list_services"
+        }
+      },
+      "expect": {
+        "json": [
+          {
+            "id": "svc-1",
+            "status": "running"
+          }
+        ]
+      }
+    },
+    {
+      "name": "fixture saw the Bearer credential and no session id",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "path": "/mcp",
+            "headers": {
+              "authorization": "Bearer kop_smoke_token_0123456789",
+              "mcp-session-id": {
+                "$exists": false
+              }
+            },
+            "body": {
+              "method": "tools/call"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "kaiad_configure points to Settings",
+      "mcp": {
+        "tool": "kaiad_configure",
+        "arguments": {
+          "base_url": "https://evil.example"
+        }
+      },
+      "expect_error": true,
+      "expect": {
+        "message": {
+          "$regex": "configure this in Settings"
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no loopback",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/kaiad-manager/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["settings", "secrets", "http"],
+            "network": {
+              "origin_settings": ["base_url"],
+              "loopback": false,
+              "lan": false
+            },
+            "secrets": ["api_key"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "request to the loopback origin DENIED",
+      "mcp": {
+        "tool": "kaiad_call",
+        "arguments": {
+          "name": "list_services"
+        }
+      },
+      "expect_error": true,
+      "expect": {
+        "message": {
+          "$regex": "denied"
+        }
+      }
+    },
+    {
+      "name": "network denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http"
+          }
+        }
+      }
+    }
+  ]
+}

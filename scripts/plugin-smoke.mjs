@@ -18,6 +18,11 @@
 //              exec_programs, paths [{prefix, mode}], ssh_hosts, secrets,
 //              concurrency, allow_unsandboxed); omitted = everything requested
 //   settings   optional {key: value} for PUT /api/plugins/<id>/settings
+//   fixture    optional path (from the repository root) of an ES module
+//              exporting `start()` → {url, requests, close()}: a local HTTP
+//              server standing in for the remote service the plugin talks
+//              to. Started before the server; its url is ${FIXTURE}.
+//              `requests` is the array of requests it received.
 //   steps      run in order; each has a `name` and one of:
 //     mcp    {tool, arguments} → JSON-RPC `tools/call` on /mcp with the OAuth
 //            client's bearer. Actual = the JSON-RPC `result`, plus
@@ -32,6 +37,8 @@
 //     sink   {expect, timeout_ms = 10000}: polls the requests the harness's
 //            own HTTP server received under ${SINK}; actual =
 //            [{method, path, headers, body}].
+//     fixture {expect, timeout_ms = 10000}: polls the fixture's `requests`
+//            the same way.
 //   and optionally:
 //     expect  deep subset of the actual JSON (see Matchers)
 //     save    {NAME: "dotted.path"}: keep a value of the actual as ${NAME}
@@ -42,6 +49,7 @@
 //
 // Strings in steps, `grant` and `settings` may use ${BASE} (server URL),
 // ${REGISTRY} (the harness's HTTP server), ${SINK} (${REGISTRY}/sink),
+// ${FIXTURE} (the scenario's fixture server, when it has one),
 // ${FOLDER_ID} / ${WORK_DIR} (the folder the OAuth client is bound to),
 // ${SESSION_ID} (the OAuth client's backing session), ${PLUGIN}, and names
 // stored with `save`.
@@ -52,7 +60,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -605,8 +613,8 @@ class Harness {
           headers: h.headers,
         });
         if (step.expect) problems = mismatches(step.expect, actual);
-      } else if (step.audit || step.sink) {
-        const spec = step.audit ?? step.sink;
+      } else if (step.audit || step.sink || step.fixture) {
+        const spec = step.audit ?? step.sink ?? step.fixture;
         const timeout = spec.timeout_ms ?? (step.audit ? 5000 : 10000);
         const deadline = Date.now() + timeout;
         const id = spec.plugin ?? this.scenario.plugin;
@@ -617,6 +625,9 @@ class Harness {
               `/api/plugins/${encodeURIComponent(id)}/audit?limit=200`,
             );
             actual = r.status === 200 ? r.body?.entries : r;
+          } else if (step.fixture) {
+            if (!this.fixture) throw new Error("scenario has no fixture");
+            actual = this.fixture.requests;
           } else {
             actual = this.sink;
           }
@@ -628,7 +639,7 @@ class Harness {
           problems.unshift("audit route did not answer 200 with `entries`");
         }
       } else {
-        problems.push("step has none of mcp / http / audit / sink");
+        problems.push("step has none of mcp / http / audit / sink / fixture");
       }
     } catch (e) {
       problems.push(String(e?.stack ?? e));
@@ -640,7 +651,11 @@ class Harness {
         else this.vars[k] = v;
       }
     }
-    const expected = step.audit?.expect ?? step.sink?.expect ?? step.expect;
+    const expected =
+      step.audit?.expect ??
+      step.sink?.expect ??
+      step.fixture?.expect ??
+      step.expect;
     this.report(
       !problems.length,
       name,
@@ -668,6 +683,16 @@ class Harness {
       return null;
     });
     await this.startRegistry(manifest, wasm);
+    if (this.scenario.fixture) {
+      await this.setup("fixture server", async () => {
+        const mod = await import(
+          pathToFileURL(path.resolve(REPO, this.scenario.fixture)).href
+        );
+        this.fixture = await mod.start();
+        this.vars.FIXTURE = this.fixture.url;
+        return null;
+      });
+    }
     await this.startServer();
     await this.bootstrap(manifest);
     for (const step of this.scenario.steps ?? []) await this.runStep(step);
@@ -675,6 +700,7 @@ class Harness {
 
   async cleanup() {
     await this.stopServer();
+    if (this.fixture) await this.fixture.close();
     if (this.registry) {
       this.registry.closeAllConnections?.();
       await new Promise((r) => this.registry.close(() => r()));

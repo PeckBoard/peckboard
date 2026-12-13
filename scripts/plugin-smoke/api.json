@@ -1,0 +1,236 @@
+{
+  "description": "api (public /plugin-api/v1 surface). Granted as requested: settings (plugin_writable hidden key store managed_keys), the secret bootstrap_admin_key, cards, projects. The operator sets the bootstrap key in Settings; it mints a managed read+write key (the plugin writes managed_keys), which lists projects and creates and lists cards; scope, missing-key and page checks follow. Then the operator narrows the grant (no cards): card creation is DENIED by the guard, answered 500 and audited. The plugin makes no outbound requests, so it has no fixture.",
+  "component": "peck-plugins/api/dist/api.wasm",
+  "plugin": "api",
+  "grant": {
+    "capabilities": ["settings", "secrets", "cards", "projects"],
+    "secrets": ["bootstrap_admin_key"]
+  },
+  "settings": { "bootstrap_admin_key": "pk_bootstrap_smoke_0123456789" },
+  "steps": [
+    {
+      "name": "listed as approved, API Keys panel declared",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": { "name": "api", "status": "approved" }
+          },
+          "ui_panels": {
+            "$contains": {
+              "plugin": "api",
+              "id": "api-keys",
+              "path": "/plugin-api/v1/admin"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "health is public",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/health",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "body": { "status": "ok", "version": "1.0.0", "keys": 0 }
+      }
+    },
+    {
+      "name": "no key: 401",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/projects",
+        "auth": false
+      },
+      "expect": {
+        "status": 401,
+        "headers": { "www-authenticate": { "$regex": "Bearer" } }
+      }
+    },
+    {
+      "name": "bootstrap key (secrets) mints a managed key (plugin_writable setting)",
+      "http": {
+        "method": "POST",
+        "path": "/plugin-api/v1/keys",
+        "auth": false,
+        "headers": { "authorization": "Bearer pk_bootstrap_smoke_0123456789" },
+        "body": { "label": "smoke", "scopes": ["read", "write"] }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "key": { "$regex": "^pba_[0-9a-f]{48}$" },
+          "scopes": ["read", "write"]
+        }
+      },
+      "save": { "KEY": "body.key", "KEY_ID": "body.id" }
+    },
+    {
+      "name": "health counts the stored key",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/health",
+        "auth": false
+      },
+      "expect": { "status": 200, "body": { "keys": 1, "seeded": true } }
+    },
+    {
+      "name": "create a project",
+      "http": {
+        "method": "POST",
+        "path": "/api/projects",
+        "body": {
+          "name": "api smoke",
+          "folder_id": "${FOLDER_ID}",
+          "workflow": "task",
+          "worker_count": 0
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "PROJECT_ID": "body.id" }
+    },
+    {
+      "name": "projects listed with the managed key (projects)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/projects",
+        "auth": false,
+        "headers": { "authorization": "Bearer ${KEY}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "projects": { "$contains": { "id": "${PROJECT_ID}" } } }
+      }
+    },
+    {
+      "name": "card created with the managed key (cards)",
+      "http": {
+        "method": "POST",
+        "path": "/plugin-api/v1/cards",
+        "auth": false,
+        "headers": { "x-api-key": "${KEY}" },
+        "body": {
+          "title": "From the public API",
+          "project_id": "${PROJECT_ID}"
+        }
+      },
+      "expect": { "status": 201 }
+    },
+    {
+      "name": "cards listed (cards)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/cards?project_id=${PROJECT_ID}",
+        "auth": false,
+        "headers": { "authorization": "Bearer ${KEY}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "cards": { "$contains": { "title": "From the public API" } }
+        }
+      }
+    },
+    {
+      "name": "a read+write key cannot manage keys: 403",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/keys",
+        "auth": false,
+        "headers": { "authorization": "Bearer ${KEY}" }
+      },
+      "expect": { "status": 403 }
+    },
+    {
+      "name": "admin page with core plugin-page CSP",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/admin",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": { "$regex": "connect-src 'self'" }
+        }
+      }
+    },
+    {
+      "name": "CORS preflight",
+      "http": {
+        "method": "OPTIONS",
+        "path": "/plugin-api/v1/keys",
+        "auth": false
+      },
+      "expect": {
+        "status": 204,
+        "headers": { "access-control-allow-origin": "*" }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no cards",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/api/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["settings", "secrets", "projects"],
+            "secrets": ["bootstrap_admin_key"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "card creation DENIED",
+      "http": {
+        "method": "POST",
+        "path": "/plugin-api/v1/cards",
+        "auth": false,
+        "headers": { "authorization": "Bearer ${KEY}" },
+        "body": { "title": "Should not exist", "project_id": "${PROJECT_ID}" }
+      },
+      "expect": {
+        "status": 500,
+        "body": { "error": { "$regex": "denied" } }
+      }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "cards" }
+        }
+      }
+    },
+    {
+      "name": "revoke the managed key",
+      "http": {
+        "method": "DELETE",
+        "path": "/plugin-api/v1/keys/${KEY_ID}",
+        "auth": false,
+        "headers": { "authorization": "Bearer pk_bootstrap_smoke_0123456789" }
+      },
+      "expect": { "status": 200, "body": { "deleted": "${KEY_ID}" } }
+    },
+    {
+      "name": "revoked key: 401",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/projects",
+        "auth": false,
+        "headers": { "authorization": "Bearer ${KEY}" }
+      },
+      "expect": { "status": 401 }
+    }
+  ]
+}
