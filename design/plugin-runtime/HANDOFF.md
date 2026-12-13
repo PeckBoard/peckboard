@@ -1199,3 +1199,50 @@ Browser (headless Chromium, scratch server from the smoke binary): graphify grap
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 6.7G, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
+
+## B5: Port of `ui-gauge` (2026-12-13)
+
+Not pushed, no tag. No SDK fix, no core edit, no server build. SDK tag `plugin-sdk-v1.0.0-rc.2` (`Cargo.toml`, `Cargo.lock` pinned to `e758d0f4`, `release.yml` twice).
+
+- `peck-plugins/ui-gauge` (`component-port`) `5304858`: port 0.3.0 → 1.0.0. `manifest.json` (capabilities `store`, `sessions-write`, `sessions-read`, `projects`, `models`, `user-authority`; the six hooks; four tools unchanged; public `GET /plugin-api/v1/ui-gauge` + 9 authed routes; sidebar item `kind: sidebar`; `concurrency` 4; no `ui.connect`); `src/host.rs` on `peckboard_plugin_sdk::host` with a fake host behind `host::mock::set`; `src/lib.rs` `impl Plugin` + `export_plugin!`; `src/manifest.rs` test-only over `manifest.json`; `release.yml` (new; `.gitignore` no longer ignores `.github/`) calls `build-plugin.yml@plugin-sdk-v1.0.0-rc.2` (`language: rust`); `build.sh` builds `wasm32-wasip2` and packs to `dist/`.
+- `feat/plugin-runtime` `99aa7d6b` (`HUSKY=0`, no Rust): `scripts/plugin-smoke/ui-gauge.json`, harness change in `scripts/plugin-smoke.mjs` (`parallel` step: overlapping calls, repeated bursts until `min_ok` / `min_error`; `$length` matcher), `design/plugin-runtime/port-notes/ui-gauge.md`, `design/plugin-runtime/screens/ui-gauge.png`; then this section.
+
+State audit (details in the port notes): every read→modify→write holds the store lease (`locks`/`store`, TTL 60 s), now on every target. Fixed on the way (pre-existing races with 4 instances): `new_id`'s per-instance counter could mint the same page id on two instances within one clock tick (random suffix now); `session.agent.ended` wrote "ended" unleased and could overwrite a concurrent submit's "done" (now re-read under the lease, waiting up to ≈5 s with `std::thread::sleep` on `wasi:clocks`); page delete is leased. Unpredicted by the inventory: `sessions-read` (hook payloads, no import) and `projects` (`list_folders` was ungated).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+env -C .wt-plugin-runtime cargo generate-lockfile --manifest-path peck-plugins/ui-gauge/Cargo.toml   # committed lock names the rc.2 tag
+P=.wt-plugin-runtime/peck-plugins/ui-gauge
+env -C $P cargo fmt --check
+env -C $P cargo clippy --all-targets -- -D warnings
+env -C $P cargo clippy --release --target wasm32-wasip2 -- -D warnings
+env -C $P cargo test                                                    # 35 (14 before the port)
+env -C $P cargo build --release --target wasm32-wasip2
+$CARGO_TARGET_DIR/debug/peck-plugin pack $CARGO_TARGET_DIR/wasm32-wasip2/release/peckboard_ui_gauge_plugin.wasm $P/manifest.json -o $P/dist/ui-gauge.wasm   # 348,655 B, sha256 d670420f…
+$CARGO_TARGET_DIR/debug/peck-plugin check --repo $P $P/dist/ui-gauge.wasm          # ok: ui-gauge 1.0.0
+$CARGO_TARGET_DIR/debug/examples/load $P/dist/ui-gauge.wasm                          # loaded
+$CARGO_TARGET_DIR/debug/examples/call $P/dist/ui-gauge.wasm <hook> '<payload>'      # six hooks, four tools, three routes: ok
+# restore the tag lockfile after building inside peck-plugins/
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peck-plugins/ui-gauge/dist/ui-gauge.wasm scripts/plugin-smoke/ui-gauge.json   # plugin smoke: ok (28 steps)
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peckboard-plugin-runtime/fixtures/echo.wasm scripts/plugin-smoke/echo.json      # ok after the harness change
+env -C .wt-plugin-runtime node .scratch/b5/browser-check.mjs            # page renders, review + star capture work, /ws/plugin-ui connects, 0 CSP violations, outside fetch blocked
+```
+
+Whole sequence: `.scratch/b5/verify.sh`, `.scratch/b5/call.sh`, `.scratch/b5/browser-check.mjs` (not committed).
+
+### Facts the Next Cards Need
+
+- **Smoke `parallel` step** for lease scenarios (B6 / B7: print-farm, homekit): `{"parallel": {"calls": [{mcp}|{http}, …], "repeat": 8, "min_ok": 1, "min_error": 1, "ok": <matcher>, "error": <matcher>}, "save": {"N": "ok"}}`, then `{"$length": "${N}"}` on the stored records proves each winner wrote once and each loser nothing.
+- A plugin page's `/ws/plugin-ui` WebSocket passes core CSP with `connect-src 'self'` (no `ui.connect` needed).
+- `std::thread::sleep` works inside a Rust component (imports `wasi:clocks/monotonic-clock` `subscribe-duration` + `wasi:io/poll`), usable for short lease waits inside the deadline.
+- Core e2e `web/e2e/tests/ui-gauge.spec.ts` still stages the old plugin: C1.
+
+### Not Done in B5
+
+- Nothing of the card is open. CI of `component-port` runs when the coordinator pushes it (no SDK fix pending).
+
+### Disk
+
+No server build. `du -sh .wt-plugin-runtime/target` 6.7G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
