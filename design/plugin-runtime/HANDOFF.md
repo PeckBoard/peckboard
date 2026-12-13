@@ -455,3 +455,44 @@ Clippy: the only warnings in touched files are pre-existing lints on code that m
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.4G. `df -h /`: 54 GB free.
+
+## A5a: Providers off Extism, Per-Provider Host-Call Allow Table (2026-12-13)
+
+Not pushed, no tag. Commit `633bccca` on `feat/plugin-runtime` (made with the pre-commit hook: server `cargo test --lib` 1717 passed). 93 files, +622 / −6552.
+
+What changed:
+
+- **Provider crates** (`peck-plugins/{antigravity,claude,codex,cursor,gemini,grok,kimi,mock,ollama,openai-compat}`): no `cdylib`, no `extism-pdk`, no `target_arch = "wasm32"` branches, no `build.sh`. The wasm `entry` export modules (`manifest` / `init` / `handle` / `shutdown`) and the code only they reached (`HookCall`, `dispatch_hook`, `handle_register`, `handle_send`, `cancel`, `skip`) are gone; `host.rs` is one native `call_host` over `peck_plugin_native_host::call_json`. Host-function name strings unchanged; every item `src/plugin/crates.rs` uses unchanged. Seven crates (claude, codex, cursor, grok, kimi, ollama, openai-compat) carry a plain `#![allow(dead_code)]` (shared helpers not every crate uses; the old wasm-conditional allow covered them). gemini lost its unused `HostFn::RegisterProvider`; antigravity's `register_provider` host wrapper (wasm only) is gone; antigravity `bypass_permissions` no longer has a wasm-off guard. READMEs and `peck-plugins/README.md` describe native crates.
+- **Server**: deleted `PluginProviderAdapter`; `sync_plugin_providers` and its callers (`server.rs`, `routes/plugins.rs` ×3, `service/mcp_server/mod.rs`, `tests/common/mod.rs`); the dedicated provider instance, `dispatch_provider_send` / `_models` / `_interrupt`, `PendingProviderSlot`, `self_weak`, `plugin_providers`, `with_provider_send_timeout` / `DEFAULT_PROVIDER_SEND_TIMEOUT` in `manager.rs`; the 17 `peckboard_provider_*` / `peckboard_register_provider` / `peckboard_emit_provider_event` Extism wrappers, `state_permission_and_provider`, `register_provider_impl` and the `provider_runtime` / `pending_provider` `HostState` fields in `host.rs`; the four `PROVIDER_*_HOOK` constants (`hooks.rs`); `provider.*` from `ALLOWED_HOOKS` and `register_provider` from `ALLOWED_PERMISSIONS` (pinned by `allowed_hooks_pinned` / `allowed_permissions_pinned`); the load-time provider-manifest checks. `FIRST_PARTY_PLUGIN_IDS` is now `["session-control"]` (the provider ids were skipped anyway). `tests/provider_plugin.rs` and `peck-plugins-wasm/{claude,codex,cursor,grok,kimi,mock,ollama}.wasm` deleted; `session-control.wasm` and `.version` kept.
+- **Kept** (rewrite-surface §5.7 left column): `PluginProviderRuntime` and all its `*_json` operations, `probe_cli_json`, `list_accounts_json`, `message_payload`, `ProviderRegistration` / `validate_registration`, `CrateAgentProvider`, `CrateHooks`, `PackagedProvider`, `provider_packages.rs`, `provider_releases.rs`, `crates.rs`, `sandbox/`. `PluginManager::provider_runtime`, `set_provider_registry` (now `&self`) and `bound_provider_registry` stay (crate providers and `peckboard_list_models` use them). `Config::provider_send_timeout_secs` / `--provider-send-timeout-secs` stay accepted with no effect (about 50 test files build `Config` literally); remove with the old runtime.
+- **Allow table** (`src/provider/crate_provider.rs`, above `dispatch_crate_host`): `BASE_HOST_CALLS` (register, emit, should_stop, get_mcp_config, get_plugin_setting, store_put, store_get) plus `extra_host_calls(provider_id)` per provider, built from `inventory.md` §5.1 "Provider group" and checked against every `HostFn::*` / `call_json` call site in the crates. Additions over the inventory: antigravity's `peckboard_provider_request_permission` / `_permission_status` / `_cancel_permission` (its ACP approvals) and the `peckboard_provider_antigravity_probe_cache_get` / `_put` pair (answered by the runner bridge in `packaged_provider.rs`; the bundled crate's call still falls through to "unknown host function", as before). Refused for every provider: `peckboard_store_list`, `peckboard_store_delete`, `peckboard_provider_get_session` (declared, never called) and anything else; an id outside the ten gets nothing. A refusal logs `warn` and returns `{"error":"host function X is not allowed for provider Y"}`. Tests: `provider::crate_provider::tests::{claude,codex,cursor,gemini,grok,kimi,antigravity,ollama,openai_compat,mock}_host_call_table` (listed call reaches its operation, unlisted call refused, both through `dispatch_crate_host`) and `unknown_providers_and_unused_calls_are_refused`.
+- **`tests/openai_compat_provider.rs`** used a WASM file that was never built (always skipped). It now registers the native crate through `common::load_first_party_providers`, checks the settings-driven catalog via `dynamic_models`, drives two real turns against the stub, and its second test is `openai_compat_runs_a_second_turn_on_the_same_session` (openai-compat keeps history per session and issues no conversation id; the old resume assertion was never true).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib -- provider:: plugin::   # 319 passed
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test mock_provider --test ollama_provider --test openai_compat_provider --test ollama_interrupt_respawn --test settings_providers   # 2 + 1 + 2 + 2 + 5 passed
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --all-targets --no-deps   # no new warnings (lib 106; touched files only pre-existing lints)
+cargo fmt --manifest-path .wt-plugin-runtime/Cargo.toml --check
+# each provider crate, from inside its directory, CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins:
+#   cargo test: claude 65, codex 28, cursor 57, gemini 27, grok 57, kimi 31, antigravity 19 (+1 ignored), ollama 13, openai-compat 68, mock 4
+#   cargo clippy --all-targets [--features provider-executable]: before -> after claude 5->5, cursor 1->1, grok 3->3, others 0->0
+#   cargo fmt --check: clean
+git -C .wt-plugin-runtime grep -n -i -e extism -e wasm32 -e cdylib -- peck-plugins/{antigravity,claude,codex,cursor,gemini,grok,kimi,mock,ollama,openai-compat}   # empty
+```
+
+### Facts the Next Cards Need
+
+- **A5b**: `ALLOWED_HOOKS` now has 29 entries (the four `provider.*` are gone). `src/provider/plugin_provider.rs` no longer has an adapter, so the plan's "`emit_plugin_todos` callers in `plugin_provider.rs`" may already be moot; check `turn.rs` / `agent.rs`.
+- **A5c**: `extract_first_party_plugins` still skips provider stems and `crate_owned_wasm_id` still hides leftover `<provider>.wasm` files in old data dirs; both go with the old loader. `dispatch_crate_host`'s `peckboard_store_list` / `peckboard_store_delete` arms are unreachable (no provider is allowed them); left in place as infrastructure.
+- **Docs still stale** about WASM providers / `provider.register` (left for the docs pass): `docs/providers.md`, `docs/architecture/plugins.md`, `docs/session-hooks.md`, `docs/tasks/claude-cli/4.1-cli-process-management.md`, the rest of `docs/architecture/providers.md` below its first paragraph; `web/e2e/tests/settings-plugins.spec.ts` still expects `register_provider` in the crate plugins' manifest permissions (crate manifests unchanged, so it still holds).
+
+### Not Done in A5a
+
+- Nothing in scope.
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 69 GB free.
