@@ -1250,3 +1250,7 @@ No server build. `du -sh .wt-plugin-runtime/target` 6.7G (other cards), `.wt-plu
 ### B4 Review (2026-12-13)
 
 Re-ran for all four: `npm ci`, `npm test` (49 / 136 / 174 / 345), build, `peck-plugin check --repo`, `examples/load`, smoke against `peckboard-1ccd1d7b` (all ok), graphify browser check (0 CSP violations). Fix: graphify `component-port` `333113b` drops a duplicated docstring line in `src/driver.ts` (no behaviour change; graphify head is now `333113b`). storyboarding scenario has 19 steps, not 20. No gaps.
+
+### B5 Review (2026-12-13)
+
+Re-ran (`.scratch/b5-review/verify.sh`): `cargo fmt --check`, clippy native + wasm32-wasip2 `-D warnings` clean, `cargo test` 35 passed, pack 348,655 B with the same SHA-256 `d670420f…`, `peck-plugin check --repo` ok, `examples/load` → `loaded`, smoke `ui-gauge.json` and `echo.json` ok against `peckboard-1ccd1d7b`; plugin lockfile pins `plugin-sdk-v1.0.0-rc.2#e758d0f4`, tree clean. Browser check re-run: 0 console messages, 0 CSP violations, outside fetch blocked, `/ws/plugin-ui` connected, star → `has_shot: true`. Store collections unchanged against `012327d`. No fixes, no gaps.
