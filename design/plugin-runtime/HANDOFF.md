@@ -55,3 +55,7 @@ Reviewer re-ran every pass check (runtime 55 + 1 new assertion block, manifest 1
 - The guard checked an SSH call with a non-numeric or out-of-range `port` as port 22. Such a port is now refused (test in `ssh_host_outside_the_pattern_is_denied`).
 
 Open notes for later cards: the process-global compiled-component map in `engine.rs` (`COMPILED`) never evicts, so every plugin version stays in memory until restart (A7 should evict on uninstall / upgrade). Host-call JSON is parsed by the guard with `serde_json` (last duplicate key wins); host operations must parse the same way or use the guard's rewritten input.
+
+### Coordinator Note After A1 (2026-12-13)
+
+Branch pushed to `origin/feat/plugin-runtime`. Workflow "Plugin Runtime Tests" for commit `3eddd91a`: success on Linux x86_64, macOS arm64 and Windows x86_64. The plan gained C3 step 4 (test every ported plugin on pb-test-01 before release); see `REWRITE-PLAN.md`.
