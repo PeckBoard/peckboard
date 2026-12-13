@@ -83,10 +83,8 @@ pub(crate) fn list_cards_impl(db: &Db, input: &str) -> String {
 /// `peckboard_create_card` — create a card on a project (write).
 ///
 /// Mirrors the validation the HTTP route does (priority in the allowed set,
-/// project must exist, explicit workflow ids validated, workflow inherited
-/// from the project otherwise) but does NOT fire the `card.create.before`
-/// hook or broadcast — it is the generic data primitive; policy lives in the
-/// calling plugin.
+/// from the project otherwise) but does NOT broadcast — it is the generic
+/// data primitive; policy lives in the calling plugin.
 pub(crate) fn create_card_impl(db: &Db, input: &str) -> String {
     let req: CreateCardRequest = match serde_json::from_str(input) {
         Ok(r) => r,

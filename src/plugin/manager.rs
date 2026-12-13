@@ -84,9 +84,9 @@ type InstanceBuilder = dyn Fn(
 /// anything else is rejected at load time.
 ///
 /// Without this gate a malicious plugin could claim it handles
-/// `mcp.token.issue.before` (a hook that can short-circuit token
-/// minting via `Verdict::Cancel`) and silently break worker
-/// dispatch — or, worse, modify payloads on hooks the user never
+/// `session.message.before` (a hook that can take a chat turn via
+/// `Verdict::Cancel`) and silently swallow messages — or, worse,
+/// modify payloads on hooks the user never
 /// expected to be plugin-controllable. Pinning the set in code means
 /// only hooks we've thought through ever fire plugin code.
 ///
@@ -94,21 +94,9 @@ type InstanceBuilder = dyn Fn(
 /// here too. The corresponding test below will catch the omission if
 /// you forget.
 pub const ALLOWED_HOOKS: &[&str] = &[
-    "card.create.before",
     "card.step.after",
-    "card.update.before",
-    "card.priorities.list",
     "http.request.authed",
     "http.request.before",
-    "mcp.config.delete.after",
-    "mcp.config.write.after",
-    "mcp.config.write.before",
-    "mcp.token.issue.after",
-    "mcp.token.issue.before",
-    "mcp.token.revoke.after",
-    "mcp.tool.call.after",
-    "mcp.tool.call.before",
-    "mcp.tool.call.failed",
     "mcp.tool.invoke",
     "project.paused",
     "question.pending",
@@ -116,12 +104,10 @@ pub const ALLOWED_HOOKS: &[&str] = &[
     "session.message.before",
     "session.prehatch.answer",
     "session.prehatch.cancel",
-    "session.reference.resolve",
     "session.user.answer",
     "terminal.host.resolve",
     "terminal.hosts.list",
     "timer.tick",
-    "todo",
     "worker.blocked",
 ];
 /// The complete set of host capabilities a WASM plugin may request in its
@@ -3018,20 +3004,14 @@ mod tests {
         }
         // Hooks the codebase dispatches must be present.
         for required in [
-            "card.create.before",
             "card.step.after",
-            "card.update.before",
-            "card.priorities.list",
             "http.request.before",
-            "mcp.tool.call.before",
             "mcp.tool.invoke",
             "question.pending",
             "session.agent.ended",
             "session.message.before",
             "session.prehatch.cancel",
-            "session.reference.resolve",
             "timer.tick",
-            "todo",
             "worker.blocked",
         ] {
             assert!(
@@ -3049,6 +3029,11 @@ mod tests {
             !ALLOWED_HOOKS.iter().any(|h| h.starts_with("provider.")),
             "provider.* hooks must stay out of ALLOWED_HOOKS"
         );
+        // Hooks without a dispatcher (the card / MCP-token / MCP-config /
+        // tool-call observers, reference resolution and `todo`) are gone: a
+        // manifest naming one fails to load. Adding a hook is a deliberate
+        // edit of this count.
+        assert_eq!(ALLOWED_HOOKS.len(), 15, "ALLOWED_HOOKS changed size");
     }
 
     #[test]
@@ -3079,14 +3064,18 @@ mod tests {
 
     #[test]
     fn canonical_hooks_is_order_and_dup_independent() {
-        let a = canonical_hooks(&["http.request.before".into(), "todo".into()]);
-        let b = canonical_hooks(&["todo".into(), "http.request.before".into()]);
+        let a = canonical_hooks(&["http.request.before".into(), "timer.tick".into()]);
+        let b = canonical_hooks(&["timer.tick".into(), "http.request.before".into()]);
         assert_eq!(a, b, "hook order must not change the canonical form");
         // Duplicates collapse, so an approval can't be dodged by listing a
         // hook twice.
-        let c = canonical_hooks(&["todo".into(), "todo".into(), "http.request.before".into()]);
+        let c = canonical_hooks(&[
+            "timer.tick".into(),
+            "timer.tick".into(),
+            "http.request.before".into(),
+        ]);
         assert_eq!(a, c);
-        assert_eq!(a, "http.request.before\ntodo");
+        assert_eq!(a, "http.request.before\ntimer.tick");
     }
 
     fn approval_row(hooks: &str, status: &str) -> crate::db::models::PluginApprovalRow {
@@ -3100,7 +3089,7 @@ mod tests {
 
     #[test]
     fn resolve_approval_requires_matching_hook_set() {
-        let canonical = canonical_hooks(&["http.request.before".into(), "todo".into()]);
+        let canonical = canonical_hooks(&["http.request.before".into(), "timer.tick".into()]);
 
         // No stored decision → pending.
         assert_eq!(resolve_approval(None, &canonical), ApprovalState::Pending);
@@ -3122,11 +3111,11 @@ mod tests {
         // An approval made against a DIFFERENT (here: larger) hook set must
         // NOT carry over — the plugin drops back to pending. This is the
         // anti-escalation guarantee: a swapped `.wasm` that now also wants
-        // `mcp.token.issue.before` can't ride the old grant.
+        // `session.message.before` can't ride the old grant.
         let escalated = canonical_hooks(&[
             "http.request.before".into(),
-            "todo".into(),
-            "mcp.token.issue.before".into(),
+            "timer.tick".into(),
+            "session.message.before".into(),
         ]);
         assert_eq!(
             resolve_approval(Some(&approved), &escalated),

@@ -1370,24 +1370,6 @@ pub(crate) async fn resolve_references(
         let full_match = cap[0].to_string();
         let ref_session_id = cap[1].to_string();
 
-        // Hook: session.reference.resolve
-        let hook_result = state
-            .plugins
-            .dispatch(
-                "session.reference.resolve",
-                serde_json::json!({
-                    "referencedSessionId": &ref_session_id,
-                }),
-            )
-            .await;
-
-        if let crate::plugin::hooks::HookResult::Allowed(modified) = &hook_result {
-            if let Some(custom) = modified.get("replacement").and_then(|v| v.as_str()) {
-                session_replacements.push((full_match, custom.to_string()));
-                continue;
-            }
-        }
-
         let ref_session = match state.db.get_session(&ref_session_id).await {
             Ok(Some(s)) => {
                 let allowed = accessor

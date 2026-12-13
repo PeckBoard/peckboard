@@ -117,65 +117,9 @@ export const HOOK_META: Record<string, HookMeta> = {
     title: 'Serve HTTP requests',
     description: 'Serves public HTTP requests under /plugin-api/*',
   },
-  'card.create.before': {
-    title: 'Inspect new cards',
-    description: 'Inspects or vetoes cards as they are created',
-  },
-  'card.update.before': {
-    title: 'Inspect card updates',
-    description: 'Inspects or vetoes card updates',
-  },
-  'card.priorities.list': {
-    title: 'Provide card priorities',
-    description: 'Provides the list of card priorities',
-  },
-  'session.reference.resolve': {
-    title: 'Resolve references',
-    description: 'Resolves @-references in session messages',
-  },
   'session.message.before': {
     title: 'Pre-process chat messages',
     description: 'Intercepts or rewrites chat messages before they reach the agent',
-  },
-  'mcp.tool.call.before': {
-    title: 'Gate MCP tool calls',
-    description: 'Inspects or vetoes MCP tool calls',
-  },
-  'mcp.tool.call.after': {
-    title: 'Observe MCP tool results',
-    description: 'Observes MCP tool-call results',
-  },
-  'mcp.tool.call.failed': {
-    title: 'Observe MCP tool failures',
-    description: 'Observes failed MCP tool calls',
-  },
-  'mcp.token.issue.before': {
-    title: 'Gate MCP token issuance',
-    description: 'Inspects or vetoes MCP token issuance',
-  },
-  'mcp.token.issue.after': {
-    title: 'Observe issued MCP tokens',
-    description: 'Observes issued MCP tokens',
-  },
-  'mcp.token.revoke.after': {
-    title: 'Observe MCP token revocations',
-    description: 'Observes revoked MCP tokens',
-  },
-  'mcp.config.write.before': {
-    title: 'Gate MCP config writes',
-    description: 'Inspects or vetoes MCP config writes',
-  },
-  'mcp.config.write.after': {
-    title: 'Observe MCP config writes',
-    description: 'Observes MCP config writes',
-  },
-  'mcp.config.delete.after': {
-    title: 'Observe MCP config deletions',
-    description: 'Observes MCP config deletions',
-  },
-  todo: {
-    title: 'Receive todo updates',
-    description: 'Receives todo-list updates',
   },
 }
 

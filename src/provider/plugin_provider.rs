@@ -1181,14 +1181,6 @@ impl PluginProviderRuntime {
                 _ => {}
             }
         }
-        let assistant_text = match &event {
-            // A native subagent's text is not the assistant's own answer.
-            ProviderEvent::Text {
-                text,
-                parent_tool_use_id: None,
-            } => Some(text.clone()),
-            _ => None,
-        };
         let starts_linger = matches!(
             &event,
             ProviderEvent::System { subtype, .. } if subtype == BACKGROUND_LINGER_SUBTYPE
@@ -1244,19 +1236,6 @@ impl PluginProviderRuntime {
                     turn_end_only: true,
                 });
             }
-        }
-        // Feed plain assistant text to any `todo`-hook plugin — the same
-        // seam the CLI stdout path runs (`provider/turn.rs`), so lifecycle
-        // tracking works for plugin-emitted providers too.
-        if let (Some(text), Some(plugins)) = (assistant_text, turn.plugins.clone()) {
-            turn.rt
-                .block_on(crate::plugin::todo_hook::emit_plugin_todos(
-                    &plugins,
-                    &turn.db,
-                    &turn.broadcaster,
-                    &req.session_id,
-                    crate::plugin::todo_hook::assistant_text_payload(plugin_id, &text),
-                ));
         }
         serde_json::json!({ "ok": true }).to_string()
     }

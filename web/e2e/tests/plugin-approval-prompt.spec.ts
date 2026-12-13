@@ -125,7 +125,7 @@ test('approval prompt can deny a pending plugin', async ({ request, page, baseUR
             description: 'Demo plugin',
             version: '1.0.0',
             repository: 'https://github.com/acme/demo',
-            hooks: ['mcp.token.issue.before'],
+            hooks: ['session.message.before'],
             permissions: [],
             status: 'pending',
             error: null,
@@ -141,7 +141,7 @@ test('approval prompt can deny a pending plugin', async ({ request, page, baseUR
     await route.fulfill({
       contentType: 'application/json',
       body: JSON.stringify({
-        plugin: { name: 'demo', hooks: ['mcp.token.issue.before'], status: 'denied' },
+        plugin: { name: 'demo', hooks: ['session.message.before'], status: 'denied' },
       }),
     })
   })

@@ -1,31 +1,24 @@
-//! Integration test for the plugin-driven todo/task lifecycle.
+//! Integration test for the todo/task lifecycle without any plugin.
 //!
-//! A real `.wasm` fixture is impractical here: it would need the
-//! `wasm32-unknown-unknown` target plus the Extism PDK wired into the test
-//! toolchain. So this drives the *host-side* glue directly — the same two
-//! steps `emit_plugin_todos` performs once a `todo`-hook plugin reports a
-//! snapshot: parse the plugin's `allow` payload via
-//! `snapshot_from_plugin_payload`, then persist+broadcast it through the shared
-//! `emit_event` path. It proves a plugin can move a work item
-//! `Pending -> In Progress -> Done` and that each step surfaces as a canonical
-//! `todo` event, normalized identically to the Claude `TodoWrite` path. It also
-//! checks the no-plugin fast path is a silent no-op.
+//! The `todo` plugin hook is gone (A5b): todos come only from providers,
+//! which emit a canonical [`ProviderEvent::Todo`] (Claude's `TodoWrite`, the
+//! mock's `todo` scenario, antigravity's plan events). This drives that path
+//! through the shared `emit_event` seam a provider uses and checks that a
+//! work item moves `Pending -> In Progress -> Done`, that each step lands as
+//! a `todo` event normalized like the Claude `TodoWrite` input, and that the
+//! snapshot is mirrored into the `todos` table. Plain assistant text never
+//! produces a todo on its own.
 //!
-//! The only untested seam is the Extism `call` boundary inside
-//! `PluginManager::dispatch` itself, which the wasm-fixture caveat above
-//! covers; `dispatch_todo` is a thin wrapper over it whose payload-parsing
-//! seam (`snapshot_from_plugin_payload`) is exercised here.
+//! The file keeps its old name because `inventory.md` lists it among the
+//! generic tests every port keeps.
 
 use std::sync::Arc;
 
 use peckboard::db::Db;
 use peckboard::db::models::{NewFolder, NewSession};
-use peckboard::plugin::manager::PluginManager;
-use peckboard::plugin::todo_hook::{
-    assistant_text_payload, emit_plugin_todos, snapshot_from_plugin_payload,
-};
 use peckboard::provider::agent::emit_event;
 use peckboard::provider::stream::ProviderEvent;
+use peckboard::todo::{TodoSnapshot, TodoStatus};
 use peckboard::ws::broadcaster::Broadcaster;
 
 async fn seed_session() -> (Db, Arc<Broadcaster>) {
@@ -62,10 +55,10 @@ async fn seed_session() -> (Db, Arc<Broadcaster>) {
     (db, broadcaster)
 }
 
-/// The `allow` payload a `todo`-hook plugin returns for one work item at a
-/// given provider-native status. Snapshots are replace-all, so a single-item
+/// A provider's `TodoWrite`-shaped input for one work item at a given
+/// provider-native status. Snapshots are replace-all, so a single-item
 /// transition is the whole list with that item's status changed.
-fn plugin_snapshot(status: &str) -> serde_json::Value {
+fn todo_write_input(status: &str) -> serde_json::Value {
     serde_json::json!({
         "todos": [
             { "content": "Ship the feature", "status": status, "activeForm": "Shipping the feature" }
@@ -73,12 +66,10 @@ fn plugin_snapshot(status: &str) -> serde_json::Value {
     })
 }
 
-/// Mirror what `emit_plugin_todos` does after a plugin reports a snapshot,
-/// without needing a live wasm plugin: parse the payload, emit the `todo`
-/// event through the shared path.
-async fn emit_from_plugin_payload(db: &Db, broadcaster: &Broadcaster, payload: &serde_json::Value) {
-    let snapshot =
-        snapshot_from_plugin_payload(payload).expect("plugin allow-payload carries a todos array");
+/// What a provider does with its native todo input: normalize it and emit
+/// one `ProviderEvent::Todo` through the shared persistence path.
+async fn emit_provider_todos(db: &Db, broadcaster: &Broadcaster, input: &serde_json::Value) {
+    let snapshot = TodoSnapshot::from_todo_write_input(input).expect("input carries a todos array");
     emit_event(
         db,
         broadcaster,
@@ -91,30 +82,16 @@ async fn emit_from_plugin_payload(db: &Db, broadcaster: &Broadcaster, payload: &
 }
 
 #[tokio::test]
-async fn plugin_drives_pending_in_progress_done_lifecycle() {
+async fn provider_todos_drive_pending_in_progress_done_lifecycle() {
     let (db, broadcaster) = seed_session().await;
 
-    // A plugin reports the same item three times as it advances. Note
+    // The provider reports the same item three times as it advances. Note
     // `completed` is a provider-native token that must normalize to `done`.
     for status in ["pending", "in_progress", "completed"] {
-        emit_from_plugin_payload(&db, &broadcaster, &plugin_snapshot(status)).await;
+        emit_provider_todos(&db, &broadcaster, &todo_write_input(status)).await;
     }
 
     let events = db.events_tail("s1", 100).await.unwrap();
-    let todo_kinds: Vec<&str> = events
-        .iter()
-        .map(|e| e.kind.as_str())
-        .filter(|k| *k == "todo")
-        .collect();
-    assert_eq!(
-        todo_kinds.len(),
-        3,
-        "each plugin snapshot should persist one `todo` event: {:?}",
-        events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
-    );
-
-    // The single item's status walks the canonical lifecycle across the three
-    // snapshots, with the provider-native `completed` normalized to `done`.
     let observed: Vec<String> = events
         .iter()
         .filter(|e| e.kind == "todo")
@@ -123,7 +100,12 @@ async fn plugin_drives_pending_in_progress_done_lifecycle() {
             data["todos"][0]["status"].as_str().unwrap().to_string()
         })
         .collect();
-    assert_eq!(observed, vec!["pending", "in_progress", "done"]);
+    assert_eq!(
+        observed,
+        vec!["pending", "in_progress", "done"],
+        "one `todo` event per snapshot: {:?}",
+        events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+    );
 
     // The latest-wins read path (what the `/todos` route serves) sees Done.
     let latest = db
@@ -131,10 +113,10 @@ async fn plugin_drives_pending_in_progress_done_lifecycle() {
         .await
         .unwrap()
         .expect("a todo event exists");
-    let snapshot: peckboard::todo::TodoSnapshot =
+    let snapshot: TodoSnapshot =
         serde_json::from_str(&latest.data).expect("latest todo event is a TodoSnapshot");
     assert_eq!(snapshot.todos.len(), 1);
-    assert_eq!(snapshot.todos[0].status, peckboard::todo::TodoStatus::Done);
+    assert_eq!(snapshot.todos[0].status, TodoStatus::Done);
     assert_eq!(snapshot.todos[0].content, "Ship the feature");
     assert_eq!(
         snapshot.todos[0].active_form.as_deref(),
@@ -142,38 +124,15 @@ async fn plugin_drives_pending_in_progress_done_lifecycle() {
     );
 }
 
+/// `emit_event` mirrors a provider snapshot into the dedicated `todos`
+/// table that the load-time read path serves (the `/todos` routes behind
+/// the sticky TodoPanel and the project todo views).
 #[tokio::test]
-async fn no_plugin_installed_is_a_silent_no_op() {
-    let (db, broadcaster) = seed_session().await;
-
-    // No `todo`-hook plugin is loaded, so dispatch short-circuits: nothing is
-    // emitted and the call reports it did no work. This is the path every
-    // provider hits in the common no-plugin case.
-    let empty = PluginManager::empty();
-    let emitted = emit_plugin_todos(
-        &empty,
-        &db,
-        &broadcaster,
-        "s1",
-        serde_json::json!({ "raw": "provider output" }),
-    )
-    .await;
-
-    assert!(!emitted, "no plugin -> no todo event emitted");
-    let todos = db.latest_event_of_kind("s1", "todo").await.unwrap();
-    assert!(todos.is_none(), "no todo events should exist");
-}
-
-/// The second half of the contract the providers rely on: a plugin-reported
-/// snapshot doesn't only land in the event log, `emit_event` mirrors it into
-/// the dedicated `todos` table that the load-time read path serves (the
-/// `/todos` routes behind the sticky TodoPanel and the project todo views).
-#[tokio::test]
-async fn plugin_snapshots_are_mirrored_into_the_todos_table() {
+async fn provider_snapshots_are_mirrored_into_the_todos_table() {
     let (db, broadcaster) = seed_session().await;
 
     for status in ["pending", "in_progress"] {
-        emit_from_plugin_payload(&db, &broadcaster, &plugin_snapshot(status)).await;
+        emit_provider_todos(&db, &broadcaster, &todo_write_input(status)).await;
     }
 
     // Replace-all semantics: the table holds the latest snapshot, not the
@@ -181,34 +140,29 @@ async fn plugin_snapshots_are_mirrored_into_the_todos_table() {
     let todos = db.list_session_todos("s1").await.unwrap();
     assert_eq!(todos.len(), 1, "latest snapshot wins: {todos:?}");
     assert_eq!(todos[0].content, "Ship the feature");
-    assert_eq!(todos[0].status, peckboard::todo::TodoStatus::InProgress);
+    assert_eq!(todos[0].status, TodoStatus::InProgress);
 
-    emit_from_plugin_payload(&db, &broadcaster, &plugin_snapshot("completed")).await;
+    emit_provider_todos(&db, &broadcaster, &todo_write_input("completed")).await;
     let todos = db.list_session_todos("s1").await.unwrap();
-    assert_eq!(todos[0].status, peckboard::todo::TodoStatus::Done);
+    assert_eq!(todos[0].status, TodoStatus::Done);
 }
 
-/// Every provider now wired to the hook — `cursor`, `grok` and `kimi` via the
-/// shared per-turn harness, `ollama` once per tool round, `mock` per run —
-/// hands the plugin the one `assistant_text_payload` envelope. On a stock
-/// install (no todo-hook plugin) that call is a silent no-op for each of
-/// them, which is the path every one of those providers takes by default.
+/// Assistant text is only transcript: with no todo hook, nothing turns it
+/// into a todo snapshot.
 #[tokio::test]
-async fn the_wired_provider_envelope_is_a_no_op_for_each_provider() {
+async fn assistant_text_alone_produces_no_todos() {
     let (db, broadcaster) = seed_session().await;
-    let empty = PluginManager::empty();
 
-    for provider in ["cursor", "grok", "kimi", "ollama", "mock"] {
-        let emitted = emit_plugin_todos(
-            &empty,
-            &db,
-            &broadcaster,
-            "s1",
-            assistant_text_payload(provider, "Working on it. Next: ship the feature."),
-        )
-        .await;
-        assert!(!emitted, "{provider}: no plugin -> no todo event emitted");
-    }
+    emit_event(
+        &db,
+        &broadcaster,
+        "s1",
+        ProviderEvent::Text {
+            text: "Working on it. Next: ship the feature.".into(),
+            parent_tool_use_id: None,
+        },
+    )
+    .await;
 
     assert!(
         db.latest_event_of_kind("s1", "todo")

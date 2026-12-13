@@ -125,26 +125,6 @@ pub(super) async fn create_card(
         ));
     }
 
-    // Hook: card.create.before — plugins can validate or modify
-    let hook_result = state
-        .plugins
-        .dispatch(
-            "card.create.before",
-            serde_json::json!({
-                "projectId": project_id,
-                "title": body.title,
-                "priority": body.priority,
-            }),
-        )
-        .await;
-    if let crate::plugin::hooks::HookResult::Cancelled { plugin, reason, .. } = &hook_result {
-        tracing::info!(plugin = %plugin, reason = %reason, "card.create.before cancelled");
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": format!("blocked by plugin {plugin}: {reason}") })),
-        ));
-    }
-
     // Verify project exists. We also need its workflow as the bake-in
     // default when the request doesn't name one explicitly: cards now
     // store a concrete workflow id at create time rather than deferring
@@ -406,25 +386,6 @@ pub(super) async fn update_card(
             ));
         }
         body.workflow = Some(trimmed.to_string());
-    }
-
-    // Hook: card.update.before
-    let hook_result = state
-        .plugins
-        .dispatch(
-            "card.update.before",
-            serde_json::json!({
-                "cardId": card_id,
-                "updates": serde_json::to_value(&body).unwrap_or_default(),
-            }),
-        )
-        .await;
-    if let crate::plugin::hooks::HookResult::Cancelled { plugin, reason, .. } = &hook_result {
-        tracing::info!(plugin = %plugin, reason = %reason, "card.update.before cancelled");
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": format!("blocked by plugin {plugin}: {reason}") })),
-        ));
     }
 
     crate::routes::settings::check_model_or_400(body.model.as_ref().and_then(|m| m.as_deref()))?;

@@ -451,11 +451,9 @@ async fn handle_rpc(
                 background: Some(state.background.clone()),
             };
 
-            // Run the call through the shared dispatcher: it fires the
-            // `mcp.tool.call.before/after/failed` observer hooks and routes
-            // the call to the owning plugin or core. A plugin cancellation in
-            // the before-hook (or any handler failure) comes back as `Err`,
-            // which we surface as a JSON-RPC error below.
+            // Run the call through the shared dispatcher: it routes the call
+            // to the owning plugin or core. Any handler failure comes back as
+            // `Err`, which we surface as a JSON-RPC error below.
             let tool_result = crate::service::mcp_server::dispatch_tool_call(
                 &state.plugins,
                 &registry,

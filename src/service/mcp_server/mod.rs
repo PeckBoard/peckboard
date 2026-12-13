@@ -308,17 +308,13 @@ pub(super) fn build_dependency_tree(
 
 /// Run one MCP tool call end to end, exactly as the `/mcp` JSON-RPC route
 /// does, so the route and any other dispatcher (e.g. the Ollama provider's
-/// tool-calling loop) can't drift:
+/// tool-calling loop) can't drift: dispatch to the active plugin that
+/// declared the tool, falling back to core's own
+/// [`McpToolRegistry::handle_tool_call`] when no plugin claims the name
+/// (mirrors [`crate::plugin::manager::PluginManager::invoke_mcp_tool`]).
 ///
-/// 1. Fire the `mcp.tool.call.before` observer hook — a plugin may rewrite
-///    the arguments (via the returned `args`) or cancel the call outright.
-/// 2. Dispatch to the active plugin that declared the tool, falling back to
-///    core's own [`McpToolRegistry::handle_tool_call`] when no plugin claims
-///    the name (mirrors [`crate::plugin::manager::PluginManager::invoke_mcp_tool`]).
-/// 3. Fire `mcp.tool.call.after` (success) or `mcp.tool.call.failed` (error).
-///
-/// Returns the tool result, or an error (a plugin cancellation, an invalid
-/// verdict, or the handler's own failure). The caller maps it onto its own
+/// Returns the tool result, or an error (an invalid plugin verdict or the
+/// handler's own failure). The caller maps it onto its own
 /// transport — a JSON-RPC error for the route, a `role: "tool"` error body
 /// for Ollama.
 pub async fn dispatch_tool_call(
@@ -368,8 +364,6 @@ async fn dispatch_inner(
     ctx: &ToolCallContext,
     confirmed: Option<&crate::service::voice_actions::ConfirmedAction>,
 ) -> anyhow::Result<Value> {
-    use crate::plugin::hooks::HookResult;
-
     // A worker's subagent inherits the worker's tool gate. The callers'
     // `ToolGate::from_session` sees only the child's own (non-worker) row.
     if let Some(reason) =
@@ -377,36 +371,13 @@ async fn dispatch_inner(
     {
         anyhow::bail!(reason);
     }
-
-    // ── Hook: mcp.tool.call.before ── (may rewrite args or cancel)
     let mut final_args = arguments;
-    match plugins
-        .dispatch(
-            "mcp.tool.call.before",
-            serde_json::json!({
-                "sessionId": &ctx.session_id,
-                "toolName": tool_name,
-                "args": &final_args,
-            }),
-        )
-        .await
-    {
-        HookResult::Cancelled { plugin, reason, .. } => {
-            tracing::info!(plugin = %plugin, reason = %reason, "mcp.tool.call.before cancelled");
-            anyhow::bail!("cancelled by plugin {plugin}: {reason}");
-        }
-        HookResult::Allowed(modified) => {
-            if let Some(new_args) = modified.get("args") {
-                final_args = new_args.clone();
-            }
-        }
-    }
 
     // The voice session's tool gate: an allowlist, and gated tools are
     // parked as a pending action for a human confirmation instead of run.
-    // Enforced here, after any plugin arg rewrite, so both the `/mcp` route
-    // and in-process tool runners share it. Only a `ConfirmedAction` (a
-    // human press on the confirm route) gets past it, for its own call.
+    // Enforced here so both the `/mcp` route and in-process tool runners
+    // share it. Only a `ConfirmedAction` (a human press on the confirm
+    // route) gets past it, for its own call.
     match confirmed {
         Some(action) => {
             if action.tool() != tool_name || action.session_id() != ctx.session_id {
@@ -476,41 +447,17 @@ async fn dispatch_inner(
         }
     };
 
-    match &tool_result {
-        Ok(result) => {
-            plugins
-                .dispatch(
-                    "mcp.tool.call.after",
-                    serde_json::json!({
-                        "sessionId": &ctx.session_id,
-                        "toolName": tool_name,
-                        "result": result,
-                    }),
-                )
-                .await;
-            // A voice session handing another session work: relay that
-            // session's questions and turn ends back to it.
-            crate::service::voice_relay::link_from_tool_call(
-                &ctx.db,
-                &ctx.session_id,
-                tool_name,
-                target_session_arg.as_deref(),
-                result,
-            )
-            .await;
-        }
-        Err(e) => {
-            plugins
-                .dispatch(
-                    "mcp.tool.call.failed",
-                    serde_json::json!({
-                        "sessionId": &ctx.session_id,
-                        "toolName": tool_name,
-                        "reason": e.to_string(),
-                    }),
-                )
-                .await;
-        }
+    if let Ok(result) = &tool_result {
+        // A voice session handing another session work: relay that
+        // session's questions and turn ends back to it.
+        crate::service::voice_relay::link_from_tool_call(
+            &ctx.db,
+            &ctx.session_id,
+            tool_name,
+            target_session_arg.as_deref(),
+            result,
+        )
+        .await;
     }
     tool_result
 }

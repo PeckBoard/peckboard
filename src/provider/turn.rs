@@ -128,13 +128,6 @@ pub struct TurnSpec<'a> {
     /// Treat a non-zero exit that nevertheless produced events as a
     /// completion — `cursor-agent` exits non-zero on some clean turns.
     pub success_on_output: bool,
-    /// Plugin host for this turn, when the dispatching `SessionManager` was
-    /// built with `with_plugins`. Every assistant `Text` event the parser
-    /// produces is additionally handed to any `todo`-hook plugin (see
-    /// [`crate::plugin::todo_hook::emit_plugin_todos`]) so it can drive todo
-    /// lifecycle tracking for a provider that has no native `TodoWrite`.
-    /// `None` (and a plugin host with no `todo` listener) are both no-ops.
-    pub plugins: Option<&'a crate::plugin::manager::PluginManager>,
 }
 /// Outcome of one turn: what to report to the session manager.
 pub struct TurnResult {
@@ -211,7 +204,6 @@ pub async fn run_turn(spec: TurnSpec<'_>, stream: &mut dyn TurnStream) -> TurnRe
         empty_exit_reason,
         started_up_front,
         success_on_output,
-        plugins,
     } = spec;
 
     tracing::info!(
@@ -332,7 +324,6 @@ pub async fn run_turn(spec: TurnSpec<'_>, stream: &mut dyn TurnStream) -> TurnRe
                     broadcaster,
                     session_id,
                     provider,
-                    plugins,
                     &mut saw_any,
                 )
                 .await;
@@ -361,7 +352,6 @@ pub async fn run_turn(spec: TurnSpec<'_>, stream: &mut dyn TurnStream) -> TurnRe
                     broadcaster,
                     session_id,
                     provider,
-                    plugins,
                     &mut saw_any,
                 )
                 .await;
@@ -385,7 +375,6 @@ pub async fn run_turn(spec: TurnSpec<'_>, stream: &mut dyn TurnStream) -> TurnRe
                             broadcaster,
                             session_id,
                             provider,
-                            plugins,
                             &mut saw_any,
                         )
                         .await;
@@ -552,11 +541,10 @@ pub async fn run_turn(spec: TurnSpec<'_>, stream: &mut dyn TurnStream) -> TurnRe
     }
 }
 
-/// Parse one raw stdout line into provider events, persist each one, and
-/// feed assistant text to the todo hook — shared by the main stdout loop
-/// and [`graceful_cancel`]'s post-signal drain, so a line the CLI writes
-/// during the interrupt grace window is handled identically to one from
-/// mid-turn.
+/// Parse one raw stdout line into provider events and persist each one —
+/// shared by the main stdout loop and [`graceful_cancel`]'s post-signal
+/// drain, so a line the CLI writes during the interrupt grace window is
+/// handled identically to one from mid-turn.
 #[allow(clippy::too_many_arguments)]
 async fn emit_line_events(
     line: &str,
@@ -565,7 +553,6 @@ async fn emit_line_events(
     broadcaster: &crate::ws::broadcaster::Broadcaster,
     session_id: &str,
     provider: &str,
-    plugins: Option<&crate::plugin::manager::PluginManager>,
     saw_any: &mut bool,
 ) {
     let trimmed = line.trim();
@@ -586,29 +573,7 @@ async fn emit_line_events(
         // the parser's synthetic Started must not turn that failure into a
         // clean completion.
         *saw_any |= !matches!(event, ProviderEvent::Started { .. });
-        // Assistant text is the one thing a todo-hook plugin can parse;
-        // clone it before the event is moved into the persistence path.
-        let todo_text = match (&event, plugins) {
-            (
-                ProviderEvent::Text {
-                    text,
-                    parent_tool_use_id: None,
-                },
-                Some(_),
-            ) => Some(text.clone()),
-            _ => None,
-        };
         emit_event(db, broadcaster, session_id, event).await;
-        if let (Some(text), Some(plugins)) = (todo_text, plugins) {
-            crate::plugin::todo_hook::emit_plugin_todos(
-                plugins,
-                db,
-                broadcaster,
-                session_id,
-                crate::plugin::todo_hook::assistant_text_payload(provider, &text),
-            )
-            .await;
-        }
     }
 }
 
@@ -741,7 +706,6 @@ async fn graceful_cancel(
     broadcaster: &crate::ws::broadcaster::Broadcaster,
     session_id: &str,
     provider: &str,
-    plugins: Option<&crate::plugin::manager::PluginManager>,
     saw_any: &mut bool,
 ) -> TurnOutcome {
     if !send_interrupt_signal(child).await {
@@ -761,7 +725,7 @@ async fn graceful_cancel(
                 match line {
                     Ok(Some(line)) => {
                         emit_line_events(
-                            &line, stream, db, broadcaster, session_id, provider, plugins, saw_any,
+                            &line, stream, db, broadcaster, session_id, provider, saw_any,
                         )
                         .await;
                     }
@@ -1076,7 +1040,6 @@ mod tests {
             // syntax; the short grace keeps the expiry path testable.
             retire: Arc::new(Notify::new()),
             retire_grace_secs: 1,
-            plugins: None,
         }
     }
 
@@ -1432,25 +1395,19 @@ mod tests {
             "the turn must terminate with a completion event: {kinds:?}",
         );
     }
-    /// The plugin todo hook on the shared harness — the seam `cursor`,
-    /// `grok` and `kimi` all reach through. Every assistant `Text` event is
-    /// handed to the `todo` hook; with no todo-hook plugin installed that
-    /// dispatch short-circuits, so the turn's event stream is byte-for-byte
-    /// what it was before the wiring existed.
-    ///
-    /// The `allow`-payload → `todo` event half of the seam (which needs a
-    /// live wasm plugin) is covered host-side in
-    /// `tests/plugin_todo_lifecycle.rs`.
+
+    /// Assistant text on the shared harness reaches the transcript
+    /// unchanged, and no `todo` event is synthesised from it: todos come
+    /// only from the provider's own `ProviderEvent::Todo`.
     #[tokio::test]
-    async fn assistant_text_runs_through_the_todo_hook_without_perturbing_the_stream() {
+    async fn assistant_text_reaches_the_transcript_without_a_todo_event() {
         let db = session_db().await;
         let broadcaster = Broadcaster::new();
         let env = HashMap::new();
         let args = vec![r#"{"text":"Ship the feature"}"#.to_string()];
         let mut stream = EchoStream::default();
-        let plugins = crate::plugin::manager::PluginManager::empty();
 
-        let mut turn_spec = spec(
+        let turn_spec = spec(
             "echo",
             &args,
             &env,
@@ -1459,7 +1416,6 @@ mod tests {
             Arc::new(Notify::new()),
             Some(30),
         );
-        turn_spec.plugins = Some(&plugins);
         let result = run_turn(turn_spec, &mut stream).await;
 
         assert!(result.completed, "error: {:?}", result.error);
@@ -1478,7 +1434,7 @@ mod tests {
         );
         assert!(
             !kinds.iter().any(|k| k == "todo"),
-            "no todo-hook plugin -> no todo event: {kinds:?}",
+            "assistant text alone -> no todo event: {kinds:?}",
         );
     }
 

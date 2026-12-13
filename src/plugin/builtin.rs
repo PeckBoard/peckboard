@@ -46,16 +46,8 @@ pub enum Permission {
     FilesystemRead,
     /// Write files outside the session's working directory.
     FilesystemWrite,
-    /// Register a handler that intercepts card lifecycle hooks
-    /// (`card.create.before`, `card.update.before`, …).
-    HookCardLifecycle,
-    /// Register a handler that intercepts MCP tool calls and token
-    /// minting hooks.
-    HookMcpTools,
     /// Declare MCP tools (`mcp.tool.invoke`).
     ProvideMcpTools,
-    /// Emit normalized `todo` snapshots through the shared todo hook.
-    HookTodoTracking,
     /// Read rows from Peckboard's SQLite database.
     DatabaseRead,
     /// Mutate rows in Peckboard's SQLite database.
@@ -87,10 +79,7 @@ impl Permission {
             Permission::NetworkAccess => "Network access",
             Permission::FilesystemRead => "Read files",
             Permission::FilesystemWrite => "Write files",
-            Permission::HookCardLifecycle => "Card lifecycle hooks",
-            Permission::HookMcpTools => "MCP tool hooks",
             Permission::ProvideMcpTools => "Provide MCP tools",
-            Permission::HookTodoTracking => "Todo tracking",
             Permission::DatabaseRead => "Read database",
             Permission::DatabaseWrite => "Write database",
             Permission::AskUser => "Ask the user",
@@ -112,10 +101,7 @@ impl Permission {
             Permission::NetworkAccess => "Makes outbound network requests",
             Permission::FilesystemRead => "Reads files on the host filesystem",
             Permission::FilesystemWrite => "Writes or modifies files on the host filesystem",
-            Permission::HookCardLifecycle => "Intercepts card create/update lifecycle events",
-            Permission::HookMcpTools => "Intercepts MCP tool calls and token minting",
             Permission::ProvideMcpTools => "Declares MCP tools agents can invoke",
-            Permission::HookTodoTracking => "Reports todo/task snapshots for sessions",
             Permission::DatabaseRead => "Reads from the Peckboard database",
             Permission::DatabaseWrite => "Writes to the Peckboard database",
             Permission::AskUser => "Prompts the user for a decision",

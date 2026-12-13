@@ -40,8 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route_layer(middleware::from_fn_with_state(state, require_auth))
 }
 
-/// The canonical set of card priorities. Plugins can extend via the
-/// `card.priorities.list` hook.
+/// The canonical set of card priorities.
 pub const DEFAULT_PRIORITIES: &[(&str, i32, &str)] = &[
     ("Critical", 0, "Blocks everything, fix immediately"),
     ("High", 1, "Important, do soon"),
@@ -143,8 +142,8 @@ async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 /// GET /api/priorities — list card priority levels
-async fn list_priorities(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut priorities: Vec<serde_json::Value> = DEFAULT_PRIORITIES
+async fn list_priorities() -> impl IntoResponse {
+    let priorities: Vec<serde_json::Value> = DEFAULT_PRIORITIES
         .iter()
         .map(|(label, value, description)| {
             serde_json::json!({
@@ -154,20 +153,6 @@ async fn list_priorities(State(state): State<Arc<AppState>>) -> impl IntoRespons
             })
         })
         .collect();
-
-    // Hook: card.priorities.list — plugins can add/modify priorities
-    let hook_result = state
-        .plugins
-        .dispatch(
-            "card.priorities.list",
-            serde_json::json!({ "priorities": priorities }),
-        )
-        .await;
-    if let crate::plugin::hooks::HookResult::Allowed(modified) = hook_result {
-        if let Some(p) = modified.get("priorities").and_then(|v| v.as_array()) {
-            priorities = p.clone();
-        }
-    }
 
     Json(serde_json::json!({ "priorities": priorities }))
 }

@@ -94,11 +94,9 @@ pub struct SendMessageContext {
     /// [`ProcessCompletion::run_id`].
     pub run_id: u64,
     pub completion_tx: mpsc::Sender<ProcessCompletion>,
-    /// Plugin host for this dispatch. Used by the plugin-provider adapter
-    /// to run MCP tools during a turn (`peckboard_provider_invoke_mcp`) and
-    /// by `crate::plugin::todo_hook::emit_plugin_todos` so a `todo`-hook
-    /// plugin can drive lifecycle tracking. Empty (a no-op) unless the
-    /// dispatching `SessionManager` was built with `with_plugins`.
+    /// Plugin host for this dispatch. Used by crate providers to run MCP
+    /// tools during a turn (`peckboard_provider_invoke_mcp`). Empty unless
+    /// the dispatching `SessionManager` was built with `with_plugins`.
     pub plugins: Arc<PluginManager>,
 }
 
