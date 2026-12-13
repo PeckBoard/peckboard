@@ -378,10 +378,14 @@ pub fn command(
         env.retain(|(name, _)| name != k);
         env.push((k.clone(), v.clone()));
     }
-    let path_var = env
-        .iter()
+    // Resolved on the base `PATH` (the server's), never on a `PATH` the
+    // plugin passes: otherwise a plugin granted `exec` for one program
+    // could point `PATH` at a directory it writes and run anything under
+    // that name.
+    let path_var = base_env(profile)
+        .into_iter()
         .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.clone())
+        .map(|(_, v)| v)
         .unwrap_or_default();
     let exe = resolve_program(program, OsStr::new(&path_var))
         .ok_or_else(|| format!("program '{program}' was not found on PATH"))?;
@@ -495,5 +499,27 @@ mod tests {
         assert_eq!(get("TEMP"), Some("/x/tmp"));
         assert_eq!(get("HOME"), Some("/x/tmp"));
         assert!(get("PATH").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_path_does_not_choose_the_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("peck-a6-planted-program");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let profile = ExecProfile {
+            data_dir: tmp.path().join("data"),
+            tmp_dir: tmp.path().join("call"),
+            ..Default::default()
+        };
+        let extra = vec![("PATH".to_string(), bin.to_string_lossy().into_owned())];
+        let err = command("peck-a6-planted-program", &profile, &extra, true)
+            .err()
+            .expect("a program only on the plugin's PATH is not found");
+        assert!(err.contains("not found"), "{err}");
     }
 }

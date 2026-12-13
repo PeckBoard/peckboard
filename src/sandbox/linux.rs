@@ -161,6 +161,7 @@ pub fn build_ruleset_ext(rules: &[Rule], extra: Extra) -> io::Result<OwnedFd> {
         handled_access_net: net,
         scoped,
     };
+    // SAFETY: attr is a valid, fully initialised struct of the given size;
     // older kernels accept the larger size because the trailing fields they
     // don't know are zero.
     let fd = unsafe {
