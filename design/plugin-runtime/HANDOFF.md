@@ -1071,3 +1071,7 @@ Packed SHA-256: nginx-manager `8f148569…`, kaiad-manager `5d702792…`, opense
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 11G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
+
+### B1 Review
+
+Reviewer re-ran `.scratch/b1/verify.sh` for all four (fmt, clippy native + wasm32-wasip2 `-D warnings`, tests 23/24/29/10, pack, `peck-plugin check --repo` ok, `load` → `loaded`; packed hashes unchanged) and the four smoke scenarios against `.tooling/bin/peckboard-1ccd1d7b`: all ok. Lockfiles pin `plugin-sdk-v1.0.0-rc.2#e758d0f4` (the tag's commit). Fix: api `6b1f561` (garbled `authenticate` doc comment; no code change). No gaps.
