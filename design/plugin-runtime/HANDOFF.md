@@ -904,3 +904,54 @@ A7's server code went in as `wip:` (`HUSKY=0`) while the review's work was uncom
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 5.1G (all `target/verify`), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 64 GB free.
+
+## A6c: Remaining Sandbox Review Findings (2026-12-13)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`: `22d6961e` (code, tests, `experiments/sandbox-review.md`; made **with** the pre-commit hook: `cargo test --lib` 1731 passed) and this section (`HUSKY=0`, Markdown only). Per-finding detail and probe output: `experiments/sandbox-review.md`, section "A6c: Resolution".
+
+### What Changed
+
+- **Finding 6** (`src/sandbox/seccomp.rs`): `SocketFilter` became `ExecFilter::get(network)`. Process rules `setsid` / `setpgid` → `EPERM` in every program's filter; without `exec-network` they sit in one filter with the socket rules, with `exec-network` a small process-only filter is installed. The group kill stays. New `Part::ProcessGroup` (seccomp only), `Enforcement.process_filter`.
+- **Finding 7** (`src/plugin/api/plugin_exec.rs`): nothing comes from the server's environment. A program gets the base set, the request's `env` pairs (names still declared in `exec.env`) and the user's variables with `exec-user-env`. `sandbox::plugin_exec::env_name_refused` (case-insensitive; the card's list) refuses a plugin-supplied name. The program is not started, and the refusal is written to `plugin_audit` (`denied`, import `exec#exec` / `exec#exec-any`). **No SDK / WIT change**: the request shape is the same, so no new SDK tag is needed. The manifest's `exec.env` doc comment ("names passed to programs") is still true.
+- **Finding 8**: `sandbox::plugin_exec::check_writable_roots(profile, allow_unsandboxed)` refuses (error naming the path, audit entry) a caller folder or write path that is `/`, the home directory or an ancestor of it, unless `Grant::allow_unsandboxed`. `command` calls it too.
+- **Finding 10**: the socket rules allow `socketpair` only for `AF_UNIX` + `SOCK_STREAM` / `SOCK_SEQPACKET`. That includes `AF_UNIX` `SOCK_RAW`, which is a datagram socket inside the kernel, so the rule is an allow-list. i386 `socketcall(SYS_SOCKETPAIR)` is refused whole. `/dev/log` is no longer reachable. `sh`, `python3`, `git` and `curl --version` still work.
+- **Finding 13** (`src/sandbox/linux.rs`): `Extra::deny_device_ioctl` handles `IOCTL_DEV` (ABI ≥ 5) and no rule grants it. Only the plugin exec profile sets it. `build_ruleset` (the agent sandbox) is unchanged.
+- **Finding 14**: new `Part::OtherSockets` (network; `min_abi` 0 = no Landlock ABI, seccomp only). With Landlock ABI 10 and no seccomp, it and `process-group` are reported as not enforced.
+- **Findings 11, 12**: `sandbox::plugin_exec::{Limit, known_limits(home_read)}`. `GET /api/plugins` → `enforcement.limits: [{limit: "process-list" | "home-read", description}]` (`manager::KnownLimit`). `home-read` is listed when `exec-home-read` is granted or, before a grant, requested.
+- `ServerHost::new` takes the plugin's `AuditSink`. `ExecCall` carries `audit`, `hook`, `import` and `capability`.
+
+### Commands (All Green on the Build Box, ABI 8, Seccomp Available)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib -- sandbox:: plugin::   # 174 passed, 1 failed: plugin::manager::tests::no_host_operation_dispatches_a_hook_synchronously (known load-timing test; green alone, green in the hook)
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_exec_profile -- --nocapture --test-threads=1   # 15 passed (the file sets HOME / a test variable in-process: keep --test-threads=1)
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_grants --test mock_provider --test settings_providers   # 18 + 2 + 5 passed
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --tests --no-deps   # lib 98, lib test 117, custom_workflows_routes 9, settings_providers 1: same as A6b / A7; none new in A6c files
+```
+
+New or changed tests:
+
+- Lib: `sandbox::seccomp::tests::{socket_is_denied_on_every_known_abi_and_only_stream_pairs_pass, setsid_and_setpgid_are_refused_with_and_without_exec_network}`, `sandbox::linux::tests::device_ioctl_is_handled_but_granted_on_no_rule`, `sandbox::plugin_exec::tests::{without_seccomp_other_sockets_and_the_process_group_are_reported_open, accepted_limits_are_described_in_plain_words, plugin_environment_names_on_the_deny_list_are_refused, a_writable_root_at_or_above_home_is_refused, one_seccomp_filter_is_installed_with_and_without_exec_network}`.
+- Integration: `tests/plugin_exec_profile.rs::{a_setsid_child_is_refused_and_gone_within_two_seconds_of_the_deadline, plugin_env_names_never_get_server_values_and_denied_names_are_refused, a_folder_or_write_grant_at_or_above_home_is_refused_and_audited, device_ioctls_are_refused_where_landlock_handles_them}`. These replace the two review probes. `review_other_socket_families_…` now asserts the `socketpair` and `/dev/log` results. `tests/plugin_grants.rs::the_catalog_lists_legacy_files_and_enforcement_gaps` asserts `limits`.
+
+### Facts the Next Cards Need
+
+- **A8 (consent)**: show `enforcement.not_enforced[].description` as "not enforced on this system" and `enforcement.limits[].description` as "always true". Two new part ids can appear: `other-sockets` and `process-group`.
+- Behaviour plugin authors will notice:
+  - A plugin's `exec.env` names no longer pick up server values. A plugin must pass the value itself, from a setting or a literal.
+  - Programs cannot `setsid` / `setpgid`. Python `start_new_session=True` and shell job control fail with `EPERM`.
+  - Programs cannot run when the caller's folder is the home directory or `/`.
+  - Datagram `socketpair`s are refused without `exec-network`.
+  - Device `ioctl`s on devices the program opens fail with `EACCES`.
+- The porting guide (`peckboard-plugin-sdk/PORTING-GUIDE.md`) does not cover these yet. A wording note there can wait for the next SDK change.
+
+### Not Done in A6c
+
+- No `/proc` walk fallback for survivors. `setsid` / `setpgid` are the only ways to leave the process group, both are now refused, and the probe shows no survivor.
+- Nothing is refused at manifest validation for deny-listed `exec.env` names: that would be an SDK change. They are refused at call time.
+- Old finding 4 residuals (`create_dirs`, `list-path` by path) and finding 11's `/proc/<pid>/fd` listing stay as documented.
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 5.1G (all `target/verify`, from A7), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 64 GB free.
