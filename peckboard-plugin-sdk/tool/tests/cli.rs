@@ -30,7 +30,12 @@ fn run(cmd: &mut Command) -> (bool, String) {
 
 #[test]
 fn committed_fixtures_pass_check() {
-    for f in ["echo.wasm", "sdk-rust.wasm", "sdk-ts.wasm"] {
+    for f in [
+        "echo.wasm",
+        "sdk-rust.wasm",
+        "sdk-ts.wasm",
+        "sdk-ts-quickjs.wasm",
+    ] {
         let (ok, out) = run(bin().arg("check").arg(fixtures().join(f)));
         assert!(ok, "{f}: {out}");
         assert!(out.starts_with("ok: "), "{out}");
@@ -109,20 +114,30 @@ fn check_reports_missing_manifest_and_forbidden_imports() {
         "{out}"
     );
 
-    let sockets = wat::parse_file(fixtures().join("wat/sockets.wat")).unwrap();
-    let packed = peckboard_plugin_manifest::write_manifest(
-        &sockets,
-        &peckboard_plugin_manifest::Manifest::from_json(
-            br#"{"id":"s","name":"s","version":"0.1.0","hooks":["mcp.tool.invoke"]}"#,
+    // `wasi:sockets`, and the import a QuickJS build gets for an unshimmed
+    // `console`.
+    for (source, name) in [
+        ("sockets.wat", "wasi:sockets/tcp-create-socket@0.2.6"),
+        ("jco-console.wat", "jco:node/console@0.1.0"),
+    ] {
+        let component = wat::parse_file(fixtures().join("wat").join(source)).unwrap();
+        let packed = peckboard_plugin_manifest::write_manifest(
+            &component,
+            &peckboard_plugin_manifest::Manifest::from_json(
+                br#"{"id":"s","name":"s","version":"0.1.0","hooks":["mcp.tool.invoke"]}"#,
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    )
-    .unwrap();
-    let file = dir.path().join("sockets.wasm");
-    std::fs::write(&file, packed).unwrap();
-    let (ok, out) = run(bin().arg("check").arg(&file));
-    assert!(!ok);
-    assert!(out.contains("is not linkable"), "{out}");
+        .unwrap();
+        let file = dir.path().join(format!("{source}.wasm"));
+        std::fs::write(&file, packed).unwrap();
+        let (ok, out) = run(bin().arg("check").arg(&file));
+        assert!(!ok, "{source}: {out}");
+        assert!(
+            out.contains(&format!("import '{name}' is not linkable")),
+            "{out}"
+        );
+    }
 }
 
 #[test]

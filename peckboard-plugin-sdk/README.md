@@ -95,6 +95,11 @@ Two backends build the same world from the same entry:
 | `quickjs` (default) | about 1.6 MB            | ES2023 language; `console`, `URL`, `URLSearchParams` supplied by the SDK and `TextEncoder` / `TextDecoder` by jco when the code names them; no `structuredClone`, `crypto`, `fetch`, `setTimeout`, `Intl` |
 | `starlingmonkey`    | about 12 MB             | SpiderMonkey with most of the Web API (`structuredClone`, `crypto`, `TextEncoder`, `URL`, …; no `Intl`); needs more memory per instance                                                                   |
 
+QuickJS caveats (A2c review, `design/plugin-runtime/experiments/a2c-review.md`):
+
+- **`Math.random()` is not reseeded per instance.** Every new instance of a QuickJS component replays the same sequence (StarlingMonkey reseeds). Do not use it for identifiers, nonces or anything that must differ between instances; there is no `crypto.getRandomValues` / `crypto.randomUUID` to fall back on. Until the SDK supplies a seeded source, a plugin that needs unique or unpredictable values builds with `starlingmonkey`.
+- **The SDK's `console`, `URL` and `URLSearchParams` are bundle-time substitutions, not globals.** Code that names them works; `globalThis.console`, `globalThis.URL` and other dynamic lookups are `undefined`.
+
 Switch with `peck-plugin-build --backend starlingmonkey`, or for every build of the plugin with `"peckPlugin": { "backend": "starlingmonkey" }` in its `package.json` (the flag wins). In CI, the workflow input `backend` passes the flag. Switch when a plugin needs a Web API QuickJS lacks; the build then still checks and packs the same way.
 
 The toolchain choice, the engine probes on real plugins and their limits are in `design/plugin-runtime/experiments/ts-toolchain.md`; sizes, start times and memory in `design/plugin-runtime/foundation-report.md`.

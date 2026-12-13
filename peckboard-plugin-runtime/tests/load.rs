@@ -66,6 +66,8 @@ async fn forbidden_wasi_imports_do_not_load() {
     for (file, name) in [
         ("sockets.wat", "wasi:sockets/tcp-create-socket@0.2.6"),
         ("http.wat", "wasi:http/outgoing-handler@0.2.6"),
+        // What a QuickJS build imports when `console` is not shimmed.
+        ("jco-console.wat", "jco:node/console@0.1.0"),
     ] {
         let err = load_with(&default_host(), wat(file), Some(bare_manifest("neg")), None)
             .await
