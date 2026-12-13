@@ -568,6 +568,73 @@ async fn cross_folder_deny_reports_denied_once_then_asks_afresh() {
     );
 }
 
+/// The committed blob (`peck-plugins-wasm/session-control.wasm`, embedded in
+/// the binary and extracted by `load_all`) must still instantiate on the
+/// linked extism/wasmtime and answer a tool call. Unlike the tests above this
+/// needs no out-of-tree build, so it always runs: a runtime bump that breaks
+/// the shipped blob fails here.
+#[tokio::test]
+async fn committed_session_control_blob_loads_and_answers_a_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path();
+    let db = Db::open(data_dir).unwrap();
+    let ts = chrono::Utc::now().to_rfc3339();
+    db.create_folder(NewFolder {
+        id: "f1".into(),
+        name: "F".into(),
+        path: "/tmp/sc".into(),
+        created_at: ts.clone(),
+    })
+    .await
+    .unwrap();
+    for sid in ["caller-1", "target-1"] {
+        db.create_session(NewSession {
+            id: sid.into(),
+            name: sid.into(),
+            folder_id: "f1".into(),
+            created_at: ts.clone(),
+            last_activity: ts.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    let plugins = PluginManager::new(data_dir, db.clone());
+    plugins.load_all().await.unwrap();
+    let shipped = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("peck-plugins-wasm/session-control.wasm"),
+    )
+    .unwrap();
+    let extracted =
+        std::fs::read(data_dir.join("plugins").join(format!("{PLUGIN_ID}.wasm"))).unwrap();
+    assert!(
+        extracted == shipped,
+        "load_all must extract the committed session-control blob"
+    );
+
+    let recorder = Arc::new(ControlRecorder::default());
+    plugins.set_live_host(recorder.clone());
+    let info = plugins
+        .decide(PLUGIN_ID, true)
+        .await
+        .unwrap()
+        .expect("committed session-control blob should load");
+    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+
+    let ctx = json!({ "sessionId": "caller-1", "folderId": "f1" });
+    let res = invoke(
+        &plugins,
+        "interrupt_session",
+        json!({ "session_id": "target-1" }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(true), "interrupt: {res}");
+    assert_eq!(res["action"], json!("interrupt"));
+    assert_eq!(recorder.interrupts.lock().unwrap().as_slice(), ["target-1"]);
+}
+
 /// Persist a plugin approval `question` event carrying `token`, shaped like
 /// `emit_plugin_question` (what the real LiveHost writes).
 async fn emit_approval_question(db: &Db, session_id: &str, token: &str) -> String {
