@@ -197,23 +197,22 @@ pub(crate) fn update_card_impl(db: &Db, input: &str) -> String {
         return error_json("card_id is required");
     }
 
-    if let Some(p) = req.priority {
-        if !crate::routes::misc::is_valid_priority(p) {
-            return error_json(format!(
-                "invalid priority: {p} (allowed: 0=Critical, 1=High, 2=Medium, 3=Low)"
-            ));
-        }
+    if let Some(p) = req.priority
+        && !crate::routes::misc::is_valid_priority(p)
+    {
+        return error_json(format!(
+            "invalid priority: {p} (allowed: 0=Critical, 1=High, 2=Medium, 3=Low)"
+        ));
     }
 
-    if let Some(e) = req.effort.as_deref() {
-        if !crate::provider::registry::standard_effort_levels()
+    if let Some(e) = req.effort.as_deref()
+        && !crate::provider::registry::standard_effort_levels()
             .iter()
             .any(|l| l.id == e)
-        {
-            return error_json(format!(
-                "invalid effort `{e}` — use one of low|medium|high|xhigh|max (or omit it)"
-            ));
-        }
+    {
+        return error_json(format!(
+            "invalid effort `{e}` — use one of low|medium|high|xhigh|max (or omit it)"
+        ));
     }
 
     let now = chrono::Utc::now().to_rfc3339();
