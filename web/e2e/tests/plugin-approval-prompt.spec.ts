@@ -60,7 +60,7 @@ test('approval prompt lists a pending plugin and approves it', async ({
             description: 'Demo plugin',
             version: '1.0.0',
             repository: 'https://github.com/acme/demo',
-            hooks: ['http.request.before', 'todo'],
+            hooks: ['http.request.before', 'session.message.before'],
             permissions: ['data_store'],
             status: 'pending',
             error: null,
@@ -77,7 +77,11 @@ test('approval prompt lists a pending plugin and approves it', async ({
     await route.fulfill({
       contentType: 'application/json',
       body: JSON.stringify({
-        plugin: { name: 'demo', hooks: ['http.request.before', 'todo'], status: 'approved' },
+        plugin: {
+          name: 'demo',
+          hooks: ['http.request.before', 'session.message.before'],
+          status: 'approved',
+        },
       }),
     })
   })
@@ -92,9 +96,9 @@ test('approval prompt lists a pending plugin and approves it', async ({
   // is kept on data-hook), the same presentation used everywhere else.
   const hooks = page.getByTestId('plugin-approval-hooks')
   await expect(hooks.locator('[data-hook="http.request.before"]')).toBeVisible()
-  await expect(hooks.locator('[data-hook="todo"]')).toBeVisible()
+  await expect(hooks.locator('[data-hook="session.message.before"]')).toBeVisible()
   await expect(hooks).toContainText('Serve HTTP requests')
-  await expect(hooks).toContainText('Receive todo updates')
+  await expect(hooks).toContainText('Pre-process chat messages')
 
   // Requested permissions render the same way (title + description), keyed
   // by data-permission, so the operator sees the full grant before deciding.

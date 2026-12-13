@@ -83,6 +83,7 @@ pub(crate) fn list_cards_impl(db: &Db, input: &str) -> String {
 /// `peckboard_create_card` — create a card on a project (write).
 ///
 /// Mirrors the validation the HTTP route does (priority in the allowed set,
+/// project must exist, explicit workflow ids validated, workflow inherited
 /// from the project otherwise) but does NOT broadcast — it is the generic
 /// data primitive; policy lives in the calling plugin.
 pub(crate) fn create_card_impl(db: &Db, input: &str) -> String {
