@@ -15,7 +15,9 @@
 //      functions, registers them for `hostCall`, and exports `setup`,
 //      `handle`, `shutdown` around the plugin's entry module. For QuickJS
 //      also `.peck-build/prelude.ts`, imported first: the SDK's globals
-//      (`src/globals.js`) backed by the world's `wasi:random/random`.
+//      (`src/globals.js`) backed by the world's `wasi:random/random`, plus
+//      the `URL` / `URLSearchParams` shims only when the plugin's bundle
+//      names them (`globals-use.mjs`; the `URL` shim is about 4 MB).
 //   3. `jco componentize` with the chosen JavaScript engine (see
 //      `BACKENDS`; the `ts-toolchain` experiment measured both).
 //   4. `peck-plugin pack` (embeds the manifest, runs every static check).
@@ -42,6 +44,13 @@ import { fileURLToPath } from "node:url";
 
 import { BACKENDS, DEFAULT_BACKEND, PRELUDE_BACKENDS } from "./backends.mjs";
 import { entrySource, preludeSource } from "./entry.mjs";
+import { globalsUsed } from "./globals-use.mjs";
+
+// Optional QuickJS globals: name → the SDK module whose default export it is.
+const OPTIONAL_SHIMS = {
+  URL: "url.js",
+  URLSearchParams: "url-search-params.js",
+};
 
 const require = createRequire(import.meta.url);
 
@@ -118,7 +127,7 @@ function projectBackend(root) {
   return pkg.peckPlugin?.backend ?? null;
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const root = process.cwd();
   const manifestPath = path.resolve(root, opts.manifest);
@@ -161,12 +170,20 @@ function main() {
       );
       process.exit(1);
     }
-    const globals = fileURLToPath(new URL("../src/globals.js", import.meta.url))
-      .split(path.sep)
-      .join("/");
+    const sdkSrc = (name) =>
+      fileURLToPath(new URL(`../src/${name}`, import.meta.url))
+        .split(path.sep)
+        .join("/");
+    const used = await globalsUsed(entryPath, Object.keys(OPTIONAL_SHIMS));
+    const shims = Object.fromEntries(
+      [...used].sort().map((n) => [n, sdkSrc(OPTIONAL_SHIMS[n])]),
+    );
+    console.log(
+      `peck-plugin-build: optional QuickJS globals: ${used.size ? [...used].sort().join(", ") : "none"}`,
+    );
     writeFileSync(
       path.join(work, "prelude.ts"),
-      preludeSource(random[1], globals),
+      preludeSource(random[1], sdkSrc("globals.js"), shims),
     );
     prelude = "./prelude.ts";
   }
@@ -198,4 +215,4 @@ function main() {
   if (!opts.keep) rmSync(work, { recursive: true, force: true });
 }
 
-main();
+await main();

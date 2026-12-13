@@ -3,11 +3,17 @@
 // `installQuickjsGlobals` with the host's `wasi:random/random`
 // `get-random-bytes`, so these globals exist before any plugin module runs:
 //
-// - `console`, `URL`, `URLSearchParams`: the SDK shims (`console.js`,
-//   `url.js`, `url-search-params.js`) as real properties of `globalThis`,
-//   so library code that reads them from `globalThis` finds them. The
-//   bundle-time inject of the same modules stays (it keeps jco from
+// - `console`: the SDK shim (`console.js`) as a real property of
+//   `globalThis`, so library code that reads it from `globalThis` finds it.
+//   The bundle-time inject of the same module stays (it keeps jco from
 //   importing `jco:node/console`).
+// - `URL`, `URLSearchParams`: the SDK shims (`url.js`,
+//   `url-search-params.js`), passed in by the prelude only when the plugin's
+//   bundle names them (`peck-plugin-build` checks the bundle's syntax tree:
+//   an identifier or a property `URL` / `URLSearchParams`, so
+//   `globalThis.URL` counts). `URL` carries the IDNA tables and costs about
+//   4 MB of component, so a plugin that never names them does not pay for
+//   them.
 // - `crypto.getRandomValues`, `crypto.randomUUID` (RFC 4122 version 4):
 //   bytes from the host, read per call.
 // - `Math.random`: xoshiro128** seeded from 16 host bytes per instance.
@@ -19,8 +25,6 @@
 // generator, whose sequence is baked into the snapshot. `live()` seeds
 // `Math.random` from the host.
 import console from "./console.js";
-import URL from "./url.js";
-import URLSearchParams from "./url-search-params.js";
 
 const MAX_BYTES = 65536;
 
@@ -105,10 +109,17 @@ export function xoshiro128(seed) {
  * @param {(n: number) => Uint8Array | number[]} getRandomBytes host random
  *   bytes (`wasi:random/random` `get-random-bytes`)
  * @param {object} [target] the global object (tests pass their own)
+ * @param {Record<string, unknown>} [shims] further globals to define, by
+ *   name (the prelude passes `URL` / `URLSearchParams` when the bundle names
+ *   them)
  * @returns {{ live(): void }} `live()` marks the instance as running (not
  *   snapshotting) and seeds `Math.random`; called by the generated `setup`
  */
-export function installQuickjsGlobals(getRandomBytes, target = globalThis) {
+export function installQuickjsGlobals(
+  getRandomBytes,
+  target = globalThis,
+  shims = {},
+) {
   let isLive = false;
 
   const hostBytes = (n) => {
@@ -153,8 +164,7 @@ export function installQuickjsGlobals(getRandomBytes, target = globalThis) {
       enumerable: false,
     });
   define("console", console);
-  define("URL", URL);
-  define("URLSearchParams", URLSearchParams);
+  for (const [name, value] of Object.entries(shims)) define(name, value);
   define("crypto", crypto);
 
   return {

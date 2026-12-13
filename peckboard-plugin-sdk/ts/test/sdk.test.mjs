@@ -19,6 +19,7 @@ import {
 } from "../bin/backends.mjs";
 import { entrySource, preludeSource } from "../bin/entry.mjs";
 import { installQuickjsGlobals, uuidV4, xoshiro128 } from "../src/globals.js";
+import { globalsUsed, namesInAst } from "../bin/globals-use.mjs";
 import {
   HostError,
   Verdict,
@@ -240,7 +241,7 @@ test("peck-plugin-build refuses an unknown backend, from the flag or package.jso
 });
 
 /** A fake global object and a counting host random source. */
-function fakeGlobals() {
+function fakeGlobals(shims = {}) {
   const calls = [];
   let next = 1;
   const target = { Math: { random: () => 0.5 } };
@@ -248,14 +249,18 @@ function fakeGlobals() {
     calls.push(n);
     return Uint8Array.from({ length: n }, () => next++ & 0xff);
   };
-  return { target, calls, g: installQuickjsGlobals(getRandomBytes, target) };
+  return {
+    target,
+    calls,
+    g: installQuickjsGlobals(getRandomBytes, target, shims),
+  };
 }
 
 test("QuickJS globals: console, URL and URLSearchParams on the global object", async () => {
-  const { target } = fakeGlobals();
   const { default: con } = await import("../src/console.js");
   const { default: U } = await import("../src/url.js");
   const { default: USP } = await import("../src/url-search-params.js");
+  const { target } = fakeGlobals({ URL: U, URLSearchParams: USP });
   assert.equal(target.console, con);
   assert.equal(target.URL, U);
   assert.equal(target.URLSearchParams, USP);
@@ -361,4 +366,126 @@ test("QuickJS prelude is imported first and goes live in setup", () => {
     /try \{\n    peckGlobals\.live\(\);\n    if \(typeof p\.setup/,
   );
   assert.doesNotMatch(entrySource([], "./p"), /peckGlobals/);
+});
+
+test("QuickJS globals: URL and URLSearchParams only when the prelude passes them", () => {
+  const { target } = fakeGlobals();
+  assert.equal(typeof target.console, "object");
+  assert.equal(typeof target.crypto, "object");
+  assert.ok(!("URL" in target));
+  assert.ok(!("URLSearchParams" in target));
+});
+
+test("QuickJS prelude imports the URL shims it is given, and only those", () => {
+  const none = preludeSource(
+    "wasi:random/random@0.2.12",
+    "/sdk/src/globals.js",
+  );
+  assert.doesNotMatch(none, /url/i);
+  assert.match(
+    none,
+    /installQuickjsGlobals\(\n[^]*globalThis,\n  \{  \},\n\);/,
+  );
+  const both = preludeSource(
+    "wasi:random/random@0.2.12",
+    "/sdk/src/globals.js",
+    {
+      URLSearchParams: "/sdk/src/url-search-params.js",
+      URL: "/sdk/src/url.js",
+    },
+  );
+  assert.match(both, /^import URL from "\/sdk\/src\/url\.js";$/m);
+  assert.match(
+    both,
+    /^import URLSearchParams from "\/sdk\/src\/url-search-params\.js";$/m,
+  );
+  assert.match(both, /\{ URL, URLSearchParams \}/);
+  assert.throws(
+    () => preludeSource("r", "g", { "a-b": "x" }),
+    /not an identifier/,
+  );
+});
+
+test("names in the syntax tree: identifiers and properties count, strings do not", () => {
+  const ast = (code) => ({
+    type: "Program",
+    body: [code],
+  });
+  const id = (name) => ({ type: "Identifier", name });
+  assert.deepEqual(
+    [
+      ...namesInAst(
+        ast({ type: "NewExpression", callee: id("URL"), arguments: [] }),
+        ["URL", "URLSearchParams"],
+      ),
+    ],
+    ["URL"],
+  );
+  assert.deepEqual(
+    [
+      ...namesInAst(
+        ast({
+          type: "MemberExpression",
+          computed: false,
+          object: id("globalThis"),
+          property: id("URLSearchParams"),
+        }),
+        ["URL", "URLSearchParams"],
+      ),
+    ],
+    ["URLSearchParams"],
+  );
+  assert.deepEqual(
+    [
+      ...namesInAst(
+        ast({
+          type: "MemberExpression",
+          computed: true,
+          object: id("self"),
+          property: { type: "Literal", value: "URL" },
+        }),
+        ["URL"],
+      ),
+    ],
+    ["URL"],
+  );
+  assert.equal(
+    namesInAst(ast({ type: "Literal", value: "new URL(x)" }), ["URL"]).size,
+    0,
+  );
+});
+
+test("globalsUsed bundles the plugin and finds URL use, ignoring strings and dead code", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "peck-globals-"));
+  try {
+    const write = (name, src) => {
+      writeFileSync(path.join(dir, name), src);
+      return path.join(dir, name);
+    };
+    write(
+      "lib.ts",
+      "export const parse = (s: string) => new URL(s).host;\nexport const unused = () => new URLSearchParams('a=1');\n",
+    );
+    const named = write(
+      "named.ts",
+      "import { parse } from './lib';\nexport function handle(h: string, p: string) { return parse(p); }\n",
+    );
+    const viaGlobal = write(
+      "global.ts",
+      "export function handle(h: string, p: string) { const g: any = globalThis; return new g.URLSearchParams(p).toString(); }\n",
+    );
+    const strings = write(
+      "strings.ts",
+      "const PAGE = '<script>new URLSearchParams(location.search); new URL(x)</script>';\nexport function handle() { return PAGE; }\n",
+    );
+    const wanted = ["URL", "URLSearchParams"];
+    assert.deepEqual([...(await globalsUsed(named, wanted))], ["URL"]);
+    assert.deepEqual(
+      [...(await globalsUsed(viaGlobal, wanted))],
+      ["URLSearchParams"],
+    );
+    assert.equal((await globalsUsed(strings, wanted)).size, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
