@@ -502,6 +502,17 @@ expected to use:
   (`docs`). Pass it to `List`'s `emptyState` slot; don't hand-roll
   `.list-view-empty` markup for a top-level page. Filter-no-match, loading
   and error states stay one-liners.
+- **`PluginConsentDialog` + `usePluginConsentStore`**
+  (`web/src/components/PluginConsentDialog.tsx`, `store/pluginConsent.ts`)
+  — the one consent dialog for component plugins, mounted once in `App.tsx`
+  (admins). Any screen asks for it with `usePluginConsentStore.getState().open(id)`
+  (registry install, a legacy plugin's Update, Settings → Plugins "Review
+  access"); without a request it prompts for the first `pending` /
+  `update_pending` plugin. Never render a second approval prompt.
+- **`CapabilityList`** (`web/src/components/CapabilityList.tsx`) — a
+  read-only list of capability ids in plain words, from the shared
+  `CAPABILITY_TEXT` table in `web/src/utils/pluginCapabilities.ts`. Add a new
+  capability's words there, not in a component.
 
 **Naming and ordering of menu items must match across surfaces.** If a
 session's chat-toolbar 3-dot menu says "Clear session", the tab

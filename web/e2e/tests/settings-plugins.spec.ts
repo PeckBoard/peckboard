@@ -43,6 +43,10 @@ test('Plugins settings page lists bundled crate plugins; details modal shows per
   const claudeRow = page.getByTestId('plugin-card-claude')
   await expect(claudeRow).toBeVisible()
   await expect(claudeRow).toContainText('Claude')
+  // Providers are trusted native code outside the plugin sandbox, and say so.
+  await expect(claudeRow.getByTestId('plugin-native-claude')).toHaveText(
+    'Trusted native code, not sandboxed',
+  )
 
   const mockRow = page.getByTestId('plugin-card-mock')
   await expect(mockRow).toBeVisible()
@@ -51,6 +55,8 @@ test('Plugins settings page lists bundled crate plugins; details modal shows per
   const sessionRow = page.getByTestId('plugin-card-session-control')
   await expect(sessionRow).toBeVisible()
   await expect(sessionRow).toContainText('Session Control')
+  // Not a provider: no native label.
+  await expect(sessionRow.getByTestId('plugin-native-session-control')).toHaveCount(0)
 
   await claudeRow.getByTestId('plugin-open-claude').click()
   const claudeDetails = page.getByTestId('plugin-details-claude')
@@ -58,6 +64,9 @@ test('Plugins settings page lists bundled crate plugins; details modal shows per
   await expect(claudeDetails).toContainText('Bundled crate')
   await expect(claudeDetails.locator('[data-permission="register_provider"]')).toBeVisible()
   await expect(claudeDetails.locator('[data-permission="spawn_process"]')).toBeVisible()
+  await expect(claudeDetails.getByTestId('plugin-native-note')).toContainText(
+    'The plugin sandbox and capability grants do not apply',
+  )
   await page.keyboard.press('Escape')
   await expect(claudeDetails).toHaveCount(0)
 

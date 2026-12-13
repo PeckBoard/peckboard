@@ -85,17 +85,20 @@ test('WASM plugin settings live on Plugin Settings and save through the shared f
             version: '0.2.0',
             repository: 'https://github.com/PeckBoard/nginx-manager',
             hooks: ['mcp.tool.invoke'],
-            permissions: ['provide_mcp_tools', 'http_request'],
+            permissions: ['settings', 'secrets', 'http'],
             status: 'approved',
             error: null,
             stats: {
               calls: 42,
               errors: 1,
-              rebuilds: 0,
+              pool_size: 1,
+              instances_live: 1,
+              instances_busy: 0,
+              instances_created: 1,
               busy_ms: 1234,
               last_call_ms: 87,
               last_call_at: '2026-07-31T20:00:00Z',
-              wasm_bytes: 215018,
+              component_bytes: 215018,
             },
             settings_schema: SCHEMA,
           },
@@ -169,19 +172,18 @@ test('WASM plugin settings live on Plugin Settings and save through the shared f
   // form shows the "currently set" hint.
   await expect(form.locator('[data-field="api_key"] input')).toHaveValue('')
   await expect(form.locator('[data-field="api_key"] .plugin-setting-secret-set')).toBeVisible()
-
   // Row chrome is unchanged: no row-level settings control; usage chips
-  // stay on the row (wasm size, calls, busy time)…
+  // stay on the row (calls)…
   await expect(page.getByTestId('wasm-plugin-settings-nginx-manager')).toHaveCount(0)
   const usage = row.getByTestId('wasm-plugin-usage')
   await expect(usage).toBeVisible()
   await expect(usage).toContainText('calls')
   const details = page.getByTestId('plugin-details-nginx-manager')
   await expect(details).toBeVisible()
-  // …and the full counter grid in the details modal.
+  // …and the instance / call grid in the details modal.
   const usageBlock = details.getByTestId('plugin-usage')
   await expect(usageBlock).toBeVisible()
-  await expect(usageBlock).toContainText('Wasm size')
-  await expect(usageBlock).toContainText('Instance rebuilds')
+  await expect(usageBlock).toContainText('Calls at once')
+  await expect(usageBlock).toContainText('Instances started')
   await page.screenshot({ path: 'e2e/test-results/wasm-plugin-usage.png' })
 })

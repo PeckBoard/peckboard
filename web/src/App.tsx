@@ -20,7 +20,7 @@ import ProjectTodosView from './components/ProjectTodosView'
 import SettingsPage from './components/SettingsPage'
 import PluginPanelModal from './components/PluginPanelModal'
 import PluginFullPage from './components/PluginFullPage'
-import PluginApprovalPrompt from './components/PluginApprovalPrompt'
+import PluginConsentHost from './components/PluginConsentDialog'
 import { PluginIcon } from './components/PluginIcon'
 import NewSessionModal from './components/NewSessionModal'
 import ShortcutsModal from './components/ShortcutsModal'
@@ -1669,9 +1669,9 @@ function App() {
 
   return (
     <div className="shell">
-      {/* Prompts (one at a time) for any WASM plugin still awaiting hook
-          approval. Renders nothing when there are none. */}
-      <PluginApprovalPrompt />
+      {/* Consent dialog (admins): a plugin another screen asked for, else
+          the first one awaiting a decision. Renders nothing otherwise. */}
+      <PluginConsentHost />
       {/* Navigation Rail. Sessions / Projects live here so the top tab
           strip can use all of its horizontal space for opened tabs —
           critical on mobile, where the rail becomes a bottom toolbar. */}

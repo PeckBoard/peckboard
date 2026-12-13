@@ -79,8 +79,8 @@ test('a refused plugin approval keeps the modal open; a refused remove keeps the
 }) => {
   expect(baseURL, 'baseURL configured').toBeTruthy()
   const token = await authenticate(request)
-
-  // A denied plugin: the startup approval prompt only claims `pending`
+  // A denied plugin: the automatic consent prompt only claims `pending`
+  // ones, so Settings → Plugins is the way in here.
   // ones, so the details modal is the surface under test here.
   await page.route('**/api/plugins', async (route) => {
     await route.fulfill({
@@ -103,7 +103,7 @@ test('a refused plugin approval keeps the modal open; a refused remove keeps the
       }),
     })
   })
-  await page.route('**/api/plugins/nginx-manager/approval', async (route) => {
+  await page.route('**/api/plugins/nginx-manager/grants', async (route) => {
     await route.fulfill({
       status: 500,
       contentType: 'application/json',
@@ -127,16 +127,20 @@ test('a refused plugin approval keeps the modal open; a refused remove keeps the
   await expect(details).toBeVisible()
   await details.getByTestId('wasm-plugin-approve-nginx-manager').click()
 
-  // The modal stays open with the reason: nothing was approved.
-  await expect(details).toBeVisible()
-  await expect(details.getByTestId('plugin-details-error')).toContainText(
+  // Review access opens the consent dialog; a refused grant keeps it open
+  // with the reason: nothing was approved.
+  const consent = page.getByTestId('plugin-consent')
+  await expect(consent).toBeVisible()
+  await consent.getByTestId('plugin-consent-allow').click()
+  await expect(consent.getByTestId('plugin-consent-error')).toContainText(
     'approval store is read-only',
   )
+  await expect(consent).toBeVisible()
   await expect(row).toHaveAttribute('data-status', 'denied')
   await page.screenshot({ path: 'e2e/test-results/plugin-approval-failed.png' })
 
-  await details.locator('.form-actions .btn-secondary').click()
-  await expect(details).toHaveCount(0)
+  await consent.getByTestId('plugin-consent-later').click()
+  await expect(consent).toHaveCount(0)
 
   // Same contract for uninstall: the row survives and the list says why.
   await row.getByTestId('wasm-plugin-remove-nginx-manager').click()

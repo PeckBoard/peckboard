@@ -2074,7 +2074,7 @@ export default function SettingsPage({ onBack, initialSubPage = null }: Props) {
         )}
         {activeSubPage === 'registry' && (
           <div data-settings-anchor="registry">
-            <PluginRegistryPanel onManagePlugins={() => setSubPage('plugins')} />
+            <PluginRegistryPanel />
           </div>
         )}
         {activeSubPage === 'prompts' && (

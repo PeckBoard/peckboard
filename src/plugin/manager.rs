@@ -155,20 +155,29 @@ impl CallStats {
     }
 }
 
-/// Per-plugin usage the `/api/plugins` catalog reports.
+/// Per-plugin usage and instance-pool state the `/api/plugins` catalog
+/// reports (the plugin's activity block in Settings).
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct WasmPluginStats {
     pub calls: u64,
     pub errors: u64,
-    /// Instances created over the plugin's life (a trapped or timed-out
+    /// Most calls the plugin may run at once: its instance pool size (the
+    /// manifest's `concurrency`, or less when the grant lowers it). 0 when
+    /// not running.
+    pub pool_size: u64,
+    /// Instances alive now, idle or in a call.
+    pub instances_live: u64,
+    /// Instances in a call now.
+    pub instances_busy: u64,
+    /// Instances started since the plugin started (a trapped or timed-out
     /// instance is replaced by a new one).
-    pub rebuilds: u64,
+    pub instances_created: u64,
     /// Total wall-clock time spent in calls, milliseconds.
     pub busy_ms: u64,
     pub last_call_ms: Option<u64>,
     pub last_call_at: Option<String>,
     /// Component size in bytes.
-    pub wasm_bytes: u64,
+    pub component_bytes: u64,
 }
 
 /// One installed plugin in the `/api/plugins` catalog.
@@ -398,25 +407,29 @@ impl Entry {
             settings_schema: settings_schema(&self.manifest),
             status: self.status.as_str(),
             error: self.error.clone(),
-            stability: PluginStability::Stable,
-            stats: WasmPluginStats {
-                calls,
-                errors: s.errors.load(Ordering::Relaxed),
-                rebuilds: self
-                    .plugin
-                    .as_ref()
-                    .map(|p| p.instances_created().saturating_sub(1))
-                    .unwrap_or(0),
-                busy_ms: s.busy_micros.load(Ordering::Relaxed) / 1_000,
-                last_call_ms: (calls > 0)
-                    .then(|| s.last_call_micros.load(Ordering::Relaxed) / 1_000),
-                last_call_at: (last_ms > 0).then(|| {
-                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(last_ms as i64)
-                        .map(|t| t.to_rfc3339())
-                        .unwrap_or_default()
-                }),
-                wasm_bytes: self.size,
+            stats: {
+                let pool = self.plugin.as_ref();
+                let live = pool.map(|p| p.live_instances() as u64).unwrap_or(0);
+                let idle = pool.map(|p| p.idle_instances() as u64).unwrap_or(0);
+                WasmPluginStats {
+                    calls,
+                    errors: s.errors.load(Ordering::Relaxed),
+                    pool_size: pool.map(|p| p.pool_size() as u64).unwrap_or(0),
+                    instances_live: live,
+                    instances_busy: live.saturating_sub(idle),
+                    instances_created: pool.map(|p| p.instances_created()).unwrap_or(0),
+                    busy_ms: s.busy_micros.load(Ordering::Relaxed) / 1_000,
+                    last_call_ms: (calls > 0)
+                        .then(|| s.last_call_micros.load(Ordering::Relaxed) / 1_000),
+                    last_call_at: (last_ms > 0).then(|| {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(last_ms as i64)
+                            .map(|t| t.to_rfc3339())
+                            .unwrap_or_default()
+                    }),
+                    component_bytes: self.size,
+                }
             },
+            stability: PluginStability::Stable,
         }
     }
 }

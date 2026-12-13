@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import HookList from './HookList'
-import PermissionList from './PermissionList'
+import CapabilityList, { HookIds } from './CapabilityList'
+import { usePluginConsentStore } from '../store/pluginConsent'
 import { uuid } from '../lib/uuid'
 import Modal from './Modal'
 import ConfirmDialog from './ConfirmDialog'
@@ -43,12 +43,7 @@ type Detail = { kind: 'plugin'; plugin: RegistryPlugin } | { kind: 'mcp'; mcp: R
  * adding an MCP server opens the Settings → MCP Servers editor prefilled
  * from the template (nothing is downloaded).
  */
-export default function PluginRegistryPanel({
-  onManagePlugins,
-}: {
-  /** Jump to Settings → Plugins, where a pending install is approved. */
-  onManagePlugins?: () => void
-}) {
+export default function PluginRegistryPanel() {
   const [tab, setTab] = useState<Tab>('browse')
   const [data, setData] = useState<RegistryData | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -112,7 +107,6 @@ export default function PluginRegistryPanel({
             if (notifyPlugins) window.dispatchEvent(providerChanged)
             return load()
           }}
-          onManagePlugins={onManagePlugins}
         />
       )}
       {data && tab === 'repositories' && <RepositoriesTab data={data} onChanged={load} />}
@@ -224,17 +218,18 @@ function DetailChips({
 /**
  * What an installed registry entry's state actually is. "Installed" on its
  * own would be a half-truth: a freshly downloaded plugin is loaded **inert**
- * and runs nothing until its hooks and permissions are approved in
- * Settings → Plugins.
+ * and runs nothing until the operator allows its capabilities.
  */
 function installedLabel(p: RegistryPlugin): string {
   switch (p.installed_status) {
     case 'pending':
       return 'Awaiting approval'
+    case 'update_pending':
+      return 'Update awaits approval'
     case 'denied':
       return 'Denied'
-    case 'init_failed':
-      return 'Init failed'
+    case 'legacy':
+      return 'Needs update'
     default:
       return 'Installed'
   }
@@ -437,7 +432,6 @@ function RegistryDetailModal({
   onAdd,
   onTag,
   onCategory,
-  onManagePlugins,
   installError,
 }: {
   detail: Detail
@@ -450,8 +444,6 @@ function RegistryDetailModal({
   onAdd: (m: RegistryMcpServer) => void
   onTag: (t: string) => void
   onCategory: (c: string) => void
-  /** Jump to Settings → Plugins, where a pending install is approved. */
-  onManagePlugins?: () => void
   /** Failure text from the last install attempt, shown where the click was. */
   installError?: string | null
 }) {
@@ -518,26 +510,37 @@ function RegistryDetailModal({
           onTag={onTag}
           onCategory={onCategory}
         />
-        <HookList hooks={p.hooks} title="Hooks" />
+        <HookIds hooks={p.hooks} title="Hooks" />
         {p.kind === 'provider' ? (
-          perms.length > 0 && <PermissionList permissions={perms} title="Permissions" />
+          <>
+            <div className="registry-setup-note native-note" data-testid="registry-provider-native">
+              <span className="plugin-badge plugin-badge--native">
+                Trusted native code, not sandboxed
+              </span>
+              <p>
+                A provider runs inside Peckboard with its full access. The plugin sandbox and
+                capability grants do not apply to it.
+              </p>
+            </div>
+            {perms.length > 0 && <CapabilityList capabilities={perms} title="Capabilities" />}
+          </>
         ) : perms.length > 0 ? (
           <>
-            <PermissionList
-              permissions={perms}
-              title="Permissions"
+            <CapabilityList
+              capabilities={perms}
+              title="Capabilities"
               testId="registry-detail-permissions"
             />
             <p className="registry-setup-note" data-testid="registry-permissions-note">
               Third-party code from {p.repository_label}. Installing downloads and checksum-verifies
-              it; it can reach those capabilities only once you approve them, and does nothing
-              before that.
+              it; it can use these capabilities only once you allow them, and does nothing before
+              that.
             </p>
           </>
         ) : (
           <p className="registry-setup-note" data-testid="registry-permissions-none">
-            This entry declares no host permissions. Whatever its manifest does request is listed
-            for approval in Settings → Plugins after install — it runs nothing until then.
+            This entry declares no capabilities. Whatever its manifest does request is shown for
+            your consent after install; it runs nothing until then.
           </p>
         )}
         {p.compatible === false && (
@@ -546,12 +549,13 @@ function RegistryDetailModal({
             version.
           </p>
         )}
-        {p.installed && p.installed_status === 'pending' && (
-          <p className="registry-setup-note" data-testid="registry-awaiting-approval">
-            Downloaded and checksum-verified, but not running: it stays inert until you approve its
-            hooks and permissions.
-          </p>
-        )}
+        {p.installed &&
+          (p.installed_status === 'pending' || p.installed_status === 'update_pending') && (
+            <p className="registry-setup-note" data-testid="registry-awaiting-approval">
+              Downloaded and checksum-verified, but not running: it stays inert until you allow its
+              capabilities.
+            </p>
+          )}
         {installError && (
           <p className="plugin-card-error" data-testid="registry-modal-install-error">
             {installError}
@@ -572,19 +576,21 @@ function RegistryDetailModal({
                 : `Roll back to v${p.previous_version}`}
             </button>
           )}
-          {p.installed && p.installed_status === 'pending' && onManagePlugins && (
-            <button
-              type="button"
-              className="plugin-panel-open"
-              data-testid="registry-open-plugin-settings"
-              onClick={() => {
-                onClose()
-                onManagePlugins()
-              }}
-            >
-              Approve in Settings → Plugins
-            </button>
-          )}
+          {p.installed &&
+            (p.installed_status === 'pending' || p.installed_status === 'update_pending') &&
+            isAdmin && (
+              <button
+                type="button"
+                className="plugin-panel-open"
+                data-testid="registry-open-plugin-settings"
+                onClick={() => {
+                  onClose()
+                  usePluginConsentStore.getState().open(p.id)
+                }}
+              >
+                Review access…
+              </button>
+            )}
           <button type="button" className="btn-secondary" onClick={onClose}>
             Close
           </button>
@@ -664,13 +670,11 @@ function BrowseTab({
   query,
   setQuery,
   onChanged,
-  onManagePlugins,
 }: {
   data: RegistryData
   query: string
   setQuery: (q: string) => void
   onChanged: (notifyPlugins: boolean) => Promise<void>
-  onManagePlugins?: () => void
 }) {
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin')
   const [busy, setBusy] = useState<string | null>(null)
@@ -774,7 +778,17 @@ function BrowseTab({
         const body = await res.json().catch(() => null)
         throw new Error(body?.error ?? `HTTP ${res.status}`)
       }
-      if (p.kind === 'provider') void fetchModels()
+      if (action === 'install' && p.kind !== 'provider' && p.kind !== 'crate') {
+        // A component install lands pending (or update-pending): ask for
+        // consent right away.
+        const body = (await res.json().catch(() => null)) as {
+          plugin?: { name?: string; status?: string }
+        } | null
+        const st = body?.plugin?.status
+        if (body?.plugin?.name && (st === 'pending' || st === 'update_pending')) {
+          usePluginConsentStore.getState().open(body.plugin.name)
+        }
+      }
       await onChanged(p.kind === 'provider')
       setRollbackTarget(null)
     } catch (e) {
@@ -1030,7 +1044,6 @@ function BrowseTab({
             setRollbackTarget(p)
           }}
           onAdd={beginAdd}
-          onManagePlugins={onManagePlugins}
           onTag={(t) => {
             toggleTag(t)
             setDetail(null)

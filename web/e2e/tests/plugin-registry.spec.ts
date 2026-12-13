@@ -59,8 +59,23 @@ async function mockRegistry(page: Page) {
                 version: '1.0.0',
                 repository: REPO_URL,
                 hooks: ['http.request.before'],
-                permissions: ['http_request', 'data_store'],
+                permissions: ['http', 'store'],
                 status: 'pending',
+                request: {
+                  capabilities: ['http', 'store'],
+                  network: {
+                    hosts: ['api.example.com'],
+                    origin_settings: [],
+                    loopback: false,
+                    lan: false,
+                  },
+                  exec_programs: [],
+                  paths: [],
+                  ssh_hosts: [],
+                  secrets: [],
+                  concurrency: null,
+                  allow_unsandboxed: false,
+                },
               },
             ]
           : [],
@@ -81,12 +96,12 @@ async function mockRegistry(page: Page) {
             author: 'PeckBoard',
             version: '1.0.0',
             hooks: ['http.request.before'],
-            permissions: ['http_request', 'data_store'],
+            permissions: ['http', 'store'],
             repository: REPO_URL,
             repository_label: 'PeckBoard/plugins',
             installed: state.installed,
             installed_status: state.installed ? 'pending' : null,
-            installed_permissions: state.installed ? ['http_request', 'data_store'] : null,
+            installed_permissions: state.installed ? ['http', 'store'] : null,
           },
         ],
       }),
@@ -157,9 +172,10 @@ test('browse → search → install from the registry page', async ({ request, p
   await expect(detail).toBeVisible()
   await expect(detail).toContainText('A demo plugin from the registry.')
   await expect(detail.locator('[data-hook="http.request.before"]')).toBeVisible()
-  // The capability ask is on screen BEFORE the download, not after it.
+  // The capability ask is on screen BEFORE the download, in plain words.
   await expect(detail.getByTestId('registry-detail-permissions')).toBeVisible()
-  await expect(detail.locator('[data-permission="data_store"]')).toContainText('Store plugin data')
+  await expect(detail.locator('[data-capability="store"]')).toContainText('Keep its own data')
+  await expect(detail.locator('[data-capability="http"]')).toContainText('Connect to the internet')
   await detail.getByRole('button', { name: 'Close' }).click()
   await expect(detail).toHaveCount(0)
 
@@ -169,16 +185,22 @@ test('browse → search → install from the registry page', async ({ request, p
   await page.getByTestId('registry-search').fill('demo')
   await expect(page.getByTestId('registry-plugin-demo')).toBeVisible()
 
-  // Install posts id + source repository, then reports the state it's really
-  // in: loaded but inert until the operator approves it.
+  // Install posts id + source repository, reports the state it's really in
+  // (loaded but inert), and opens the consent dialog at once.
   await page.getByTestId('registry-install-demo').click()
+  const consent = page.getByTestId('plugin-consent')
+  await expect(consent).toBeVisible()
+  await expect(consent.getByTestId('plugin-consent-name')).toHaveText('demo')
+  await expect(consent.locator('[data-param="host:api.example.com"]')).toBeVisible()
+  await consent.getByTestId('plugin-consent-later').click()
+  await expect(consent).toHaveCount(0)
   await expect(page.getByTestId('registry-install-demo')).toHaveText('Awaiting approval')
   await expect(page.getByTestId('registry-install-demo')).toBeDisabled()
   expect(state.lastInstall?.id).toBe('demo')
   expect(state.lastInstall?.repository).toBe(REPO_URL)
 })
 
-test('registry detail shows permissions up front and links to the approval', async ({
+test('registry detail shows capabilities up front and leads to consent', async ({
   request,
   page,
   baseURL,
@@ -196,23 +218,27 @@ test('registry detail shows permissions up front and links to the approval', asy
   const detail = page.getByTestId('registry-detail-modal')
   await expect(detail).toBeVisible()
 
-  // Permissions + the plain-language risk line, above an offered Install.
+  // Capabilities + the plain-language risk line, above an offered Install.
   await expect(detail.getByTestId('registry-detail-permissions')).toBeVisible()
-  await expect(detail.locator('[data-permission="data_store"]')).toContainText('Store plugin data')
+  await expect(detail.locator('[data-capability="store"]')).toContainText('Keep its own data')
   await expect(detail.getByTestId('registry-permissions-note')).toContainText('PeckBoard/plugins')
   await expect(detail.getByTestId('registry-modal-install-demo')).toHaveText('Install')
 
-  // Installing keeps the modal open and stops claiming the plugin is running.
+  // Installing keeps the detail open underneath, stops claiming the plugin
+  // is running, and opens consent on top; "Later" puts it off.
   await detail.getByTestId('registry-modal-install-demo').click()
+  const consent = page.getByTestId('plugin-consent')
+  await expect(consent).toBeVisible()
+  await consent.getByTestId('plugin-consent-later').click()
+  await expect(consent).toHaveCount(0)
   await expect(detail.getByTestId('registry-modal-install-demo')).toHaveText('Awaiting approval')
   await expect(detail.getByTestId('registry-awaiting-approval')).toBeVisible()
 
-  // The offered next step resolves to Settings → Plugins, where it's approved.
+  // "Review access" reopens the consent dialog for it.
   await detail.getByTestId('registry-open-plugin-settings').click()
   await expect(detail).toHaveCount(0)
-  const plugins = page.getByTestId('plugins-section')
-  await expect(plugins).toBeVisible()
-  await expect(plugins.locator('.plugin-badge--pending').first()).toContainText('Awaiting approval')
+  await expect(consent).toBeVisible()
+  await expect(consent.getByTestId('plugin-consent-name')).toHaveText('demo')
 })
 test('registry page marks the rail entry current; back exits Settings', async ({
   request,

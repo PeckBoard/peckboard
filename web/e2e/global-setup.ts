@@ -11,9 +11,10 @@ export default async function globalSetup() {
   // here lands after the server's plugin load_all and is never loaded.
   // Config evaluation is the only pre-boot hook.
   //
-  // The flip side: the server is already up NOW, so approve the copied
-  // plugins immediately. Left pending, an approval prompt overlays every
-  // page and times out unrelated UI tests.
+  // The flip side: the server is already up NOW, so grant the copied
+  // plugins immediately. Left pending, the consent dialog overlays every
+  // page and times out unrelated UI tests. (A file built for the old
+  // runtime is moved aside as `legacy` at boot and never prompts.)
   const port = process.env.PECKBOARD_E2E_PORT ?? '4444'
   const baseURL = `http://127.0.0.1:${port}`
 
@@ -53,10 +54,10 @@ export default async function globalSetup() {
       'ui-gauge',
       'ssh-fleet',
     ]) {
-      await fetch(`${baseURL}/api/plugins/${plugin}/approval`, {
+      await fetch(`${baseURL}/api/plugins/${plugin}/grants`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ decision: 'approve' }),
+        body: JSON.stringify({ decision: 'grant' }),
       })
     }
     console.log('[e2e] Approved staged wasm plugins (if present)')

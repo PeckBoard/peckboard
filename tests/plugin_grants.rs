@@ -267,6 +267,19 @@ async fn installed_plugin_is_pending_until_granted_through_the_route() {
     assert_eq!(catalog_entry(&state, &token).await["status"], "approved");
     assert!(matches!(invoke_echo(&state.plugins).await, Some(Ok(_))));
 
+    // The catalog reports the instance pool next to the call counters.
+    let stats = catalog_entry(&state, &token).await["stats"].clone();
+    assert!(stats["calls"].as_u64().unwrap() >= 2, "{stats}");
+    assert!(stats["pool_size"].as_u64().unwrap() >= 1, "{stats}");
+    assert!(stats["instances_created"].as_u64().unwrap() >= 1, "{stats}");
+    assert!(
+        stats["instances_live"].as_u64().unwrap() <= stats["pool_size"].as_u64().unwrap(),
+        "{stats}"
+    );
+    assert_eq!(stats["instances_busy"], 0, "{stats}");
+    assert!(stats["component_bytes"].as_u64().unwrap() > 0, "{stats}");
+    assert!(stats.get("wasm_bytes").is_none(), "{stats}");
+
     // Deny stops it.
     let (status, json) = send(&state, post_grants(&token, json!({ "decision": "deny" }))).await;
     assert_eq!(status, StatusCode::OK, "{json}");

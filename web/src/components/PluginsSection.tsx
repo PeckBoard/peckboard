@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useState } from 'react'
 import { authedFetch, useAuthStore } from '../store/auth'
+import { usePluginConsentStore } from '../store/pluginConsent'
 import Modal from './Modal'
 import PluginPanelModal from './PluginPanelModal'
+import PluginAuditModal from './PluginAuditModal'
 import ConfirmDialog from './ConfirmDialog'
-import HookList from './HookList'
-import PermissionList from './PermissionList'
+import CapabilityList, { HookIds } from './CapabilityList'
 import ExperimentalBadge from './ExperimentalBadge'
 import PluginSettingsForm from './PluginSettingsForm'
 import {
-  decidePluginApproval,
+  installRegistryPlugin,
   uninstallPlugin,
   type WasmPlugin,
   type WasmPluginStats,
 } from '../utils/pluginApproval'
+import { recordGrant } from '../utils/pluginCapabilities'
 
 interface Permission {
   id: string
@@ -143,25 +145,33 @@ export default function PluginsSection({ onBrowseRegistry }: { onBrowseRegistry?
     </section>
   )
 }
+const STATUS_LABEL: Record<WasmPlugin['status'], string> = {
+  approved: 'Approved',
+  pending: 'Awaiting approval',
+  update_pending: 'Update awaits approval',
+  denied: 'Denied',
+  legacy: 'Needs update',
+}
 
 function badgeFor(status: WasmPlugin['status']) {
-  const label =
-    status === 'approved'
-      ? 'Approved'
-      : status === 'pending'
-        ? 'Awaiting approval'
-        : status === 'denied'
-          ? 'Denied'
-          : 'Init failed'
-  return <span className={`plugin-badge plugin-badge--${status}`}>{label}</span>
+  return (
+    <span className={`plugin-badge plugin-badge--${status}`}>{STATUS_LABEL[status] ?? status}</span>
+  )
+}
+
+/** A provider (a bundled crate that registers an AI provider). */
+function isProvider(p: PluginEntry): boolean {
+  return p.permissions.some((perm) => perm.id === 'register_provider')
 }
 
 /**
- * Compact rows for every loaded WASM plugin: name, approval badge,
- * one-line summary, Remove. The full manifest (hooks, permissions,
- * contributed pages) and the Approve/Deny controls live in the row's
- * details modal — a plugin is inert until its hook set is approved there
- * (or via the startup prompt).
+ * Compact rows for every installed component plugin: name, status badge,
+ * one-line summary, usage chips, Remove. A legacy row (built for the old
+ * runtime) carries one-click Update instead: install the new version from
+ * the registry and open consent. Details (capabilities, hooks, pages,
+ * settings, activity) and Review access / Deny / Audit log live in the
+ * row's details modal; the decision itself is the consent dialog
+ * (`PluginConsentHost`, opened through `usePluginConsentStore`).
  */
 function WasmPluginList({
   plugins,
@@ -173,25 +183,30 @@ function WasmPluginList({
   onDecided: () => void
 }) {
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin')
+  const openConsent = usePluginConsentStore((s) => s.open)
   const [busy, setBusy] = useState<string | null>(null)
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null)
-  const [detailsFor, setDetailsFor] = useState<WasmPlugin | null>(null)
-  // A refused approve/deny/remove parks its reason here and leaves the
+  const [detailsId, setDetailsId] = useState<string | null>(null)
+  const [auditFor, setAuditFor] = useState<string | null>(null)
+  // A refused deny/remove/update parks its reason here and leaves the
   // details modal open, so the operator can't mistake a 4xx/5xx for a
-  // decision that took effect (same contract as PluginApprovalPrompt).
+  // decision that took effect.
   const [error, setError] = useState<string | null>(null)
+  // Live copy: the catalog refetches after every decision.
+  const detailsFor = plugins.find((p) => p.name === detailsId) ?? null
 
-  const run = async (pluginId: string, call: () => Promise<Response>, verb: string) => {
+  const run = async (
+    pluginId: string,
+    call: () => Promise<unknown>,
+    verb: string,
+    keepOpen = false,
+  ) => {
     setBusy(pluginId)
     setError(null)
     try {
-      const res = await call()
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: unknown } | null
-        throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`)
-      }
+      await call()
       onDecided()
-      setDetailsFor(null)
+      if (!keepOpen) setDetailsId(null)
     } catch (e) {
       const detail = e instanceof Error ? e.message : 'network error'
       setError(`Could not ${verb} “${pluginId}”: ${detail}`)
@@ -199,25 +214,50 @@ function WasmPluginList({
       setBusy(null)
     }
   }
+  const expectOk = async (res: Response): Promise<Response> => {
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null
+      throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`)
+    }
+    return res
+  }
 
   /** Dismiss the details modal, dropping any error it was showing. */
   const closeDetails = () => {
-    setDetailsFor(null)
+    setDetailsId(null)
     setError(null)
   }
-  const decide = (pluginId: string, decision: 'approve' | 'deny') => {
-    void run(pluginId, () => decidePluginApproval(pluginId, decision), decision)
+  const review = (pluginId: string) => {
+    setDetailsId(null)
+    setError(null)
+    openConsent(pluginId)
   }
-
+  const deny = (pluginId: string) => {
+    void run(pluginId, () => recordGrant(pluginId, 'deny'), 'deny', true)
+  }
   const remove = (pluginId: string) => {
     setConfirmRemove(null)
-    void run(pluginId, () => uninstallPlugin(pluginId), 'remove')
+    void run(pluginId, async () => expectOk(await uninstallPlugin(pluginId)), 'remove')
+  }
+  /** Legacy plugin: install the new version, then ask for consent. */
+  const update = (pluginId: string) => {
+    void run(
+      pluginId,
+      async () => {
+        const res = await expectOk(await installRegistryPlugin(pluginId))
+        const body = (await res.json().catch(() => null)) as {
+          plugin?: { name?: string }
+        } | null
+        openConsent(body?.plugin?.name ?? pluginId)
+      },
+      'update',
+    )
   }
 
   return (
     <div className="wasm-plugins" data-testid="wasm-plugins">
       <div className="plugin-panels-title">Installed Plugins</div>
-      {error && (
+      {error && !detailsFor && (
         <p className="plugin-card-error" role="alert" data-testid="wasm-plugin-error">
           {error}
         </p>
@@ -226,7 +266,7 @@ function WasmPluginList({
         {plugins.map((p) => (
           <li
             key={p.name}
-            className="wasm-plugin-row plugin-row"
+            className={`wasm-plugin-row plugin-row${p.status === 'legacy' ? ' plugin-row--legacy' : ''}`}
             data-testid={`wasm-plugin-${p.name}`}
             data-status={p.status}
           >
@@ -234,7 +274,7 @@ function WasmPluginList({
               type="button"
               className="plugin-row-body"
               data-testid={`wasm-plugin-open-${p.name}`}
-              onClick={() => setDetailsFor(p)}
+              onClick={() => setDetailsId(p.name)}
             >
               <span className="wasm-plugin-name">{p.name}</span>
               <ExperimentalBadge
@@ -243,12 +283,23 @@ function WasmPluginList({
               />
               {badgeFor(p.status)}
               <span className="plugin-row-summary">{firstSentence(p.description)}</span>
-              {p.stats && <PluginUsageChips stats={p.stats} />}
+              {p.stats && p.status !== 'legacy' && <PluginUsageChips stats={p.stats} />}
             </button>
-            {isAdmin && (
+            {isAdmin && p.status === 'legacy' && (
               <button
                 type="button"
-                className="plugin-approval-remove"
+                className="plugin-approval-approve plugin-row-action"
+                data-testid={`wasm-plugin-update-${p.name}`}
+                disabled={busy === p.name}
+                onClick={() => update(p.name)}
+              >
+                {busy === p.name ? 'Updating…' : 'Update'}
+              </button>
+            )}
+            {isAdmin && !p.embedded && (
+              <button
+                type="button"
+                className="plugin-approval-remove plugin-row-action"
                 data-testid={`wasm-plugin-remove-${p.name}`}
                 disabled={busy === p.name}
                 onClick={() => setConfirmRemove(p.name)}
@@ -272,17 +323,37 @@ function WasmPluginList({
             {badgeFor(detailsFor.status)}
           </header>
           <div className="plugin-card-meta">
-            <span>v{detailsFor.version}</span>
-            <span>·</span>
-            <SourceRepo repository={detailsFor.repository} />
+            {detailsFor.version && <span>v{detailsFor.version}</span>}
+            {detailsFor.embedded && (
+              <>
+                <span>·</span>
+                <span className="plugin-card-meta-builtin">Ships with Peckboard</span>
+              </>
+            )}
+            {detailsFor.repository && (
+              <>
+                <span>·</span>
+                <SourceRepo repository={detailsFor.repository} />
+              </>
+            )}
           </div>
           <p className="plugin-card-description">{detailsFor.description}</p>
-          {detailsFor.status === 'init_failed' && detailsFor.error && (
-            <p className="plugin-card-error">{detailsFor.error}</p>
+          {detailsFor.status === 'legacy' && (
+            <p className="registry-setup-note" data-testid="plugin-legacy-note">
+              Built for the old plugin system, so it no longer runs. Update installs the new version
+              from the registry; you then choose what it may do. Its settings and data are kept.
+            </p>
           )}
-          <HookList hooks={detailsFor.hooks} title="Hooks" />
-          <PermissionList permissions={detailsFor.permissions} title="Permissions" />
-          <PluginUsageBlock stats={detailsFor.stats} />
+          {detailsFor.error && <p className="plugin-card-error">{detailsFor.error}</p>}
+          <CapabilityList
+            capabilities={
+              detailsFor.status === 'approved' ? (detailsFor.granted ?? []) : detailsFor.permissions
+            }
+            title={detailsFor.status === 'approved' ? 'Allowed' : 'Asks for'}
+            testId="plugin-details-capabilities"
+          />
+          <HookIds hooks={detailsFor.hooks} title="Hooks" />
+          {detailsFor.status !== 'legacy' && <PluginUsageBlock stats={detailsFor.stats} />}
           <PluginPanelList panels={panels.filter((panel) => panel.plugin === detailsFor.name)} />
           {detailsFor.status === 'approved' &&
             (detailsFor.settings_schema?.fields?.length ?? 0) > 0 && (
@@ -299,27 +370,52 @@ function WasmPluginList({
               {error}
             </p>
           )}
-          <div className="form-actions">
-            {isAdmin && detailsFor.status !== 'approved' && (
+          <div className="form-actions plugin-details-actions">
+            {isAdmin && detailsFor.status === 'legacy' && (
+              <button
+                type="button"
+                className="plugin-approval-approve"
+                data-testid={`wasm-plugin-update-details-${detailsFor.name}`}
+                disabled={busy === detailsFor.name}
+                onClick={() => update(detailsFor.name)}
+              >
+                {busy === detailsFor.name ? 'Updating…' : 'Update'}
+              </button>
+            )}
+            {isAdmin && !detailsFor.embedded && detailsFor.status !== 'legacy' && (
               <button
                 type="button"
                 className="plugin-approval-approve"
                 data-testid={`wasm-plugin-approve-${detailsFor.name}`}
                 disabled={busy === detailsFor.name}
-                onClick={() => decide(detailsFor.name, 'approve')}
+                onClick={() => review(detailsFor.name)}
               >
-                Approve
+                {detailsFor.status === 'approved' ? 'Change access…' : 'Review access…'}
               </button>
             )}
-            {isAdmin && detailsFor.status !== 'denied' && (
+            {isAdmin &&
+              !detailsFor.embedded &&
+              (detailsFor.status === 'approved' ||
+                detailsFor.status === 'pending' ||
+                detailsFor.status === 'update_pending') && (
+                <button
+                  type="button"
+                  className="plugin-approval-deny"
+                  data-testid={`wasm-plugin-deny-${detailsFor.name}`}
+                  disabled={busy === detailsFor.name}
+                  onClick={() => deny(detailsFor.name)}
+                >
+                  {detailsFor.status === 'approved' ? 'Revoke' : 'Deny'}
+                </button>
+              )}
+            {isAdmin && detailsFor.status !== 'legacy' && (
               <button
                 type="button"
-                className="plugin-approval-deny"
-                data-testid={`wasm-plugin-deny-${detailsFor.name}`}
-                disabled={busy === detailsFor.name}
-                onClick={() => decide(detailsFor.name, 'deny')}
+                className="btn-secondary"
+                data-testid={`wasm-plugin-audit-${detailsFor.name}`}
+                onClick={() => setAuditFor(detailsFor.name)}
               >
-                {detailsFor.status === 'approved' ? 'Revoke' : 'Deny'}
+                Audit log
               </button>
             )}
             <button type="button" className="btn-secondary" onClick={() => closeDetails()}>
@@ -328,10 +424,11 @@ function WasmPluginList({
           </div>
         </Modal>
       )}
+      {auditFor && <PluginAuditModal pluginId={auditFor} onClose={() => setAuditFor(null)} />}
       {confirmRemove && (
         <ConfirmDialog
           title="Remove plugin"
-          message={`Remove the “${confirmRemove}” plugin? This shuts it down, deletes it from disk, and clears its approval and settings. You can reinstall it later from the registry.`}
+          message={`Remove the “${confirmRemove}” plugin? This shuts it down, deletes it from disk, and clears its grant and settings. You can reinstall it later from the registry.`}
           confirmLabel="Remove"
           danger
           onConfirm={() => remove(confirmRemove)}
@@ -375,19 +472,22 @@ function fmtDuration(ms: number): string {
 }
 
 /**
- * Compact per-plugin resource usage on the row: wasm size, call count, and
- * total execution time, plus an error chip only when something failed.
- * Counters are per-process — they reset when the server restarts or the
- * plugin is reinstalled.
+ * Compact per-plugin activity on the row: call count, calls running now
+ * against the pool size (only while any run), and an error chip only when
+ * something failed. Counters reset when the server restarts or the plugin
+ * is reinstalled.
  */
 function PluginUsageChips({ stats }: { stats: WasmPluginStats }) {
   return (
     <span className="wasm-plugin-usage" data-testid="wasm-plugin-usage">
-      <span className="wasm-plugin-usage-chip">{fmtBytes(stats.wasm_bytes)}</span>
       <span className="wasm-plugin-usage-chip">
         {stats.calls.toLocaleString()} {stats.calls === 1 ? 'call' : 'calls'}
       </span>
-      <span className="wasm-plugin-usage-chip">{fmtDuration(stats.busy_ms)} busy</span>
+      {stats.instances_busy > 0 && (
+        <span className="wasm-plugin-usage-chip wasm-plugin-usage-chip--busy">
+          {stats.instances_busy}/{stats.pool_size} running
+        </span>
+      )}
       {stats.errors > 0 && (
         <span className="wasm-plugin-usage-chip wasm-plugin-usage-chip--errors">
           {stats.errors.toLocaleString()} {stats.errors === 1 ? 'error' : 'errors'}
@@ -398,17 +498,20 @@ function PluginUsageChips({ stats }: { stats: WasmPluginStats }) {
 }
 
 /**
- * Fuller usage list for the details modal: every counter the host tracks,
- * including instance rebuilds (the self-healing path) and the last call.
+ * Instance and call statistics for the details modal: how many calls may
+ * run at once (the pool), how many instances are alive and busy now, how
+ * many were started (a timed-out or failed instance is replaced), and the
+ * call counters.
  */
 function PluginUsageBlock({ stats }: { stats?: WasmPluginStats | null }) {
   if (!stats) return null
   const rows: [string, string][] = [
-    ['Wasm size', fmtBytes(stats.wasm_bytes)],
+    ['Calls at once', `${stats.instances_busy} of ${stats.pool_size}`],
+    ['Instances alive', stats.instances_live.toLocaleString()],
+    ['Instances started', stats.instances_created.toLocaleString()],
     ['Calls', stats.calls.toLocaleString()],
     ['Errors', stats.errors.toLocaleString()],
-    ['Instance rebuilds', stats.rebuilds.toLocaleString()],
-    ['Total execution time', fmtDuration(stats.busy_ms)],
+    ['Time in calls', fmtDuration(stats.busy_ms)],
     [
       'Last call',
       stats.last_call_ms == null
@@ -417,11 +520,12 @@ function PluginUsageBlock({ stats }: { stats?: WasmPluginStats | null }) {
             stats.last_call_at ? ` · ${new Date(stats.last_call_at).toLocaleString()}` : ''
           }`,
     ],
+    ['Size', fmtBytes(stats.component_bytes)],
   ]
   return (
     <div className="plugin-usage" data-testid="plugin-usage">
-      <div className="plugin-panels-title" title="Counted since the server started">
-        Resource usage
+      <div className="plugin-section-title" title="Counted since the server started">
+        Instances and Calls
       </div>
       <dl className="plugin-usage-grid">
         {rows.map(([label, value]) => (
@@ -485,6 +589,7 @@ function PluginCard({ plugin, onRemoved }: { plugin: PluginEntry; onRemoved?: ()
   const [confirmRemove, setConfirmRemove] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
+  const provider = isProvider(plugin)
   const statusBadge =
     plugin.status.kind === 'active' ? (
       <span className="plugin-badge plugin-badge--active">Active</span>
@@ -493,6 +598,15 @@ function PluginCard({ plugin, onRemoved }: { plugin: PluginEntry; onRemoved?: ()
         Init failed
       </span>
     )
+  const nativeBadge = provider && (
+    <span
+      className="plugin-badge plugin-badge--native"
+      data-testid={`plugin-native-${plugin.id}`}
+      title="Providers run inside Peckboard with its full access; the plugin sandbox does not apply"
+    >
+      Trusted native code, not sandboxed
+    </span>
+  )
   return (
     <li
       className="plugin-card plugin-row"
@@ -507,6 +621,7 @@ function PluginCard({ plugin, onRemoved }: { plugin: PluginEntry; onRemoved?: ()
       >
         <span className="wasm-plugin-name">{plugin.display_name}</span>
         {statusBadge}
+        {nativeBadge}
         <span className="plugin-row-summary">{firstSentence(plugin.description)}</span>
       </button>
       {detailsOpen && (
@@ -532,6 +647,17 @@ function PluginCard({ plugin, onRemoved }: { plugin: PluginEntry; onRemoved?: ()
             )}
           </div>
           <p className="plugin-card-description">{plugin.description}</p>
+          {provider && (
+            <div className="registry-setup-note native-note" data-testid="plugin-native-note">
+              <span className="plugin-badge plugin-badge--native">
+                Trusted native code, not sandboxed
+              </span>
+              <p>
+                An AI provider runs inside Peckboard as trusted native code with its full access.
+                The plugin sandbox and capability grants do not apply to it.
+              </p>
+            </div>
+          )}
           {plugin.status.kind === 'init_failed' && plugin.status.message && (
             <p className="plugin-card-error">{plugin.status.message}</p>
           )}

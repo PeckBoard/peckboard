@@ -1,5 +1,6 @@
 import { authedFetch } from '../store/auth'
 import type { McpOauthConfig } from './mcpServers'
+import type { Declarations, ExecEnforcement, Grant } from './pluginCapabilities'
 
 /** How settled a plugin is, from its manifest or registry entry. */
 export type PluginStability = 'stable' | 'experimental'
@@ -7,148 +8,67 @@ export type PluginStability = 'stable' | 'experimental'
 /** Hover/accessible text for the "Experimental" badge. */
 export const EXPERIMENTAL_PLUGIN_TITLE = 'This plugin is experimental and may change or break'
 
-/** Host-side runtime usage counters for one installed plugin. */
+/** Host-side usage counters and instance-pool state for one plugin. */
 export interface WasmPluginStats {
   calls: number
   errors: number
-  rebuilds: number
-  /** Total wall-clock time spent executing this plugin, milliseconds. */
+  /** Most calls this plugin may run at once (its instance pool size). */
+  pool_size: number
+  /** Instances alive now, idle or in a call. */
+  instances_live: number
+  /** Instances in a call now. */
+  instances_busy: number
+  /** Instances started since the plugin started (a timed-out or trapped
+   *  instance is replaced by a new one). */
+  instances_created: number
+  /** Total wall-clock time spent in calls, milliseconds. */
   busy_ms: number
   /** Most recent call's duration, milliseconds. */
   last_call_ms?: number | null
   /** RFC3339 completion time of the most recent call. */
   last_call_at?: string | null
-  /** Installed `.wasm` size on disk. */
-  wasm_bytes: number
+  /** Component size on disk. */
+  component_bytes: number
 }
-/** A loaded WASM plugin and its approval status, from `/api/plugins`. */
+
+/** Where a plugin stands, from `/api/plugins`. */
+export type WasmPluginStatus = 'pending' | 'approved' | 'update_pending' | 'denied' | 'legacy'
+
+/** An installed component plugin, from `/api/plugins` (`wasm_plugins[]`). */
 export interface WasmPlugin {
   name: string
-  /** Required identity metadata the plugin declares in its manifest. */
   description: string
   version: string
   repository: string
   hooks: string[]
-  /** Host permissions the plugin requests — approved alongside its hooks. */
+  /** Capability ids the manifest requests. */
   permissions: string[]
-  status: 'pending' | 'approved' | 'denied' | 'init_failed'
+  /** Capability ids granted (empty unless approved). */
+  granted?: string[]
+  status: WasmPluginStatus
+  /** Everything the manifest requests, with parameters. */
+  request?: Grant | null
+  /** The grant in force (`approved` only). */
+  grant?: Grant | null
+  /** `update_pending`: the grant of the previous version. */
+  previous_grant?: Grant | null
+  declarations?: Declarations | null
+  /** Present when it asks to run programs: what this system enforces. */
+  enforcement?: ExecEnforcement | null
+  /** Ships inside Peckboard with a built-in grant. */
+  embedded?: boolean
   /** Manifest-declared settings schema (may be empty) — same shape as a
    *  built-in plugin's, rendered by the shared settings form. */
   settings_schema?: { fields: { key: string }[] }
   error?: string | null
   /** Manifest-declared maturity; absent means stable. */
   stability?: PluginStability
-  /** Runtime usage counters + wasm size, for the plugins page. */
   stats?: WasmPluginStats | null
 }
 
 /**
- * Operator-facing title + description for each host permission a plugin can
- * request, mirroring the hook presentation. Use {@link permissionMeta}, which
- * falls back to the raw id for any permission not listed here so a new one is
- * still surfaced (never silently hidden).
- */
-export const PERMISSION_META: Record<string, HookMeta> = {
-  provide_mcp_tools: {
-    title: 'Provide MCP tools',
-    description: 'Adds its own tools to the worker MCP server',
-  },
-  contribute_sidebar: {
-    title: 'Add sidebar items',
-    description: 'Contributes buttons to the left navigation rail',
-  },
-  session_read: {
-    title: 'Read sessions',
-    description: 'Reads sessions and their plugin metadata',
-  },
-  session_write: {
-    title: 'Write sessions',
-    description: 'Creates sessions and writes their plugin metadata',
-  },
-  session_prompt_write: {
-    title: 'Set session instructions',
-    description: 'Changes the standing instructions given to an agent in a session',
-  },
-  session_dispatch: {
-    title: 'Dispatch sessions',
-    description: 'Resumes sessions and spawns agent runs',
-  },
-  event_append: {
-    title: 'Append events',
-    description: 'Persists events onto sessions',
-  },
-  data_store: {
-    title: 'Store plugin data',
-    description: 'Keeps its own durable documents in Peckboard',
-  },
-  broadcast: {
-    title: 'Broadcast updates',
-    description: 'Pushes live updates to connected clients',
-  },
-  project_files_read: {
-    title: 'Read project files',
-    description: 'Reads files within a project to analyze the codebase',
-  },
-}
-
-/** Resolve a permission id to its operator-facing title + description. */
-export function permissionMeta(permission: string): HookMeta {
-  return PERMISSION_META[permission] ?? { title: permission, description: 'Custom permission' }
-}
-
-/** Operator-facing title + description for one hook a plugin can request. */
-export interface HookMeta {
-  /** Short, human-readable name shown as the row's bold title. */
-  title: string
-  /** One-line gloss shown beneath the title. */
-  description: string
-}
-
-/**
- * Operator-facing title + description for each hook a plugin can request,
- * presented the same way as permissions (a bold title over a muted
- * description). Use {@link hookMeta} rather than indexing this directly:
- * it falls back to the raw hook id as the title for any hook not listed
- * here, so a newly-added hook is still shown to the operator (never
- * silently hidden) before it earns a description.
- */
-export const HOOK_META: Record<string, HookMeta> = {
-  'http.request.before': {
-    title: 'Serve HTTP requests',
-    description: 'Serves public HTTP requests under /plugin-api/*',
-  },
-  'session.message.before': {
-    title: 'Pre-process chat messages',
-    description: 'Intercepts or rewrites chat messages before they reach the agent',
-  },
-}
-
-/**
- * Resolve a hook id to its operator-facing {@link HookMeta}. Unknown hooks
- * fall back to the raw id as the title with a generic description, so they
- * are still surfaced rather than hidden.
- */
-export function hookMeta(hook: string): HookMeta {
-  return HOOK_META[hook] ?? { title: hook, description: 'Custom hook' }
-}
-
-/** POST an approve/deny decision for one plugin: approving grants every
- *  capability its manifest requests (the consent dialog of A8 narrows it). */
-export function decidePluginApproval(
-  pluginId: string,
-  decision: 'approve' | 'deny',
-): Promise<Response> {
-  return authedFetch(`/api/plugins/${encodeURIComponent(pluginId)}/grants`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ decision }),
-  })
-}
-
-/**
- * Uninstall an installed WASM plugin by id: shuts it down, deletes its
- * `.wasm`, and clears its stored approval + settings server-side. Only
- * installed plugins can be removed — built-in plugins have no such route.
+ * Uninstall an installed plugin by id (or remove a legacy file): shuts it
+ * down, deletes its component, and clears its grant + settings server-side.
  */
 export function uninstallPlugin(pluginId: string): Promise<Response> {
   return authedFetch(`/api/plugins/${encodeURIComponent(pluginId)}`, {
@@ -167,9 +87,9 @@ export interface RegistryPlugin {
   version: string
   hooks: string[]
   /**
-   * Host permissions the publisher declares for this entry, shown BEFORE the
-   * download. Advisory — the authoritative list is the manifest read from the
-   * verified `.wasm`; absent/empty means the index declares none.
+   * Capabilities the publisher declares for this entry (registry v2
+   * `capabilities`), shown BEFORE the download. Advisory — the authoritative
+   * request is the manifest read from the verified component.
    */
   permissions?: string[]
   /** Freeform discovery tags from the registry entry. */
@@ -285,12 +205,15 @@ export function removeRepository(url: string): Promise<Response> {
   })
 }
 
-/** Install or upgrade a plugin from its registry repository. */
-export function installRegistryPlugin(id: string, repository: string): Promise<Response> {
+/**
+ * Install or upgrade a plugin from the registry. Without `repository` the
+ * server searches every configured repository (a legacy plugin's update).
+ */
+export function installRegistryPlugin(id: string, repository?: string): Promise<Response> {
   return authedFetch('/api/plugins/registry/install', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, repository }),
+    body: JSON.stringify(repository ? { id, repository } : { id }),
   })
 }
 
