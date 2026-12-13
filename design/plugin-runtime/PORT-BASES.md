@@ -1,0 +1,28 @@
+# Port Bases
+
+Recorded 2026-12-13T08:30Z. Each plugin is cloned at the commit below on branch `component-port`.
+
+| Id               | Repository                                    | Start commit                               | Source      | Local clone HEAD (main checkout)           | Note                                                     |
+| ---------------- | --------------------------------------------- | ------------------------------------------ | ----------- | ------------------------------------------ | -------------------------------------------------------- |
+| print-farm       | https://github.com/PeckBoard/print-farm       | `bca1dd77fdd4d28e7422cff8069029e410c86af6` | github      | `bca1dd77fdd4d28e7422cff8069029e410c86af6` |                                                          |
+| homekit          | https://github.com/PeckBoard/homekit          | `39d94e35b631b317806e71924d305aa5f70c24b7` | local clone | `ac0a3b17a3670399d1ef1290cbf087350c9a15bf` | includes the main checkout's uncommitted manifest change |
+| pr-review        | https://github.com/PeckBoard/pr-review        | `b33bb87954fc891c451d34af00ceb4a98dd5d54f` | github      | `b33bb87954fc891c451d34af00ceb4a98dd5d54f` |                                                          |
+| release-testing  | https://github.com/PeckBoard/release-testing  | `e795800348a9da0fa07670a38e2429d7bfad8dc0` | github      | `e795800348a9da0fa07670a38e2429d7bfad8dc0` |                                                          |
+| storyboarding    | https://github.com/PeckBoard/storyboarding    | `eb1061ac4b3a0ec91eef5b88b100bb0d8113f9a1` | github      | `eb1061ac4b3a0ec91eef5b88b100bb0d8113f9a1` |                                                          |
+| graphify         | https://github.com/PeckBoard/graphify         | `988e3af00c43ff2755187d2e889c0c04e4a6ce3b` | local clone | `988e3af00c43ff2755187d2e889c0c04e4a6ce3b` | includes one commit not on GitHub                        |
+| github-bridge    | https://github.com/PeckBoard/github-bridge    | `c14e3b59860741ad97fda3437a024b7f83c0bb10` | github      | `c14e3b59860741ad97fda3437a024b7f83c0bb10` |                                                          |
+| ssh-fleet        | https://github.com/PeckBoard/ssh-fleet        | `b0132645ed984566a892ff8e0515d1f0122775df` | github      | `b0132645ed984566a892ff8e0515d1f0122775df` |                                                          |
+| project-planner  | https://github.com/PeckBoard/project-planner  | `042929598e9a90ee64a71e1bacc2ddbd583421d6` | github      | `042929598e9a90ee64a71e1bacc2ddbd583421d6` |                                                          |
+| ui-gauge         | https://github.com/PeckBoard/ui-gauge         | `012327d1ff780cd33fa27423b19228b2b0fb3c60` | github      | `012327d1ff780cd33fa27423b19228b2b0fb3c60` |                                                          |
+| session-control  | https://github.com/PeckBoard/session-control  | `702bcd64790edf2b38cab47c267a1a7a87aa1646` | github      | `702bcd64790edf2b38cab47c267a1a7a87aa1646` |                                                          |
+| api              | https://github.com/PeckBoard/api-plugin       | `932a91e9a9cb2f42d03a3f14ac42d5d26f721f94` | github      | `-`                                        |                                                          |
+| diff-viewer      | https://github.com/PeckBoard/diff-viewer      | `c9e7a3e22e28f594c35406832f2a95dcb417e845` | github      | `-`                                        |                                                          |
+| experts          | https://github.com/PeckBoard/experts          | `b614f1c2948d51c9d49c74dc41ada5e4ab582a1c` | github      | `-`                                        |                                                          |
+| playwright-video | https://github.com/PeckBoard/playwright-video | `1fc6b5dbc44a0375f1100ec9c143d821e205c65f` | github      | `-`                                        |                                                          |
+| chicken-coop     | https://github.com/PeckBoard/chicken-coop     | `3627285e979df76067660ecee364642cf84a7bc0` | github      | `-`                                        |                                                          |
+| pre-hatcher      | https://github.com/PeckBoard/pre-hatcher      | `62f77f539d08258f9e74c99c3e94425cf1d20d78` | github      | `-`                                        |                                                          |
+| notifier         | https://github.com/PeckBoard/notifier         | `abf25aaccdd4bacfd2f4685ff09a2b9b3cf6bc31` | github      | `-`                                        |                                                          |
+| nginx-manager    | https://github.com/PeckBoard/nginx-manager    | `67b22b57dd3f07ef94fa6c59ff24dce80954afae` | github      | `-`                                        |                                                          |
+| kaiad-manager    | https://github.com/PeckBoard/kaiad-manager    | `c9a02468fe08238d3b2f9207052c2abaeb9d9e9a` | github      | `-`                                        |                                                          |
+| opensearch       | https://github.com/PeckBoard/opensearch       | `72dd6c4d78e7df40fd8d8cae27283a9233877d47` | github      | `-`                                        |                                                          |
+| app-manager      | https://github.com/PeckBoard/app-manager      | `7f9815ad98de2d07910a434356821a369f430f5a` | github      | `7f9815ad98de2d07910a434356821a369f430f5a` |                                                          |
