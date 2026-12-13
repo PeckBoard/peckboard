@@ -56,7 +56,7 @@ const TS_SOURCES: &[&str] = &[
     "fixtures/sdk-ts/manifest.json",
     "fixtures/sdk-ts/src/index.ts",
     "../peckboard-plugin-sdk/ts/package.json",
-    "../peckboard-plugin-sdk/ts/src/console.js",
+    "../peckboard-plugin-sdk/ts/package-lock.json",
     "../peckboard-plugin-sdk/ts/src/globals.js",
     "../peckboard-plugin-sdk/ts/src/index.js",
     "../peckboard-plugin-sdk/ts/src/console.js",

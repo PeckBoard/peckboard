@@ -237,3 +237,10 @@ Whole sequence: `.wt-plugin-runtime/.scratch/a2d/verify.sh`; size variant: `.scr
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 6.5G. `.scratch/a2d` about 4 MB. `df -h /`: 57 GB free at the end of the card.
+
+### A2d Review (2026-12-13)
+
+Re-ran `.scratch/a2d/verify.sh`: all green (manifest 19; Rust SDK 4 + 1 doctest; tool 9 + 6; runtime 76 incl. `sdk_fixtures` 20; npm 16; fmt, clippy, check / load on all four fixtures, `npm pack` 33 files incl. `wit/plugin.wit`). Fixed three mis-applied edits of `bc1f4ad8`:
+
+- `tests/fixture_hash.rs`: `ts/package-lock.json` had been dropped from `TS_SOURCES` (and `console.js` listed twice), so an engine bump through the lockfile would not have flagged the TypeScript fixtures as stale. Restored; `SDK-SOURCE-HASH` source lines updated with `PECK_UPDATE_SDK_FIXTURE_HASH=1` (lockfile unchanged since the fixtures were built; component hashes unchanged).
+- `peckboard-plugin-sdk/README.md`: the `peck-plugin inspect` line had been replaced by a duplicate `wit` line; the "Switch with" paragraph was duplicated; the `package-lock.json` rule the card asked for was missing. Fixed; the rule is under "TypeScript Plugins".

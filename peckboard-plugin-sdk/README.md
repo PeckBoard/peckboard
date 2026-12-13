@@ -18,8 +18,8 @@ Every import is `func(input: string) -> result<string, string>` with the JSON sh
 cargo install --git https://github.com/PeckBoard/peckboard --tag plugin-sdk-v1.0.0-rc.N peckboard-plugin-tool
 peck-plugin pack <component.wasm> manifest.json -o dist/<id>.wasm   # embed the manifest, then check
 peck-plugin check dist/<id>.wasm [--repo .]                         # static checks; --repo: no local SDK dependency
+peck-plugin inspect dist/<id>.wasm [--json]                         # manifest, imports, exports, size, SHA-256
 peck-plugin wit manifest.json -o <dir>                              # contract narrowed to the manifest, plus wasi:random/random (used by the TS build)
-peck-plugin wit manifest.json -o <dir>                              # contract narrowed to the manifest (used by the TS build)
 ```
 
 `check` does not run the component. To instantiate it and run `setup` against a stub host: `cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- dist/<id>.wasm`. To deliver hook payloads to it as well: `--example call -- dist/<id>.wasm <hook> '<payload-json>'…`.
@@ -88,6 +88,8 @@ export function handle(hook: string, payload: string): unknown {
 
 Build: `npm ci && PECK_PLUGIN=$(command -v peck-plugin) npm run build` → `dist/<id>.wasm`. `peck-plugin-build` narrows the contract to the manifest's capabilities (`peck-plugin wit`), generates the entry that registers exactly those imports for `hostCall`, runs `jco componentize` with the chosen JavaScript engine and `peck-plugin pack`. `handle` may return a string or any JSON value; a thrown error fails the call with its message. Host functions are called synchronously. In unit tests outside a component, install fakes with `setHostFunctionsForTesting`.
 
+**Every plugin commits its `package-lock.json`** and builds with `npm ci`. jco depends on `componentize-qjs` (the QuickJS engine) only through a caret range (`^0.5.0`), so without the lock file a fresh install can pick a newer engine than the SDK was tested with.
+
 ### JavaScript Engine
 
 Two backends build the same world from the same entry:
@@ -102,8 +104,6 @@ QuickJS notes (A2c review `design/plugin-runtime/experiments/a2c-review.md`, fix
 - **Randomness comes from the host.** A QuickJS component is a snapshot of the engine taken at build time, so the engine's own `Math.random` would replay one sequence in every instance. The SDK's generated prelude installs `crypto.getRandomValues` and `crypto.randomUUID` (version 4) reading `wasi:random/random` per call, and replaces `Math.random` in `setup` with a generator seeded from 16 host bytes per instance. Use `crypto.randomUUID()` for identifiers and nonces (`Math.random` is not cryptographic on either backend).
 - **No randomness at module top level.** Top-level code runs once at build time. There `crypto.*` throws (its result would be the same in every instance); `Math.random()` works but its value is baked into the snapshot. StarlingMonkey refuses any host randomness at build time. Generate random values in `setup` or `handle`.
 - **The globals are real.** `globalThis.console`, `globalThis.URL`, `globalThis.URLSearchParams` and `globalThis.crypto` are defined before any plugin module is evaluated, so library code that looks them up dynamically finds them. They are always bundled, which costs about 4 MB per component and about 1.2 MiB per idle instance (`URL` carries the IDNA tables; measured in `design/plugin-runtime/experiments/ts-toolchain.md`); code that names `console`, `URL` or `URLSearchParams` still gets the same modules through the bundle-time inject.
-
-Switch with `peck-plugin-build --backend starlingmonkey`, or for every build of the plugin with `"peckPlugin": { "backend": "starlingmonkey" }` in its `package.json` (the flag wins). In CI, the workflow input `backend` passes the flag. Switch when a plugin needs a Web API QuickJS lacks; the build then still checks and packs the same way.
 
 Switch with `peck-plugin-build --backend starlingmonkey`, or for every build of the plugin with `"peckPlugin": { "backend": "starlingmonkey" }` in its `package.json` (the flag wins). In CI, the workflow input `backend` passes the flag. Switch when a plugin needs a Web API QuickJS lacks; the build then still checks and packs the same way.
 
