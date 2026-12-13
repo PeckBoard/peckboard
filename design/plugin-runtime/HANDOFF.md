@@ -716,3 +716,56 @@ New tests: `tests/plugin_exec_profile.rs` (`without_exec_network_a_program_canno
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 63 GB free.
+
+## A6b: Seccomp Socket Filter for Plugin Programs (2026-12-13)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`: `68eb472c` (code, tests, experiment; made **with** the pre-commit hook: `cargo test --lib` 1711 passed; the first attempt failed only the load-timing test `plugin::manager::tests::no_host_operation_dispatches_a_hook_synchronously`, green on the retry) and this section (`HUSKY=0`, Markdown only).
+
+### What Changed
+
+- **Experiment** `experiments/seccomp-sockets.md`: **demonstrated**. Probes on ABI 8 without `exec-network`: `tcp`, `udp`, `unix_path` (socket in a directory the program may read), `unix_abstract` all `denied:13` at `socket(2)`; datagram did not arrive; `socketpair=ok`; `sh`, `python3`, `curl --version`, `git status` / `git log` work; NSS lookups fall back to files.
+- **`src/sandbox/seccomp.rs`** (new, Linux; no new dependency): hand-written classic BPF. Architecture check (x86-64 + x32 folded + i386 compat; AArch64 + ARM compat; any other arch value → `KILL_PROCESS`; other targets: no filter). `socket(2)` → `EACCES` for every family; `socketcall(SYS_SOCKET)` → `EACCES` (other calls pass); `io_uring_setup/enter/register` → `EPERM` (`IORING_OP_SOCKET` bypass); `socketpair` untouched. `available()` probes `SECCOMP_GET_ACTION_AVAIL` for every action used. `SocketFilter::install()` is one syscall in the child (program is a static).
+- **`src/sandbox/plugin_exec.rs`**: `command` installs the filter in the same `pre_exec` after `restrict_self` (which sets `no_new_privs`) when `!profile.network && socket_filter_needed(abi)` (ABI < 10) and seccomp is available. With `exec-network`: no filter. New: `Mechanism { Landlock, Seccomp }`, `PartStatus.mechanisms`, `Enforcement.socket_filter`, `seccomp_available()`, `socket_filter_needed(abi)`, `enforcement_for(abi, seccomp)` (replaces `enforcement_for_abi`). Network parts count as enforced by `seccomp` only under a Landlock sandbox.
+- Agent / provider sandbox (`SandboxedCommand`, `linux::build_ruleset`) unchanged.
+
+### Enforcement on This Box (ABI 8, Seccomp Available), Plugin Without `exec-network`
+
+| Part                         | Enforced | Mechanisms        | Needs ABI (Landlock) |
+| ---------------------------- | -------- | ----------------- | -------------------- |
+| files (reads/writes limited) | yes      | landlock          | 1                    |
+| file-truncate                | yes      | landlock          | 3                    |
+| tcp                          | yes      | landlock, seccomp | 4                    |
+| signals                      | yes      | landlock          | 6                    |
+| abstract-unix-sockets        | yes      | landlock, seccomp | 6                    |
+| path-unix-sockets            | yes      | seccomp           | 9                    |
+| udp                          | yes      | seccomp           | 10                   |
+
+`enforcement().not_enforced_for(false)` is empty here. Without seccomp (other architectures, kernels < 4.14) the A6 table applies.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib            # 1711 passed (one run hit the known gemini_login load flake; green alone and in the hook)
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_exec_profile -- --nocapture --test-threads=1   # 9 passed
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_exec_profile --test plugin_grants --test plugin_http_routes --test plugins_endpoint --test mcp_worker_role_gate --test session_control_plugin --test terminal_resolver_plugin --test plugin_concurrency_and_schedules   # ok
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test admin_gated_routes --test mock_provider --test ollama_provider --test openai_compat_provider --test ollama_interrupt_respawn --test settings_providers --test remote_agent_echo --test folder_isolation   # ok
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --bins --tests --no-deps   # lib 98, lib test 117 (+1 vs A6 = A6 review's err_expect at plugin_exec.rs a_plugin_path_does_not_choose_the_program), none from A6b
+cargo tree --manifest-path .wt-plugin-runtime/Cargo.toml -e normal -i aws-lc-sys   # no match
+```
+
+New tests: lib `sandbox::seccomp::tests::*` (2; BPF interpreter checks every arch table: x86-64, x32, i386, `socketcall`, io_uring, unknown arch killed), `sandbox::plugin_exec::tests::{the_socket_filter_covers_the_network_parts_landlock_lacks, this_system_enforces_every_network_part_without_exec_network, the_socket_filter_is_installed_only_without_exec_network}` (`Seccomp_filters` in `/proc/self/status` of the child: +1 without, +0 with `exec-network`), `sandbox::tests::provider_spawns_get_no_socket_filter`; integration `tests/plugin_exec_profile.rs::{the_socket_filter_closes_udp_and_unix_sockets_without_exec_network, the_programs_plugins_run_still_work_without_exec_network}`; `without_exec_network_a_program_cannot_reach_the_network` now puts the Unix socket in a read-only granted dir (`Env.readable`) and checks `socketpair=ok`.
+
+### Facts the Next Cards Need
+
+- **A7 / A8**: `PartStatus.mechanisms` names what enforces a part; `Enforcement.socket_filter` says the filter is in use. Consent wording: under the filter a program without `exec-network` cannot create **any** socket (also not its own Unix socket in its temp dir); `socketpair` still works.
+- **Residual (decision for the coordinator)**: a `SOCK_DGRAM` `socketpair` end can still `sendto` / `connect` a path-named **datagram** socket the program can name (`/dev/log`, journald): probe `pair_dgram_sendto_path=ok`. Stream services (Docker, ssh-agent) stay closed (`EISCONN`). Closing it means refusing `socketpair(…, SOCK_DGRAM, …)`, which the card ruled out.
+
+### Not Done in A6b
+
+- No filter on targets other than x86-64 / AArch64 (reported as A6).
+- The "seccomp unavailable" branch is only exercised by the `enforcement_for(…, false)` unit test on this box.
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 69 GB free.

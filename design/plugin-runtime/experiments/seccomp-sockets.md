@@ -51,7 +51,7 @@ Under the filter (and the rest of the profile, no `exec-network`), all exit 0 wi
 
 ### Residual
 
-`socketpair(2)` is left alone, as the card says. Its ends are connected to each other, but a **datagram** end can still address another datagram socket by path: `socketpair(AF_UNIX, SOCK_DGRAM)` then `sendto(path)` (or `connect(path)`) reaches a path-named datagram socket the program can name. Probe: `pair_dgram_sendto_path=ok`, datagram arrived. A **stream** end cannot connect anywhere (`connect` on a connected socket: `EISCONN`), so stream services such as the Docker socket and ssh-agent stay closed. Reachable datagram sockets on a typical host are logging ones (`/dev/log`, `/run/systemd/journal/socket`): a program could write log lines. Closing it would mean refusing `socketpair` with `SOCK_DGRAM`; left for the coordinator to decide.
+`socketpair(2)` is left alone, as the card says. Its ends are connected to each other, but a **datagram** end can still address another datagram socket by path: `socketpair(AF_UNIX, SOCK_DGRAM)` then `sendto(path)` reaches a path-named datagram socket the program can name (by the kernel's `unix_dgram_connect`, `connect(path)` too; not probed). Probe: `pair_dgram_sendto_path=ok`, datagram arrived. A **stream** end cannot connect anywhere: `pair_stream_connect_path=denied:106` (`EISCONN`) against the test's stream listener, so stream services such as the Docker socket and ssh-agent stay closed. Reachable datagram sockets on a typical host are logging ones (`/dev/log`, `/run/systemd/journal/socket`): a program could write log lines. Closing it would mean refusing `socketpair` with `SOCK_DGRAM`; left for the coordinator to decide.
 
 ## Results
 
