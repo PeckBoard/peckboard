@@ -143,9 +143,11 @@ async fn grant_beyond_the_request_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let (mgr, db) = manager(tmp.path());
     mgr.install(ECHO_ID, ECHO).await.unwrap();
-    let mut wide = Grant::default();
-    wide.ssh_hosts = vec!["*".into()];
-    wide.exec_programs = vec!["rm".into()];
+    let wide = Grant {
+        ssh_hosts: vec!["*".into()],
+        exec_programs: vec!["rm".into()],
+        ..Default::default()
+    };
     assert!(
         mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(wide)))
             .await
@@ -166,9 +168,11 @@ async fn refused_grant_keeps_an_approved_plugin_running() {
         .await
         .unwrap()
         .unwrap();
-    let mut wide = Grant::default();
-    wide.ssh_hosts = vec!["*".into()];
-    wide.exec_programs = vec!["rm".into()];
+    let wide = Grant {
+        ssh_hosts: vec!["*".into()],
+        exec_programs: vec!["rm".into()],
+        ..Default::default()
+    };
     assert!(
         mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(wide)))
             .await
@@ -574,12 +578,15 @@ async fn old_permission_checks_use_their_capabilities() {
 
 // ── No synchronous re-entry ──────────────────────────────────────────────
 
+/// When the nested call finished, and its result.
+type NestedDone = tokio::sync::oneshot::Sender<(Instant, Result<String, String>)>;
+
 /// A live host whose store notification calls back into the same plugin,
 /// the way the app's live host would dispatch a hook: on a spawned task.
 struct ReentrantLive {
     mgr: std::sync::Mutex<Weak<PluginManager>>,
     rt: tokio::runtime::Handle,
-    done: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<(Instant, Result<String, String>)>>>,
+    done: std::sync::Mutex<Option<NestedDone>>,
 }
 
 impl super::super::api::LiveHost for ReentrantLive {

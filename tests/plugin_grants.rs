@@ -1,13 +1,16 @@
-//! HTTP-level tests for the plugin hook-approval surface added so a
-//! WASM plugin stays inert until an operator approves its declared hooks.
+//! HTTP-level tests for the plugin grant surface: an installed component
+//! stays inert (`pending`) until an operator grants it capabilities through
+//! `POST /api/plugins/{id}/grants`, which is `PluginManager::grant`.
 //!
-//! The full loaded-plugin round trip (a real `.wasm` going pending →
-//! approved → active) needs a `wasm32` toolchain this repo's `cargo test`
-//! doesn't have, so it's covered by the Playwright e2e (with the
-//! non-WASM plugin stub) and the sibling plugin crate. Here we lock in the
-//! generic plumbing: the catalog always carries a `wasm_plugins` array,
-//! and `POST /api/plugins/:id/approval` validates its input and 404s for
-//! an unknown plugin.
+//! The plugin is the runtime crate's `echo` fixture component
+//! (`tests/common/echo_fixture.rs`): install → pending → grant → approved
+//! and running → deny, a grant beyond the request refused without stopping
+//! the plugin, uninstall, the `plugin-ws` ticket only for an `approved`
+//! plugin, plus the generic plumbing (catalog array, input validation,
+//! repositories, auth).
+
+#[path = "common/echo_fixture.rs"]
+mod echo_fixture;
 
 use std::sync::Arc;
 
@@ -20,7 +23,7 @@ use peckboard::db::Db;
 use peckboard::db::models::{NewAuthSession, NewUser};
 use peckboard::plugin::builtin::BuiltinPluginRegistry;
 
-use peckboard::plugin::manager::PluginManager;
+use peckboard::plugin::manager::{GrantDecision, PluginManager};
 use peckboard::provider::manager::SessionManager;
 use peckboard::provider::registry::ProviderRegistry;
 use peckboard::routes::plugins::router;
@@ -28,6 +31,7 @@ use peckboard::service::mcp_server::McpTokenRegistry;
 use peckboard::service::push::PushService;
 use peckboard::state::AppState;
 use peckboard::ws::broadcaster::Broadcaster;
+use peckboard_plugin_runtime::manifest::{Capability, Grant};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -134,13 +138,13 @@ async fn catalog_always_carries_wasm_plugins_array() {
 }
 
 #[tokio::test]
-async fn approval_rejects_bad_decision() {
+async fn grants_reject_bad_decision() {
     let (state, token) = build_state().await;
     let app = router(state.clone()).with_state(state.clone());
 
     let req = Request::builder()
         .method("POST")
-        .uri("/api/plugins/api/approval")
+        .uri("/api/plugins/api/grants")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "decision": "maybe" }).to_string()))
@@ -150,20 +154,259 @@ async fn approval_rejects_bad_decision() {
 }
 
 #[tokio::test]
-async fn approval_404s_for_unknown_plugin() {
+async fn grants_404_for_unknown_plugin() {
     let (state, token) = build_state().await;
     let app = router(state.clone()).with_state(state.clone());
 
-    // Valid decision, but no plugin named `ghost` is loaded.
+    // Valid decision, but no plugin named `ghost` is installed.
     let req = Request::builder()
         .method("POST")
-        .uri("/api/plugins/ghost/approval")
+        .uri("/api/plugins/ghost/grants")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "decision": "approve" }).to_string()))
+        .body(Body::from(json!({ "decision": "grant" }).to_string()))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+/// Send `req` through the plugins router; status and JSON body.
+async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) {
+    let app = router(state.clone()).with_state(state.clone());
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+fn post_grants(token: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/api/plugins/{}/grants", echo_fixture::ECHO_ID))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// The fixture's row in `GET /api/plugins` (`Null` when absent).
+async fn catalog_entry(state: &Arc<AppState>, token: &str) -> Value {
+    let req = Request::builder()
+        .uri("/api/plugins")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, json) = send(state, req).await;
+    assert_eq!(status, StatusCode::OK);
+    json["wasm_plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == echo_fixture::ECHO_ID)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+async fn invoke_echo(plugins: &PluginManager) -> Option<anyhow::Result<Value>> {
+    plugins
+        .invoke_mcp_tool("echo", json!({ "op": "echo", "x": 1 }), json!({}))
+        .await
+}
+
+#[tokio::test]
+async fn installed_plugin_is_pending_until_granted_through_the_route() {
+    let (state, token) = build_state().await;
+    let info = echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+    assert_eq!(info.status, "pending");
+
+    let entry = catalog_entry(&state, &token).await;
+    assert_eq!(entry["status"], "pending", "{entry}");
+    assert_eq!(entry["granted"], json!([]));
+    assert!(
+        entry["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("sessions-control"))
+    );
+    assert!(
+        invoke_echo(&state.plugins).await.is_none(),
+        "a pending plugin serves no tool"
+    );
+
+    // Everything requested.
+    let (status, json) = send(&state, post_grants(&token, json!({ "decision": "grant" }))).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["plugin"]["status"], "approved");
+    assert_eq!(json["plugin"]["granted"], json["plugin"]["permissions"]);
+    let out = invoke_echo(&state.plugins)
+        .await
+        .expect("approved plugin serves its tool")
+        .expect("tool call succeeds");
+    assert_eq!(out["payload"]["x"], 1, "{out}");
+    let row = state
+        .db
+        .get_plugin_grant(echo_fixture::ECHO_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "granted");
+
+    // A grant beyond the request is refused and leaves the plugin running.
+    let (status, json) = send(
+        &state,
+        post_grants(
+            &token,
+            json!({ "decision": "grant", "grant": { "capabilities": ["exec"], "exec_programs": ["rm"] } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(json["error"].as_str().unwrap().contains("rm"), "{json}");
+    assert_eq!(catalog_entry(&state, &token).await["status"], "approved");
+    assert!(matches!(invoke_echo(&state.plugins).await, Some(Ok(_))));
+
+    // Deny stops it.
+    let (status, json) = send(&state, post_grants(&token, json!({ "decision": "deny" }))).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["plugin"]["status"], "denied");
+    assert!(invoke_echo(&state.plugins).await.is_none());
+    let row = state
+        .db
+        .get_plugin_grant(echo_fixture::ECHO_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "denied");
+}
+
+#[tokio::test]
+async fn uninstall_removes_component_grant_and_settings() {
+    let (state, token) = build_state().await;
+    echo_fixture::install_granted(&state.plugins, &echo_fixture::echo_bytes()).await;
+    state
+        .db
+        .set_plugin_setting(echo_fixture::ECHO_ID, "label", &json!("x"))
+        .await
+        .unwrap();
+    let component = state
+        .config
+        .data_dir
+        .join("plugins/components")
+        .join(format!("{}.wasm", echo_fixture::ECHO_ID));
+    assert!(component.is_file());
+
+    let delete = || {
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/plugins/{}", echo_fixture::ECHO_ID))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, json) = send(&state, delete()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["removed"], echo_fixture::ECHO_ID);
+    assert!(catalog_entry(&state, &token).await.is_null());
+    assert!(!component.exists());
+    assert!(
+        state
+            .db
+            .get_plugin_grant(echo_fixture::ECHO_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .db
+            .list_plugin_settings(echo_fixture::ECHO_ID)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(invoke_echo(&state.plugins).await.is_none());
+
+    let (status, _) = send(&state, delete()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `POST /api/plugin-ws/ticket`: issued for an `approved` plugin, refused
+/// for `pending` and `update_pending` (and `denied`).
+#[tokio::test]
+async fn plugin_ws_ticket_only_for_approved_plugins() {
+    let (state, token) = build_state().await;
+    let ticket = |state: &Arc<AppState>| {
+        let app = peckboard::routes::plugin_ws::router(state.clone()).with_state(state.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/plugin-ws/ticket")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "plugin_id": echo_fixture::ECHO_ID }).to_string(),
+            ))
+            .unwrap();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // Pending.
+    let info = echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+    assert_eq!(info.status, "pending");
+    assert_eq!(ticket(&state).await.0, StatusCode::NOT_FOUND);
+
+    // Approved, under a grant without `ssh-keys`.
+    let mut narrow = Grant::full(&echo_fixture::echo_manifest());
+    narrow.capabilities.remove(&Capability::SshKeys);
+    let info = state
+        .plugins
+        .grant(
+            echo_fixture::ECHO_ID,
+            GrantDecision::Grant(Box::new(narrow)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "approved");
+    let (status, json) = ticket(&state).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["ticket"].as_str().is_some_and(|t| !t.is_empty()),
+        "{json}"
+    );
+
+    // A new version requesting more than that grant: update_pending.
+    let v2 = echo_fixture::echo_with(|m| m.version = "0.1.1".into());
+    let info = echo_fixture::install(&state.plugins, &v2).await;
+    assert_eq!(info.status, "update_pending");
+    assert_eq!(ticket(&state).await.0, StatusCode::NOT_FOUND);
+
+    // Accepting the difference approves it again; denying refuses.
+    let info = state
+        .plugins
+        .grant(echo_fixture::ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "approved");
+    assert_eq!(ticket(&state).await.0, StatusCode::OK);
+    state
+        .plugins
+        .grant(echo_fixture::ECHO_ID, GrantDecision::Deny)
+        .await
+        .unwrap();
+    assert_eq!(ticket(&state).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -369,15 +612,15 @@ async fn registry_endpoints_require_auth() {
 }
 
 #[tokio::test]
-async fn approval_requires_auth() {
+async fn grants_require_auth() {
     let (state, _token) = build_state().await;
     let app = router(state.clone()).with_state(state.clone());
 
     let req = Request::builder()
         .method("POST")
-        .uri("/api/plugins/api/approval")
+        .uri("/api/plugins/api/grants")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "decision": "approve" }).to_string()))
+        .body(Body::from(json!({ "decision": "grant" }).to_string()))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);

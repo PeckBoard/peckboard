@@ -332,6 +332,8 @@ pub struct PluginManager {
     schedules_enabled: AtomicBool,
     /// Embedded plugins the crate catalog switched off.
     embedded_off: RwLock<Vec<String>>,
+    /// Test override of every schedule's period.
+    schedule_period: RwLock<Option<Duration>>,
 }
 
 impl PluginManager {
@@ -361,6 +363,7 @@ impl PluginManager {
             host: OnceLock::new(),
             schedules_enabled: AtomicBool::new(false),
             embedded_off: RwLock::new(Vec::new()),
+            schedule_period: RwLock::new(None),
         }
     }
 
@@ -523,10 +526,42 @@ impl PluginManager {
 
     fn schedules_for(&self, plugin: &Arc<Plugin>) -> Vec<Arc<ScheduleHandle>> {
         if self.schedules_enabled.load(Ordering::Acquire) {
-            plugin.start_schedules()
+            self.run_schedules(plugin)
         } else {
             Vec::new()
         }
+    }
+
+    fn run_schedules(&self, plugin: &Arc<Plugin>) -> Vec<Arc<ScheduleHandle>> {
+        let period = self.schedule_period.read().ok().and_then(|g| *g);
+        match period {
+            Some(period) => plugin.start_schedules_with(
+                plugin
+                    .manifest()
+                    .schedules
+                    .iter()
+                    .map(|s| (s.name.clone(), period))
+                    .collect(),
+            ),
+            None => plugin.start_schedules(),
+        }
+    }
+
+    /// Run every manifest schedule started from now on with `period`
+    /// instead of its declared one. Tests only: the manifest minimum is
+    /// 5 s.
+    #[doc(hidden)]
+    pub fn set_schedule_period_for_tests(&self, period: Duration) {
+        if let Ok(mut g) = self.schedule_period.write() {
+            *g = Some(period);
+        }
+    }
+
+    /// The schedules running for plugin `id` (empty when none run).
+    pub fn schedules_of(&self, id: &str) -> Vec<Arc<ScheduleHandle>> {
+        self.find(id)
+            .map(|e| e.schedules.clone())
+            .unwrap_or_default()
     }
 
     /// Start manifest schedules for every approved plugin, now and on every
@@ -543,7 +578,7 @@ impl PluginManager {
                 && slot.schedules.is_empty()
             {
                 let mut e = Entry::clone(slot);
-                e.schedules = p.start_schedules();
+                e.schedules = self.run_schedules(&p);
                 *slot = Arc::new(e);
             }
         }

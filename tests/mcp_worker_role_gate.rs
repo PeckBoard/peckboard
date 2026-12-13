@@ -12,15 +12,16 @@
 //! This drives the real Axum `/mcp` router over loopback with per-session
 //! bearer tokens, so it covers the gate where it actually runs.
 
+#[path = "common/echo_fixture.rs"]
+mod echo_fixture;
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use peckboard::auth::rate_limit::RateLimiter;
 use peckboard::config::Config;
 use peckboard::db::Db;
 use peckboard::db::models::{NewFolder, NewProject, NewSession};
-use peckboard::plugin::api::LiveHost;
 use peckboard::plugin::builtin::BuiltinPluginRegistry;
 use peckboard::plugin::manager::PluginManager;
 use peckboard::provider::manager::SessionManager;
@@ -29,6 +30,7 @@ use peckboard::service::mcp_server::McpTokenRegistry;
 use peckboard::service::push::PushService;
 use peckboard::state::AppState;
 use peckboard::ws::broadcaster::Broadcaster;
+use peckboard_plugin_runtime::manifest::Capability;
 
 async fn build_state() -> Arc<AppState> {
     let tmp = tempfile::tempdir().unwrap();
@@ -335,76 +337,57 @@ async fn worker_allowed_tools_still_work() {
     assert!(body["error"].is_null(), "math was refused: {body}");
 }
 
-struct NoopLiveHost;
-impl LiveHost for NoopLiveHost {
-    fn dispatch_capture(&self, _session_id: String, _prompt: String, _clear_first: bool) {}
-    fn resume_session(&self, _session_id: String, _text: String) {}
-}
-
-fn session_control_plugin_wasm() -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-        "peck-plugins/session-control/target/wasm32-unknown-unknown/release/\
-         peckboard_session_control_plugin.wasm",
-    );
-    p.exists().then_some(p)
-}
-
-/// Regression: `worker_hidden_tool_names()` only ever covered CORE tool
-/// names, so a plugin-owned administrative tool (here session-control's
-/// `clear_session`, which is folder-blind by design — see
-/// `src/plugin/host.rs`) reached `invoke_mcp_tool` ungated for a worker
-/// session. `ToolGate::with_plugin_tools` now denies it the same way core
-/// admin tools are denied. Skips when the wasm isn't built locally.
+/// A plugin that requests `sessions-control` (old permission
+/// `session_control`, e.g. session-control's folder-blind `clear_session`)
+/// has every MCP tool hidden from worker sessions: not advertised, and
+/// refused at dispatch the same way core admin tools are, while a chat
+/// session may still use it. The plugin is the runtime crate's `echo`
+/// fixture, which requests `sessions-control` and declares tool `echo`.
 #[tokio::test]
-async fn worker_cannot_use_a_plugin_owned_administrative_tool() {
-    let Some(wasm) = session_control_plugin_wasm() else {
-        eprintln!(
-            "SKIP worker_cannot_use_a_plugin_owned_administrative_tool: plugin wasm not built \
-             (run peck-plugins/session-control/build.sh)"
-        );
-        return;
-    };
-
+async fn worker_cannot_use_a_tool_of_a_sessions_control_plugin() {
     let fx = fixture().await;
-
-    let plugins_dir = fx.state.config.data_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&wasm, plugins_dir.join("session-control.wasm")).unwrap();
-    fx.state.plugins.load_all().await.unwrap();
-    fx.state.plugins.set_live_host(Arc::new(NoopLiveHost));
-    let info = fx
+    let wasm = echo_fixture::echo_bytes();
+    assert!(
+        echo_fixture::echo_manifest()
+            .capabilities
+            .contains(&Capability::SessionsControl)
+    );
+    echo_fixture::install_granted(&fx.state.plugins, &wasm).await;
+    let tool = fx
         .state
         .plugins
-        .decide("session-control", true)
+        .mcp_tools()
         .await
-        .unwrap()
-        .expect("session-control plugin should be loaded");
-    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+        .into_iter()
+        .find(|t| t.name == "echo")
+        .expect("fixture tool listed");
+    assert!(!tool.worker_allowed);
 
-    // Sanity: the tool is real and a chat session may still use it.
+    // Sanity: the tool is real and a chat session may use it.
     let body = call_tool(
         &fx.url,
         &fx.chat_token,
-        "clear_session",
-        serde_json::json!({ "session_id": "w1" }),
+        "echo",
+        serde_json::json!({ "op": "echo", "x": 1 }),
     )
     .await;
     assert!(
         body["error"].is_null(),
-        "chat call to a plugin admin tool was refused: {body}"
+        "chat call to a plugin tool was refused: {body}"
     );
+    assert!(body.to_string().contains("mcp.tool.invoke"), "{body}");
 
     // The worker session must be refused, same as a core admin tool.
     let body = call_tool(
         &fx.url,
         &fx.worker_token,
-        "clear_session",
-        serde_json::json!({ "session_id": "c1" }),
+        "echo",
+        serde_json::json!({ "op": "echo" }),
     )
     .await;
     let msg = body["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        msg.contains("clear_session") && msg.contains("blocked"),
+        msg.contains("echo") && msg.contains("blocked"),
         "expected a role refusal, got: {body}"
     );
 
@@ -427,5 +410,27 @@ async fn worker_cannot_use_a_plugin_owned_administrative_tool() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(!names.contains(&"clear_session"), "{names:?}");
+    assert!(!names.contains(&"echo"), "{names:?}");
+
+    // The chat session sees it.
+    let resp = peckboard::http_client::client()
+        .post(&fx.url)
+        .header("Authorization", format!("Bearer {}", fx.chat_token))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "echo"),
+        "{body}"
+    );
 }

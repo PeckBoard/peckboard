@@ -402,8 +402,8 @@ async fn non_admin_cannot_reach_the_plugin_management_routes() {
         ),
         (
             Method::POST,
-            "/api/plugins/ollama/approval",
-            Some(serde_json::json!({ "decision": "approve" })),
+            "/api/plugins/ollama/grants",
+            Some(serde_json::json!({ "decision": "grant" })),
         ),
         (
             Method::POST,

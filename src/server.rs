@@ -376,8 +376,8 @@ pub async fn run_server(
     // Plugin manifest schedules (`schedule.fire`) start with it: like
     // `timer.tick` below they are background plugin work, so both are off
     // under PECKBOARD_NO_RESUME, and they run only for approved plugins.
+    start_plugin_schedules(&state.plugins, no_resume).await;
     if !no_resume {
-        state.plugins.enable_schedules().await;
         let sched_state = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -1012,6 +1012,20 @@ pub async fn run_server(
     }
 
     Ok(())
+}
+
+/// Boot step that starts plugin manifest schedules (`schedule.fire`): on,
+/// together with the loop that fires `timer.tick`, unless `no_resume`
+/// (`PECKBOARD_NO_RESUME`). Returns whether schedules were enabled.
+pub async fn start_plugin_schedules(
+    plugins: &crate::plugin::manager::PluginManager,
+    no_resume: bool,
+) -> bool {
+    if no_resume {
+        return false;
+    }
+    plugins.enable_schedules().await;
+    true
 }
 
 /// Serve the axum app over HTTPS by accepting TLS connections and feeding them

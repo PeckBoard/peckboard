@@ -1,15 +1,11 @@
-//! End-to-end test of the **session-control WASM plugin** against the real core
-//! host functions. Loads the compiled `peckboard_session_control_plugin.wasm`,
-//! approves it, and drives its MCP tools through `PluginManager::invoke_mcp_tool`
-//! — exercising the `mcp.tool.invoke` dispatch plus the session-control host
-//! functions (`peckboard_interrupt_session` / `_terminate_agent` /
-//! `_clear_session` / `_send_message`) and the `LiveHost` seam they fan out to.
-//!
-//! The wasm is built out-of-tree (`peck-plugins/session-control/build.sh`) and
-//! this repo's `cargo test` has no `wasm32` toolchain, so the test **skips**
-//! with a note when the artifact is absent.
+//! End-to-end test of the **session-control plugin** against the real core
+//! host operations. The component is embedded in the binary
+//! (`peck-plugins-components/session-control.wasm`) and `load_all` runs it
+//! under its built-in grant; the tests drive its MCP tools through
+//! `PluginManager::invoke_mcp_tool`, exercising the `mcp.tool.invoke`
+//! dispatch plus the `sessions-control` host operations (interrupt,
+//! terminate, clear, send) and the `LiveHost` seam they fan out to.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use peckboard::db::Db;
@@ -61,30 +57,27 @@ impl LiveHost for ControlRecorder {
     }
 }
 
-fn plugin_wasm() -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-        "peck-plugins/session-control/target/wasm32-unknown-unknown/release/\
-         peckboard_session_control_plugin.wasm",
-    );
-    p.exists().then_some(p)
+/// A plugin manager on `data_dir` with the embedded session-control loaded
+/// and running, bound to `live`.
+async fn load(data_dir: &std::path::Path, db: &Db, live: Arc<dyn LiveHost>) -> PluginManager {
+    let plugins = PluginManager::new(data_dir, db.clone());
+    plugins.load_all().await.unwrap();
+    plugins.set_live_host(live);
+    let info = plugins
+        .wasm_plugins()
+        .await
+        .into_iter()
+        .find(|p| p.name == PLUGIN_ID)
+        .expect("embedded session-control is listed");
+    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+    assert_eq!(info.error, None, "setup must succeed: {info:?}");
+    plugins
 }
 
 #[tokio::test]
 async fn session_control_plugin_drives_tools_end_to_end() {
-    let Some(wasm) = plugin_wasm() else {
-        eprintln!(
-            "SKIP session_control_plugin_drives_tools_end_to_end: plugin wasm not built \
-             (run peck-plugins/session-control/build.sh)"
-        );
-        return;
-    };
-
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path();
-    let plugins_dir = data_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&wasm, plugins_dir.join(format!("{PLUGIN_ID}.wasm"))).unwrap();
-
     let db = Db::open(data_dir).unwrap();
     let ts = chrono::Utc::now().to_rfc3339();
     db.create_folder(NewFolder {
@@ -127,17 +120,8 @@ async fn session_control_plugin_drives_tools_end_to_end() {
     })
     .await
     .unwrap();
-
-    let plugins = PluginManager::new(data_dir, db.clone());
-    plugins.load_all().await.unwrap();
     let recorder = Arc::new(ControlRecorder::default());
-    plugins.set_live_host(recorder.clone());
-    let info = plugins
-        .decide(PLUGIN_ID, true)
-        .await
-        .unwrap()
-        .expect("session-control plugin should be loaded");
-    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+    let plugins = load(data_dir, &db, recorder.clone()).await;
 
     let ctx = json!({ "sessionId": "caller-1", "folderId": "f1" });
 
@@ -266,20 +250,8 @@ async fn session_control_plugin_drives_tools_end_to_end() {
 /// an agent another user's private chat.
 #[tokio::test]
 async fn read_session_respects_the_folder_gate_and_session_ownership() {
-    let Some(wasm) = plugin_wasm() else {
-        eprintln!(
-            "SKIP read_session_respects_the_folder_gate_and_session_ownership: plugin wasm \
-             not built (run peck-plugins/session-control/build.sh)"
-        );
-        return;
-    };
-
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path();
-    let plugins_dir = data_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&wasm, plugins_dir.join(format!("{PLUGIN_ID}.wasm"))).unwrap();
-
     let db = Db::open(data_dir).unwrap();
     let ts = chrono::Utc::now().to_rfc3339();
     for f in ["f1", "f2"] {
@@ -329,15 +301,7 @@ async fn read_session_respects_the_folder_gate_and_session_ownership() {
             .unwrap();
     }
 
-    let plugins = PluginManager::new(data_dir, db.clone());
-    plugins.load_all().await.unwrap();
-    plugins.set_live_host(Arc::new(ControlRecorder::default()));
-    let info = plugins
-        .decide(PLUGIN_ID, true)
-        .await
-        .unwrap()
-        .expect("session-control plugin should be loaded");
-    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+    let plugins = load(data_dir, &db, Arc::new(ControlRecorder::default())).await;
 
     let ctx = json!({ "sessionId": "caller", "folderId": "f1" });
 
@@ -431,20 +395,8 @@ async fn read_session_respects_the_folder_gate_and_session_ownership() {
 /// session, lost emit, restart) re-asks instead of "still waiting" forever.
 #[tokio::test]
 async fn cross_folder_deny_reports_denied_once_then_asks_afresh() {
-    let Some(wasm) = plugin_wasm() else {
-        eprintln!(
-            "SKIP cross_folder_deny_reports_denied_once_then_asks_afresh: plugin wasm not \
-             built (run peck-plugins/session-control/build.sh)"
-        );
-        return;
-    };
-
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path();
-    let plugins_dir = data_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&wasm, plugins_dir.join(format!("{PLUGIN_ID}.wasm"))).unwrap();
-
     let db = Db::open(data_dir).unwrap();
     let ts = chrono::Utc::now().to_rfc3339();
     for f in ["f1", "f2"] {
@@ -470,16 +422,8 @@ async fn cross_folder_deny_reports_denied_once_then_asks_afresh() {
         .unwrap();
     }
 
-    let plugins = PluginManager::new(data_dir, db.clone());
-    plugins.load_all().await.unwrap();
     let rec = Arc::new(ControlRecorder::default());
-    plugins.set_live_host(rec.clone());
-    let info = plugins
-        .decide(PLUGIN_ID, true)
-        .await
-        .unwrap()
-        .expect("session-control plugin should be loaded");
-    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+    let plugins = load(data_dir, &db, rec.clone()).await;
 
     let ctx = json!({ "sessionId": "caller", "folderId": "f1" });
     let args = json!({ "session_id": "foreign", "text": "hello" });
@@ -550,11 +494,8 @@ async fn cross_folder_deny_reports_denied_once_then_asks_afresh() {
     //    an OLD question's answer (e.g. replay an earlier Approve once).
     let before: Vec<String> = asks().into_iter().map(|(_, t)| t).collect();
     drop(plugins);
-    let plugins = PluginManager::new(data_dir, db.clone());
-    plugins.load_all().await.unwrap();
     let rec2 = Arc::new(ControlRecorder::default());
-    plugins.set_live_host(rec2.clone());
-    plugins.decide(PLUGIN_ID, true).await.unwrap();
+    let plugins = load(data_dir, &db, rec2.clone()).await;
     // Drop the step-6 pending record's prompt so the call asks afresh.
     db.delete_events_by_session("caller").await.unwrap();
     let r = invoke(&plugins, "send_message", args.clone(), &ctx).await;
@@ -568,13 +509,12 @@ async fn cross_folder_deny_reports_denied_once_then_asks_afresh() {
     );
 }
 
-/// The committed blob (`peck-plugins-wasm/session-control.wasm`, embedded in
-/// the binary and extracted by `load_all`) must still instantiate on the
-/// linked extism/wasmtime and answer a tool call. Unlike the tests above this
-/// needs no out-of-tree build, so it always runs: a runtime bump that breaks
-/// the shipped blob fails here.
+/// The embedded component (`peck-plugins-components/session-control.wasm`)
+/// loads at `load_all` with no file in the data dir, reports the version of
+/// its sidecar, and answers a tool call. A runtime bump that breaks the
+/// shipped component fails here.
 #[tokio::test]
-async fn committed_session_control_blob_loads_and_answers_a_tool_call() {
+async fn embedded_session_control_loads_and_answers_a_tool_call() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path();
     let db = Db::open(data_dir).unwrap();
@@ -600,27 +540,27 @@ async fn committed_session_control_blob_loads_and_answers_a_tool_call() {
         .unwrap();
     }
 
-    let plugins = PluginManager::new(data_dir, db.clone());
-    plugins.load_all().await.unwrap();
-    let shipped = std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("peck-plugins-wasm/session-control.wasm"),
+    let recorder = Arc::new(ControlRecorder::default());
+    let plugins = load(data_dir, &db, recorder.clone()).await;
+    let version = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("peck-plugins-components/session-control.version"),
     )
     .unwrap();
-    let extracted =
-        std::fs::read(data_dir.join("plugins").join(format!("{PLUGIN_ID}.wasm"))).unwrap();
-    assert!(
-        extracted == shipped,
-        "load_all must extract the committed session-control blob"
-    );
-
-    let recorder = Arc::new(ControlRecorder::default());
-    plugins.set_live_host(recorder.clone());
     let info = plugins
-        .decide(PLUGIN_ID, true)
+        .wasm_plugins()
         .await
-        .unwrap()
-        .expect("committed session-control blob should load");
-    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
+        .into_iter()
+        .find(|p| p.name == PLUGIN_ID)
+        .unwrap();
+    assert_eq!(info.version, version.trim());
+    assert!(
+        !data_dir
+            .join("plugins/components")
+            .join(format!("{PLUGIN_ID}.wasm"))
+            .exists(),
+        "the embedded component is never written to the data dir"
+    );
 
     let ctx = json!({ "sessionId": "caller-1", "folderId": "f1" });
     let res = invoke(

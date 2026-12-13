@@ -14,7 +14,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
  * wasm32 toolchain — see `tests/plugin_http_routes.rs`), so this drives
  * the host plumbing deterministically by mocking the catalog (to report a
  * pending plugin) and the approval endpoint. The backend persistence and
- * gating are covered by `tests/plugin_approvals.rs` and the
+ * gating are covered by `tests/plugin_grants.rs` and the
  * `src/plugin/manager.rs` unit tests.
  */
 

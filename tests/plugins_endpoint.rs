@@ -4,6 +4,9 @@
 //! permissions array, status enum — and asserts crate plugins registered by
 //! `plugin::crates::register_all` show up with the permissions they declared.
 
+#[path = "common/echo_fixture.rs"]
+mod echo_fixture;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -347,32 +350,22 @@ async fn put_settings_round_trips_and_masks_secret_values() {
     assert_eq!(raw_arr[0]["value"], "Bearer SECRET_TOKEN");
 }
 
-/// A WASM plugin's manifest-declared settings ride the exact same routes as
-/// a built-in plugin's: schema from the manifest, values validated + stored
-/// in `plugin_settings`, secrets masked on the wire. Skips when the
-/// nginx-manager wasm isn't built (same policy as the e2e bridge test).
+/// A component plugin's manifest-declared settings ride the exact same routes
+/// as a built-in plugin's: schema from the manifest (hidden settings left
+/// out), values validated + stored in `plugin_settings`, secrets masked on
+/// the wire. The plugin is only installed (pending): settings are the
+/// operator's to fill before granting.
 #[tokio::test]
-async fn wasm_plugin_settings_round_trip_via_routes() {
-    let wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-        "../peck-plugins/nginx-manager/target/wasm32-unknown-unknown/release/\
-         peckboard_nginx_manager_plugin.wasm",
-    );
-    if !wasm.exists() {
-        eprintln!("SKIP wasm_plugin_settings_round_trip_via_routes: plugin wasm not built");
-        return;
-    }
-
+async fn component_plugin_settings_round_trip_via_routes() {
     let (state, token) = build_state().await;
-    let plugins_dir = state.config.data_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&wasm, plugins_dir.join("nginx-manager.wasm")).unwrap();
-    state.plugins.load_all().await.unwrap();
-
+    let info = echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+    assert_eq!(info.status, "pending");
     let app = router(state.clone()).with_state(state.clone());
+    let uri = format!("/api/plugins/{}/settings", echo_fixture::ECHO_ID);
 
-    // GET: the manifest-declared schema (url + secret string), no values yet.
+    // GET: the manifest-declared schema, no values yet. `state` is hidden.
     let req = Request::builder()
-        .uri("/api/plugins/nginx-manager/settings")
+        .uri(&uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
@@ -383,15 +376,18 @@ async fn wasm_plugin_settings_round_trip_via_routes() {
         .unwrap();
     let json: Value = serde_json::from_slice(&body).unwrap();
     let fields = json["schema"]["fields"].as_array().unwrap();
-    assert_eq!(fields.len(), 2, "schema: {json}");
-    assert_eq!(fields[0]["key"], "base_url");
-    assert_eq!(fields[0]["type"], "url");
-    assert_eq!(fields[1]["key"], "api_key");
-    assert_eq!(fields[1]["secret"], true);
+    let keys: Vec<&str> = fields.iter().filter_map(|f| f["key"].as_str()).collect();
+    assert_eq!(
+        keys,
+        ["api_key", "base_url", "note", "label"],
+        "schema: {json}"
+    );
+    assert_eq!(fields[0]["secret"], true);
+    assert_eq!(fields[1]["type"], "url");
 
-    // PUT url + token; the secret comes back masked but is stored raw.
+    // PUT url + secret; the secret comes back masked but is stored raw.
     let req = Request::builder()
-        .uri("/api/plugins/nginx-manager/settings")
+        .uri(&uri)
         .method("PUT")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header("content-type", "application/json")
@@ -399,7 +395,7 @@ async fn wasm_plugin_settings_round_trip_via_routes() {
             serde_json::json!({
                 "updates": {
                     "base_url": "http://192.168.1.10:81",
-                    "api_key": "npm_super_secret_key"
+                    "api_key": "fixture_super_secret_key"
                 }
             })
             .to_string(),
@@ -424,7 +420,7 @@ async fn wasm_plugin_settings_round_trip_via_routes() {
 
     // A bad URL is rejected by the shared validator.
     let req = Request::builder()
-        .uri("/api/plugins/nginx-manager/settings")
+        .uri(&uri)
         .method("PUT")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header("content-type", "application/json")
@@ -435,14 +431,14 @@ async fn wasm_plugin_settings_round_trip_via_routes() {
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
-    // The stored row holds the raw key — exactly what the plugin's
-    // `peckboard_get_plugin_setting` host read returns at tool-call time.
+    // The stored row holds the raw key, which is what the plugin's
+    // `get-plugin-setting` reads once it is granted `secrets`.
     let raw = state
         .db
-        .list_plugin_settings("nginx-manager")
+        .list_plugin_settings(echo_fixture::ECHO_ID)
         .await
         .unwrap();
-    assert_eq!(raw.get("api_key").unwrap(), "npm_super_secret_key");
+    assert_eq!(raw.get("api_key").unwrap(), "fixture_super_secret_key");
 }
 #[tokio::test]
 async fn put_settings_rejects_invalid_url() {

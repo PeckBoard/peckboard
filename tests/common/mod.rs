@@ -10,10 +10,11 @@ use peckboard::plugin::builtin::BuiltinPluginRegistry;
 use peckboard::plugin::manager::PluginManager;
 use peckboard::provider::registry::ProviderRegistry;
 
-/// Mirror the boot sequence in `server.rs`: load WASM plugins from
-/// `data_dir/plugins`, register the bundled crate plugins (which installs a
-/// native `CrateAgentProvider` for each first-party provider id), then bind
-/// the provider registry.
+/// Mirror the boot sequence in `server.rs`: `load_all` (the embedded
+/// `session-control` component under its built-in grant, plus any component
+/// installed under `data_dir/plugins/components`), register the bundled crate
+/// plugins (which installs a native `CrateAgentProvider` for each first-party
+/// provider id), then bind the provider registry.
 pub async fn load_first_party_providers(
     data_dir: &Path,
     db: Db,

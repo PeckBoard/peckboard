@@ -11,7 +11,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
  * see `tests/plugin_http_routes.rs`), so this drives the host plumbing
  * deterministically by mocking the catalog (to report one installed plugin)
  * and the DELETE endpoint. Backend removal + state-clearing are covered by
- * `tests/plugin_approvals.rs` and the `src/plugin/manager.rs` unit tests.
+ * `tests/plugin_grants.rs` and the `src/plugin/manager.rs` unit tests.
  */
 
 const E2E_USER = 'e2e-user'
