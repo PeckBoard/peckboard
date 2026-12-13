@@ -1,0 +1,7 @@
+# The plugin runtime never starts processes itself: programs a plugin may
+# run are started by the server's host operation, inside the exec profile
+# (A6). The repository root's rules name server-only APIs (reqwest, the
+# agent sandbox) that this crate does not link.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "the runtime must not spawn processes; the server's host operations do, inside the plugin exec profile" },
+]

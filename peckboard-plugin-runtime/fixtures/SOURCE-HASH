@@ -1,0 +1,3 @@
+# Written by fixtures/build-echo.sh; checked by tests/fixture_hash.rs.
+source 6d929215c934603d56681a1f8156d23d5d3f0c9ba4de2d62ae2005be7b87c57b
+component 9f20fc3f3047844877d733c58766b6a43a993fd6a5953ef852c7467fa39585e3

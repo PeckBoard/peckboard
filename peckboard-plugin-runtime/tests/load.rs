@@ -1,0 +1,197 @@
+//! Load-time checks: manifest, grant, imports, exports, compile cache.
+
+mod common;
+
+use common::*;
+use peckboard_plugin_runtime::manifest::{Capability, ImportViolation, Manifest};
+use peckboard_plugin_runtime::{LoadError, PluginHost};
+
+#[tokio::test]
+async fn fixture_loads_from_its_own_manifest_section() {
+    let l = load_with(&default_host(), fixture_bytes(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(l.plugin.id(), "echo-fixture");
+    assert_eq!(l.plugin.pool_size(), 4);
+    l.plugin.warm().await.unwrap();
+    assert_eq!(l.plugin.live_instances(), 1);
+    let names: Vec<&str> = l
+        .plugin
+        .effective_imports()
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert!(names.contains(&"peckboard:plugin/store@1.0.0"));
+    assert!(names.iter().all(|n| !n.starts_with("wasi:sockets")));
+}
+
+#[tokio::test]
+async fn import_beyond_requested_capabilities_is_refused() {
+    let mut m = fixture_manifest();
+    m.capabilities.remove(&Capability::Cards);
+    let err = load_with(&default_host(), fixture_bytes(), Some(m), None)
+        .await
+        .err()
+        .expect("refused");
+    let LoadError::Imports(v) = &err else {
+        panic!("{err}")
+    };
+    assert!(v.iter().all(|x| matches!(
+        x,
+        ImportViolation::NotRequested {
+            capability: Capability::Cards,
+            ..
+        }
+    )));
+    assert_eq!(v.len(), 3, "list-cards, create-card, update-card: {err}");
+}
+
+#[tokio::test]
+async fn hook_subscription_without_its_capability_is_refused() {
+    let mut m = fixture_manifest();
+    m.hooks.push("card.step.after".into());
+    m.capabilities.remove(&Capability::Cards);
+    let err = load_with(&default_host(), fixture_bytes(), Some(m), None)
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(err, LoadError::Manifest(_)) && err.to_string().contains("card.step.after"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn forbidden_wasi_imports_do_not_load() {
+    for (file, name) in [
+        ("sockets.wat", "wasi:sockets/tcp-create-socket@0.2.6"),
+        ("http.wat", "wasi:http/outgoing-handler@0.2.6"),
+    ] {
+        let err = load_with(&default_host(), wat(file), Some(bare_manifest("neg")), None)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(
+            err,
+            LoadError::Imports(vec![ImportViolation::NotLinkable(name.into())])
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_contract_function_is_refused() {
+    let err = load_with(
+        &default_host(),
+        wat("unknown-function.wat"),
+        Some(bare_manifest("neg")),
+        None,
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(err.to_string().contains("store-nuke"), "{err}");
+}
+
+#[tokio::test]
+async fn missing_exports_are_refused() {
+    let err = load_with(
+        &default_host(),
+        wat("no-exports.wat"),
+        Some(bare_manifest("neg")),
+        None,
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(matches!(err, LoadError::Exports(_)), "{err}");
+}
+
+#[tokio::test]
+async fn shared_memory_is_refused() {
+    let err = load_with(
+        &default_host(),
+        wat("shared-memory.wat"),
+        Some(bare_manifest("neg")),
+        None,
+    )
+    .await
+    .err()
+    .expect("refused");
+    assert!(matches!(err, LoadError::Compile(_)), "{err}");
+}
+
+#[tokio::test]
+async fn grant_beyond_request_is_refused() {
+    let m = fixture_manifest();
+    let mut g = peckboard_plugin_runtime::manifest::Grant::full(&m);
+    g.exec_programs.push("python3".into());
+    let err = load_with(&default_host(), fixture_bytes(), Some(m), Some(g))
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(err, LoadError::Grant(_)), "{err}");
+}
+
+#[tokio::test]
+async fn component_without_manifest_section_is_refused() {
+    let err = load_with(&default_host(), wat("memory.wat"), None, None)
+        .await
+        .err();
+    // `load_with` falls back to the fixture manifest only for the grant; the
+    // component itself has no section.
+    assert!(matches!(err, Some(LoadError::Section(_))), "{err:?}");
+}
+
+#[tokio::test]
+async fn compiled_code_cache_is_written_and_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = PluginHost::builder()
+        .cache_dir(dir.path())
+        .resolver(resolver())
+        .build();
+    // A manifest variant with its own memory budget gets its own engine, so
+    // this test does not share in-memory compiled code with other tests.
+    let mut m: Manifest = fixture_manifest();
+    m.memory_mib = 96;
+    peckboard_plugin_runtime::clear_memory_cache();
+    let l = load_with(&host, fixture_bytes(), Some(m.clone()), None)
+        .await
+        .unwrap();
+    let file = dir.path().join(format!(
+        "{}-{}.cwasm",
+        l.plugin.sha256(),
+        l.plugin.engine_id()
+    ));
+    assert!(file.is_file(), "{} missing", file.display());
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    peckboard_plugin_runtime::clear_memory_cache();
+    let l2 = load_with(&host, fixture_bytes(), Some(m.clone()), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        modified,
+        "cache file was rewritten instead of reused"
+    );
+    assert_eq!(
+        call(&l2.plugin, serde_json::json!({"op": "counter"}))
+            .await
+            .unwrap(),
+        "1"
+    );
+
+    // A corrupt cache file is ignored and replaced.
+    std::fs::write(&file, b"not a cwasm").unwrap();
+    peckboard_plugin_runtime::clear_memory_cache();
+    let l3 = load_with(&host, fixture_bytes(), Some(m), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&l3.plugin, serde_json::json!({"op": "counter"}))
+            .await
+            .unwrap(),
+        "1"
+    );
+    assert!(std::fs::metadata(&file).unwrap().len() > 1000);
+}

@@ -1,0 +1,39 @@
+[package]
+name = "peckboard-plugin-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Peckboard plugin runtime: Wasmtime components, instance pools, deadlines, limits and the capability guard"
+publish = false
+
+[dependencies]
+peckboard-plugin-manifest = { path = "../peckboard-plugin-sdk/manifest" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.51", features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
+tokio-util = "0.7"
+tracing = "0.1"
+url = "2.5"
+# Pinned: see design/plugin-runtime/experiments/wasmtime-pin.md.
+wasmtime = { version = "=51.0.1", default-features = false, features = [
+  "runtime",
+  "cranelift",
+  "component-model",
+  "async",
+  "std",
+  "parallel-compilation",
+  "backtrace",
+  "anyhow",
+] }
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
+wasmtime-wasi-io = { version = "=51.0.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+wat = "1.263"
+
+# Not part of the server workspace.
+[workspace]

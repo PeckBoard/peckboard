@@ -1,0 +1,820 @@
+//! Loading plugins and calling them through their instance pool.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use peckboard_plugin_manifest::section::read_manifest;
+use peckboard_plugin_manifest::{
+    EffectiveImport, Grant, GrantError, ImportViolation, Manifest, ManifestError, SectionError,
+    check_effective_imports,
+};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use wasmtime::component::{
+    Component, ComponentExportIndex, Instance, InstancePre, TypedFunc, types::ComponentItem,
+};
+use wasmtime::{Store, UpdateDeadline};
+
+use crate::audit::AuditSink;
+use crate::broker::{HttpBroker, MAX_BUFFERED_BYTES, MAX_IN_FLIGHT};
+use crate::cancel::CancelToken;
+use crate::engine::{self, EngineEntry};
+use crate::guard::{Guard, GuardLimits};
+use crate::host_api::{CallInfo, HostApi};
+use crate::network::{Resolver, SystemResolver};
+use crate::runtime;
+use crate::store::{StoreState, build_linker};
+
+/// Idle instances above one are dropped after this long.
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(300);
+/// How long `shutdown` may run per instance at unload.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Why a component did not load.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LoadError {
+    /// The manifest section is missing or unreadable.
+    #[error(transparent)]
+    Section(#[from] SectionError),
+    /// The manifest breaks the rules.
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    /// The grant exceeds the request.
+    #[error(transparent)]
+    Grant(#[from] GrantError),
+    /// The component does not compile (includes shared memories, which are
+    /// refused).
+    #[error("{0}")]
+    Compile(String),
+    /// Imports beyond the requested capabilities or the linkable set.
+    #[error("imports refused: {}", .0.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("; "))]
+    Imports(Vec<ImportViolation>),
+    /// Missing or mistyped `init`, `handle` or `shutdown`.
+    #[error("exports: {0}")]
+    Exports(String),
+    /// The linker cannot satisfy the component.
+    #[error("link: {0}")]
+    Link(String),
+}
+
+/// Why a call failed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CallError {
+    /// The call passed its deadline; the instance was discarded.
+    #[error("plugin call deadline exceeded")]
+    Deadline,
+    /// No instance became free before the deadline.
+    #[error("plugin busy")]
+    Busy,
+    /// The guest trapped (or exited); the instance was discarded.
+    #[error("plugin trapped: {0}")]
+    Trap(String),
+    /// `init` failed for a new instance.
+    #[error("plugin init failed: {0}")]
+    Init(String),
+    /// `handle` returned an error.
+    #[error("{0}")]
+    Guest(String),
+    /// The hook is not in the manifest.
+    #[error("plugin is not subscribed to hook '{0}'")]
+    NotSubscribed(String),
+    /// The plugin was unloaded.
+    #[error("plugin unloaded")]
+    Unloaded,
+    /// The caller went away.
+    #[error("plugin call cancelled")]
+    Cancelled,
+    /// Anything else.
+    #[error("plugin runtime error: {0}")]
+    Internal(String),
+}
+
+/// Per-call options.
+#[derive(Clone, Debug, Default)]
+pub struct CallOptions {
+    /// Deadline from now; defaults to the manifest's `deadline_secs`.
+    pub timeout: Option<Duration>,
+    /// Caller identity and scope (`InvocationContext` / `UserContext`).
+    pub context: Option<serde_json::Value>,
+}
+
+/// Configuration shared by every plugin a host loads.
+pub struct PluginHost {
+    rt: Handle,
+    cache_dir: Option<PathBuf>,
+    resolver: Arc<dyn Resolver>,
+    limits: GuardLimits,
+    idle_ttl: Duration,
+    broker_in_flight: usize,
+    broker_buffered: usize,
+}
+
+/// Builder for [`PluginHost`].
+pub struct PluginHostBuilder {
+    rt: Option<Handle>,
+    cache_dir: Option<PathBuf>,
+    resolver: Arc<dyn Resolver>,
+    limits: GuardLimits,
+    idle_ttl: Duration,
+    broker_in_flight: usize,
+    broker_buffered: usize,
+}
+
+impl PluginHostBuilder {
+    /// Run guests on this runtime instead of the process-global one.
+    pub fn runtime(mut self, rt: Handle) -> Self {
+        self.rt = Some(rt);
+        self
+    }
+    /// Directory of the compiled-code cache (`<data>/plugins/cache`).
+    pub fn cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
+    }
+    /// DNS resolver for network checks.
+    pub fn resolver(mut self, r: Arc<dyn Resolver>) -> Self {
+        self.resolver = r;
+        self
+    }
+    /// Host-call size limits.
+    pub fn limits(mut self, l: GuardLimits) -> Self {
+        self.limits = l;
+        self
+    }
+    /// Idle time after which instances above one are dropped.
+    pub fn idle_ttl(mut self, d: Duration) -> Self {
+        self.idle_ttl = d;
+        self
+    }
+    /// Brokered HTTP caps per plugin.
+    pub fn broker_caps(mut self, in_flight: usize, buffered_bytes: usize) -> Self {
+        self.broker_in_flight = in_flight;
+        self.broker_buffered = buffered_bytes;
+        self
+    }
+    /// Finish.
+    pub fn build(self) -> PluginHost {
+        PluginHost {
+            rt: self.rt.unwrap_or_else(runtime::global),
+            cache_dir: self.cache_dir,
+            resolver: self.resolver,
+            limits: self.limits,
+            idle_ttl: self.idle_ttl,
+            broker_in_flight: self.broker_in_flight,
+            broker_buffered: self.broker_buffered,
+        }
+    }
+}
+
+/// What to load.
+pub struct LoadSpec {
+    /// Component bytes.
+    pub bytes: Vec<u8>,
+    /// Manifest to use instead of the component's custom section (tests).
+    pub manifest: Option<Manifest>,
+    /// The operator's grant.
+    pub grant: Grant,
+    /// Host operations.
+    pub api: Arc<dyn HostApi>,
+    /// Audit sink.
+    pub audit: Arc<dyn AuditSink>,
+}
+
+#[derive(Clone, Copy)]
+struct Exports {
+    init: ComponentExportIndex,
+    handle: ComponentExportIndex,
+    shutdown: ComponentExportIndex,
+}
+
+type InitFn = TypedFunc<(), (Result<(), String>,)>;
+type HandleFn = TypedFunc<(String, String), (Result<String, String>,)>;
+type ShutdownFn = TypedFunc<(), ()>;
+
+struct Inst {
+    store: Store<StoreState>,
+    handle: HandleFn,
+    shutdown: ShutdownFn,
+    _instance: Instance,
+}
+
+struct Idle {
+    inst: Inst,
+    since: Instant,
+}
+
+/// A loaded plugin.
+pub struct Plugin {
+    id: Arc<str>,
+    sha256: String,
+    manifest: Arc<Manifest>,
+    grant: Arc<Grant>,
+    engine: EngineEntry,
+    pre: InstancePre<StoreState>,
+    exports: Exports,
+    guard: Arc<Guard>,
+    imports: Vec<EffectiveImport>,
+    rt: Handle,
+    size: usize,
+    sem: Arc<Semaphore>,
+    idle: Mutex<Vec<Idle>>,
+    live: AtomicUsize,
+    created: AtomicU64,
+    next_call: AtomicU64,
+    unload: CancelToken,
+    unloaded: AtomicBool,
+    idle_ttl: Duration,
+    memory_budget: usize,
+    pub(crate) schedule_slots: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for Plugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plugin")
+            .field("id", &self.id)
+            .field("sha256", &self.sha256)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginHost {
+    /// A host on the process-global runtime with default settings.
+    pub fn new() -> PluginHost {
+        PluginHost::builder().build()
+    }
+
+    /// Start configuring a host.
+    pub fn builder() -> PluginHostBuilder {
+        PluginHostBuilder {
+            rt: None,
+            cache_dir: None,
+            resolver: Arc::new(SystemResolver),
+            limits: GuardLimits::default(),
+            idle_ttl: DEFAULT_IDLE_TTL,
+            broker_in_flight: MAX_IN_FLIGHT,
+            broker_buffered: MAX_BUFFERED_BYTES,
+        }
+    }
+
+    /// The runtime guests run on.
+    pub fn runtime_handle(&self) -> &Handle {
+        &self.rt
+    }
+
+    /// Load a component: read and validate its manifest, check the grant,
+    /// compile (cached), check imports against the requested capabilities
+    /// and the linkable set, check exports, and pre-link. No plugin code
+    /// runs; the first instance (and its `init`) is created on first use or
+    /// by [`Plugin::warm`].
+    pub async fn load(&self, spec: LoadSpec) -> Result<Arc<Plugin>, LoadError> {
+        let manifest = match spec.manifest {
+            Some(m) => {
+                m.validate()?;
+                m
+            }
+            None => read_manifest(&spec.bytes)?,
+        };
+        spec.grant.check_within(&manifest)?;
+        let sha256 = engine::sha256_hex(&spec.bytes);
+        let memory_budget = manifest.memory_mib as usize * 1024 * 1024;
+        let entry = engine::engine_for(memory_budget as u64).map_err(LoadError::Compile)?;
+
+        let cache_dir = self.cache_dir.clone();
+        let (entry2, sha2) = (entry.clone(), sha256.clone());
+        let bytes = spec.bytes;
+        let component = self
+            .rt
+            .spawn_blocking(move || engine::compile(&entry2, &sha2, &bytes, cache_dir.as_deref()))
+            .await
+            .map_err(|e| LoadError::Compile(e.to_string()))?
+            .map_err(LoadError::Compile)?;
+
+        let imports = effective_imports(&entry, &component);
+        let violations = check_effective_imports(&imports, &manifest.capabilities);
+        if !violations.is_empty() {
+            return Err(LoadError::Imports(violations));
+        }
+        let exports = find_exports(&component)?;
+        let linker = build_linker(&entry.engine).map_err(|e| LoadError::Link(format!("{e:#}")))?;
+        let pre = linker
+            .instantiate_pre(&component)
+            .map_err(|e| LoadError::Link(format!("{e:#}")))?;
+
+        let id: Arc<str> = Arc::from(manifest.id.as_str());
+        let size = spec
+            .grant
+            .concurrency
+            .unwrap_or(manifest.concurrency)
+            .clamp(1, manifest.concurrency) as usize;
+        let manifest = Arc::new(manifest);
+        let grant = Arc::new(spec.grant);
+        let guard = Arc::new(Guard::new(
+            id.clone(),
+            manifest.clone(),
+            grant.clone(),
+            spec.api,
+            spec.audit,
+            self.resolver.clone(),
+            HttpBroker::new(self.broker_in_flight, self.broker_buffered),
+            self.limits,
+        ));
+        let plugin = Arc::new(Plugin {
+            id,
+            sha256,
+            manifest,
+            grant,
+            engine: entry,
+            pre,
+            exports,
+            guard,
+            imports,
+            rt: self.rt.clone(),
+            size,
+            sem: Arc::new(Semaphore::new(size)),
+            idle: Mutex::new(Vec::new()),
+            live: AtomicUsize::new(0),
+            created: AtomicU64::new(0),
+            next_call: AtomicU64::new(1),
+            unload: CancelToken::new(),
+            unloaded: AtomicBool::new(false),
+            idle_ttl: self.idle_ttl,
+            memory_budget,
+            schedule_slots: Arc::new(Semaphore::new(size.saturating_sub(1).max(1))),
+        });
+        plugin.spawn_reaper();
+        Ok(plugin)
+    }
+}
+
+impl Default for PluginHost {
+    fn default() -> Self {
+        PluginHost::new()
+    }
+}
+
+fn effective_imports(entry: &EngineEntry, component: &Component) -> Vec<EffectiveImport> {
+    let ty = component.component_type();
+    ty.imports(&entry.engine)
+        .map(|(name, item)| {
+            let functions = match item.ty {
+                ComponentItem::ComponentInstance(inst) => inst
+                    .exports(&entry.engine)
+                    .map(|(n, _)| n.to_string())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            EffectiveImport {
+                name: name.to_string(),
+                functions,
+            }
+        })
+        .collect()
+}
+
+fn find_exports(component: &Component) -> Result<Exports, LoadError> {
+    let get = |name: &str| {
+        component
+            .get_export_index(None, name)
+            .ok_or_else(|| LoadError::Exports(format!("missing export '{name}'")))
+    };
+    Ok(Exports {
+        init: get("init")?,
+        handle: get("handle")?,
+        shutdown: get("shutdown")?,
+    })
+}
+
+fn describe_trap(e: &wasmtime::Error) -> String {
+    if let Some(exit) = e.downcast_ref::<wasmtime_wasi::I32Exit>() {
+        return format!("guest exited with code {}", exit.0);
+    }
+    format!("{e:#}")
+}
+
+/// A call in progress. Dropping it before completion aborts the plugin call
+/// and fires its cancellation token.
+pub struct PluginCall {
+    state: CallState,
+}
+
+enum CallState {
+    Ready(Option<Result<String, CallError>>),
+    Running {
+        join: JoinHandle<Result<String, CallError>>,
+        cancel: CancelToken,
+        done: bool,
+    },
+}
+
+impl Future for PluginCall {
+    type Output = Result<String, CallError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut self.state {
+            CallState::Ready(r) => Poll::Ready(
+                r.take()
+                    .unwrap_or_else(|| Err(CallError::Internal("polled after completion".into()))),
+            ),
+            CallState::Running { join, done, .. } => match Pin::new(join).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(r) => {
+                    *done = true;
+                    Poll::Ready(match r {
+                        Ok(r) => r,
+                        Err(e) if e.is_cancelled() => Err(CallError::Cancelled),
+                        Err(e) => Err(CallError::Internal(e.to_string())),
+                    })
+                }
+            },
+        }
+    }
+}
+
+impl Drop for PluginCall {
+    fn drop(&mut self) {
+        if let CallState::Running { join, cancel, done } = &self.state
+            && !*done
+        {
+            cancel.cancel();
+            join.abort();
+        }
+    }
+}
+
+impl Plugin {
+    /// Plugin id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// SHA-256 (hex) of the component bytes.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    /// The manifest.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    /// The grant.
+    pub fn grant(&self) -> &Grant {
+        &self.grant
+    }
+    /// Short id of the engine configuration (part of the cache file name).
+    pub fn engine_id(&self) -> &str {
+        &self.engine.id
+    }
+    /// The component's effective imports.
+    pub fn effective_imports(&self) -> &[EffectiveImport] {
+        &self.imports
+    }
+    /// Pool size.
+    pub fn pool_size(&self) -> usize {
+        self.size
+    }
+    /// Instances alive now (idle or in use).
+    pub fn live_instances(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+    /// Idle instances now.
+    pub fn idle_instances(&self) -> usize {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+    /// Instances created since load.
+    pub fn instances_created(&self) -> u64 {
+        self.created.load(Ordering::Acquire)
+    }
+    /// The capability guard (tests inspect its broker).
+    pub fn guard(&self) -> &Arc<Guard> {
+        &self.guard
+    }
+    /// Whether the plugin was unloaded.
+    pub fn is_unloaded(&self) -> bool {
+        self.unloaded.load(Ordering::Acquire)
+    }
+    pub(crate) fn unload_token(&self) -> &CancelToken {
+        &self.unload
+    }
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.rt
+    }
+    pub(crate) fn try_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.sem.clone().try_acquire_owned().ok()
+    }
+
+    /// Deliver `hook` with `payload` (JSON). The returned future may be
+    /// dropped to abort the call.
+    pub fn call(self: &Arc<Self>, hook: &str, payload: &str, opts: CallOptions) -> PluginCall {
+        if self.is_unloaded() {
+            return PluginCall {
+                state: CallState::Ready(Some(Err(CallError::Unloaded))),
+            };
+        }
+        if !self.manifest.hooks.iter().any(|h| h == hook) {
+            return PluginCall {
+                state: CallState::Ready(Some(Err(CallError::NotSubscribed(hook.to_string())))),
+            };
+        }
+        let (join, cancel) = self.spawn_call(hook.to_string(), payload.to_string(), opts, None);
+        PluginCall {
+            state: CallState::Running {
+                join,
+                cancel,
+                done: false,
+            },
+        }
+    }
+
+    pub(crate) fn spawn_call(
+        self: &Arc<Self>,
+        hook: String,
+        payload: String,
+        opts: CallOptions,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> (JoinHandle<Result<String, CallError>>, CancelToken) {
+        let timeout = opts
+            .timeout
+            .unwrap_or(Duration::from_secs(self.manifest.deadline_secs as u64));
+        let deadline = Instant::now() + timeout;
+        let cancel = self.unload.child();
+        let me = self.clone();
+        let c2 = cancel.clone();
+        let join = self.rt.spawn(async move {
+            let r = me
+                .run(hook, payload, deadline, c2.clone(), opts.context, permit)
+                .await;
+            if matches!(r, Err(CallError::Deadline)) {
+                c2.cancel();
+            }
+            r
+        });
+        (join, cancel)
+    }
+
+    /// Create one instance (running `init`) if none exists yet.
+    pub async fn warm(self: &Arc<Self>) -> Result<(), CallError> {
+        let deadline = Instant::now() + Duration::from_secs(self.manifest.deadline_secs as u64);
+        let permit = self.acquire(deadline).await?;
+        if self.idle_instances() > 0 {
+            return Ok(());
+        }
+        let info = self.call_info("init".into(), deadline, None);
+        let cancel = self.unload.child();
+        let fut = self.instantiate(info, cancel.clone());
+        let inst = match tokio::time::timeout_at(deadline.into(), fut).await {
+            Ok(r) => r?,
+            Err(_) => {
+                cancel.cancel();
+                return Err(CallError::Deadline);
+            }
+        };
+        self.release(inst);
+        drop(permit);
+        Ok(())
+    }
+
+    async fn acquire(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, CallError> {
+        match tokio::time::timeout_at(deadline.into(), self.sem.clone().acquire_owned()).await {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(_)) => Err(CallError::Unloaded),
+            Err(_) => Err(CallError::Busy),
+        }
+    }
+
+    fn call_info(
+        &self,
+        hook: String,
+        deadline: Instant,
+        context: Option<serde_json::Value>,
+    ) -> Arc<CallInfo> {
+        Arc::new(CallInfo {
+            plugin_id: self.id.clone(),
+            call_id: self.next_call.fetch_add(1, Ordering::Relaxed),
+            hook,
+            context,
+            deadline,
+        })
+    }
+
+    async fn instantiate(
+        &self,
+        info: Arc<CallInfo>,
+        cancel: CancelToken,
+    ) -> Result<Inst, CallError> {
+        let state = StoreState::new(self.guard.clone(), &self.id, self.memory_budget);
+        let mut store = Store::new(&self.engine.engine, state);
+        store.limiter(|s| &mut s.limiter);
+        store.epoch_deadline_callback(|mut ctx| {
+            if Instant::now() >= ctx.data().deadline {
+                ctx.data_mut().deadline_hit = true;
+                Err(wasmtime::format_err!("plugin call deadline exceeded"))
+            } else {
+                Ok(UpdateDeadline::Yield(1))
+            }
+        });
+        store.data_mut().begin(info, cancel);
+        store.set_epoch_deadline(1);
+        let instance = self.pre.instantiate_async(&mut store).await.map_err(|e| {
+            if store.data().deadline_hit {
+                CallError::Deadline
+            } else if store.data().limiter.refused {
+                CallError::Init(format!("memory budget exceeded: {e:#}"))
+            } else {
+                CallError::Init(format!("{e:#}"))
+            }
+        })?;
+        let init: InitFn = instance
+            .get_typed_func(&mut store, self.exports.init)
+            .map_err(|e| CallError::Init(format!("init: {e:#}")))?;
+        let handle: HandleFn = instance
+            .get_typed_func(&mut store, self.exports.handle)
+            .map_err(|e| CallError::Init(format!("handle: {e:#}")))?;
+        let shutdown: ShutdownFn = instance
+            .get_typed_func(&mut store, self.exports.shutdown)
+            .map_err(|e| CallError::Init(format!("shutdown: {e:#}")))?;
+        match init.call_async(&mut store, ()).await {
+            Ok((Ok(()),)) => {}
+            Ok((Err(e),)) => return Err(CallError::Init(e)),
+            Err(e) if store.data().deadline_hit => {
+                let _ = e;
+                return Err(CallError::Deadline);
+            }
+            Err(e) => return Err(CallError::Init(describe_trap(&e))),
+        }
+        store.data_mut().end();
+        self.live.fetch_add(1, Ordering::AcqRel);
+        self.created.fetch_add(1, Ordering::AcqRel);
+        Ok(Inst {
+            store,
+            handle,
+            shutdown,
+            _instance: instance,
+        })
+    }
+
+    fn take_idle(&self) -> Option<Inst> {
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map(|i| i.inst)
+    }
+
+    fn release(&self, inst: Inst) {
+        if self.is_unloaded() {
+            self.discard(inst);
+            return;
+        }
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Idle {
+                inst,
+                since: Instant::now(),
+            });
+    }
+
+    fn discard(&self, inst: Inst) {
+        drop(inst);
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        hook: String,
+        payload: String,
+        deadline: Instant,
+        cancel: CancelToken,
+        context: Option<serde_json::Value>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<String, CallError> {
+        let permit = match permit {
+            Some(p) => p,
+            None => self.acquire(deadline).await?,
+        };
+        let info = self.call_info(hook.clone(), deadline, context);
+        // The instance lives in this slot so that it is discarded (and the
+        // live count corrected) whenever this future is dropped mid-call.
+        let mut slot = InstSlot {
+            plugin: &self,
+            inst: None,
+        };
+        let work = async {
+            let inst = match self.take_idle() {
+                Some(i) => i,
+                None => self.instantiate(info.clone(), cancel.clone()).await?,
+            };
+            let inst = slot.inst.insert(inst);
+            inst.store.data_mut().begin(info.clone(), cancel.clone());
+            inst.store.set_epoch_deadline(1);
+            let handle = inst.handle;
+            let r = handle.call_async(&mut inst.store, (hook, payload)).await;
+            match r {
+                Ok((r,)) => {
+                    let inst = slot.inst.take().expect("instance in slot");
+                    let mut inst = inst;
+                    inst.store.data_mut().end();
+                    self.release(inst);
+                    r.map_err(CallError::Guest)
+                }
+                Err(e) => {
+                    let hit = slot
+                        .inst
+                        .as_ref()
+                        .is_some_and(|i| i.store.data().deadline_hit);
+                    if let Some(i) = slot.inst.take() {
+                        self.discard(i);
+                    }
+                    if hit {
+                        Err(CallError::Deadline)
+                    } else {
+                        Err(CallError::Trap(describe_trap(&e)))
+                    }
+                }
+            }
+        };
+        let r = tokio::select! {
+            biased;
+            _ = cancel.as_tokio().cancelled() => Err(if self.is_unloaded() { CallError::Unloaded } else { CallError::Cancelled }),
+            r = tokio::time::timeout_at(deadline.into(), work) => r.unwrap_or(Err(CallError::Deadline)),
+        };
+        drop(slot);
+        drop(permit);
+        self.reap();
+        r
+    }
+
+    fn spawn_reaper(self: &Arc<Self>) {
+        let weak: Weak<Plugin> = Arc::downgrade(self);
+        let token = self.unload.clone();
+        let period = (self.idle_ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
+        self.rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = token.as_tokio().cancelled() => break,
+                    _ = tokio::time::sleep(period) => {}
+                }
+                match weak.upgrade() {
+                    Some(p) => p.reap(),
+                    None => break,
+                }
+            }
+        });
+    }
+
+    /// Drop idle instances above one that have been idle for the TTL.
+    fn reap(&self) {
+        let now = Instant::now();
+        let mut dropped = Vec::new();
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            // Oldest first; always keep one.
+            while idle.len() > 1 && now.duration_since(idle[0].since) >= self.idle_ttl {
+                dropped.push(idle.remove(0));
+            }
+        }
+        for d in dropped {
+            self.discard(d.inst);
+        }
+    }
+
+    /// Unload: refuse new calls, fire every call's token, stop schedules and
+    /// the reaper, run `shutdown` on idle instances (best effort) and drop
+    /// them.
+    pub async fn unload(&self) {
+        if self.unloaded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.unload.cancel();
+        self.sem.close();
+        let idle: Vec<Idle> =
+            std::mem::take(&mut *self.idle.lock().unwrap_or_else(|e| e.into_inner()));
+        for Idle { mut inst, .. } in idle {
+            let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+            let info = self.call_info("shutdown".into(), deadline, None);
+            inst.store.data_mut().begin(info, CancelToken::new());
+            inst.store.set_epoch_deadline(1);
+            let f = inst.shutdown;
+            let fut = f.call_async(&mut inst.store, ());
+            let _ = tokio::time::timeout(SHUTDOWN_DEADLINE, fut).await;
+            self.discard(inst);
+        }
+    }
+}
+
+struct InstSlot<'a> {
+    plugin: &'a Plugin,
+    inst: Option<Inst>,
+}
+
+impl Drop for InstSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(i) = self.inst.take() {
+            self.plugin.discard(i);
+        }
+    }
+}

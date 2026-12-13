@@ -1,0 +1,183 @@
+//! Memory budget, traps, WASI shims, pool behaviour, unload.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use peckboard_plugin_runtime::{CallError, PluginHost};
+use serde_json::json;
+
+#[tokio::test]
+async fn memory_budget_refuses_allocation_beyond_it() {
+    let l = load_fixture(|m| {
+        m.memory_mib = 32;
+        m.concurrency = 1;
+    })
+    .await;
+    assert_eq!(
+        call(&l.plugin, json!({"op": "alloc", "bytes": 8 << 20}))
+            .await
+            .unwrap(),
+        (8 << 20).to_string()
+    );
+    let r = call(&l.plugin, json!({"op": "alloc", "bytes": 64 << 20})).await;
+    assert!(
+        matches!(&r, Err(CallError::Guest(e)) if e.contains("allocation")),
+        "{r:?}"
+    );
+    // The instance survives a refused allocation and keeps working.
+    call(&l.plugin, json!({"op": "echo"})).await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_budget_spans_all_memories() {
+    let mut m = bare_manifest("memory");
+    m.memory_mib = 128;
+    let l = load_with(&default_host(), wat("memory.wat"), Some(m.clone()), None)
+        .await
+        .unwrap();
+    let r = call(&l.plugin, json!({})).await;
+    assert_eq!(r, Err(CallError::Guest("grow failed".into())));
+
+    m.memory_mib = 120;
+    let l = load_with(&default_host(), wat("memory.wat"), Some(m), None)
+        .await
+        .unwrap();
+    let r = call(&l.plugin, json!({})).await;
+    assert!(
+        matches!(&r, Err(CallError::Init(e)) if e.contains("memory budget")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn trap_replaces_the_instance() {
+    let l = load_fixture(|m| m.concurrency = 1).await;
+    assert_eq!(
+        call(&l.plugin, json!({"op": "counter"})).await.unwrap(),
+        "1"
+    );
+    assert_eq!(
+        call(&l.plugin, json!({"op": "counter"})).await.unwrap(),
+        "2"
+    );
+    let r = call(&l.plugin, json!({"op": "trap"})).await;
+    assert!(matches!(r, Err(CallError::Trap(_))), "{r:?}");
+    assert_eq!(l.plugin.live_instances(), 0);
+    assert_eq!(
+        call(&l.plugin, json!({"op": "counter"})).await.unwrap(),
+        "1"
+    );
+    assert_eq!(call(&l.plugin, json!({"op": "inits"})).await.unwrap(), "1");
+    assert_eq!(l.plugin.instances_created(), 2);
+}
+
+#[tokio::test]
+async fn guest_exit_ends_the_call_and_discards_the_instance() {
+    let l = load_fixture(|m| m.concurrency = 1).await;
+    let r = call(&l.plugin, json!({"op": "exit"})).await;
+    // WASI 0.2 `exit` carries only success or failure, so code 3 arrives as 1.
+    assert_eq!(r, Err(CallError::Trap("guest exited with code 1".into())));
+    assert_eq!(l.plugin.live_instances(), 0);
+    call(&l.plugin, json!({"op": "echo"})).await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_shims_deny_environment_and_filesystem() {
+    let l = load_fixture(|_| {}).await;
+    assert_eq!(call(&l.plugin, json!({"op": "env"})).await.unwrap(), "0");
+    let r = call(&l.plugin, json!({"op": "fs"})).await;
+    assert!(
+        matches!(r, Err(CallError::Guest(ref e)) if e.starts_with("fs:")),
+        "{r:?}"
+    );
+    assert_eq!(
+        call(&l.plugin, json!({"op": "print"})).await.unwrap(),
+        "printed"
+    );
+}
+
+#[tokio::test]
+async fn init_runs_once_per_instance_and_instances_are_reused() {
+    let l = load_fixture(|m| m.concurrency = 2).await;
+    for _ in 0..5 {
+        assert_eq!(call(&l.plugin, json!({"op": "inits"})).await.unwrap(), "1");
+    }
+    assert_eq!(l.plugin.instances_created(), 1);
+}
+
+#[tokio::test]
+async fn unsubscribed_hook_is_refused() {
+    let l = load_fixture(|_| {}).await;
+    let r = l
+        .plugin
+        .call("card.step.after", "{}", Default::default())
+        .await;
+    assert_eq!(r, Err(CallError::NotSubscribed("card.step.after".into())));
+}
+
+#[tokio::test]
+async fn caller_waits_for_a_free_instance_then_reports_busy() {
+    let l = load_fixture(|m| m.concurrency = 1).await;
+    let p = l.plugin.clone();
+    let long = tokio::spawn(async move { call(&p, json!({"op": "spin", "ms": 600})).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Waits for the spinning call to finish, within its own deadline.
+    let waited = call_with(&l.plugin, json!({"op": "echo"}), Duration::from_secs(5)).await;
+    assert!(waited.is_ok(), "{waited:?}");
+    long.await.unwrap().unwrap();
+
+    let p = l.plugin.clone();
+    let long = tokio::spawn(async move { call(&p, json!({"op": "spin", "ms": 800})).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let busy = call_with(&l.plugin, json!({"op": "echo"}), Duration::from_millis(200)).await;
+    assert_eq!(busy, Err(CallError::Busy));
+    long.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn idle_instances_above_one_are_dropped() {
+    let host = PluginHost::builder()
+        .resolver(resolver())
+        .idle_ttl(Duration::from_millis(300))
+        .build();
+    let mut m = fixture_manifest();
+    m.concurrency = 3;
+    let l = load_with(&host, fixture_bytes(), Some(m), None)
+        .await
+        .unwrap();
+    let calls: Vec<_> = (0..3)
+        .map(|_| {
+            let p = l.plugin.clone();
+            tokio::spawn(async move { call(&p, json!({"op": "spin", "ms": 200})).await })
+        })
+        .collect();
+    for c in calls {
+        c.await.unwrap().unwrap();
+    }
+    assert_eq!(l.plugin.live_instances(), 3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while l.plugin.live_instances() > 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "idle instances not reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(l.plugin.idle_instances(), 1);
+}
+
+#[tokio::test]
+async fn unload_refuses_new_calls_and_cancels_running_ones() {
+    let l = load_fixture(|_| {}).await;
+    let p = l.plugin.clone();
+    let parked =
+        tokio::spawn(async move { call_import(&p, "models", "list-models", json!("park")).await });
+    l.host.wait_parked(1).await;
+    l.plugin.unload().await;
+    assert_eq!(parked.await.unwrap(), Err(CallError::Unloaded));
+    assert_eq!(l.host.cancelled(), 1);
+    assert_eq!(call(&l.plugin, json!({})).await, Err(CallError::Unloaded));
+    assert_eq!(l.plugin.live_instances(), 0);
+}
