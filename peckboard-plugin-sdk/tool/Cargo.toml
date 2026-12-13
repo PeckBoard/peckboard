@@ -1,0 +1,28 @@
+[package]
+name = "peckboard-plugin-tool"
+version = "1.0.0-rc.1"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "peck-plugin: pack, inspect and statically check Peckboard plugin components"
+publish = false
+
+[[bin]]
+name = "peck-plugin"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+peckboard-plugin-manifest = { path = "../manifest" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model", "validate", "features"] }
+
+[dev-dependencies]
+tempfile = "3"
+wat = "1.263"
+
+# Not part of any workspace.
+[workspace]
