@@ -17,9 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             bin: target/release/peckboard
-          - os: windows-2022
+          - os: windows-2025
             bin: target/release/peckboard.exe
 
     env:
