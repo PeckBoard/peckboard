@@ -1,0 +1,217 @@
+{
+  "description": "experts (B3): the page with core CSP; the tools listed; a source file seeded through core's write_file and spin_up_experts on mock:mcp (files-read: list_project_files; sessions-write: create_session, session_meta_set, dispatch_capture) creating one knowledge expert plus the permanent question and PM experts; the page's expert list (sessions-read: list_sessions; user-authority); ask_expert delivers a question carrying an mcp block to the knowledge expert (sessions-write: resume_session), so the plugin-created mock session calls record_expert_brief itself and read_expert_brief returns its brief (store); a PM decision recorded for an explicit project, checked, listed on the page and edited from the page's {title, decision} body (store). Then the operator drops sessions-read: list_experts is DENIED and audited. Not covered here: `questions` (the session.user.answer hook fires only when a user answers a project worker's question) and the project-scoped PM escalation; both run in test/component.test.ts and through the runtime `call` example.",
+  "component": "peck-plugins/experts/dist/experts.wasm",
+  "plugin": "experts",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/experts",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>Experts</title>" }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": { "method": "tools/list" },
+      "expect": { "tools": { "$contains": { "name": "spin_up_experts" } } }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "setup: a source file in the folder (core write_file)",
+      "mcp": {
+        "tool": "write_file",
+        "arguments": {
+          "path": "src/main.rs",
+          "content": "fn main() {\n    println!(\"smoke\");\n}\n"
+        }
+      }
+    },
+    {
+      "name": "spin_up_experts on mock:mcp (files-read, sessions-write)",
+      "mcp": {
+        "tool": "spin_up_experts",
+        "arguments": { "max_experts": 1, "model": "mock:mcp" }
+      },
+      "expect": {
+        "json": {
+          "experts": [{ "area": "src", "files": 1 }],
+          "question_expert": { "$exists": true },
+          "pm_expert": { "$exists": true }
+        }
+      },
+      "save": {
+        "KID": "json.experts.0.session_id",
+        "QID": "json.question_expert",
+        "PMID": "json.pm_expert"
+      }
+    },
+    {
+      "name": "the page's expert list (sessions-read, user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/experts/list",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "experts": {
+            "$contains": {
+              "session_id": "${KID}",
+              "expert_kind": "knowledge",
+              "knowledge_area": "src"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "expert sessions run on mock:mcp",
+      "http": { "method": "GET", "path": "/api/sessions/${PMID}" },
+      "expect": { "status": 200, "body": { "model": "mock:mcp" } }
+    },
+    {
+      "name": "ask_expert delivers to the knowledge expert (resume_session)",
+      "mcp": {
+        "tool": "ask_expert",
+        "arguments": {
+          "expert_id": "${KID}",
+          "question": "Record your brief now.\n```mcp\n{\"tool\":\"record_expert_brief\",\"args\":{\"brief\":\"Smoke brief: src/main.rs is the entry point.\"}}\n```"
+        }
+      },
+      "expect": {
+        "json": {
+          "delivered": true,
+          "expert_id": "${KID}",
+          "expert_kind": "knowledge"
+        }
+      }
+    },
+    {
+      "name": "the plugin-created expert called record_expert_brief: brief readable (store)",
+      "mcp": { "tool": "read_expert_brief", "arguments": {} },
+      "until": { "timeout_ms": 20000 },
+      "expect": {
+        "json": {
+          "briefs": [
+            {
+              "expert_id": "${KID}",
+              "area": "src",
+              "brief": "Smoke brief: src/main.rs is the entry point."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "pm_record_decision for an explicit project (store)",
+      "mcp": {
+        "tool": "pm_record_decision",
+        "arguments": {
+          "title": "Storage",
+          "decision": "SQLite only",
+          "project_id": "smoke-project"
+        }
+      },
+      "expect": {
+        "json": { "decision": { "title": "Storage", "status": "answered" } }
+      },
+      "save": { "DID": "json.decision.id" }
+    },
+    {
+      "name": "pm_check_decisions returns it",
+      "mcp": {
+        "tool": "pm_check_decisions",
+        "arguments": {
+          "planned_change": "add Postgres",
+          "project_id": "smoke-project"
+        }
+      },
+      "expect": {
+        "json": { "decisions": [{ "id": "${DID}", "decision": "SQLite only" }] }
+      }
+    },
+    {
+      "name": "the page's PM board",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/experts/pm/decisions?project_id=smoke-project",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "decisions": [{ "id": "${DID}" }], "pending": [] }
+      }
+    },
+    {
+      "name": "edit from the page supersedes the decision",
+      "http": {
+        "method": "PUT",
+        "path": "/api/plugin-ui/experts/pm/decisions/${DID}",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "body": { "title": "Storage", "decision": "SQLite, no Postgres" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "decision": { "title": "Storage", "decision": "SQLite, no Postgres" }
+        }
+      }
+    },
+    {
+      "name": "operator drops sessions-read",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/experts/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "files-read",
+              "sessions-write",
+              "questions",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "list_experts DENIED without sessions-read",
+      "mcp": { "tool": "list_experts", "arguments": {} },
+      "expect": { "json": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "sessions-read" }
+        }
+      }
+    }
+  ]
+}

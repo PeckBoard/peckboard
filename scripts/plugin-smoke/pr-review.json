@@ -1,0 +1,265 @@
+{
+  "description": "pr-review (B3): the global page with core CSP; the tools listed; the page state (projects: list_folders, models: list_models, store); a page-started review on mock:mcp (sessions-write: create_session with folder_path under user-authority, dispatch_capture); its runs end without a result, so session.agent.ended (sessions-read) fires the watchdog, which nudges through orchestrate_send (sessions-orchestrate, audited) until the review fails; a tool-started review (orchestrate_create_session + orchestrate_send) cancelled through the tool (orchestrate_terminate). Then the operator drops sessions-orchestrate: a tool-started review is DENIED and the denial audited.",
+  "component": "peck-plugins/pr-review/dist/pr-review.wasm",
+  "plugin": "pr-review",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/pr-review",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": {
+            "$regex": "text/html"
+          },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": {
+          "$regex": "<title>PR Reviews</title>"
+        }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": {
+        "method": "tools/list"
+      },
+      "expect": {
+        "tools": {
+          "$contains": {
+            "name": "pr_review_start"
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": {
+          "id": "mock"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "page state (projects, models, store, user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/pr-review/state"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "reviews": [],
+          "folders": {
+            "$contains": {
+              "id": "${FOLDER_ID}"
+            }
+          },
+          "models": {
+            "$contains": {
+              "id": "mock:mcp"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "page-started review on mock:mcp (sessions-write: create_session with folder_path, dispatch_capture)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/pr-review/start",
+        "body": {
+          "branch": "main",
+          "folder_id": "${FOLDER_ID}",
+          "model": "mock:mcp"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "review": {
+            "status": "running",
+            "branch": "main"
+          }
+        }
+      },
+      "save": {
+        "REVIEW": "body.review.id"
+      }
+    },
+    {
+      "name": "session.agent.ended watchdog nudges until the review fails (sessions-read, sessions-orchestrate)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/pr-review/review?id=${REVIEW}"
+      },
+      "until": {
+        "timeout_ms": 30000
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "review": {
+            "status": "failed",
+            "error": {
+              "$regex": "without submitting a result"
+            },
+            "log": {
+              "$contains": {
+                "note": {
+                  "$regex": "watchdog: run ended"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "watchdog nudge audited (orchestrate-send allowed)",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "sessions-orchestrate",
+            "import": {
+              "$regex": "orchestrate-send"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "tool-started review (orchestrate_create_session, orchestrate_send)",
+      "mcp": {
+        "tool": "pr_review_start",
+        "arguments": {
+          "branch": "main",
+          "model": "mock:mcp",
+          "notify": false
+        }
+      },
+      "expect": {
+        "json": {
+          "review": {
+            "branch": "main",
+            "status": "running"
+          }
+        }
+      },
+      "save": {
+        "TOOL_REVIEW": "json.review.id"
+      }
+    },
+    {
+      "name": "cancel through the tool (orchestrate_terminate)",
+      "mcp": {
+        "tool": "pr_review_cancel",
+        "arguments": {
+          "id": "${TOOL_REVIEW}"
+        }
+      },
+      "expect": {
+        "json": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "name": "cancel stopped the review session (orchestrate-terminate allowed, audited)",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "sessions-orchestrate",
+            "import": {
+              "$regex": "orchestrate-terminate"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "review is cancelled",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/pr-review/review?id=${TOOL_REVIEW}"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "review": {
+            "status": "cancelled"
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops sessions-orchestrate",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/pr-review/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "projects",
+              "models",
+              "sessions-read",
+              "sessions-write",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "tool-started review DENIED without sessions-orchestrate",
+      "mcp": {
+        "tool": "pr_review_start",
+        "arguments": {
+          "branch": "main",
+          "model": "mock:mcp"
+        }
+      },
+      "expect": {
+        "json": {
+          "error": {
+            "$regex": "denied"
+          }
+        }
+      }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "sessions-orchestrate"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1254,3 +1254,57 @@ Re-ran for all four: `npm ci`, `npm test` (49 / 136 / 174 / 345), build, `peck-p
 ### B5 Review (2026-12-13)
 
 Re-ran (`.scratch/b5-review/verify.sh`): `cargo fmt --check`, clippy native + wasm32-wasip2 `-D warnings` clean, `cargo test` 35 passed, pack 348,655 B with the same SHA-256 `d670420f…`, `peck-plugin check --repo` ok, `examples/load` → `loaded`, smoke `ui-gauge.json` and `echo.json` ok against `peckboard-1ccd1d7b`; plugin lockfile pins `plugin-sdk-v1.0.0-rc.2#e758d0f4`, tree clean. Browser check re-run: 0 console messages, 0 CSP violations, outside fetch blocked, `/ws/plugin-ui` connected, star → `has_shot: true`. Store collections unchanged against `012327d`. No fixes, no gaps.
+
+## B3: Ports of `project-planner`, `pr-review`, `experts`, `pre-hatcher` (2026-12-13)
+
+Not pushed, no tag. `experts` and `pre-hatcher` were ported by two subagents (Opus 5.5, same rules, brief `.scratch/b3/BRIEF.md`); the parent re-ran every check below on all four.
+
+### Plugins (Each `component-port`, Version 1.0.0, QuickJS, `concurrency` 1)
+
+| Plugin            | Commits              | Capabilities                                                                                                            | Smoke (scenario steps) | Component on rc.2 / with the SDK fix | Lines (no lockfile) |
+| ----------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------ | ------------------- |
+| `project-planner` | `34282b7`, `a95b1cd` | `store`, `models`, `sessions-read`, `sessions-write`, `sessions-control`, `files-read`, `files-write`, `user-authority` | 16 green               | 10,823,707 / 8,312,668 B             | +972 / −642         |
+| `pr-review`       | `724117e`            | `store`, `projects`, `models`, `sessions-read`, `sessions-write`, `sessions-orchestrate`, `user-authority`              | 14 green               | 6,613,965 / 2,593,098 B              | +1116 / −743        |
+| `experts`         | `662aa14`            | `store`, `sessions-read`, `sessions-write`, `files-read`, `questions`, `user-authority`                                 | 16 green               | 6,024,585 / 1,995,646 B              | +1019 / −458        |
+| `pre-hatcher`     | `e86f758`            | `store`, `sessions-read`, `sessions-write`, `sessions-control`, `questions`, `user-authority`                           | 19 green               | 5,826,036 / 1,779,721 B              | +602 / −221         |
+
+Every scenario creates sessions on a `mock:` model (`mock:mcp` runs ` ```mcp ` blocks from the dispatched message as tool calls from that session, which is how plugin-created sessions call the plugin's own tools) and ends with a DENIED call after the operator narrows the grant, plus its audit entry. Pages (project-planner, pr-review, experts) checked in headless Chromium on a scratch server from the smoke binary: render, script runs, 0 console messages, 0 CSP violations, outside `fetch` blocked by `connect-src`; screenshots `design/plugin-runtime/screens/{project-planner,pr-review,experts}.png`. Details, deviations and state audits: `port-notes/<id>.md`.
+
+### SDK Change (Coordinator: Publish a New Tag)
+
+`e83b6a50`: the QuickJS prelude bundles the `URL` / `URLSearchParams` shims (whatwg-url, about 4 MB per component) only when the plugin's bundle names them; `peck-plugin-build` pre-bundles with Rolldown and checks the syntax tree (`ts/bin/globals-use.mjs`). Before → after: diff-viewer 5,885,425 → 1,840,780 B, the four B3 plugins as in the table. `globalThis.URL` keeps working for code that names it (the QuickJS fixture does; `sdk_fixtures` 20/20). The same commit carries `peckboard-plugin-runtime/fixtures/{sdk-ts,sdk-ts-quickjs}.wasm` and `SDK-SOURCE-HASH` regenerated with `fixtures/build-sdk-fixtures.sh`: generated artifacts only, required by `tests/fixture_hash.rs` because SDK sources are its inputs; no runtime code changed. The four plugins still name `plugin-sdk-v1.0.0-rc.2` (their CI builds the larger rc.2 components until the tag bump). Every already-ported TypeScript plugin shrinks by about 4 MB on the next tag.
+
+`project-planner`'s own size (21.6 MB first build) came from embedding mermaid (3.5 MB) as a string: a QuickJS snapshot holds an embedded string about four times. Mermaid now ships raw-DEFLATE + base64 and the page inflates it with `DecompressionStream`; all measured variants are in `port-notes/project-planner.md`.
+
+### Other Commits on `feat/plugin-runtime`
+
+`4c37b42e` (smoke harness `until` option for `http` / `mcp` steps, project-planner scenario), and this commit (scenarios `pr-review.json`, `experts.json`, `pre-hatcher.json`, the updated `project-planner.json`, four port notes, three screenshots, this section). All `HUSKY=0` (no server Rust touched).
+
+### Commands (All Green on the Build Box)
+
+```sh
+bash .wt-plugin-runtime/.scratch/b3/verify.sh                 # per plugin: npm ci, npm test, npm run build, peck-plugin check --repo, examples/load, smoke (rc.2)
+B3_LOCAL_SDK=1 bash .wt-plugin-runtime/.scratch/b3/verify.sh  # same with npm install --no-save <worktree SDK>; lockfiles restored
+# tests: project-planner 82, pr-review 65, experts 33, pre-hatcher 47
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test    # 20
+env CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins \
+  cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --test sdk_fixtures --test fixture_hash   # 20 + 2
+env -C .wt-plugin-runtime node .scratch/b3/browser-check.mjs <id>   # project-planner, pr-review, experts
+```
+
+### Facts the Next Cards Need
+
+- Smoke harness: `"until": {"timeout_ms": N}` on `http` / `mcp` steps; the mock provider is off on a fresh server (`POST /api/plugins/registry/install {"id":"mock"}`).
+- jco resolves npm packages with Node conditions: a dependency with a Node build (for example `fflate`) can pull in `jco:node/http`, which `pack` refuses. Prefer pure modules or the package's browser entry, and check `pack`.
+- An embedded string costs about four times its length in a QuickJS component; ship big page assets compressed and inflate them in the browser.
+- For C1: core e2e specs `web/e2e/tests/project-planner.spec.ts` and `pr-review.spec.ts` stage `dist/plugin.wasm`; the components are now `dist/<id>.wasm`. `tests/experts_plugin.rs` (on `main` only) needs `dist/experts.wasm` and the new `/api/plugin-ui/experts/…` paths.
+
+### Not Done in B3
+
+- `build-plugin.yml` has not run on GitHub for the four plugins.
+- Not reachable in the harness (unit-tested only): `experts`' `session.user.answer` (needs a project worker's question) and its project-scoped PM escalation; `pre-hatcher`'s clarifying-question path; `pr-review`'s publish flow (needs GitHub).
+- `experts` gained an optional `model` argument on `spin_up_experts` (used by the smoke).
+
+### Disk
+
+No server build in B3. `du -sh .wt-plugin-runtime/target`: 9.3G (other cards), `.wt-plugin-runtime/target-plugins`: 7.5G. `df -h /`: 53 GB free.

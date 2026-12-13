@@ -1,0 +1,269 @@
+{
+  "description": "pre-hatcher (B3): a chat session on mock:happy-path in the smoke folder, the pre-hatch model set to mock:mcp. A chat message fires session.message.before (sessions-read payload, user-authority scope): the plugin creates the idle research session on mock:mcp (sessions-write: create_session, session_meta_set), raises the opt-in card (questions: ask_user), stores the flow records (store) and takes the turn (pre-hatch placeholder). Answering 'Yes, expand it' fires session.prehatch.answer: the research turn is dispatched (dispatch_capture); its prompt carries the message's mcp block, so the mock research session calls pre_hatch_result (mcp.tool.invoke from the plugin-created session), which raises the approval card. Approving fires session.prehatch.answer again: the enriched message is delivered (deliver_message) and the research agent stopped (sessions-control: terminate_agent, audited). A second message is cancelled from its bubble: session.prehatch.cancel delivers the original through the plugin. The tool refuses a non-research caller. Then the operator drops `questions`: the opt-in card is DENIED and audited, and the message goes through unchanged.",
+  "component": "peck-plugins/pre-hatcher/dist/pre-hatcher.wasm",
+  "plugin": "pre-hatcher",
+  "steps": [
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "setup: pre-hatch research model mock:mcp",
+      "http": {
+        "method": "PUT",
+        "path": "/api/settings/pre-hatcher",
+        "body": { "model": "mock:mcp" }
+      },
+      "expect": { "status": 204 }
+    },
+    {
+      "name": "setup: chat session on mock:happy-path in the smoke folder",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "body": {
+          "name": "Pre-hatch smoke chat",
+          "folder_id": "${FOLDER_ID}",
+          "model": "mock:happy-path"
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "CHAT": "body.id" }
+    },
+    {
+      "name": "tool listed",
+      "mcp": { "method": "tools/list" },
+      "expect": { "tools": { "$contains": { "name": "pre_hatch_result" } } }
+    },
+    {
+      "name": "tool refused to a session that is not a research session",
+      "mcp": { "tool": "pre_hatch_result", "arguments": { "action": "pass" } },
+      "expect": {
+        "json": {
+          "error": { "$regex": "no pre-hatch pending for this session" }
+        }
+      }
+    },
+    {
+      "name": "chat message taken over (session.message.before: sessions-read, sessions-write, questions, store, user-authority)",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/message",
+        "body": {
+          "text": "Smoke: where is the dispatcher?\n```mcp\n{\"tool\":\"pre_hatch_result\",\"args\":{\"action\":\"enrich\",\"message\":\"ENRICHED: dispatcher context\"}}\n```"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "status": "pre-hatching", "plugin": "pre-hatcher" }
+      }
+    },
+    {
+      "name": "opt-in card on the chat, redirected to the research session",
+      "http": { "method": "GET", "path": "/api/sessions/${CHAT}/events" },
+      "until": { "timeout_ms": 10000 },
+      "expect": {
+        "status": 200,
+        "body": [
+          {
+            "kind": "question",
+            "data": {
+              "source": "plugin",
+              "redirectSessionId": { "$exists": true },
+              "questions": [{ "options": ["Yes, expand it", "No, send as-is"] }]
+            }
+          }
+        ]
+      },
+      "save": {
+        "OPTIN_Q": "body.0.id",
+        "TEMP": "body.0.data.redirectSessionId"
+      }
+    },
+    {
+      "name": "pre-hatch placeholder parked with the research session",
+      "http": { "method": "GET", "path": "/api/sessions/${CHAT}/events" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "$contains": {
+            "kind": "pre-hatch",
+            "data": {
+              "plugin": "pre-hatcher",
+              "model": "mock:mcp",
+              "temp_session_id": "${TEMP}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the research session was created by the plugin on mock:mcp",
+      "http": { "method": "GET", "path": "/api/sessions/${TEMP}" },
+      "expect": {
+        "status": 200,
+        "body": { "model": "mock:mcp", "expert_kind": "pre-hatcher" }
+      }
+    },
+    {
+      "name": "accept the opt-in (session.prehatch.answer: dispatch_capture)",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/events",
+        "body": {
+          "kind": "question-resolved",
+          "data": {
+            "question_id": "${OPTIN_Q}",
+            "answers": { "0": "Yes, expand it" }
+          }
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "OPTIN_SEQ": "body.seq" }
+    },
+    {
+      "name": "the research session called pre_hatch_result enrich: approval card raised",
+      "http": {
+        "method": "GET",
+        "path": "/api/sessions/${CHAT}/events?after_seq=${OPTIN_SEQ}"
+      },
+      "until": { "timeout_ms": 20000 },
+      "expect": {
+        "status": 200,
+        "body": [
+          {
+            "kind": "question",
+            "data": {
+              "redirectSessionId": "${TEMP}",
+              "questions": [
+                {
+                  "question": { "$regex": "ENRICHED: dispatcher context" },
+                  "options": [
+                    "Send expanded message",
+                    "Send my original message"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "save": { "APPROVE_Q": "body.0.id" }
+    },
+    {
+      "name": "approve the expanded message (session.prehatch.answer: deliver_message, terminate_agent)",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/events",
+        "body": {
+          "kind": "question-resolved",
+          "data": {
+            "question_id": "${APPROVE_Q}",
+            "answers": { "0": "Send expanded message" }
+          }
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "APPROVED_SEQ": "body.seq" }
+    },
+    {
+      "name": "enriched message delivered to the chat",
+      "http": {
+        "method": "GET",
+        "path": "/api/sessions/${CHAT}/events?after_seq=${APPROVED_SEQ}"
+      },
+      "until": { "timeout_ms": 20000 },
+      "expect": {
+        "status": 200,
+        "body": [
+          {
+            "kind": "user",
+            "data": {
+              "text": { "$regex": "ENRICHED: dispatcher context" },
+              "pre_hatch": { "enriched": true, "temp_session_id": "${TEMP}" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "research agent stopped (sessions-control, audited as allowed)",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "sessions-control"
+          }
+        }
+      }
+    },
+    {
+      "name": "second message taken over",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/message",
+        "body": { "text": "Smoke: second message, to be cancelled" }
+      },
+      "expect": { "status": 200, "body": { "status": "pre-hatching" } }
+    },
+    {
+      "name": "cancel from the bubble (session.prehatch.cancel delivers the original)",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/prehatch-cancel"
+      },
+      "expect": {
+        "status": 200,
+        "body": { "status": "cancelled", "delivered_by": "plugin" }
+      }
+    },
+    {
+      "name": "operator drops questions",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/pre-hatcher/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "sessions-read",
+              "sessions-write",
+              "sessions-control",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "opt-in card DENIED without questions: the message goes through unchanged",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/message",
+        "body": { "text": "Smoke: third message, no pre-hatch" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "status": { "$regex": "^(?!pre-hatching$)" } }
+      }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "questions" }
+        }
+      }
+    }
+  ]
+}

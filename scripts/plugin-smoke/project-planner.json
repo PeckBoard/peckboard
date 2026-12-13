@@ -13,16 +13,20 @@
       "expect": {
         "status": 200,
         "headers": {
-          "content-type": { "$regex": "text/html" },
+          "content-type": {
+            "$regex": "text/html"
+          },
           "content-security-policy": {
             "$regex": "connect-src 'self'; img-src 'self' data: blob:"
           }
         },
-        "body": { "$regex": "<title>Project Planner</title>" }
+        "body": {
+          "$regex": "<title>Project Planner</title>"
+        }
       }
     },
     {
-      "name": "bundled mermaid served same-origin",
+      "name": "bundled mermaid (deflated data script) served same-origin",
       "http": {
         "method": "GET",
         "path": "/plugin-api/v1/project-planner/mermaid.js",
@@ -30,23 +34,41 @@
       },
       "expect": {
         "status": 200,
-        "headers": { "content-type": { "$regex": "javascript" } },
-        "body": { "$regex": "mermaid" }
+        "headers": {
+          "content-type": {
+            "$regex": "javascript"
+          }
+        },
+        "body": {
+          "$regex": "^window\\.__plannerMermaidDeflated=\"[A-Za-z0-9+/=]{1000000,}\";"
+        }
       }
     },
     {
       "name": "tools listed",
-      "mcp": { "method": "tools/list" },
-      "expect": { "tools": { "$contains": { "name": "project_planner_ask" } } }
+      "mcp": {
+        "method": "tools/list"
+      },
+      "expect": {
+        "tools": {
+          "$contains": {
+            "name": "project_planner_ask"
+          }
+        }
+      }
     },
     {
       "name": "setup: switch on the bundled mock provider",
       "http": {
         "method": "POST",
         "path": "/api/plugins/registry/install",
-        "body": { "id": "mock" }
+        "body": {
+          "id": "mock"
+        }
       },
-      "expect": { "status": 200 }
+      "expect": {
+        "status": 200
+      }
     },
     {
       "name": "setup: make the folder a git repo (core write_file)",
@@ -63,12 +85,20 @@
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/project-planner/repos",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        }
       },
       "expect": {
         "status": 200,
         "body": {
-          "repos": [{ "path": ".", "branch": "main", "status": "idle" }]
+          "repos": [
+            {
+              "path": ".",
+              "branch": "main",
+              "status": "idle"
+            }
+          ]
         }
       }
     },
@@ -77,11 +107,18 @@
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/project-planner/state?repo=.",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        }
       },
       "expect": {
         "status": 200,
-        "body": { "status": "idle", "models": { "$exists": true } }
+        "body": {
+          "status": "idle",
+          "models": {
+            "$exists": true
+          }
+        }
       }
     },
     {
@@ -89,34 +126,53 @@
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/project-planner/start",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        },
         "body": {
           "repo": ".",
           "model": "mock:mcp",
           "topic": "```mcp\n{\"tool\":\"project_planner_ask\",\"args\":{\"questions\":[{\"topic\":\"Purpose\",\"section\":\"overview\",\"kind\":\"fill\",\"question\":\"It is for ___\",\"why\":\"Scope.\"}]}}\n```"
         }
       },
-      "expect": { "status": 200, "body": { "ok": true } }
+      "expect": {
+        "status": 200,
+        "body": {
+          "ok": true
+        }
+      }
     },
     {
       "name": "the plugin-created planner session called project_planner_ask: slide shown (sessions-read)",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/project-planner/state?repo=.",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        }
       },
-      "until": { "timeout_ms": 20000 },
+      "until": {
+        "timeout_ms": 20000
+      },
       "expect": {
         "status": 200,
         "body": {
           "status": "waiting",
-          "slide": { "question": "It is for ___", "topic": "Purpose" }
+          "slide": {
+            "question": "It is for ___",
+            "topic": "Purpose"
+          }
         }
       }
     },
     {
       "name": "agent tool refused to a session that is not the interview's",
-      "mcp": { "tool": "project_planner_queue", "arguments": { "add": ["x"] } },
+      "mcp": {
+        "tool": "project_planner_queue",
+        "arguments": {
+          "add": ["x"]
+        }
+      },
       "expect": {
         "json": {
           "error": {
@@ -130,22 +186,30 @@
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/project-planner/answer",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        },
         "body": {
           "repo": ".",
           "answer": "```mcp\n{\"tool\":\"project_planner_write_definition\",\"args\":{\"section\":\"overview\",\"markdown\":\"# Smoke\\n\\n## Purpose\\n\\nIt is for smoke tests.\",\"note\":\"purpose recorded\"}}\n```"
         }
       },
-      "expect": { "status": 200 }
+      "expect": {
+        "status": 200
+      }
     },
     {
       "name": "definition written; the next ask turn went out with clear_first (sessions-control) and ran",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/project-planner/state?repo=.",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        }
       },
-      "until": { "timeout_ms": 30000 },
+      "until": {
+        "timeout_ms": 30000
+      },
       "expect": {
         "status": 200,
         "body": {
@@ -156,11 +220,15 @@
             {
               "path": "PROJECT_DEFINITION.md",
               "exists": true,
-              "content": { "$regex": "It is for smoke tests" }
+              "content": {
+                "$regex": "It is for smoke tests"
+              }
             }
           ],
           "status": "failed",
-          "error": { "$regex": "without showing a slide" }
+          "error": {
+            "$regex": "without showing a slide"
+          }
         }
       }
     },
@@ -169,10 +237,16 @@
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/project-planner/reset",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
-        "body": { "repo": "." }
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        },
+        "body": {
+          "repo": "."
+        }
       },
-      "expect": { "status": 200 }
+      "expect": {
+        "status": 200
+      }
     },
     {
       "name": "operator drops models",
@@ -196,7 +270,11 @@
       },
       "expect": {
         "status": 200,
-        "body": { "plugin": { "status": "approved" } }
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
       }
     },
     {
@@ -204,15 +282,27 @@
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/project-planner/state?repo=.",
-        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+        "headers": {
+          "x-peckboard-folder-id": "${FOLDER_ID}"
+        }
       },
-      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "denied"
+          }
+        }
+      }
     },
     {
       "name": "denial audited",
       "audit": {
         "expect": {
-          "$contains": { "outcome": "denied", "capability": "models" }
+          "$contains": {
+            "outcome": "denied",
+            "capability": "models"
+          }
         }
       }
     }
