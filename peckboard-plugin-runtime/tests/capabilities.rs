@@ -218,6 +218,12 @@ async fn ssh_host_outside_the_pattern_is_denied() {
             "{h}:{p}"
         );
     }
+    // A port the guard cannot read as a port number is refused, not checked as 22.
+    for port in [json!("2222"), json!(70000), json!(0), json!(-1)] {
+        let input = json!({"host": "box.lan", "port": port, "username": "u", "auth": {"password": "p"}, "command": "uptime"});
+        let r = call_import(&l.plugin, "ssh", "ssh-exec", input).await;
+        assert!(denied(&r).contains("not a valid port number"), "{port}");
+    }
     assert_eq!(l.host.calls_to(Import::SshExec), 1);
     let allowed = l
         .audit

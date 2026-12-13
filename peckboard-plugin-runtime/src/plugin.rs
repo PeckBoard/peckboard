@@ -555,15 +555,37 @@ impl Plugin {
         (join, cancel)
     }
 
-    /// Create one instance (running `init`) if none exists yet.
+    /// Create one instance (running `init`) if none exists yet. `init` runs
+    /// on the plugin runtime like every other guest call; dropping the
+    /// returned future aborts it and fires its token.
     pub async fn warm(self: &Arc<Self>) -> Result<(), CallError> {
+        if self.is_unloaded() {
+            return Err(CallError::Unloaded);
+        }
+        let cancel = self.unload.child();
+        let me = self.clone();
+        let c2 = cancel.clone();
+        let join = self
+            .rt
+            .spawn(async move { me.warm_inner(c2).await.map(|()| String::new()) });
+        PluginCall {
+            state: CallState::Running {
+                join,
+                cancel,
+                done: false,
+            },
+        }
+        .await
+        .map(|_| ())
+    }
+
+    async fn warm_inner(&self, cancel: CancelToken) -> Result<(), CallError> {
         let deadline = Instant::now() + Duration::from_secs(self.manifest.deadline_secs as u64);
         let permit = self.acquire(deadline).await?;
         if self.idle_instances() > 0 {
             return Ok(());
         }
         let info = self.call_info("init".into(), deadline, None);
-        let cancel = self.unload.child();
         let fut = self.instantiate(info, cancel.clone());
         let inst = match tokio::time::timeout_at(deadline.into(), fut).await {
             Ok(r) => r?,
@@ -783,9 +805,9 @@ impl Plugin {
     }
 
     /// Unload: refuse new calls, fire every call's token, stop schedules and
-    /// the reaper, run `shutdown` on idle instances (best effort) and drop
-    /// them.
-    pub async fn unload(&self) {
+    /// the reaper, run `shutdown` on idle instances (best effort, on the
+    /// plugin runtime) and drop them.
+    pub async fn unload(self: &Arc<Self>) {
         if self.unloaded.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -793,16 +815,20 @@ impl Plugin {
         self.sem.close();
         let idle: Vec<Idle> =
             std::mem::take(&mut *self.idle.lock().unwrap_or_else(|e| e.into_inner()));
-        for Idle { mut inst, .. } in idle {
-            let deadline = Instant::now() + SHUTDOWN_DEADLINE;
-            let info = self.call_info("shutdown".into(), deadline, None);
-            inst.store.data_mut().begin(info, CancelToken::new());
-            inst.store.set_epoch_deadline(1);
-            let f = inst.shutdown;
-            let fut = f.call_async(&mut inst.store, ());
-            let _ = tokio::time::timeout(SHUTDOWN_DEADLINE, fut).await;
-            self.discard(inst);
-        }
+        let me = self.clone();
+        let join = self.rt.spawn(async move {
+            for Idle { mut inst, .. } in idle {
+                let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+                let info = me.call_info("shutdown".into(), deadline, None);
+                inst.store.data_mut().begin(info, CancelToken::new());
+                inst.store.set_epoch_deadline(1);
+                let f = inst.shutdown;
+                let fut = f.call_async(&mut inst.store, ());
+                let _ = tokio::time::timeout(SHUTDOWN_DEADLINE, fut).await;
+                me.discard(inst);
+            }
+        });
+        let _ = join.await;
     }
 }
 

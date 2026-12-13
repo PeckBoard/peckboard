@@ -232,11 +232,22 @@ impl Guard {
             Import::SshProbe | Import::SshExec | Import::SshReadFile | Import::SshWriteFile => {
                 let v = parse(&input);
                 let host = str_field(&v, "host").unwrap_or("");
-                let port = v
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .unwrap_or(22);
+                // A `port` that is present but not a valid port number is
+                // refused: checking it as 22 could approve a different port
+                // than the host operation later parses.
+                let port = match v.get("port") {
+                    None | Some(Value::Null) => 22,
+                    Some(p) => match p.as_u64().and_then(|p| u16::try_from(p).ok()) {
+                        Some(p) if p != 0 => p,
+                        _ => {
+                            return self.deny(
+                                call,
+                                import,
+                                format!("ssh port {p} is not a valid port number"),
+                            );
+                        }
+                    },
+                };
                 if host.is_empty() || !self.ssh_hosts.iter().any(|p| p.matches(host, port)) {
                     return self.deny(
                         call,
