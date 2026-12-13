@@ -11,9 +11,11 @@
 //! [`CallInfo::context`](peckboard_plugin_runtime::CallInfo), and the scoped
 //! operations re-derive the caller's session / project / folder from it.
 //!
-//! The host operations are synchronous (blocking DB calls, their own
-//! threads for HTTP / SSH / models), so every method runs its operation
-//! through `spawn_blocking`; A6 makes the long ones cancellable.
+//! The short host operations are synchronous (blocking DB calls), so they
+//! run through `spawn_blocking`. The long ones are async and cancellable
+//! from the call's token: programs (`exec`, `exec-any`, process group
+//! killed), `http-request` (request aborted) and the four SSH operations
+//! (channel closed).
 //!
 //! **Invariant: no host operation synchronously dispatches a hook into
 //! plugins.** Everything that reaches back into the app goes through
@@ -27,16 +29,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 
 use peckboard_plugin_runtime::manifest::{Capability, Grant};
-use peckboard_plugin_runtime::{HostApi, HostCx, HostFuture};
+use peckboard_plugin_runtime::paths::PathGrant;
+use peckboard_plugin_runtime::{CancelToken, HostApi, HostCx, HostFuture, HostResult};
 use serde::{Deserialize, Serialize};
 
 use super::cards::{create_card_impl, list_cards_impl, update_card_impl};
-use super::exec::{exec_impl, mask_console_envelope, mask_full_envelope};
+use super::exec::{mask_console_envelope, mask_full_envelope};
 use super::files::{
     list_project_files_impl, read_file_base64_impl, read_file_impl, write_file_impl,
 };
-use super::http::{HTTP_REQUEST_MAX_TIMEOUT_SECS, http_request_impl};
+use super::http::http_request_plugin;
 use super::models::list_models_impl;
+use super::paths::{list_path_impl, read_path_impl, write_path_impl};
+use super::plugin_exec::ExecCall;
 use super::projects::{list_folders_impl, list_projects_impl};
 use super::questions::{
     answer_question_impl, ask_user_impl, get_answer_impl, session_questions_impl,
@@ -195,6 +200,10 @@ pub(crate) struct ServerHost {
     plugin_id: String,
     data_dir: PathBuf,
     grant: Arc<Grant>,
+    /// The manifest's `exec.env` names.
+    exec_env: Arc<Vec<String>>,
+    /// The granted path prefixes, resolved like the guard resolves them.
+    paths: Arc<Vec<PathGrant>>,
     live: LiveSlot,
     registry: ProviderRegistrySlot,
 }
@@ -205,17 +214,70 @@ impl ServerHost {
         plugin_id: &str,
         data_dir: PathBuf,
         grant: Grant,
+        exec_env: Vec<String>,
         live: LiveSlot,
         registry: ProviderRegistrySlot,
     ) -> ServerHost {
+        let paths = peckboard_plugin_runtime::paths::resolve_grants(&grant.paths);
         ServerHost {
             db,
             plugin_id: plugin_id.to_string(),
             data_dir,
             grant: Arc::new(grant),
+            exec_env: Arc::new(exec_env),
+            paths: Arc::new(paths),
             live,
             registry,
         }
+    }
+
+    /// Run a program under the plugin exec profile (async, cancellable).
+    fn run_program<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
+        let call = ExecCall {
+            db: self.db.clone(),
+            data_dir: self.data_dir.clone(),
+            plugin_id: self.plugin_id.clone(),
+            call_id: cx.call.call_id,
+            grant: self.grant.clone(),
+            declared_env: self.exec_env.clone(),
+            caller: Caller::from_cx(cx).effective(&self.grant),
+        };
+        let cancel = cx.cancel.clone();
+        Box::pin(async move { Ok(super::plugin_exec::run(call, input, cancel).await) })
+    }
+
+    /// A granted-path operation, on a blocking thread.
+    fn path_op<'a>(&'a self, input: String, f: fn(&[PathGrant], &str) -> String) -> HostFuture<'a> {
+        let paths = self.paths.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || f(&paths, &input))
+                .await
+                .map_err(|e| format!("host operation failed: {e}"))
+        })
+    }
+
+    /// The cancellation token of an SSH operation and its fixed inputs.
+    fn ssh_args(&self, cx: &HostCx) -> (Db, PathBuf, bool, Option<CancelToken>) {
+        (
+            self.db.clone(),
+            self.data_dir.clone(),
+            self.grant.has(Capability::SshKeys),
+            Some(cx.cancel.clone()),
+        )
+    }
+
+    /// Mask secrets in an SSH reply (blocking DB read).
+    async fn masked(&self, out: String, full: bool) -> HostResult {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            if full {
+                mask_full_envelope(&db, out)
+            } else {
+                mask_console_envelope(&db, out)
+            }
+        })
+        .await
+        .map_err(|e| format!("host operation failed: {e}"))
     }
 
     fn live(&self) -> Option<Arc<dyn LiveHost>> {
@@ -326,23 +388,36 @@ impl HostApi for ServerHost {
         })
     }
 
-    // ── http (target checked and pinned by the guard; A6 connects to it) ──
+    // ── http (target checked and resolved by the guard; connects only to it) ──
     fn http_request<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.blocking(cx, move |_| {
-            http_request_impl(&input, HTTP_REQUEST_MAX_TIMEOUT_SECS)
+        Box::pin(async move {
+            Ok(http_request_plugin(
+                &input,
+                cx.http.as_ref(),
+                cx.http_permit.as_ref(),
+                &cx.cancel,
+            )
+            .await)
         })
     }
 
-    // ── exec ──
+    // ── exec (program name checked by the guard; plugin exec profile) ──
     fn exec<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.scoped(cx, "exec", move |op, inv| {
-            exec_impl(&op.db, &input, inv, true, Some(&op.data_dir))
-        })
+        self.run_program(cx, input)
     }
     fn exec_any<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.scoped(cx, "exec-any", move |op, inv| {
-            exec_impl(&op.db, &input, inv, false, Some(&op.data_dir))
-        })
+        self.run_program(cx, input)
+    }
+
+    // ── paths (resolved and checked against the grant by the guard) ──
+    fn read_path<'a>(&'a self, _cx: &'a HostCx, input: String) -> HostFuture<'a> {
+        self.path_op(input, read_path_impl)
+    }
+    fn write_path<'a>(&'a self, _cx: &'a HostCx, input: String) -> HostFuture<'a> {
+        self.path_op(input, write_path_impl)
+    }
+    fn list_path<'a>(&'a self, _cx: &'a HostCx, input: String) -> HostFuture<'a> {
+        self.path_op(input, list_path_impl)
     }
 
     // ── files ──
@@ -368,32 +443,33 @@ impl HostApi for ServerHost {
     }
 
     // ── ssh (host patterns and vault-key use checked by the guard) ──
+    // ── ssh (host patterns and vault-key use checked by the guard) ──
     fn ssh_probe<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.blocking(cx, move |op| {
-            let keys = op.grant.has(Capability::SshKeys);
-            crate::plugin::ssh::probe_impl(&op.db, &op.data_dir, keys, &input)
-        })
+        let (db, dir, keys, cancel) = self.ssh_args(cx);
+        Box::pin(
+            async move { Ok(crate::plugin::ssh::probe_op(db, dir, keys, input, cancel).await) },
+        )
     }
     fn ssh_exec<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.blocking(cx, move |op| {
-            let keys = op.grant.has(Capability::SshKeys);
+        let (db, dir, keys, cancel) = self.ssh_args(cx);
+        Box::pin(async move {
+            let out = crate::plugin::ssh::exec_op(db, dir, keys, input, cancel).await;
             // Remote console output gets the same secret masking as a local
             // program: a remote command can echo a secret back.
-            let out = crate::plugin::ssh::exec_impl(&op.db, &op.data_dir, keys, &input);
-            mask_console_envelope(&op.db, out)
+            self.masked(out, false).await
         })
     }
     fn ssh_read_file<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.blocking(cx, move |op| {
-            let keys = op.grant.has(Capability::SshKeys);
-            let out = crate::plugin::ssh::read_file_impl(&op.db, &op.data_dir, keys, &input);
-            mask_full_envelope(&op.db, out)
+        let (db, dir, keys, cancel) = self.ssh_args(cx);
+        Box::pin(async move {
+            let out = crate::plugin::ssh::read_file_op(db, dir, keys, input, cancel).await;
+            self.masked(out, true).await
         })
     }
     fn ssh_write_file<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
-        self.blocking(cx, move |op| {
-            let keys = op.grant.has(Capability::SshKeys);
-            crate::plugin::ssh::write_file_impl(&op.db, &op.data_dir, keys, &input)
+        let (db, dir, keys, cancel) = self.ssh_args(cx);
+        Box::pin(async move {
+            Ok(crate::plugin::ssh::write_file_op(db, dir, keys, input, cancel).await)
         })
     }
     fn ssh_key_list<'a>(&'a self, cx: &'a HostCx, _input: String) -> HostFuture<'a> {

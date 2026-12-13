@@ -143,6 +143,58 @@ pub fn plan(inputs: &PolicyInputs, children: &dyn Fn(&Path) -> Vec<PathBuf>) -> 
     rules
 }
 
+/// Plan an **allow-list** rule set (the plugin exec profile): only `roots`
+/// are accessible, each with its access. A denied path under a root is
+/// carved out the same way [`plan`] carves it out of `/` (ancestors
+/// [`Access::ListOnly`], siblings the root's access, symlinks no rule). A
+/// root that itself lies inside a denied tree is an explicit exception and
+/// is granted as is; the caller decides which roots may be exceptions.
+/// Missing roots and denied paths are dropped.
+pub fn plan_allow(
+    roots: &[(PathBuf, Access)],
+    denied: &[PathBuf],
+    children: &dyn Fn(&Path) -> Vec<PathBuf>,
+) -> Vec<Rule> {
+    let denied: Vec<PathBuf> = denied.iter().filter_map(|p| canon(p)).collect();
+    let mut rules = Vec::new();
+    for (root, access) in roots {
+        let Some(root) = canon(root) else {
+            continue;
+        };
+        // Denied trees that contain the root do not apply to it (exception);
+        // denied paths strictly inside it are carved.
+        let inside: Vec<&PathBuf> = denied
+            .iter()
+            .filter(|d| **d != root && d.starts_with(&root))
+            .collect();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            if inside.iter().any(|d| dir.starts_with(d)) {
+                continue;
+            }
+            if !inside.iter().any(|d| d.starts_with(&dir)) {
+                rules.push(Rule {
+                    path: dir,
+                    access: *access,
+                });
+                continue;
+            }
+            rules.push(Rule {
+                path: dir.clone(),
+                access: Access::ListOnly,
+            });
+            for child in children(&dir) {
+                match std::fs::symlink_metadata(&child) {
+                    Ok(md) if md.file_type().is_symlink() => continue,
+                    Ok(_) => stack.push(child),
+                    Err(_) => continue,
+                }
+            }
+        }
+    }
+    rules
+}
+
 /// Real directory listing for [`plan`]. Unreadable directories list empty,
 /// so their children stay inaccessible.
 pub fn read_children(dir: &Path) -> Vec<PathBuf> {
@@ -253,5 +305,39 @@ mod tests {
             access_of(&rules, &bin.join("other-tool")),
             vec![Access::ReadWrite]
         );
+    }
+
+    #[test]
+    fn allow_list_grants_only_its_roots_and_carves_denied_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let data = home.join(".peckboard");
+        let call_tmp = data.join("plugin-exec/tmp/c1");
+        let ssh = home.join(".ssh");
+        let docs = home.join("docs");
+        let elsewhere = root.join("elsewhere");
+        for d in [&call_tmp, &ssh, &docs, &elsewhere] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&ssh, home.join("keys")).unwrap();
+
+        let roots = vec![
+            (home.clone(), Access::ReadOnly),
+            (call_tmp.clone(), Access::ReadWrite),
+        ];
+        let rules = plan_allow(&roots, &[data.clone(), ssh.clone()], &read_children);
+
+        // Nothing outside the roots, not even `/`.
+        assert!(access_of(&rules, Path::new("/")).is_empty());
+        assert!(access_of(&rules, &elsewhere).is_empty());
+        // The readable root is carved around the denied paths.
+        assert_eq!(access_of(&rules, &home), vec![Access::ListOnly]);
+        assert_eq!(access_of(&rules, &docs), vec![Access::ReadOnly]);
+        assert!(access_of(&rules, &ssh).is_empty());
+        assert!(access_of(&rules, &data).is_empty());
+        assert!(access_of(&rules, &home.join("keys")).is_empty());
+        // A root inside a denied tree is an explicit exception.
+        assert_eq!(access_of(&rules, &call_tmp), vec![Access::ReadWrite]);
     }
 }

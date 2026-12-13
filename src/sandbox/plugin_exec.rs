@@ -1,0 +1,499 @@
+//! The **plugin exec profile**: how a program run by a WebAssembly plugin
+//! (`exec` / `exec-any`) is confined.
+//!
+//! Stricter than the agent sandbox (`super`), which starts from "everything
+//! readable except the data dir": this profile is an allow-list.
+//!
+//! - **Environment** cleared to a base set (`PATH`, `HOME`, locale, `TZ`,
+//!   `USER` / `LOGNAME`, `TERM=dumb`) plus what the caller passes (the
+//!   plugin's declared names; the user's custom variables only with
+//!   capability `exec-user-env`). `HOME` is the call's temp directory
+//!   unless the home directory is readable (`exec-home-read`).
+//! - **Temp directory** private to the call (`<data>/plugin-exec/tmp/…`,
+//!   created and removed by the caller), set as `TMPDIR` / `TMP` / `TEMP`.
+//! - **Writes** only to that directory, the caller's folder and granted
+//!   write paths (plus existing device nodes under `/dev`).
+//! - **Reads** only from system locations ([`SYSTEM_READ_DIRS`]), the
+//!   program's own executable, the caller's folder and granted paths; the
+//!   whole home directory only with `exec-home-read` (and even then not
+//!   `~/.ssh` or Peckboard's own config unless a path grant names them).
+//!   The data dir is never reachable except the call's temp directory.
+//! - **Network** without `exec-network`: TCP (Landlock ABI 4), UDP
+//!   (ABI 10), path-named Unix sockets outside the writable locations
+//!   (ABI 9) and abstract Unix sockets created outside the domain (ABI 6)
+//!   are denied.
+//! - **Signals** to processes outside the domain refused (ABI 6).
+//!
+//! Each [`Part`] needs a Landlock ABI; [`enforcement`] says which parts the
+//! running kernel enforces (the grants API shows the others as "not
+//! enforced on this system"). Where no sandbox exists at all (not Linux,
+//! or Landlock unavailable) [`command`] refuses unless the operator allowed
+//! the plugin to run programs unsandboxed. The agent sandbox's mode setting
+//! does not apply here: plugin programs are confined whenever the kernel
+//! can do it.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use super::policy::{self, Access, Rule};
+
+/// Env var set on every plugin program naming its confinement
+/// (`landlock` or `unsandboxed`).
+pub const SANDBOX_ENV: &str = "PECKBOARD_PLUGIN_SANDBOX";
+
+/// Read-only system locations of the profile.
+pub const SYSTEM_READ_DIRS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc",
+    "/opt",
+    "/nix",
+    "/snap",
+    "/proc",
+    "/sys",
+    "/run/systemd/resolve",
+];
+
+/// `PATH` when the server has none.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Names the base environment copies from the server's when set.
+const PASS_THROUGH_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME"];
+
+/// Names only the profile sets; caller-supplied values are ignored.
+const RESERVED_ENV: &[&str] = &["TMPDIR", "TMP", "TEMP", SANDBOX_ENV];
+
+/// One enforcement part of the profile, each needing a Landlock ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Part {
+    /// Reads and writes limited to the profile's locations.
+    Files,
+    /// Truncating files outside the writable locations.
+    FileTruncate,
+    /// Signals to processes outside the program's own domain.
+    Signals,
+    /// Outbound and listening TCP.
+    Tcp,
+    /// Abstract Unix sockets created outside the domain.
+    AbstractUnixSockets,
+    /// Path-named Unix sockets outside the writable locations.
+    PathUnixSockets,
+    /// UDP sends and binds.
+    Udp,
+}
+
+impl Part {
+    /// Every part.
+    pub const ALL: [Part; 7] = [
+        Part::Files,
+        Part::FileTruncate,
+        Part::Signals,
+        Part::Tcp,
+        Part::AbstractUnixSockets,
+        Part::PathUnixSockets,
+        Part::Udp,
+    ];
+
+    /// The Landlock ABI that enforces this part (kernel documentation,
+    /// `Documentation/userspace-api/landlock.rst`).
+    pub fn min_abi(self) -> i32 {
+        match self {
+            Part::Files => 1,
+            Part::FileTruncate => 3,
+            Part::Tcp => 4,
+            Part::Signals | Part::AbstractUnixSockets => 6,
+            Part::PathUnixSockets => 9,
+            Part::Udp => 10,
+        }
+    }
+
+    /// Whether the part is lifted by capability `exec-network`.
+    pub fn is_network(self) -> bool {
+        matches!(
+            self,
+            Part::Tcp | Part::Udp | Part::AbstractUnixSockets | Part::PathUnixSockets
+        )
+    }
+
+    /// Plain words for consent.
+    pub fn description(self) -> &'static str {
+        match self {
+            Part::Files => {
+                "programs read and write only system files, the caller's folder, granted paths and their own temp directory"
+            }
+            Part::FileTruncate => "programs cannot truncate files they may only read",
+            Part::Signals => "programs cannot signal processes outside their sandbox",
+            Part::Tcp => "programs cannot open TCP connections",
+            Part::AbstractUnixSockets => {
+                "programs cannot connect to abstract Unix sockets of other processes"
+            }
+            Part::PathUnixSockets => {
+                "programs cannot connect to Unix sockets outside their writable locations"
+            }
+            Part::Udp => "programs cannot send UDP datagrams",
+        }
+    }
+}
+
+/// Whether one part is enforced on this system.
+#[derive(Clone, Debug, Serialize)]
+pub struct PartStatus {
+    pub part: Part,
+    pub enforced: bool,
+    pub min_abi: i32,
+    pub description: &'static str,
+}
+
+/// What this system enforces for plugin programs.
+#[derive(Clone, Debug, Serialize)]
+pub struct Enforcement {
+    /// An OS sandbox exists for plugin programs. `false`: programs are
+    /// refused unless the operator allows a plugin to run them unsandboxed.
+    pub sandbox: bool,
+    pub platform: &'static str,
+    /// Landlock ABI (0 = unavailable).
+    pub abi: i32,
+    pub parts: Vec<PartStatus>,
+}
+
+impl Enforcement {
+    /// The parts this system does not enforce.
+    pub fn not_enforced(&self) -> Vec<Part> {
+        self.parts
+            .iter()
+            .filter(|p| !p.enforced)
+            .map(|p| p.part)
+            .collect()
+    }
+
+    /// The parts not enforced for a plugin with (`true`) or without
+    /// capability `exec-network`: network parts do not apply when the
+    /// network is granted.
+    pub fn not_enforced_for(&self, network_granted: bool) -> Vec<Part> {
+        self.not_enforced()
+            .into_iter()
+            .filter(|p| !(network_granted && p.is_network()))
+            .collect()
+    }
+}
+
+/// What the running system enforces for plugin programs, part by part.
+/// The grants API reports the parts it does not enforce as "not enforced
+/// on this system".
+pub fn enforcement() -> Enforcement {
+    enforcement_for_abi(super::abi())
+}
+
+/// [`enforcement`] for a given Landlock ABI (tests, documentation).
+pub fn enforcement_for_abi(abi: i32) -> Enforcement {
+    Enforcement {
+        sandbox: abi >= 1,
+        platform: std::env::consts::OS,
+        abi,
+        parts: Part::ALL
+            .iter()
+            .map(|&part| PartStatus {
+                part,
+                enforced: abi >= part.min_abi(),
+                min_abi: part.min_abi(),
+                description: part.description(),
+            })
+            .collect(),
+    }
+}
+
+/// How a program was confined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Confinement {
+    Landlock,
+    Unsandboxed,
+}
+
+impl Confinement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confinement::Landlock => "landlock",
+            Confinement::Unsandboxed => "unsandboxed",
+        }
+    }
+}
+
+/// One program run's profile inputs.
+#[derive(Clone, Debug, Default)]
+pub struct ExecProfile {
+    /// The server's data dir: never reachable except [`Self::tmp_dir`].
+    pub data_dir: PathBuf,
+    /// The call's private temp directory (exists; created by the caller).
+    pub tmp_dir: PathBuf,
+    /// The caller's folder (writable), if the call has one.
+    pub folder: Option<PathBuf>,
+    /// Granted read paths.
+    pub read_paths: Vec<PathBuf>,
+    /// Granted write paths (readable too: Landlock writes need the file
+    /// to be opened, and a write-only grant would break most programs).
+    pub write_paths: Vec<PathBuf>,
+    /// Capability `exec-home-read`.
+    pub home_read: bool,
+    /// Capability `exec-network`.
+    pub network: bool,
+}
+
+fn canon(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
+}
+
+/// The profile's Landlock rules for running `executable`.
+pub fn plan_rules(profile: &ExecProfile, executable: Option<&Path>) -> Vec<Rule> {
+    let home = super::home_dir();
+    let mut roots: Vec<(PathBuf, Access)> = SYSTEM_READ_DIRS
+        .iter()
+        .map(|d| (PathBuf::from(d), Access::ReadOnly))
+        .collect();
+    if profile.home_read
+        && let Some(h) = &home
+    {
+        roots.push((h.clone(), Access::ReadOnly));
+    }
+    roots.extend(
+        profile
+            .read_paths
+            .iter()
+            .map(|p| (p.clone(), Access::ReadOnly)),
+    );
+    if let Some(f) = &profile.folder {
+        roots.push((f.clone(), Access::ReadWrite));
+    }
+    roots.extend(
+        profile
+            .write_paths
+            .iter()
+            .map(|p| (p.clone(), Access::ReadWrite)),
+    );
+    roots.push((profile.tmp_dir.clone(), Access::ReadWrite));
+    if let Some(exe) = executable {
+        roots.push((exe.to_path_buf(), Access::ReadOnly));
+    }
+    roots.push((PathBuf::from("/dev"), Access::Devices));
+
+    // Nothing inside the data dir except the call's temp directory, however
+    // a root got there (a folder, a granted path).
+    let data = canon(&profile.data_dir);
+    let tmp = canon(&profile.tmp_dir);
+    roots.retain(|(p, _)| match canon(p) {
+        Some(c) => {
+            !data.as_ref().is_some_and(|d| c.starts_with(d))
+                || tmp.as_ref().is_some_and(|t| c.starts_with(t))
+        }
+        None => false,
+    });
+
+    let mut denied = vec![profile.data_dir.clone()];
+    if let Some(h) = &home {
+        denied.extend(super::HOME_DENIED.iter().map(|d| h.join(d)));
+        denied.push(h.join(".ssh"));
+    }
+    // The server binary is never writable.
+    if let Some(exe) = std::env::current_exe().ok().and_then(|e| canon(&e)) {
+        let under_rw = roots
+            .iter()
+            .any(|(r, a)| *a == Access::ReadWrite && canon(r).is_some_and(|r| exe.starts_with(r)));
+        if under_rw {
+            denied.push(exe.clone());
+            roots.push((exe, Access::ReadOnly));
+        }
+    }
+    policy::plan_allow(&roots, &denied, &policy::read_children)
+}
+
+/// Find `program` (a bare name) on `path_var`.
+pub fn resolve_program(program: &str, path_var: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(program))
+        .find(|c| is_executable(c))
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// The base environment for `profile`.
+pub fn base_env(profile: &ExecProfile) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let path = std::env::var("PATH")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| DEFAULT_PATH.to_string());
+    env.push(("PATH".to_string(), path));
+    let tmp = profile.tmp_dir.to_string_lossy().into_owned();
+    let home = match (profile.home_read, super::home_dir()) {
+        (true, Some(h)) => h.to_string_lossy().into_owned(),
+        _ => tmp.clone(),
+    };
+    env.push(("HOME".to_string(), home));
+    for k in ["TMPDIR", "TMP", "TEMP"] {
+        env.push((k.to_string(), tmp.clone()));
+    }
+    for k in PASS_THROUGH_ENV {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.to_string(), v));
+        }
+    }
+    env.push(("TERM".to_string(), "dumb".to_string()));
+    env
+}
+
+/// Build the command for `program` (a bare name, found on the base `PATH`)
+/// under `profile`, with `extra_env` layered over the base environment
+/// (reserved names ignored). Refused where no sandbox exists unless
+/// `allow_unsandboxed`. The caller adds arguments, cwd, stdio and the
+/// process group.
+pub fn command(
+    program: &str,
+    profile: &ExecProfile,
+    extra_env: &[(String, String)],
+    allow_unsandboxed: bool,
+) -> Result<(tokio::process::Command, Confinement), String> {
+    let mut env = base_env(profile);
+    for (k, v) in extra_env {
+        if RESERVED_ENV.contains(&k.as_str()) {
+            continue;
+        }
+        env.retain(|(name, _)| name != k);
+        env.push((k.clone(), v.clone()));
+    }
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let exe = resolve_program(program, OsStr::new(&path_var))
+        .ok_or_else(|| format!("program '{program}' was not found on PATH"))?;
+
+    let confinement = if super::abi() >= 1 {
+        Confinement::Landlock
+    } else if allow_unsandboxed {
+        Confinement::Unsandboxed
+    } else {
+        return Err(format!(
+            "running programs is refused: this system has no sandbox for plugin programs \
+             ({} without Landlock); the operator can allow this plugin to run programs \
+             unsandboxed (full access)",
+            std::env::consts::OS
+        ));
+    };
+
+    // The one sanctioned constructor for plugin programs: the profile is
+    // applied right here.
+    #[allow(clippy::disallowed_methods)]
+    let mut cmd = std::process::Command::new(&exe);
+    crate::provider::turn::reset_child_signals_std(&mut cmd);
+    cmd.env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .env(SANDBOX_ENV, confinement.as_str());
+
+    #[cfg(target_os = "linux")]
+    if confinement == Confinement::Landlock {
+        use std::os::unix::process::CommandExt;
+        let rules = plan_rules(profile, Some(&exe));
+        let extra = super::linux::Extra {
+            deny_network: !profile.network,
+        };
+        let fd = super::linux::build_ruleset_ext(&rules, extra)
+            .map_err(|e| format!("the plugin program sandbox could not be built: {e}"))?;
+        let fd = std::sync::Arc::new(fd);
+        // SAFETY: the closure only makes async-signal-safe syscalls (prctl,
+        // landlock_restrict_self); the fd stays open because the Arc lives
+        // in the closure, which the Command owns until spawn.
+        unsafe {
+            cmd.pre_exec(move || {
+                use std::os::fd::AsRawFd;
+                super::linux::restrict_self(fd.as_raw_fd())
+            });
+        }
+    }
+    Ok((tokio::process::Command::from(cmd), confinement))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_follow_the_kernel_abi() {
+        let e = enforcement_for_abi(8);
+        assert!(e.sandbox);
+        assert_eq!(
+            e.not_enforced(),
+            vec![Part::PathUnixSockets, Part::Udp],
+            "ABI 8 lacks path-named Unix socket (9) and UDP (10) rules"
+        );
+        assert!(e.not_enforced_for(true).is_empty());
+        let none = enforcement_for_abi(0);
+        assert!(!none.sandbox);
+        assert_eq!(none.not_enforced().len(), Part::ALL.len());
+        assert!(enforcement_for_abi(10).not_enforced().is_empty());
+        assert_eq!(enforcement_for_abi(4).not_enforced_for(false).len(), 4);
+    }
+
+    #[test]
+    fn rules_never_reach_into_the_data_dir_except_the_call_temp_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let data = root.join("data");
+        let call_tmp = data.join("plugin-exec/tmp/p-1-1");
+        let folder = root.join("project");
+        let sneaky = data.join("plugins");
+        for d in [&call_tmp, &folder, &sneaky] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let profile = ExecProfile {
+            data_dir: data.clone(),
+            tmp_dir: call_tmp.clone(),
+            folder: Some(folder.clone()),
+            read_paths: vec![sneaky.clone(), root.clone()],
+            write_paths: vec![],
+            home_read: false,
+            network: false,
+        };
+        let rules = plan_rules(&profile, None);
+        let has = |p: &Path, a: Access| rules.iter().any(|r| r.path == p && r.access == a);
+        assert!(has(&call_tmp, Access::ReadWrite));
+        assert!(has(&folder, Access::ReadWrite));
+        assert!(rules.iter().all(|r| r.path != data && r.path != sneaky));
+        // The granted `root` contains the data dir: carved, not granted.
+        assert!(has(&root, Access::ListOnly));
+        assert!(rules.iter().all(|r| r.path != Path::new("/")));
+    }
+
+    #[test]
+    fn base_env_points_temp_and_home_at_the_call_directory() {
+        let profile = ExecProfile {
+            tmp_dir: PathBuf::from("/x/tmp"),
+            ..Default::default()
+        };
+        let env = base_env(&profile);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("TMPDIR"), Some("/x/tmp"));
+        assert_eq!(get("TMP"), Some("/x/tmp"));
+        assert_eq!(get("TEMP"), Some("/x/tmp"));
+        assert_eq!(get("HOME"), Some("/x/tmp"));
+        assert!(get("PATH").is_some());
+    }
+}

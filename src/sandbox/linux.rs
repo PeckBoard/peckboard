@@ -31,12 +31,34 @@ const FS_MAKE_BLOCK: u64 = 1 << 11;
 const FS_MAKE_SYM: u64 = 1 << 12;
 const FS_REFER: u64 = 1 << 13; // ABI 2
 const FS_TRUNCATE: u64 = 1 << 14; // ABI 3
+/// Look up (connect / send to) a path-named Unix socket. ABI 9.
+const FS_RESOLVE_UNIX: u64 = 1 << 16;
 
 /// Rights that can be granted on a non-directory. Anything else on a file
 /// rule is `EINVAL`.
 const FILE_RIGHTS: u64 = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE;
 
-const SCOPE_SIGNAL: u64 = 1 << 1; // ABI 6
+// Network rights (`handled_access_net`). TCP: ABI 4; UDP: ABI 10.
+const NET_BIND_TCP: u64 = 1 << 0;
+const NET_CONNECT_TCP: u64 = 1 << 1;
+const NET_BIND_UDP: u64 = 1 << 2;
+const NET_CONNECT_SEND_UDP: u64 = 1 << 3;
+
+// Scopes. Both ABI 6.
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const SCOPE_SIGNAL: u64 = 1 << 1;
+
+/// Restrictions beyond the filesystem rules. The default is what the agent
+/// sandbox has always applied: filesystem rules plus signal scoping.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extra {
+    /// Deny outbound network: TCP bind / connect (ABI 4), UDP bind / send
+    /// (ABI 10), abstract Unix sockets created outside the domain (ABI 6)
+    /// and path-named Unix sockets outside the writable rules (ABI 9).
+    /// Parts the running kernel does not know are left out silently; the
+    /// caller reports them (see `super::plugin_exec::Part`).
+    pub deny_network: bool,
+}
 
 #[repr(C)]
 struct RulesetAttr {
@@ -105,17 +127,40 @@ fn rights(access: Access, handled: u64) -> u64 {
 /// Build a Landlock ruleset fd from planned rules. Paths that vanished or
 /// cannot be opened are skipped (they simply stay inaccessible).
 pub fn build_ruleset(rules: &[Rule]) -> io::Result<OwnedFd> {
+    build_ruleset_ext(rules, Extra::default())
+}
+
+/// [`build_ruleset`] with the extra restrictions of `extra`, each applied
+/// only where the kernel's ABI has it.
+pub fn build_ruleset_ext(rules: &[Rule], extra: Extra) -> io::Result<OwnedFd> {
     let abi = abi();
     if abi < 1 {
         return Err(io::Error::other("Landlock is not available on this kernel"));
     }
-    let handled = handled_fs(abi);
+    let mut handled = handled_fs(abi);
+    let mut net = 0;
+    let mut scoped = if abi >= 6 { SCOPE_SIGNAL } else { 0 };
+    if extra.deny_network {
+        if abi >= 4 {
+            net |= NET_BIND_TCP | NET_CONNECT_TCP;
+        }
+        if abi >= 10 {
+            net |= NET_BIND_UDP | NET_CONNECT_SEND_UDP;
+        }
+        if abi >= 6 {
+            scoped |= SCOPE_ABSTRACT_UNIX_SOCKET;
+        }
+        // Granted with `Access::ReadWrite` (which is "everything handled"),
+        // so sockets stay reachable inside the writable rules only.
+        if abi >= 9 {
+            handled |= FS_RESOLVE_UNIX;
+        }
+    }
     let attr = RulesetAttr {
         handled_access_fs: handled,
-        handled_access_net: 0,
-        scoped: if abi >= 6 { SCOPE_SIGNAL } else { 0 },
+        handled_access_net: net,
+        scoped,
     };
-    // SAFETY: attr is a valid, fully initialised struct of the given size;
     // older kernels accept the larger size because the trailing fields they
     // don't know are zero.
     let fd = unsafe {

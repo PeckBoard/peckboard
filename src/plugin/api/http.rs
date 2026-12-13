@@ -326,3 +326,107 @@ pub(crate) fn http_request_impl(input: &str, max_timeout_secs: u64) -> String {
         Err(e) => error_json(e),
     }
 }
+
+/// `http-request` for a WebAssembly plugin: async and cancellable. The
+/// capability guard has checked the URL against the plugin's network grant
+/// and resolved it; `target` carries that URL and its checked addresses,
+/// and the request connects **only** to them (no second DNS lookup). Like
+/// [`http_request_impl`], redirects are returned verbatim: a plugin that
+/// follows one makes a new `http-request`, which the guard checks again.
+/// Every buffered body chunk is reserved on `permit` (the plugin's HTTP
+/// broker budget) before it is kept. When `cancel` fires the request is
+/// dropped, which aborts the connection; dropping the future does the same.
+pub(crate) async fn http_request_plugin(
+    input: &str,
+    target: Option<&peckboard_plugin_runtime::network::Target>,
+    permit: Option<&peckboard_plugin_runtime::broker::HttpPermit>,
+    cancel: &peckboard_plugin_runtime::CancelToken,
+) -> String {
+    let Some(target) = target else {
+        return error_json("no checked target for this request");
+    };
+    let req: HttpRequestRequest = match serde_json::from_str(input) {
+        Ok(r) => r,
+        Err(e) => return error_json(format!("invalid request: {e}")),
+    };
+    let method = req.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let method = match method.as_str() {
+        "GET" => reqwest::Method::GET,
+        "HEAD" => reqwest::Method::HEAD,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        other => return error_json(format!("method '{other}' is not permitted")),
+    };
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(HTTP_REQUEST_DEFAULT_TIMEOUT_SECS)
+        .clamp(1, HTTP_REQUEST_MAX_TIMEOUT_SECS);
+    let exchange = async {
+        let client = crate::http_client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(timeout_secs))
+            .user_agent("Peckboard-plugin/0.1")
+            .resolve_to_addrs(&target.host, &target.addrs)
+            .build()
+            .map_err(|e| format!("client: {e}"))?;
+        let mut rb = client.request(method, target.url.as_str());
+        for (k, v) in req.headers.iter().flatten() {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = req.body {
+            rb = rb.body(b);
+        }
+        let mut resp = rb
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let final_url = resp.url().to_string();
+        let mut headers = serde_json::Map::new();
+        for (k, v) in resp.headers().iter() {
+            if let Ok(s) = v.to_str() {
+                headers.insert(
+                    k.as_str().to_string(),
+                    serde_json::Value::String(s.to_string()),
+                );
+            }
+        }
+        let mut body: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("body read failed: {e}"))?
+        {
+            let room = HTTP_FETCH_MAX_BYTES.saturating_sub(body.len());
+            let keep = chunk.len().min(room);
+            if let Some(p) = permit {
+                p.reserve(keep).map_err(|e| e.to_string())?;
+            }
+            body.extend_from_slice(&chunk[..keep]);
+            if keep < chunk.len() {
+                truncated = true;
+                break;
+            }
+        }
+        Ok::<_, String>(serde_json::json!({
+            "status": status,
+            "headers": serde_json::Value::Object(headers),
+            "body": String::from_utf8_lossy(&body),
+            "truncated": truncated,
+            "final_url": final_url,
+        }))
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.as_tokio().cancelled() => {
+            error_json("cancelled: the plugin call ended; the request was aborted")
+        }
+        r = exchange => match r {
+            Ok(v) => v.to_string(),
+            Err(e) => error_json(e),
+        },
+    }
+}

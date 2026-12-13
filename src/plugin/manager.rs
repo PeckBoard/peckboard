@@ -495,11 +495,16 @@ impl PluginManager {
         let Some(db) = self.db.clone() else {
             return Err("this plugin manager cannot run plugins".into());
         };
+        // `exec.env`: the names a plugin's programs may receive.
+        let exec_env = read_manifest(&bytes)
+            .map(|m| m.exec.env)
+            .unwrap_or_default();
         let api = Arc::new(ServerHost::new(
             db,
             id,
             self.data_dir(),
             grant.clone(),
+            exec_env,
             self.live.clone(),
             self.provider_registry.clone(),
         ));

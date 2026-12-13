@@ -17,6 +17,8 @@ pub(crate) mod exec;
 pub(crate) mod files;
 pub(crate) mod http;
 pub(crate) mod models;
+pub(crate) mod paths;
+pub(crate) mod plugin_exec;
 pub(crate) mod projects;
 pub(crate) mod questions;
 pub(crate) mod server_host;

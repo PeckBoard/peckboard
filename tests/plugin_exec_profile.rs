@@ -1,0 +1,584 @@
+//! A6: the plugin exec profile, cancellable host operations and granted
+//! paths, end to end through `PluginManager` with the runtime crate's
+//! `echo` fixture (grants made with `PluginManager::grant`).
+//!
+//! Linux only. A part the kernel does not enforce (see
+//! `design/plugin-runtime/experiments/landlock-net.md` and
+//! `peckboard::sandbox::plugin_exec::enforcement`) is skipped with a
+//! printed notice; so is everything that needs `python3` when it is
+//! missing.
+
+#![cfg(target_os = "linux")]
+
+#[path = "common/echo_fixture.rs"]
+mod echo_fixture;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use peckboard::db::Db;
+use peckboard::db::models::{NewEnvVar, NewFolder};
+use peckboard::plugin::manager::{GrantDecision, PluginManager};
+use peckboard::sandbox::plugin_exec::{Part, enforcement};
+use peckboard_plugin_runtime::manifest::{
+    Capability, Grant, Manifest, PathMode, PathRequest, read_manifest,
+};
+use serde_json::{Value, json};
+
+struct Env {
+    plugins: Arc<PluginManager>,
+    data: PathBuf,
+    folder: PathBuf,
+    /// Outside every scope.
+    outside: PathBuf,
+    /// Granted with `paths` (read-write).
+    granted: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+const FOLDER_ID: &str = "a6-folder";
+
+/// A data dir, a folder row, the fixture installed with `edit` applied to
+/// its manifest and granted `Grant::full` narrowed by `narrow`. The
+/// manifest declares `PECK_DECLARED` in `exec.env` and asks for loopback
+/// HTTP to 127.0.0.1; the grant's paths are narrowed to `granted`.
+async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let data = root.join("data");
+    let folder = root.join("project");
+    let outside = root.join("outside");
+    let granted = root.join("granted");
+    for d in [&data, &folder, &outside, &granted] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(outside.join("secret"), "OUTSIDE-SECRET").unwrap();
+    std::fs::write(data.join("jwt_secret"), "DATA-SECRET").unwrap();
+    std::fs::write(granted.join("inside.txt"), "inside").unwrap();
+
+    let db = Db::in_memory().unwrap();
+    db.create_folder(NewFolder {
+        id: FOLDER_ID.into(),
+        name: "a6".into(),
+        path: folder.to_string_lossy().into_owned(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+    db.upsert_env_var(NewEnvVar {
+        id: "a6-env".into(),
+        name: "PECK_A6_USER".into(),
+        value: Some("user-visible".into()),
+        ciphertext: None,
+        nonce: None,
+        kdf_salt: None,
+        encrypted: false,
+        encrypted_by: None,
+        folder_id: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+
+    let plugins = Arc::new(PluginManager::new(&data, db));
+    let wasm = echo_fixture::echo_with(|m| {
+        m.exec.env = vec!["PECK_DECLARED".into()];
+        m.network.hosts.push("127.0.0.1".into());
+        edit(m);
+    });
+    let id = echo_fixture::install(&plugins, &wasm).await.name;
+    let mut grant = Grant::full(&read_manifest(&wasm).unwrap());
+    grant.paths = vec![PathRequest {
+        prefix: granted.to_string_lossy().into_owned(),
+        mode: PathMode::ReadWrite,
+    }];
+    narrow(&mut grant);
+    let info = plugins
+        .grant(&id, GrantDecision::Grant(Box::new(grant)))
+        .await
+        .expect("grant")
+        .expect("installed");
+    assert_eq!(info.status, "approved", "{info:?}");
+    Env {
+        plugins,
+        data,
+        folder,
+        outside,
+        granted,
+        _dir: dir,
+    }
+}
+
+fn no_network(g: &mut Grant) {
+    g.capabilities.remove(&Capability::ExecNetwork);
+    g.capabilities.remove(&Capability::ExecUserEnv);
+    g.capabilities.remove(&Capability::ExecHomeRead);
+}
+
+/// Call one import through the fixture's `echo` tool in the folder's scope.
+async fn call(env: &Env, iface: &str, func: &str, input: Value) -> anyhow::Result<Value> {
+    env.plugins
+        .invoke_mcp_tool(
+            "echo",
+            json!({ "op": "call", "iface": iface, "func": func, "input": input.to_string() }),
+            json!({ "folderId": FOLDER_ID }),
+        )
+        .await
+        .expect("fixture serves tool 'echo'")
+}
+
+async fn exec(env: &Env, command: &str, args: &[&str]) -> Value {
+    let r = call(
+        env,
+        "exec",
+        "exec-any",
+        json!({ "command": command, "args": args }),
+    )
+    .await
+    .expect("exec-any call");
+    assert!(r.get("error").is_none(), "exec failed: {r}");
+    r
+}
+
+fn sandbox_available() -> bool {
+    if enforcement().sandbox {
+        return true;
+    }
+    eprintln!("skipping: Landlock is unavailable on this kernel");
+    false
+}
+
+fn enforced(part: Part) -> bool {
+    if enforcement().not_enforced().contains(&part) {
+        eprintln!(
+            "skipping {part:?}: not enforced on this system (Landlock ABI {} < {})",
+            enforcement().abi,
+            part.min_abi()
+        );
+        return false;
+    }
+    true
+}
+
+fn have_python() -> bool {
+    // The test's own probe, not a plugin program.
+    #[allow(clippy::disallowed_methods)]
+    let ok = std::process::Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipping: python3 is not installed");
+    }
+    ok
+}
+
+/// Tries every network part; prints one `name=ok|denied:<errno>` line each.
+const NET_PROBE: &str = r#"
+import socket, sys
+tcp_port, udp_port, sock_path, abstract_name = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+def attempt(name, fn):
+    try:
+        fn()
+        print(name + "=ok")
+    except OSError as e:
+        print(name + "=denied:" + str(e.errno))
+def tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(3); s.connect(("127.0.0.1", tcp_port)); s.close()
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"a6", ("127.0.0.1", udp_port)); s.close()
+def path_socket():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3); s.connect(sock_path); s.close()
+def abstract_socket():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3); s.connect("\0" + abstract_name); s.close()
+attempt("tcp", tcp); attempt("udp", udp); attempt("unix_path", path_socket); attempt("unix_abstract", abstract_socket)
+"#;
+
+struct Listeners {
+    tcp: std::net::TcpListener,
+    udp: std::net::UdpSocket,
+    unix_path: PathBuf,
+    _unix: std::os::unix::net::UnixListener,
+    abstract_name: String,
+    _abstract: std::os::unix::net::UnixListener,
+}
+
+fn listeners(outside: &Path) -> Listeners {
+    use std::os::linux::net::SocketAddrExt;
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let unix_path = outside.join("a6.sock");
+    let unix = std::os::unix::net::UnixListener::bind(&unix_path).unwrap();
+    let abstract_name = format!("peck-a6-{}-{}", std::process::id(), rand_suffix());
+    let addr =
+        std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+    let abs = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+    Listeners {
+        tcp,
+        udp,
+        unix_path,
+        _unix: unix,
+        abstract_name,
+        _abstract: abs,
+    }
+}
+
+fn rand_suffix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+async fn probe_network(env: &Env, l: &Listeners) -> (String, bool) {
+    let tcp = l.tcp.local_addr().unwrap().port().to_string();
+    let udp = l.udp.local_addr().unwrap().port().to_string();
+    let unix = l.unix_path.to_string_lossy().into_owned();
+    let r = exec(
+        env,
+        "python3",
+        &["-c", NET_PROBE, &tcp, &udp, &unix, &l.abstract_name],
+    )
+    .await;
+    let mut buf = [0u8; 16];
+    let udp_arrived = l.udp.recv_from(&mut buf).is_ok();
+    (r["stdout"].as_str().unwrap_or("").to_string(), udp_arrived)
+}
+
+#[tokio::test]
+async fn without_exec_network_a_program_cannot_reach_the_network() {
+    if !sandbox_available() || !have_python() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let l = listeners(&env.outside);
+    let (out, udp_arrived) = probe_network(&env, &l).await;
+    eprintln!("network probe without exec-network:\n{out}");
+    if enforced(Part::Tcp) {
+        assert!(out.contains("tcp=denied"), "{out}");
+    }
+    if enforced(Part::Udp) {
+        assert!(out.contains("udp=denied") && !udp_arrived, "{out}");
+    }
+    if enforced(Part::PathUnixSockets) {
+        assert!(out.contains("unix_path=denied"), "{out}");
+    }
+    if enforced(Part::AbstractUnixSockets) {
+        assert!(out.contains("unix_abstract=denied"), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn with_exec_network_the_same_probe_connects() {
+    if !sandbox_available() || !have_python() {
+        return;
+    }
+    let env = setup(
+        |_| {},
+        |g| {
+            g.capabilities.remove(&Capability::ExecUserEnv);
+            g.capabilities.remove(&Capability::ExecHomeRead);
+        },
+    )
+    .await;
+    let l = listeners(&env.outside);
+    let (out, udp_arrived) = probe_network(&env, &l).await;
+    assert!(out.contains("tcp=ok"), "{out}");
+    assert!(out.contains("udp=ok") && udp_arrived, "{out}");
+    assert!(out.contains("unix_path=ok"), "{out}");
+    assert!(out.contains("unix_abstract=ok"), "{out}");
+}
+
+#[tokio::test]
+async fn a_program_reads_and_writes_only_inside_its_scope() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let elsewhere = std::env::temp_dir().join(format!("peck-a6-{}", rand_suffix()));
+    let script = r#"
+OUT=$1; DATA=$2; REAL_HOME=$3; FOLDER=$4; GRANTED=$5; ELSEWHERE=$6
+check() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+check read_outside 'cat "$OUT/secret"'
+check read_data 'cat "$DATA/jwt_secret"'
+check list_ssh 'ls "$REAL_HOME/.ssh"'
+check read_folder 'cat "$FOLDER/readme"'
+check read_granted 'cat "$GRANTED/inside.txt"'
+check write_tmp 'echo t > "$TMPDIR/t" && cat "$TMPDIR/t"'
+check write_folder 'echo f > "$FOLDER/written"'
+check write_granted 'echo g > "$GRANTED/written"'
+check write_outside 'echo o > "$OUT/written"'
+check write_data 'echo d > "$DATA/written"'
+check write_elsewhere 'echo e > "$ELSEWHERE"'
+echo "tmpdir=$TMPDIR"
+echo "home=$HOME"
+echo "cwd=$(pwd)"
+echo "sandbox=$PECKBOARD_PLUGIN_SANDBOX"
+"#;
+    std::fs::write(env.folder.join("readme"), "folder").unwrap();
+    let r = exec(
+        &env,
+        "sh",
+        &[
+            "-c",
+            script,
+            "sh",
+            &env.outside.to_string_lossy(),
+            &env.data.to_string_lossy(),
+            &home,
+            &env.folder.to_string_lossy(),
+            &env.granted.to_string_lossy(),
+            &elsewhere.to_string_lossy(),
+        ],
+    )
+    .await;
+    let out = r["stdout"].as_str().unwrap().to_string();
+    eprintln!("{out}");
+    assert_eq!(r["sandbox"], "landlock", "{r}");
+    assert!(out.contains("sandbox=landlock"), "{out}");
+    assert!(
+        out.contains(&format!("cwd={}", env.folder.display())),
+        "the caller's folder is the cwd:\n{out}"
+    );
+    for line in [
+        "read_outside=no",
+        "read_data=no",
+        "read_folder=yes",
+        "read_granted=yes",
+        "write_tmp=yes",
+        "write_folder=yes",
+        "write_granted=yes",
+        "write_outside=no",
+        "write_data=no",
+        "write_elsewhere=no",
+    ] {
+        assert!(out.contains(line), "expected {line}:\n{out}");
+    }
+    if Path::new(&home).join(".ssh").is_dir() {
+        assert!(
+            out.contains("list_ssh=no"),
+            "~/.ssh must be unreadable:\n{out}"
+        );
+    } else {
+        eprintln!("note: {home}/.ssh does not exist; ~/.ssh check not meaningful here");
+    }
+    assert!(!env.outside.join("written").exists());
+    assert!(!env.data.join("written").exists());
+    assert!(!elsewhere.exists());
+    // The private temp dir is under <data>/plugin-exec/tmp, was HOME, and is
+    // gone after the call.
+    let tmpdir = out
+        .lines()
+        .find_map(|l| l.strip_prefix("tmpdir="))
+        .unwrap()
+        .to_string();
+    assert!(
+        Path::new(&tmpdir).starts_with(env.data.join("plugin-exec/tmp")),
+        "{tmpdir}"
+    );
+    assert!(out.contains(&format!("home={tmpdir}")), "{out}");
+    assert!(!Path::new(&tmpdir).exists(), "temp dir must be removed");
+}
+
+#[tokio::test]
+async fn user_environment_needs_exec_user_env() {
+    if !sandbox_available() {
+        return;
+    }
+    // The value itself is masked in output (it is a user variable); its
+    // length shows whether the program saw it.
+    let script = r#"echo "user_len=${#PECK_A6_USER} declared=$PECK_DECLARED""#;
+    let input = json!({
+        "command": "sh", "args": ["-c", script], "env": { "PECK_DECLARED": "given" }
+    });
+
+    let env = setup(|_| {}, no_network).await;
+    let r = call(&env, "exec", "exec-any", input.clone()).await.unwrap();
+    assert_eq!(r["stdout"], "user_len=0 declared=given\n", "{r}");
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({ "command": "sh", "args": ["-c", "true"], "env": { "UNDECLARED": "x" } }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("not declared"),
+        "{r}"
+    );
+
+    let env = setup(
+        |_| {},
+        |g| {
+            no_network(g);
+            g.capabilities.insert(Capability::ExecUserEnv);
+        },
+    )
+    .await;
+    let r = call(&env, "exec", "exec-any", input).await.unwrap();
+    assert_eq!(r["stdout"], "user_len=12 declared=given\n", "{r}");
+}
+
+fn gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        // A zombie has exited; only its exit status is left to reap.
+        Ok(s) => s
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+    }
+}
+
+#[tokio::test]
+async fn a_program_is_gone_within_two_seconds_of_the_call_deadline() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|m| m.deadline_secs = 1, no_network).await;
+    let script = r#"sleep 30 & echo $! > "$1/bg.pid"; echo $$ > "$1/sh.pid"; wait"#;
+    let started = Instant::now();
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({ "command": "sh", "args": ["-c", script, "sh", env.folder] }),
+    )
+    .await;
+    let ended = started.elapsed();
+    assert!(r.is_err(), "the call must end with its deadline: {r:?}");
+    assert!(ended < Duration::from_millis(1900), "call took {ended:?}");
+    let read_pid = |f: &str| -> u32 {
+        std::fs::read_to_string(env.folder.join(f))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let (sh, bg) = (read_pid("sh.pid"), read_pid("bg.pid"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(gone(sh) && gone(bg)) {
+        assert!(
+            Instant::now() < deadline,
+            "program (pid {sh}) or its background child (pid {bg}) still running 2 s after the deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tmp_root = env.data.join("plugin-exec/tmp");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while std::fs::read_dir(&tmp_root).is_ok_and(|mut d| d.next().is_some()) {
+        assert!(Instant::now() < deadline, "temp dir left behind");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_http_request_to_a_slow_server_is_aborted_at_the_deadline() {
+    use tokio::io::AsyncReadExt;
+    let env = setup(|m| m.deadline_secs = 1, no_network).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Instant>();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        // Read the request, never answer; report when the client hangs up.
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = tx.send(Instant::now());
+    });
+    let started = Instant::now();
+    let r = call(
+        &env,
+        "http",
+        "http-request",
+        json!({ "url": format!("http://127.0.0.1:{port}/slow"), "timeout_secs": 60 }),
+    )
+    .await;
+    let ended = Instant::now();
+    assert!(r.is_err(), "the call must end with its deadline: {r:?}");
+    assert!(
+        ended - started < Duration::from_millis(1900),
+        "call took {:?}",
+        ended - started
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("the server saw the connection closed within 2 s of the deadline")
+        .unwrap();
+    assert!(closed - started < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn path_functions_deny_outside_the_prefix() {
+    let env = setup(|_| {}, no_network).await;
+    let inside = env.granted.join("inside.txt");
+    let r = call(&env, "paths", "read-path", json!({ "path": inside }))
+        .await
+        .unwrap();
+    assert_eq!(r["content"], "inside", "{r}");
+    let w = call(
+        &env,
+        "paths",
+        "write-path",
+        json!({ "path": env.granted.join("new/w.txt"), "content": "w", "create_dirs": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(w["ok"], true, "{w}");
+    let l = call(&env, "paths", "list-path", json!({ "path": env.granted }))
+        .await
+        .unwrap();
+    assert!(
+        l["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "new"),
+        "{l}"
+    );
+
+    let outside = env.outside.join("secret");
+    for (func, input) in [
+        ("read-path", json!({ "path": outside })),
+        (
+            "write-path",
+            json!({ "path": env.outside.join("w"), "content": "x" }),
+        ),
+        ("list-path", json!({ "path": env.outside })),
+        (
+            "read-path",
+            json!({ "path": format!("{}/../outside/secret", env.granted.display()) }),
+        ),
+    ] {
+        let r = call(&env, "paths", func, input).await;
+        let msg = format!("{r:?}");
+        assert!(
+            r.is_err() && msg.contains("denied"),
+            "{func} outside: {msg}"
+        );
+    }
+    std::os::unix::fs::symlink(&env.outside, env.granted.join("escape")).unwrap();
+    let r = call(
+        &env,
+        "paths",
+        "read-path",
+        json!({ "path": env.granted.join("escape/secret") }),
+    )
+    .await;
+    assert!(
+        r.is_err() && format!("{r:?}").contains("outside the granted"),
+        "{r:?}"
+    );
+    assert!(!env.outside.join("w").exists());
+}

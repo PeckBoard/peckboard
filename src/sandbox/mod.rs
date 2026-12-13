@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 pub mod perms;
+pub mod plugin_exec;
 pub mod policy;
 pub mod settings;
 

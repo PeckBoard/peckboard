@@ -5,15 +5,16 @@
 //! host functions on every call and core does the SSH work here. Credentials
 //! live only in memory for the duration of a call and are **never logged**.
 //!
-//! ## Threading
+//! ## Threading and Cancellation
 //!
-//! Like `super::api::http::perform_outbound_http`, the blocking entry points hop
-//! onto a dedicated `std::thread` before touching a runtime — a host function
-//! may itself be invoked from a Tokio worker, and calling `block_on` there
-//! would panic. Unlike the HTTP path (a throwaway current-thread runtime per
-//! call), SSH keeps a **process-global multi-thread runtime** alive so pooled
-//! connections — and the russh background task that drives each one — survive
-//! between calls.
+//! SSH keeps a **process-global multi-thread runtime** alive so pooled
+//! connections — and the russh background task that drives each one —
+//! survive between calls. The entry points (`*_op`) are async: each
+//! operation runs as a task on that runtime and is cancellable from the
+//! plugin call's token. On cancellation `exec` closes its channel (the
+//! server then ends the remote command) and the SFTP operations drop their
+//! session, whose `ChannelStream` closes the channel; the caller returns at
+//! once.
 //!
 //! ## Pooling
 //!
@@ -23,9 +24,12 @@
 //! command fans out concurrently.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use peckboard_plugin_runtime::CancelToken;
 
 use base64::Engine as _;
 use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key};
@@ -431,8 +435,17 @@ struct ExecOut {
     fingerprint: String,
 }
 
-async fn do_exec(conn: &Conn, command: &str, timeout: Duration) -> Result<ExecOut, String> {
+async fn do_exec(
+    conn: &Conn,
+    command: &str,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+) -> Result<ExecOut, String> {
     let (mut channel, fingerprint) = open_channel(conn).await?;
+    if cancel.is_some_and(|c| c.as_tokio().is_cancelled()) {
+        let _ = channel.close().await;
+        return Err(CANCELLED.to_string());
+    }
     channel
         .exec(true, command.as_bytes())
         .await
@@ -451,6 +464,10 @@ async fn do_exec(conn: &Conn, command: &str, timeout: Duration) -> Result<ExecOu
     tokio::pin!(sleep);
     loop {
         tokio::select! {
+            _ = cancelled(cancel) => {
+                let _ = channel.close().await;
+                return Err(CANCELLED.to_string());
+            }
             _ = &mut sleep => {
                 out.timed_out = true;
                 let _ = channel.close().await;
@@ -557,19 +574,6 @@ async fn do_probe(conn: &Conn) -> Result<(String, u64), String> {
 
 // ─────────────────────────────── entry points ───────────────────────────────
 
-/// Run a `'static` SSH future to completion on the global pool runtime from a
-/// dedicated thread, so it is safe even when the caller is on a Tokio worker.
-pub(crate) fn block_on<F, T>(fut: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
-    T: Send + 'static,
-{
-    let p = pool();
-    std::thread::spawn(move || p.rt.block_on(fut))
-        .join()
-        .map_err(|_| "ssh worker thread panicked".to_string())?
-}
-
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -613,26 +617,101 @@ pub(crate) async fn resolve_key_ref(
     Ok(conn)
 }
 
+/// Error of an operation stopped by its plugin call's cancellation token.
+const CANCELLED: &str = "cancelled: the plugin call ended; the SSH channel was closed";
+
+/// Resolves when `cancel` fires; never without a token.
+async fn cancelled(cancel: Option<&CancelToken>) {
+    match cancel {
+        Some(c) => c.as_tokio().cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `fut`, or [`CANCELLED`] as soon as `cancel` fires (dropping `fut`). For
+/// operations whose channel closes when dropped: an SFTP session's
+/// `ChannelStream` closes its channel on drop, a probe's own connection
+/// disconnects on drop.
+async fn or_cancel<T>(
+    fut: impl Future<Output = Result<T, String>>,
+    cancel: Option<&CancelToken>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = cancelled(cancel) => Err(CANCELLED.to_string()),
+        r = fut => r,
+    }
+}
+
+/// Run an SSH operation on the pool runtime, where pooled connections and
+/// their russh tasks live. The operation watches the token itself (closing
+/// its channel); the caller stops waiting as soon as it fires. Dropping the
+/// returned future leaves the task to observe the token on its own.
+async fn on_pool<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, String>> + Send + 'static,
+    cancel: Option<&CancelToken>,
+) -> Result<T, String> {
+    let handle = pool().rt.spawn(fut);
+    tokio::select! {
+        biased;
+        _ = cancelled(cancel) => Err(CANCELLED.to_string()),
+        r = handle => r.map_err(|e| format!("ssh task failed: {e}"))?,
+    }
+}
+
+/// Drive an async entry point to completion from synchronous code (any
+/// thread, Tokio worker included). The synchronous `*_impl` entry points
+/// are kept for this module's tests; the server calls the `*_op` ones.
+#[cfg(test)]
+fn run_sync(fut: impl Future<Output = String> + Send + 'static) -> String {
+    let p = pool();
+    std::thread::spawn(move || p.rt.block_on(Box::pin(fut)))
+        .join()
+        .unwrap_or_else(|_| err_json("ssh worker thread panicked"))
+}
+
+fn key_ref_refused(conn: &Conn, ssh_keys_granted: bool) -> bool {
+    matches!(conn.auth, Auth::KeyRef { .. }) && !ssh_keys_granted
+}
+
+const KEY_REF_REFUSED: &str =
+    "plugin lacks the 'ssh_keys' permission required to use a stored SSH key";
+
 /// `peckboard_ssh_probe` — connect + authenticate, returning the server-key
 /// fingerprint (for TOFU pinning) and round-trip latency. Does not reuse a
 /// pooled connection.
+#[cfg(test)]
 pub(crate) fn probe_impl(db: &Db, data_dir: &Path, ssh_keys_granted: bool, input: &str) -> String {
-    let (_, conn) = match parse_conn(input) {
+    let (db, dir, input) = (db.clone(), data_dir.to_path_buf(), input.to_string());
+    run_sync(probe_op(db, dir, ssh_keys_granted, input, None))
+}
+
+/// [`probe_impl`], async; stops when `cancel` fires.
+pub(crate) async fn probe_op(
+    db: Db,
+    data_dir: PathBuf,
+    ssh_keys_granted: bool,
+    input: String,
+    cancel: Option<CancelToken>,
+) -> String {
+    let (_, conn) = match parse_conn(&input) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    if matches!(conn.auth, Auth::KeyRef { .. }) && !ssh_keys_granted {
-        return err_json("plugin lacks the 'ssh_keys' permission required to use a stored SSH key");
+    if key_ref_refused(&conn, ssh_keys_granted) {
+        return err_json(KEY_REF_REFUSED);
     }
     let started_at = now_rfc3339();
     let start = Instant::now();
     let owned = ConnOwned::from(&conn);
-    let db = db.clone();
-    let data_dir = data_dir.to_path_buf();
-    match block_on(async move {
+    let token = cancel.clone();
+    // Boxed: the russh futures are large, and this one is polled on the
+    // pool runtime, not inline in the caller's frame.
+    let op = Box::pin(async move {
         let conn = resolve_key_ref(owned.as_conn(), &db, &data_dir).await?;
-        do_probe(&conn).await
-    }) {
+        or_cancel(do_probe(&conn), token.as_ref()).await
+    });
+    match on_pool(op, cancel.as_ref()).await {
         Ok((fingerprint, latency_ms)) => json!({
             "ok": true,
             "server_fingerprint": fingerprint,
@@ -648,13 +727,27 @@ pub(crate) fn probe_impl(db: &Db, data_dir: &Path, ssh_keys_granted: bool, input
 
 /// `peckboard_ssh_exec` — run `command` on the host and capture stdout/stderr
 /// (1 MiB/stream cap) and the exit code.
+#[cfg(test)]
 pub(crate) fn exec_impl(db: &Db, data_dir: &Path, ssh_keys_granted: bool, input: &str) -> String {
-    let (map, conn) = match parse_conn(input) {
+    let (db, dir, input) = (db.clone(), data_dir.to_path_buf(), input.to_string());
+    run_sync(exec_op(db, dir, ssh_keys_granted, input, None))
+}
+
+/// [`exec_impl`], async; when `cancel` fires the channel is closed (the
+/// server ends the remote command) and the call returns.
+pub(crate) async fn exec_op(
+    db: Db,
+    data_dir: PathBuf,
+    ssh_keys_granted: bool,
+    input: String,
+    cancel: Option<CancelToken>,
+) -> String {
+    let (map, conn) = match parse_conn(&input) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    if matches!(conn.auth, Auth::KeyRef { .. }) && !ssh_keys_granted {
-        return err_json("plugin lacks the 'ssh_keys' permission required to use a stored SSH key");
+    if key_ref_refused(&conn, ssh_keys_granted) {
+        return err_json(KEY_REF_REFUSED);
     }
     let command = match map.get("command").and_then(Value::as_str) {
         Some(c) if !c.is_empty() => c.to_string(),
@@ -669,12 +762,12 @@ pub(crate) fn exec_impl(db: &Db, data_dir: &Path, ssh_keys_granted: bool, input:
     let started_at = now_rfc3339();
     let start = Instant::now();
     let owned = ConnOwned::from(&conn);
-    let db = db.clone();
-    let data_dir = data_dir.to_path_buf();
-    match block_on(async move {
+    let token = cancel.clone();
+    let op = Box::pin(async move {
         let conn = resolve_key_ref(owned.as_conn(), &db, &data_dir).await?;
-        do_exec(&conn, &command, timeout).await
-    }) {
+        do_exec(&conn, &command, timeout, token.as_ref()).await
+    });
+    match on_pool(op, cancel.as_ref()).await {
         Ok(o) => json!({
             "ok": true,
             "exit_code": o.exit_code,
@@ -695,18 +788,32 @@ pub(crate) fn exec_impl(db: &Db, data_dir: &Path, ssh_keys_granted: bool, input:
 
 /// `peckboard_ssh_read_file` — read a remote file over SFTP; returns the bytes
 /// base64-encoded (1 MiB cap).
+#[cfg(test)]
 pub(crate) fn read_file_impl(
     db: &Db,
     data_dir: &Path,
     ssh_keys_granted: bool,
     input: &str,
 ) -> String {
-    let (map, conn) = match parse_conn(input) {
+    let (db, dir, input) = (db.clone(), data_dir.to_path_buf(), input.to_string());
+    run_sync(read_file_op(db, dir, ssh_keys_granted, input, None))
+}
+
+/// [`read_file_impl`], async; when `cancel` fires the SFTP session is
+/// dropped, which closes its channel.
+pub(crate) async fn read_file_op(
+    db: Db,
+    data_dir: PathBuf,
+    ssh_keys_granted: bool,
+    input: String,
+    cancel: Option<CancelToken>,
+) -> String {
+    let (map, conn) = match parse_conn(&input) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    if matches!(conn.auth, Auth::KeyRef { .. }) && !ssh_keys_granted {
-        return err_json("plugin lacks the 'ssh_keys' permission required to use a stored SSH key");
+    if key_ref_refused(&conn, ssh_keys_granted) {
+        return err_json(KEY_REF_REFUSED);
     }
     let path = match map.get("path").and_then(Value::as_str) {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -714,12 +821,12 @@ pub(crate) fn read_file_impl(
     };
     let started_at = now_rfc3339();
     let owned = ConnOwned::from(&conn);
-    let db = db.clone();
-    let data_dir = data_dir.to_path_buf();
-    match block_on(async move {
+    let token = cancel.clone();
+    let op = Box::pin(async move {
         let conn = resolve_key_ref(owned.as_conn(), &db, &data_dir).await?;
-        do_read_file(&conn, &path).await
-    }) {
+        or_cancel(do_read_file(&conn, &path), token.as_ref()).await
+    });
+    match on_pool(op, cancel.as_ref()).await {
         Ok((bytes, truncated, fingerprint)) => json!({
             "ok": true,
             "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -736,18 +843,32 @@ pub(crate) fn read_file_impl(
 
 /// `peckboard_ssh_write_file` — write bytes (base64) to a remote file over
 /// SFTP, creating/truncating it.
+#[cfg(test)]
 pub(crate) fn write_file_impl(
     db: &Db,
     data_dir: &Path,
     ssh_keys_granted: bool,
     input: &str,
 ) -> String {
-    let (map, conn) = match parse_conn(input) {
+    let (db, dir, input) = (db.clone(), data_dir.to_path_buf(), input.to_string());
+    run_sync(write_file_op(db, dir, ssh_keys_granted, input, None))
+}
+
+/// [`write_file_impl`], async; when `cancel` fires the SFTP session is
+/// dropped, which closes its channel.
+pub(crate) async fn write_file_op(
+    db: Db,
+    data_dir: PathBuf,
+    ssh_keys_granted: bool,
+    input: String,
+    cancel: Option<CancelToken>,
+) -> String {
+    let (map, conn) = match parse_conn(&input) {
         Ok(v) => v,
         Err(e) => return err_json(e),
     };
-    if matches!(conn.auth, Auth::KeyRef { .. }) && !ssh_keys_granted {
-        return err_json("plugin lacks the 'ssh_keys' permission required to use a stored SSH key");
+    if key_ref_refused(&conn, ssh_keys_granted) {
+        return err_json(KEY_REF_REFUSED);
     }
     let path = match map.get("path").and_then(Value::as_str) {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -767,12 +888,12 @@ pub(crate) fn write_file_impl(
     let started_at = now_rfc3339();
     let owned = ConnOwned::from(&conn);
     let n = bytes.len();
-    let db = db.clone();
-    let data_dir = data_dir.to_path_buf();
-    match block_on(async move {
+    let token = cancel.clone();
+    let op = Box::pin(async move {
         let conn = resolve_key_ref(owned.as_conn(), &db, &data_dir).await?;
-        do_write_file(&conn, &path, &bytes).await
-    }) {
+        or_cancel(do_write_file(&conn, &path, &bytes), token.as_ref()).await
+    });
+    match on_pool(op, cancel.as_ref()).await {
         Ok(fingerprint) => json!({
             "ok": true,
             "bytes": n,
@@ -886,6 +1007,32 @@ mod tests {
             )
             .contains("error"),
             "missing command should error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_operation_returns_without_waiting_for_the_connection() {
+        let (db, dir) = test_ctx();
+        let token = CancelToken::new();
+        let fire = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            fire.cancel();
+        });
+        let started = Instant::now();
+        // TEST-NET-1 (RFC 5737) is unroutable: the connect would hang until
+        // its 60 s timeout.
+        let input = json!({
+            "host": "192.0.2.1", "username": "u", "auth": { "password": "p" },
+            "command": "true", "connect_timeout_secs": 60,
+        })
+        .to_string();
+        let out = exec_op(db, dir.path().to_path_buf(), false, input, Some(token)).await;
+        assert!(out.contains("cancelled"), "{out}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
         );
     }
 
@@ -1174,19 +1321,53 @@ pub(crate) mod test_support {
     use std::fs;
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     use serde_json::{Value, json};
 
-    struct Kill(Child);
+    /// Stops the fixture daemon and everything it forked. sshd's
+    /// per-connection children call `setsid()` and keep the daemon's command
+    /// line, so killing the listener alone can leave one behind (holding a
+    /// pooled connection open); every process whose command line names this
+    /// fixture's config file is killed too.
+    struct Kill {
+        child: Child,
+        config: PathBuf,
+    }
     impl Drop for Kill {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            kill_by_config(&self.config);
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn kill_by_config(config: &Path) {
+        let needle = config.as_os_str().as_encoded_bytes();
+        let Ok(procs) = fs::read_dir("/proc") else {
+            return;
+        };
+        for p in procs.flatten() {
+            let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            let Ok(cmdline) = fs::read(p.path().join("cmdline")) else {
+                continue;
+            };
+            if cmdline.split(|b| *b == 0).any(|arg| arg == needle) {
+                // SAFETY: plain syscall on a pid whose command line names
+                // this fixture's private config file.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn kill_by_config(_config: &Path) {}
     pub(crate) struct LocalSshd {
         port: u16,
         user: String,
@@ -1260,7 +1441,7 @@ pub(crate) mod test_support {
             let mut cfg = format!(
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {hk}\nAuthorizedKeysFile {ak}\n\
 StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-PubkeyAuthentication yes\nLogLevel ERROR\n",
+PubkeyAuthentication yes\nLogLevel ERROR\nLoginGraceTime 10\n",
                 hk = hostkey.display(),
                 ak = authkeys.display(),
             );
@@ -1269,15 +1450,24 @@ PubkeyAuthentication yes\nLogLevel ERROR\n",
             }
             fs::write(&config, cfg).unwrap();
 
-            let child = match Command::new(&sshd)
-                .arg("-D")
+            // Own process group and no inherited stdio: a straggler must
+            // never hold the test runner's output pipe open.
+            let mut cmd = Command::new(&sshd);
+            cmd.arg("-D")
                 .arg("-f")
                 .arg(&config)
                 .arg("-E")
                 .arg(&logfile)
-                .spawn()
-            {
-                Ok(c) => Kill(c),
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            let child = match cmd.spawn() {
+                Ok(c) => Kill {
+                    child: c,
+                    config: config.clone(),
+                },
                 Err(e) => skip!("sshd spawn failed: {e}"),
             };
 
