@@ -59,3 +59,73 @@ Open notes for later cards: the process-global compiled-component map in `engine
 ### Coordinator Note After A1 (2026-12-13)
 
 Branch pushed to `origin/feat/plugin-runtime`. Workflow "Plugin Runtime Tests" for commit `3eddd91a`: success on Linux x86_64, macOS arm64 and Windows x86_64. The plan gained C3 step 4 (test every ported plugin on pb-test-01 before release); see `REWRITE-PLAN.md`.
+
+## A2: Guest SDKs, peck-plugin CLI, TypeScript Toolchain, Measurements (2026-12-13)
+
+Branch `feat/plugin-runtime`, not pushed, no tag. Commits:
+
+- `779f9389` `peckboard-plugin-sdk/rust/`: crate `peckboard-plugin-sdk` 1.0.0-rc.1 (wit-bindgen 0.64 bindings of `../wit` in `bindings`, trait `Plugin` + `export_plugin!`, `host::<name>` per contract import named after today's host functions without `peckboard_` — JSON in / parsed JSON out, `Err(String)` on denial, failure or `{"error"}` reply; `host::raw::*`; `host::mock::set` for native `cargo test`; `Verdict` allow / cancel / skip). Only called functions become component imports.
+- `843eb1a3` `peckboard-plugin-sdk/tool/`: crate `peckboard-plugin-tool`, binary `peck-plugin` (`pack`, `inspect [--json]`, `check [--repo <dir>]`, `wit <manifest> -o <dir>`). Static only (wasmparser validation with default features, manifest crate rules, required exports `init` / `handle` / `shutdown`). `pack` writes nothing when a check fails. `wit` writes the contract narrowed per function to the manifest's capabilities plus `imports.json` (used by the TypeScript build).
+- `11cecfdf` `peckboard-plugin-sdk/ts/` (npm `peckboard-plugin-sdk` 1.0.0-rc.1: `hostCall` / `hostCallRaw` / `HostError` / `log` / `getSetting` / `httpRequest` / `callerScope` / `Verdict` / `setHostFunctionsForTesting`; `bin/build.mjs` = `peck-plugin-build`; `types/` from `jco guest-types`; `prepack` copies `../wit`); experiment `experiments/ts-toolchain.md` (**demonstrated**: StarlingMonkey via `jco componentize` 1.43.0 chosen; QuickJS failed — export `init` collides; Perry unsupported); fixtures `peckboard-plugin-runtime/fixtures/sdk-rust{,.wasm}` and `sdk-ts{,.wasm}` with `build-sdk-fixtures.sh` and `SDK-SOURCE-HASH`; runtime tests `tests/sdk_fixtures.rs` (10); `MockHost` keeps a store; Cranelift / regalloc2 at `opt-level = 2` in the runtime crate's dev profile; CI workflow now also runs tool, Rust SDK and TS SDK tests and `load` on all three fixtures.
+- `f0695d76` `peckboard-plugin-runtime/examples/measure.rs`, `foundation-report.md`.
+- `5d2b4860` `.github/workflows/build-plugin.yml` (reusable `workflow_call`), `peckboard-plugin-sdk/README.md`.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml        # 8 unit + 6 CLI
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/rust/Cargo.toml        # 4 (+1 ignored doctest)
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml    # 19
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml         # 66 (incl. sdk_fixtures 10, fixture_hash 2)
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test                                # 5 (node --test)
+# fmt --check and clippy --all-targets -D warnings: tool, rust, manifest, runtime; clippy --target wasm32-wasip2: rust SDK, sdk-rust fixture
+$CARGO_TARGET_DIR/debug/peck-plugin check .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/{echo,sdk-rust,sdk-ts}.wasm   # ok
+cargo run --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load -- <fixture>                 # loaded (all three)
+sh .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/build-sdk-fixtures.sh   # after changing the SDKs, the tool's wit.rs, the WIT or the fixtures
+```
+
+The whole sequence is in `.wt-plugin-runtime/.scratch/a2-verify.sh` (not committed).
+
+### Building a Plugin
+
+Rust (plugin repo with `crate-type = ["cdylib"]` and the SDK as git dependency at the tag):
+
+```sh
+env -C .wt-plugin-runtime/peck-plugins/<id> CARGO_BUILD_JOBS=8 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins cargo build --release --target wasm32-wasip2
+/home/infra/peckboard/.wt-plugin-runtime/target-plugins/debug/peck-plugin pack \
+  /home/infra/peckboard/.wt-plugin-runtime/target-plugins/wasm32-wasip2/release/<crate_name>.wasm \
+  .wt-plugin-runtime/peck-plugins/<id>/manifest.json -o .wt-plugin-runtime/peck-plugins/<id>/dist/<id>.wasm
+/home/infra/peckboard/.wt-plugin-runtime/target-plugins/debug/peck-plugin check --repo .wt-plugin-runtime/peck-plugins/<id> .wt-plugin-runtime/peck-plugins/<id>/dist/<id>.wasm
+```
+
+TypeScript (plugin repo whose `package.json` depends on the SDK tarball and has `"build": "peck-plugin-build"`; entry `src/index.ts` exports `handle` and optionally `init` / `shutdown`):
+
+```sh
+env -C .wt-plugin-runtime/peck-plugins/<id> npm ci
+env -C .wt-plugin-runtime/peck-plugins/<id> npm install --no-save /home/infra/peckboard/.wt-plugin-runtime/peckboard-plugin-sdk/ts   # local override only
+env -C .wt-plugin-runtime/peck-plugins/<id> PECK_PLUGIN=/home/infra/peckboard/.wt-plugin-runtime/target-plugins/debug/peck-plugin npm run build   # -> dist/<id>.wasm (packed and checked)
+```
+
+Build the tool first: `cargo build --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml` (with the env above). Instantiate either result with the runtime `load` example.
+
+### Facts the Next Cards Need
+
+- **TypeScript toolchain**: StarlingMonkey. Components are about 12.1 MB; cold compile 1.3 s, cached load 58 ms, new instance 4.4 ms median, idle instance 2.3 MiB marginal RSS (9 MiB initial linear memory) → **no** default `concurrency` 2 cap (idle < 64 MB). Details in `foundation-report.md`.
+- ComponentizeJS imports every interface of the world, so `peck-plugin-build` builds against `peck-plugin wit`'s narrowed world; a plugin importing an interface its manifest does not request fails at build. It also passes `--disable http fetch-event` (else `wasi:http` is imported and refused).
+- JS semantics: contract imports are synchronous; an `err` result throws `ComponentError` with `payload` (the SDK's `hostCall` turns it into `HostError`). Throwing an `Error` out of a JS export traps the instance, so the generated entry rethrows message strings; `handle` may return any JSON value (stringified) or a string. Code at module top level runs at build time (Wizer snapshot): no host calls there.
+- `npm` 9 copies `file:` dependencies by default; use `install-links=false` (see `fixtures/sdk-ts/.npmrc`) or the `--no-save` override, otherwise a stale SDK copy is used.
+- The TS build is not byte-reproducible (different SHA-256 per build of the same sources).
+- Plugins on native `cargo test`: `peckboard_plugin_sdk::host::mock::set(|name, input| …)`; TS unit tests: `setHostFunctionsForTesting({...})`.
+- Owner decision offered, not taken: QuickJS (`jco --backend quickjs`) would give 1.4 MB components but cannot build a world exporting `init` (componentize-qjs 0.5.0 and 0.6.2 panic in wit-component linking). Renaming the contract export before the first SDK tag would make it eligible; evidence in `experiments/ts-toolchain.md`.
+- Publishing (coordinator): `npm pack` in `peckboard-plugin-sdk/ts` produces `peckboard-plugin-sdk-1.0.0-rc.1.tgz`; upload it as `peckboard-plugin-sdk.tgz` (the URL in the plan). The package depends on `@bytecodealliance/jco` 1.43.0 (~430 MB installed). `cargo install --git … --tag … peckboard-plugin-tool --locked` uses the committed `tool/Cargo.lock`.
+- `build-plugin.yml`: inputs `sdk-tag`, `language` (`rust` | `typescript`), optional `working-directory`, `manifest`, `ts-entry`, `node-version`; checks that `Cargo.toml` (inline `tag = "<sdk-tag>"`) or `package.json` (tarball URL containing `/<sdk-tag>/`) uses the same tag; on a `v*` tag the tag must equal `v<manifest version>`; callers need `permissions: contents: write` for the release. Not run on GitHub yet (needs the tag and a plugin repo: A2b).
+
+### Not Done in A2
+
+- `build-plugin.yml` is untested on GitHub until A2b pushes a plugin that calls it.
+- macOS / Windows results of the extended runtime CI job: the coordinator pushes and records them.
+
+### Disk
+
+`du -sh .wt-plugin-runtime/target`: does not exist (no server build in A2). `du -sh .wt-plugin-runtime/target-plugins`: 4.7G. `peckboard-plugin-sdk/ts/node_modules` about 430 MB (git-ignored). `df -h /`: 42 GB free at the end of the card.
