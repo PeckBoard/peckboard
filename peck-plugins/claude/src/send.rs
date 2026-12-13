@@ -663,12 +663,8 @@ fn finish_timeout(
 }
 
 /// Wall-clock guard for one turn, armed from `SpawnConfig.timeout_ms`.
-/// Native builds only — wasm32-unknown-unknown has no monotonic clock, so
-/// there the watchdog never fires and only host-side bounds apply.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct Watchdog {
     timeout_ms: Option<u64>,
-    #[cfg(not(target_arch = "wasm32"))]
     deadline: Option<std::time::Instant>,
 }
 
@@ -676,7 +672,6 @@ impl Watchdog {
     fn arm(timeout_ms: Option<u64>) -> Self {
         let mut w = Watchdog {
             timeout_ms,
-            #[cfg(not(target_arch = "wasm32"))]
             deadline: None,
         };
         w.rearm();
@@ -684,24 +679,14 @@ impl Watchdog {
     }
 
     fn rearm(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.deadline = self
-                .timeout_ms
-                .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-        }
+        self.deadline = self
+            .timeout_ms
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
     }
 
     fn expired(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.deadline
-                .is_some_and(|d| std::time::Instant::now() >= d)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
     }
 }
 

@@ -8,11 +8,11 @@ Models come from `GET /v1/models` on the default server and every named server (
 
 ## Build
 
-```bash
-./build.sh
-# → target/wasm32-unknown-unknown/release/peckboard_openai_compat_plugin.wasm
-```
+Ships compiled into the Peckboard binary as a native provider crate (id `openai-compat`); activate it from the plugin registry. It also builds as the signed standalone `peckboard-provider-openai-compat` executable:
 
-Ships compiled into the Peckboard binary as a crate plugin (id `openai-compat`); activate it from the plugin registry.
+```bash
+cargo build --release --features provider-executable
+# → target/release/peckboard-provider-openai-compat
+```
 
 Repository: https://github.com/PeckBoard/openai-compat

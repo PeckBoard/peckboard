@@ -24,8 +24,7 @@ pub fn run(payload: &Value) -> Result<(), String> {
         "cwd": cwd,
         "env": config["env"].as_object().cloned().unwrap_or_default()
     }));
-    let bypass_permissions =
-        cfg!(not(target_arch = "wasm32")) && config["permission_mode"] == "bypass";
+    let bypass_permissions = config["permission_mode"] == "bypass";
     let mut client = Client::new(session_id, bypass_permissions);
     let result = match spawn {
         Ok(_) => {

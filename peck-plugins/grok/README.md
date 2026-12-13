@@ -1,6 +1,6 @@
 # Peckboard Grok Plugin
 
-Drives sessions via the Grok CLI in streaming-json mode. WASM Extism plugin that registers the `grok` AI provider with the built-in seed catalog (`grok-4.7`, `grok-4.6`, `grok-4.5`); Send drives a real turn: CLI spawn (or HTTP for Ollama) via host ABI, stream parse, ProviderEvent emit.
+Drives sessions via the Grok CLI in streaming-json mode. Native provider crate that registers the `grok` AI provider with the built-in seed catalog (`grok-4.7`, `grok-4.6`, `grok-4.5`); Send drives a real turn: CLI spawn via the host ABI, stream parse, ProviderEvent emit.
 
 ## Model Catalog
 
@@ -8,11 +8,12 @@ At runtime this plugin prefers the live CLI/HTTP model list (`discover_models`, 
 
 ## Build
 
-```bash
-./build.sh
-# → target/wasm32-unknown-unknown/release/peckboard_grok_plugin.wasm
-```
+The crate is bundled into Peckboard as a native library. It also builds as
+the signed standalone `peckboard-provider-grok` executable:
 
-Install via the Peckboard plugin registry (id `grok`), or drop the `.wasm` into `<dataDir>/plugins/grok.wasm` and restart.
+```bash
+cargo build --release --features provider-executable
+# → target/release/peckboard-provider-grok
+```
 
 Repository: https://github.com/PeckBoard/grok

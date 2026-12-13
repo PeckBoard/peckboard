@@ -1,6 +1,6 @@
 # AI Provider System
 
-Peckboard uses a provider factory pattern for AI integration. First-party providers (claude, grok, gemini, cursor, kimi, codex, ollama, mock) are trusted crate plugins compiled into the binary: each `peck-plugins/<id>/` crate builds natively (rlib) and as WASM (cdylib), and at boot `src/plugin/crates.rs` registers a native `CrateAgentProvider` (`src/provider/crate_provider.rs`) around the crate's `send_turn`/`refresh_models` hooks — same code the WASM build runs, no FFI. Third-party providers load as WASM plugins and register through the `provider.register` hook via `PluginProviderAdapter`. A WASM plugin can never displace a provider id that is already registered.
+Peckboard uses a provider factory pattern for AI integration. The providers (antigravity, claude, codex, cursor, gemini, grok, kimi, mock, ollama, openai-compat) are trusted native code, outside the plugin capability model: each `peck-plugins/<id>/` crate builds natively (rlib), and at boot `src/plugin/crates.rs` registers a native `CrateAgentProvider` (`src/provider/crate_provider.rs`) around the crate's `send_turn`/`refresh_models` hooks, or around a signed `peckboard-provider-<id>` runner built from the same crate. Their host calls go through `dispatch_crate_host`, which refuses any call outside that provider's allow table. WASM plugins cannot register providers.
 
 ## Architecture
 

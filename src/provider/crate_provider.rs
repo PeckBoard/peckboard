@@ -617,6 +617,109 @@ async fn requeue_untaken(
     }
 }
 
+// ── Per-provider host-call allow table ─────────────────────────────────────────────
+//
+// The provider crates (and the signed runners built from them) are trusted
+// native code, outside the plugin capability model. This table is defence in
+// depth for the host-call surface only: each provider may make exactly the
+// host calls its crate uses (`design/plugin-runtime/inventory.md` §5.1
+// "Provider group", checked against every `HostFn::*` / `call_json` call
+// site in `peck-plugins/<id>/src`). Anything else — and every call from an
+// id not listed here — is refused before it reaches a host operation.
+
+/// Calls every provider crate makes: registration, event stream, stop
+/// polling, MCP schemas, its own settings and its catalog cache.
+const BASE_HOST_CALLS: &[&str] = &[
+    "peckboard_register_provider",
+    "peckboard_emit_provider_event",
+    "peckboard_provider_should_stop",
+    "peckboard_provider_get_mcp_config",
+    "peckboard_get_plugin_setting",
+    "peckboard_store_put",
+    "peckboard_store_get",
+];
+
+/// Extra calls of one provider, on top of [`BASE_HOST_CALLS`].
+fn extra_host_calls(provider_id: &str) -> Option<&'static [&'static str]> {
+    Some(match provider_id {
+        "claude" => &[
+            "peckboard_provider_spawn",
+            "peckboard_provider_read_line",
+            "peckboard_provider_kill",
+            "peckboard_provider_write_stdin",
+            "peckboard_provider_take_message",
+            "peckboard_provider_write_file",
+            "peckboard_provider_account_env",
+            "peckboard_provider_list_accounts",
+            "peckboard_provider_probe",
+        ],
+        "codex" => &[
+            "peckboard_provider_spawn",
+            "peckboard_provider_read_line",
+            "peckboard_provider_kill",
+            "peckboard_provider_write_file",
+            "peckboard_provider_account_env",
+            "peckboard_provider_list_accounts",
+            "peckboard_provider_probe",
+        ],
+        "cursor" | "grok" | "kimi" => &[
+            "peckboard_provider_spawn",
+            "peckboard_provider_read_line",
+            "peckboard_provider_kill",
+            "peckboard_provider_write_file",
+            "peckboard_provider_read_file",
+            "peckboard_provider_account_env",
+            "peckboard_provider_list_accounts",
+            "peckboard_provider_probe",
+        ],
+        "gemini" => &[
+            "peckboard_provider_spawn",
+            "peckboard_provider_read_line",
+            "peckboard_provider_kill",
+            "peckboard_provider_write_file",
+            "peckboard_provider_read_file",
+            "peckboard_provider_probe",
+        ],
+        "antigravity" => &[
+            "peckboard_provider_spawn",
+            "peckboard_provider_read_line",
+            "peckboard_provider_kill",
+            "peckboard_provider_write_stdin",
+            // ACP tool approvals (`protocol.rs`), native host only.
+            "peckboard_provider_request_permission",
+            "peckboard_provider_permission_status",
+            "peckboard_provider_cancel_permission",
+            // Model-probe cache: a signed runner's call is answered by the
+            // runner bridge (`packaged_provider.rs`) before it gets here;
+            // the bundled crate's call falls through to "unknown host
+            // function", which it ignores.
+            "peckboard_provider_antigravity_probe_cache_get",
+            "peckboard_provider_antigravity_probe_cache_put",
+        ],
+        "ollama" => &[
+            "peckboard_http_request",
+            "peckboard_provider_invoke_mcp",
+            "peckboard_provider_list_accounts",
+            "peckboard_provider_probe",
+        ],
+        "openai-compat" => &["peckboard_http_request", "peckboard_provider_invoke_mcp"],
+        "mock" => &[
+            "peckboard_provider_spawn",
+            "peckboard_provider_read_line",
+            "peckboard_provider_kill",
+            "peckboard_provider_read_stdin",
+            "peckboard_provider_invoke_mcp",
+        ],
+        _ => return None,
+    })
+}
+
+/// Whether `provider_id` may make host call `name` (see the table above).
+fn host_call_allowed(provider_id: &str, name: &str) -> bool {
+    extra_host_calls(provider_id)
+        .is_some_and(|extra| BASE_HOST_CALLS.contains(&name) || extra.contains(&name))
+}
+
 fn dispatch_crate_host(
     runtime: &PluginProviderRuntime,
     plugin_id: &str,
@@ -625,6 +728,17 @@ fn dispatch_crate_host(
     name: &str,
     input: &str,
 ) -> String {
+    if !host_call_allowed(plugin_id, name) {
+        tracing::warn!(
+            provider = plugin_id,
+            host_call = name,
+            "provider host call refused: not in the provider's allow table"
+        );
+        return serde_json::json!({
+            "error": format!("host function {name} is not allowed for provider {plugin_id}")
+        })
+        .to_string();
+    }
     match name {
         "peckboard_register_provider" => serde_json::json!({ "ok": true }).to_string(),
         "peckboard_emit_provider_event" => runtime.emit_from_plugin(plugin_id, input),
@@ -663,6 +777,166 @@ fn dispatch_crate_host(
         }
         other => {
             serde_json::json!({ "error": format!("unknown host function {other}") }).to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dispatch `name` for `provider` with an empty request. Every listed
+    /// operation rejects `{}` (no `session_id`) or answers it without side
+    /// effects, so a reply that is not the refusal proves the call got past
+    /// the allow table to its host operation.
+    fn call(provider: &str, name: &str) -> serde_json::Value {
+        let runtime = PluginProviderRuntime::new();
+        // One migrated in-memory database per test thread, not per call.
+        thread_local!(static DB: Db = Db::in_memory().unwrap());
+        let db = DB.with(Db::clone);
+        let plugins = PluginManager::empty();
+        let out = dispatch_crate_host(&runtime, provider, &db, &plugins, name, "{}");
+        serde_json::from_str(&out).expect("host reply is JSON")
+    }
+
+    fn refused(reply: &serde_json::Value) -> bool {
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("is not allowed for provider"))
+    }
+
+    fn assert_table(provider: &str, listed: &str, unlisted: &str) {
+        assert!(host_call_allowed(provider, listed), "{provider}: {listed}");
+        let reply = call(provider, listed);
+        assert!(
+            !refused(&reply),
+            "{provider}: listed {listed} was refused: {reply}"
+        );
+        assert!(
+            !host_call_allowed(provider, unlisted),
+            "{provider}: {unlisted}"
+        );
+        let reply = call(provider, unlisted);
+        assert!(
+            refused(&reply),
+            "{provider}: unlisted {unlisted} was not refused: {reply}"
+        );
+    }
+
+    #[test]
+    fn claude_host_call_table() {
+        assert_table(
+            "claude",
+            "peckboard_provider_take_message",
+            "peckboard_http_request",
+        );
+    }
+
+    #[test]
+    fn codex_host_call_table() {
+        assert_table(
+            "codex",
+            "peckboard_provider_account_env",
+            "peckboard_provider_take_message",
+        );
+    }
+
+    #[test]
+    fn cursor_host_call_table() {
+        assert_table(
+            "cursor",
+            "peckboard_provider_read_file",
+            "peckboard_provider_write_stdin",
+        );
+    }
+
+    #[test]
+    fn gemini_host_call_table() {
+        assert_table(
+            "gemini",
+            "peckboard_provider_read_file",
+            "peckboard_provider_account_env",
+        );
+    }
+
+    #[test]
+    fn grok_host_call_table() {
+        assert_table(
+            "grok",
+            "peckboard_provider_account_env",
+            "peckboard_provider_invoke_mcp",
+        );
+    }
+
+    #[test]
+    fn kimi_host_call_table() {
+        assert_table(
+            "kimi",
+            "peckboard_provider_write_file",
+            "peckboard_provider_read_stdin",
+        );
+    }
+
+    #[test]
+    fn antigravity_host_call_table() {
+        assert_table(
+            "antigravity",
+            "peckboard_provider_permission_status",
+            "peckboard_provider_probe",
+        );
+    }
+
+    #[test]
+    fn ollama_host_call_table() {
+        assert_table(
+            "ollama",
+            "peckboard_provider_invoke_mcp",
+            "peckboard_provider_spawn",
+        );
+    }
+
+    #[test]
+    fn openai_compat_host_call_table() {
+        assert_table(
+            "openai-compat",
+            "peckboard_provider_invoke_mcp",
+            "peckboard_provider_probe",
+        );
+    }
+
+    #[test]
+    fn mock_host_call_table() {
+        assert_table(
+            "mock",
+            "peckboard_provider_read_stdin",
+            "peckboard_provider_account_env",
+        );
+    }
+
+    /// Ids outside the table get nothing, not even the base calls, and the
+    /// calls no provider crate makes stay closed for every provider.
+    #[test]
+    fn unknown_providers_and_unused_calls_are_refused() {
+        assert!(refused(&call("third-party", "peckboard_register_provider")));
+        for provider in crate::plugin::crates::CRATE_PLUGIN_IDS
+            .iter()
+            .filter(|id| crate::plugin::crates::is_crate_provider_id(id))
+        {
+            assert!(
+                extra_host_calls(provider).is_some(),
+                "{provider} has no allow-table row"
+            );
+            for unused in [
+                "peckboard_store_list",
+                "peckboard_store_delete",
+                "peckboard_provider_get_session",
+                "peckboard_exec",
+            ] {
+                assert!(
+                    refused(&call(provider, unused)),
+                    "{provider}: {unused} must be refused"
+                );
+            }
         }
     }
 }

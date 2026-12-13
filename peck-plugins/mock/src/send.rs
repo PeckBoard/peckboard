@@ -638,14 +638,12 @@ impl Ctx<'_> {
     }
 
     /// Wait `ms`, polling the stop flag every 100ms so an interrupt lands
-    /// promptly. Returns `false` when the turn was aborted. The wasm build
-    /// has no clock, so it only polls.
+    /// promptly. Returns `false` when the turn was aborted.
     fn wait_ms(&self, ms: u64) -> Result<bool, String> {
         for _ in 0..ms.div_ceil(100) {
             if !self.tick()? {
                 return Ok(false);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         self.tick()

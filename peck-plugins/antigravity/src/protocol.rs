@@ -1,5 +1,5 @@
 use std::time::Duration;
-#[cfg(not(any(target_arch = "wasm32", test)))]
+#[cfg(not(test))]
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -14,35 +14,35 @@ const PERMISSION_TITLE_LIMIT: usize = 160;
 const PERMISSION_DETAIL_FIELDS: [&str; 6] =
     ["kind", "name", "rawInput", "locations", "content", "_meta"];
 
-// WASM and native unit tests count completed idle polls as elapsed time.
+// Native unit tests count completed idle polls as elapsed time.
 struct Clock {
-    #[cfg(not(any(target_arch = "wasm32", test)))]
+    #[cfg(not(test))]
     started: Instant,
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     idle: Duration,
 }
 
 impl Clock {
     fn new() -> Self {
         Self {
-            #[cfg(not(any(target_arch = "wasm32", test)))]
+            #[cfg(not(test))]
             started: Instant::now(),
-            #[cfg(any(target_arch = "wasm32", test))]
+            #[cfg(test)]
             idle: Duration::ZERO,
         }
     }
 
     fn elapsed(&self) -> Duration {
-        #[cfg(not(any(target_arch = "wasm32", test)))]
+        #[cfg(not(test))]
         return self.started.elapsed();
-        #[cfg(any(target_arch = "wasm32", test))]
+        #[cfg(test)]
         return self.idle;
     }
 
     fn observe_poll(&mut self, timed_out: bool) {
-        #[cfg(not(any(target_arch = "wasm32", test)))]
+        #[cfg(not(test))]
         let _ = timed_out;
-        #[cfg(any(target_arch = "wasm32", test))]
+        #[cfg(test)]
         if timed_out {
             self.idle += POLL_INTERVAL;
         }

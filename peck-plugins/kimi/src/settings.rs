@@ -170,9 +170,7 @@ pub fn account_scoped(base: &[Value], accounts: &[(String, String)]) -> Value {
 /// resolves spawn/probe commands against its shared fallback list
 /// (`COMMON_CLI_FALLBACK_DIRS` in `src/provider/turn.rs`), which does NOT
 /// include the kimi installer dir — so the plugin resolves it here and
-/// passes an absolute path. Native builds only; the WASM sandbox has no
-/// filesystem and just forwards the bare name.
-#[cfg(not(target_arch = "wasm32"))]
+/// passes an absolute path.
 pub fn resolve_kimi_fallback(command: String) -> String {
     if command.contains('/') {
         return command;
@@ -195,11 +193,6 @@ pub fn resolve_kimi_fallback(command: String) -> String {
             return candidate.to_string_lossy().into_owned();
         }
     }
-    command
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn resolve_kimi_fallback(command: String) -> String {
     command
 }
 

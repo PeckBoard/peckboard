@@ -448,7 +448,6 @@ fn map_env(value: Option<&Value>) -> std::collections::HashMap<String, String> {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn configuration_failure_never_spawns_a_degraded_turn() {
         use std::sync::{Arc, Mutex};

@@ -49,10 +49,10 @@ pub struct CliArgs {
     #[arg(long, env = "PECKBOARD_KEEPALIVE_HOURS", default_value = "1")]
     pub keep_alive_hours: u64,
 
-    /// Per-call budget (seconds) for a plugin provider's `provider.send`
-    /// hook — one full agent turn, HTTP round-trips included. Sits above
-    /// the normal 15 s default plugin hook budget; a plugin declaring
-    /// `provider.send` is built with at least this call timeout.
+    /// No effect since providers stopped running as WASM plugins (they are
+    /// native crates now, with no per-call budget). Still accepted so
+    /// existing service files and environments that pass it keep starting;
+    /// removed together with the old plugin runtime.
     #[arg(
         long,
         env = "PECKBOARD_PROVIDER_SEND_TIMEOUT_SECS",

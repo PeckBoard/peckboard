@@ -1,6 +1,6 @@
 # First-Party Provider Builds and Releases
 
-Each first-party agent provider is a standalone Rust package. The same crate supplies its native runner, its bundled fallback, and its existing WASM build. Peckboard calls the native runner over a versioned JSON Lines protocol and supervises agent sessions and CLI processes.
+Each first-party agent provider is a standalone native Rust package. The same crate supplies its native runner (the signed `peckboard-provider-<id>` executable, built with the `provider-executable` feature) and its bundled fallback compiled into Peckboard. Peckboard calls the native runner over a versioned JSON Lines protocol and supervises agent sessions and CLI processes.
 
 ## Build a Provider
 

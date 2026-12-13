@@ -1,23 +1,20 @@
-//! WASM-plugin-backed AI providers.
+//! Host side of the native provider turn runtime.
 //!
-//! A plugin that declares the `provider.register` hook (plus the
-//! `register_provider` permission and the `provider.send` hook) can register
-//! an AI provider: its models show up in `/api/models` and MCP `list_models`,
-//! and sessions dispatch through the ordinary `ProviderRegistry` lookup.
-//!
-//! [`PluginProviderAdapter`] runs one **turn per WASM call**. The plugin
-//! streams [`ProviderEvent`]s through `peckboard_emit_provider_event`.
-//! CLI children: `peckboard_provider_spawn` / `_read_line` / `_write_stdin`
-//! / `_kill` (cwd pinned to the session folder). HTTP: `peckboard_http_request`.
-//! MCP tools: `peckboard_provider_get_mcp_config` (schemas) and
-//! `peckboard_provider_invoke_mcp` (dispatch).
+//! [`PluginProviderRuntime`] holds the in-flight turn state that the trusted
+//! native provider crates drive through `dispatch_crate_host`
+//! (`crate::provider::crate_provider`): event emission
+//! (`peckboard_emit_provider_event`), CLI children
+//! (`peckboard_provider_spawn` / `_read_line` / `_write_stdin` / `_kill`, cwd
+//! pinned to the session folder), MCP tools
+//! (`peckboard_provider_get_mcp_config` / `peckboard_provider_invoke_mcp`).
+//! [`ProviderRegistration`] / [`validate_registration`] check the identity and
+//! catalog a provider crate registers. Providers no longer run as WASM.
 
 pub(crate) mod tool_permissions;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use async_trait::async_trait;
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,14 +23,13 @@ use std::time::{Duration, Instant};
 
 use crate::db::Db;
 use crate::plugin::manager::PluginManager;
-use crate::provider::agent::{AgentProvider, ProcessCompletion, SendMessageContext, emit_event};
+use crate::provider::agent::{ProcessCompletion, emit_event};
 use crate::provider::generated_images;
 use crate::provider::message::UserMessage;
 #[cfg(test)]
 use crate::provider::registry::{AnswerTransport, InterruptKind};
 use crate::provider::registry::{EffortLevel, ProviderCapabilities, split_model_account};
 use crate::provider::stream::{CrashKind, ModelInfo, ProviderEvent};
-use crate::provider::turn::compose_system_prompt;
 use crate::ws::broadcaster::Broadcaster;
 
 /// What a plugin hands `peckboard_register_provider`: the provider identity
@@ -157,8 +153,8 @@ fn validate_models_inner(models: &[ModelInfo], allow_account_scoped: bool) -> Re
 }
 
 /// Shape-validate a registration payload. Collision with existing providers
-/// is checked separately at apply time (`PluginManager::sync_plugin_providers`)
-/// where the registry is available.
+/// is the registering caller's job (`plugin::crates` registers each crate id
+/// once).
 pub fn validate_registration(reg: &ProviderRegistration) -> Result<(), String> {
     if reg.id.is_empty() || reg.id.len() > 64 {
         return Err("provider id must be 1..=64 characters".into());
@@ -308,11 +304,12 @@ pub(crate) struct EndedTurn {
     pub(crate) untaken: Vec<serde_json::Value>,
 }
 
-/// Host-side state shared between every [`PluginProviderAdapter`] and the
-/// provider host functions in `src/plugin/host.rs`: which session has a turn
-/// in flight, owned by which plugin, plus the stop flag, the trusted
-/// session snapshot, and any CLI child the plugin spawned for that turn.
-/// One instance per [`PluginManager`].
+/// Host-side state shared by every native provider turn
+/// ([`crate::provider::crate_provider::CrateAgentProvider`] and its
+/// `dispatch_crate_host`): which session has a turn in flight, owned by which
+/// provider, plus the stop flag, the trusted session snapshot, and any CLI
+/// child the provider spawned for that turn. One instance per
+/// [`PluginManager`].
 #[derive(Default)]
 pub struct PluginProviderRuntime {
     turns: std::sync::Mutex<HashMap<String, Arc<TurnState>>>,
@@ -465,6 +462,7 @@ impl PluginProviderRuntime {
     }
 
     /// Remove the turn and report the terminal event it emitted (if any).
+    #[cfg(test)]
     pub(crate) fn end_turn(&self, session_id: &str) -> Option<Terminal> {
         self.end_turn_full(session_id).terminal
     }
@@ -2131,242 +2129,6 @@ async fn account_env_for(
     }
 
     Ok(serde_json::json!({ "env": env, "env_remove": env_remove }))
-}
-
-/// [`AgentProvider`] registered on behalf of a WASM plugin. Bridges every
-/// trait call to the plugin's `provider.send` hook / host-side turn state.
-pub struct PluginProviderAdapter {
-    provider_id: String,
-    plugin_id: String,
-    manager: Arc<PluginManager>,
-    runtime: Arc<PluginProviderRuntime>,
-    /// model id → (input, output) USD per million tokens.
-    pricing: HashMap<String, (f64, f64)>,
-    /// Whether the registration declared mid-stream injection — mirrored
-    /// into [`AgentProvider::supports_mid_stream_injection`].
-    mid_stream: bool,
-}
-
-impl PluginProviderAdapter {
-    pub fn new(
-        registration: &ProviderRegistration,
-        plugin_id: String,
-        manager: Arc<PluginManager>,
-        runtime: Arc<PluginProviderRuntime>,
-    ) -> Self {
-        Self {
-            provider_id: registration.id.clone(),
-            plugin_id,
-            manager,
-            runtime,
-            mid_stream: registration.supports_mid_stream_injection,
-            pricing: registration
-                .pricing
-                .iter()
-                .map(|(m, p)| (m.clone(), (p.input_usd_per_mtok, p.output_usd_per_mtok)))
-                .collect(),
-        }
-    }
-
-    /// The plugin this adapter dispatches to.
-    pub fn plugin_id(&self) -> &str {
-        &self.plugin_id
-    }
-}
-
-#[async_trait]
-impl AgentProvider for PluginProviderAdapter {
-    fn id(&self) -> &str {
-        &self.provider_id
-    }
-
-    fn model_price(&self, model_id: &str) -> Option<(f64, f64)> {
-        self.pricing.get(model_id).copied()
-    }
-
-    async fn dynamic_models(&self) -> Option<Vec<ModelInfo>> {
-        self.manager.dispatch_provider_models(&self.plugin_id).await
-    }
-
-    async fn send_message(&self, ctx: SendMessageContext) -> anyhow::Result<()> {
-        // Mid-stream injection: this adapter promised the SessionManager it
-        // would absorb a message sent while a turn is running, so core did
-        // NOT persist it in `queued_messages`. Hand it to the live turn
-        // instead of trying to begin a second one (which `begin_turn` would
-        // refuse) — dropping it here would lose the user's message outright.
-        if self.mid_stream
-            && self.runtime.queue_injection(
-                &self.plugin_id,
-                &ctx.session_id,
-                message_payload(&ctx.message),
-            )
-        {
-            return Ok(());
-        }
-
-        let session = ctx
-            .db
-            .get_session(&ctx.session_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("session not found: {}", ctx.session_id))?;
-        let snapshot = SessionSnapshot {
-            folder_path: ctx.config.working_dir.clone(),
-            folder_id: session.folder_id.clone(),
-            card_id: session.card_id,
-            project_id: session.project_id,
-            is_worker: ctx.config.is_worker,
-            mcp_config_path: ctx.config.mcp_config_path.clone(),
-        };
-        self.runtime
-            .begin_turn(
-                &ctx.session_id,
-                TurnState {
-                    plugin_id: self.plugin_id.clone(),
-                    interrupt_frame: None,
-                    stop: AtomicBool::new(false),
-                    tool_permissions: Default::default(),
-                    retire: AtomicBool::new(false),
-                    end_linger: AtomicBool::new(false),
-                    lingering: AtomicBool::new(false),
-                    linger_signal: None,
-                    terminal: std::sync::Mutex::new(None),
-                    db: ctx.db.clone(),
-                    broadcaster: ctx.broadcaster.clone(),
-                    rt: tokio::runtime::Handle::current(),
-                    snapshot,
-                    injected: std::sync::Mutex::new(std::collections::VecDeque::new()),
-                    stdin_q: Default::default(),
-                    plugins: Some(self.manager.clone()),
-                },
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
-
-        let base_override =
-            crate::provider::base_prompt::override_for(&ctx.db, &self.provider_id).await;
-        let payload = serde_json::json!({
-            "session_id": ctx.session_id,
-            "provider_id": self.provider_id,
-            "spawn_config": ctx.config,
-            "message": message_payload(&ctx.message),
-            "conversation_id": ctx.conversation_id.as_ref().map(|h| h.id()),
-            "system_prompt": compose_system_prompt(&ctx.config, base_override.as_deref()),
-            "base_prompt_overridden": base_override.is_some(),
-        });
-
-        let manager = self.manager.clone();
-        let runtime = self.runtime.clone();
-        let plugin_id = self.plugin_id.clone();
-        let session_id = ctx.session_id.clone();
-        let db = ctx.db.clone();
-        let broadcaster = ctx.broadcaster.clone();
-        let completion_tx = ctx.completion_tx.clone();
-        let run_id = ctx.run_id;
-        tokio::spawn(async move {
-            let result = manager.dispatch_provider_send(&plugin_id, payload).await;
-            let terminal = runtime.end_turn(&session_id);
-            let (completed, error, error_kind) = match terminal {
-                // The plugin already reported how the turn ended; a trap
-                // AFTER a terminal event doesn't retroactively fail it.
-                Some(Terminal::Completed) => (true, None, None),
-                Some(Terminal::Crashed { reason, kind }) => {
-                    // A user-requested interrupt is not a failure: keep the
-                    // completion's `error` empty so downstream flows (e.g.
-                    // handover) report "cancelled", not "failed".
-                    let err = if matches!(kind, CrashKind::Interrupted) {
-                        None
-                    } else {
-                        Some(reason)
-                    };
-                    (false, err, Some(kind))
-                }
-                None => {
-                    let reason = match result {
-                        Err(e) => e,
-                        Ok(()) => "plugin provider returned without emitting Completed or Crashed"
-                            .to_string(),
-                    };
-                    let error_kind = CrashKind::classify(&reason);
-                    emit_event(
-                        &db,
-                        &broadcaster,
-                        &session_id,
-                        ProviderEvent::Crashed {
-                            reason: reason.clone(),
-                            error_kind,
-                            exit_code: None,
-                            stderr: None,
-                        },
-                    )
-                    .await;
-                    (false, Some(reason), Some(error_kind))
-                }
-            };
-            let _ = completion_tx
-                .send(ProcessCompletion {
-                    session_id,
-                    completed,
-                    error,
-                    run_id,
-                    error_kind,
-                    turn_end_only: false,
-                })
-                .await;
-        });
-        Ok(())
-    }
-
-    async fn cancel(&self, session_id: &str) {
-        self.runtime.request_stop(session_id);
-    }
-
-    async fn interrupt(&self, session_id: &str) {
-        // Cooperative: the plugin polls `peckboard_provider_should_stop`
-        // between HTTP chunks; the per-call WASM timeout is the hard
-        // backstop that guarantees the turn terminates regardless. The
-        // stop flag goes first — the optional `provider.interrupt` hook is
-        // only a cleanup signal and cannot preempt the in-flight call (one
-        // extism instance per plugin).
-        if !self.runtime.interrupt_owned(&self.plugin_id, session_id) {
-            return;
-        }
-        self.manager
-            .dispatch_provider_interrupt(&self.plugin_id, session_id, &self.provider_id);
-    }
-
-    async fn write_stdin(&self, session_id: &str, text: &str) -> bool {
-        self.runtime.write_child_stdin(session_id, text)
-    }
-
-    fn supports_mid_stream_injection(&self) -> bool {
-        // Declared per registration. `true` ⇒ the SessionManager dispatches a
-        // mid-turn message straight here and `send_message` hands it to the
-        // live turn's injection queue instead of the DB queue.
-        self.mid_stream
-    }
-    async fn is_running(&self, session_id: &str) -> bool {
-        self.runtime.is_active_for(&self.plugin_id, session_id)
-    }
-
-    async fn wait_for_termination(&self, session_id: &str) {
-        let wait = async {
-            while self.runtime.is_active(session_id) {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        };
-        if tokio::time::timeout(std::time::Duration::from_secs(15), wait)
-            .await
-            .is_err()
-        {
-            tracing::warn!(session_id, "plugin provider wait_for_termination timed out");
-            self.runtime.request_stop(session_id);
-        }
-    }
-
-    async fn cleanup(&self) {}
-
-    async fn shutdown(&self) {
-        self.runtime.request_stop_for_plugin(&self.plugin_id);
-    }
 }
 
 #[cfg(test)]

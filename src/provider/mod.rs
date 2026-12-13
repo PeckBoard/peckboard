@@ -495,4 +495,5 @@ mod auto_tests {
 // Providers implement the full agent lifecycle: spawn, send,
 // interrupt, kill, cleanup. Each provider translates its native
 // output into the unified ProviderEvent stream. First-party providers
-// are WASM plugins; core only ships [`plugin_provider::PluginProviderAdapter`].
+// are trusted native crates (`crate::plugin::crates`) wrapped by
+// [`crate_provider::CrateAgentProvider`].

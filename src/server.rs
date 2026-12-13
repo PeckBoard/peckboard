@@ -118,11 +118,7 @@ pub async fn run_server(
         tracing::info!("Purged {purged} expired auth session(s)");
     }
 
-    let plugins = Arc::new(
-        PluginManager::new(&config.data_dir, db.clone()).with_provider_send_timeout(
-            std::time::Duration::from_secs(config.provider_send_timeout_secs),
-        ),
-    );
+    let plugins = Arc::new(PluginManager::new(&config.data_dir, db.clone()));
     plugins.load_all().await?;
     crate::plugin::manager::set_notify_global(plugins.clone());
     let jwt_secret = load_or_create_jwt_secret(&config.data_dir)?;
@@ -292,14 +288,11 @@ pub async fn run_server(
         Some(crate::background::WeakAppDispatcher::new(&state)),
     );
 
-    // Bind the provider registry and apply any plugin-registered AI
-    // providers (plugins declaring the `provider.register` hook). Runs after
-    // `set_live_host` so a registering plugin's host functions are fully
-    // wired; models registered here appear in /api/models.
+    // Bind the provider registry so `peckboard_list_models` and provider
+    // MCP calls (`peckboard_provider_invoke_mcp`) can resolve the catalog.
     state
         .plugins
         .set_provider_registry(&state.provider_registry);
-    state.plugins.sync_plugin_providers().await;
 
     // Usage-limit holds recorded before the restart still stand: without
     // them every waiting card would burn one doomed turn to relearn its

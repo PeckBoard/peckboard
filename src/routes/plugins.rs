@@ -180,9 +180,6 @@ async fn decide_approval(
 
     match state.plugins.decide(&plugin_id, approve).await {
         Ok(Some(info)) => {
-            // The decision may have activated (or deactivated) a plugin AI
-            // provider — reconcile the registry.
-            state.plugins.sync_plugin_providers().await;
             // Tell every connected client the decision so any open approval
             // prompt updates (and other tabs drop the plugin from theirs).
             state
@@ -245,7 +242,6 @@ async fn uninstall_plugin(
     }
     match state.plugins.uninstall(&plugin_id).await {
         Ok(true) => {
-            state.plugins.sync_plugin_providers().await;
             state
                 .broadcaster
                 .broadcast(crate::ws::broadcaster::WsEvent {
@@ -926,9 +922,6 @@ async fn install_registry(
 
     match state.plugins.install(&entry.id, &bytes).await {
         Ok(info) => {
-            // An install replaces the loaded instance — reconcile any AI
-            // provider it (or its previous version) registers.
-            state.plugins.sync_plugin_providers().await;
             state
                 .broadcaster
                 .broadcast(crate::ws::broadcaster::WsEvent {

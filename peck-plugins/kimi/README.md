@@ -1,6 +1,6 @@
 # Peckboard Kimi Plugin
 
-Drives sessions through Moonshot AI's Kimi Code CLI in prompt mode. WASM Extism plugin that registers the `kimi` AI provider with the config-default seed model; Send drives a real turn: CLI spawn (or HTTP for Ollama) via host ABI, stream parse, ProviderEvent emit.
+Drives sessions through Moonshot AI's Kimi Code CLI in prompt mode. Native provider crate that registers the `kimi` AI provider with the config-default seed model; Send drives a real turn: CLI spawn via the host ABI, stream parse, ProviderEvent emit.
 
 ## Model Catalog
 
@@ -8,11 +8,12 @@ At runtime this plugin prefers the live CLI/HTTP model list (`discover_models`, 
 
 ## Build
 
-```bash
-./build.sh
-# → target/wasm32-unknown-unknown/release/peckboard_kimi_plugin.wasm
-```
+The crate is bundled into Peckboard as a native library. It also builds as
+the signed standalone `peckboard-provider-kimi` executable:
 
-Install via the Peckboard plugin registry (id `kimi`), or drop the `.wasm` into `<dataDir>/plugins/kimi.wasm` and restart.
+```bash
+cargo build --release --features provider-executable
+# → target/release/peckboard-provider-kimi
+```
 
 Repository: https://github.com/PeckBoard/kimi

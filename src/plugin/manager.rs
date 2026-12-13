@@ -11,8 +11,7 @@ use tracing::{error, info, warn};
 use serde::Serialize;
 
 use super::hooks::{
-    HTTP_AUTHED_HOOK, HTTP_REQUEST_HOOK, HookResult, MCP_TOOL_INVOKE_HOOK, PROVIDER_INTERRUPT_HOOK,
-    PROVIDER_MODELS_HOOK, PROVIDER_REGISTER_HOOK, PROVIDER_SEND_HOOK, PluginHttpOutcome,
+    HTTP_AUTHED_HOOK, HTTP_REQUEST_HOOK, HookResult, MCP_TOOL_INVOKE_HOOK, PluginHttpOutcome,
     PluginHttpResponse, PluginManifest, PluginMcpToolEntry, SidebarItem, SidebarItemEntry,
     UiPanelEntry, Verdict,
 };
@@ -59,43 +58,15 @@ const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(610);
 /// reserves [`MEMORY_RESERVATION_BYTES`] of address space, so the cap bounds
 /// the worst case per plugin.
 const MAX_PLUGIN_CONCURRENCY: u32 = 4;
-/// Default per-call budget for a `provider.send` dispatch (one full agent
-/// turn, HTTP round-trips included). Deliberately ABOVE the normal
-/// 15 s default hook budget: extism pins the call timeout per instance, so a plugin
-/// declaring `provider.send` is built with at least this budget — which also
-/// raises the ceiling for its ordinary hook calls. Overridable via
-/// `--provider-send-timeout-secs` / `PECKBOARD_PROVIDER_SEND_TIMEOUT_SECS`
-/// (see [`PluginManager::with_provider_send_timeout`]).
-const DEFAULT_PROVIDER_SEND_TIMEOUT: Duration = Duration::from_secs(300);
-/// First-party plugins whose WASM ships embedded in the binary. Provider ids
-/// used to extract as WASM too, but turns now run on crate [`AgentProvider`]s
-/// (`plugin::crates`) — those ids are skipped at extract/auto-approve so a
-/// leftover `.wasm` cannot collide with the crate. `session-control` is the
-/// one bundled crate that still EXECUTES as WASM: its crate builds a cdylib
-/// embedded here, and it must be extracted and auto-approved to serve its
-/// MCP tools, orchestrator engine, and page.
-pub const FIRST_PARTY_PLUGIN_IDS: &[&str] = &[
-    "claude",
-    "grok",
-    "gemini",
-    "cursor",
-    "kimi",
-    "codex",
-    "ollama",
-    "openai-compat",
-    "mock",
-    "session-control",
-];
+/// First-party plugins whose WASM ships embedded in the binary. Only
+/// `session-control` still EXECUTES as WASM: it must be extracted and
+/// auto-approved to serve its MCP tools, orchestrator engine, and page. The
+/// AI providers are native crates (`plugin::crates`) and never run here.
+pub const FIRST_PARTY_PLUGIN_IDS: &[&str] = &["session-control"];
 
 #[derive(rust_embed::Embed)]
 #[folder = "peck-plugins-wasm/"]
 struct FirstPartyWasm;
-
-/// A provider plugin's registration staging slot: written by its
-/// `peckboard_register_provider` host function, drained by
-/// `sync_plugin_providers` after a `provider.register` dispatch.
-type PendingProviderSlot =
-    Arc<std::sync::RwLock<Option<crate::provider::plugin_provider::ProviderRegistration>>>;
 
 /// Builds one wasm instance of a plugin, parameterized by the call budget
 /// and the trusted-context slots that instance's host functions read — the
@@ -140,10 +111,6 @@ pub const ALLOWED_HOOKS: &[&str] = &[
     "mcp.tool.call.failed",
     "mcp.tool.invoke",
     "project.paused",
-    "provider.interrupt",
-    "provider.models",
-    "provider.register",
-    "provider.send",
     "question.pending",
     "session.agent.ended",
     "session.message.before",
@@ -178,7 +145,6 @@ pub const ALLOWED_PERMISSIONS: &[&str] = &[
     "process_exec_any", // peckboard_exec_any — run ANY folder-contained command (after approval)
     "project_files_read", // peckboard_list_project_files / read_file / read_file_base64
     "project_files_write", // peckboard_write_file — write a file under the session/project folder
-    "register_provider", // peckboard_register_provider / _emit_provider_event / _provider_should_stop / _provider_get_session / _provider_get_mcp_config / _provider_spawn / _read_line / _write_stdin / _read_stdin / _kill / _account_env / _write_file / _probe / _list_accounts / _invoke_mcp / _take_message — register an AI provider and drive its turns (HTTP, CLI, or MCP tools)
     "provide_mcp_tools", // declare mcp_tools (mcp.tool.invoke)
     "ssh", // peckboard_ssh_probe / _exec / _read_file / _write_file — connect to remote SSH hosts, run commands, transfer files; and answer terminal.host.resolve / terminal.hosts.list so core can open interactive shells on the plugin's hosts
     "ssh_keys", // peckboard_ssh_key_list, and Auth::KeyRef in peckboard_ssh_* — list vault-key METADATA and use a vault key by id; never exposes private key material, ciphertext, nonce, or passphrase
@@ -250,13 +216,7 @@ enum ApprovalState {
 struct LoadedPlugin {
     name: String,
     manifest: PluginManifest,
-    /// Dedicated second instance for the `provider.*` hook family: one
-    /// `provider.send` turn can hold an instance for the whole provider
-    /// budget (default 300 s), and routing the family here keeps the main
-    /// instance — the plugin's HTTP/MCP/notify surface — responsive while a
-    /// turn runs. `None` unless the manifest declares `provider.send`.
-    provider_plugin: Option<Arc<Mutex<PluginCell>>>,
-    /// The plugin's non-provider wasm instances. One instance by default
+    /// The plugin's wasm instances. One instance by default
     /// (calls serialize, the behaviour every plugin was written against);
     /// grows on contention up to the manifest's `concurrency` cap for
     /// plugins that opted in. Each pooled instance carries its own trusted
@@ -270,10 +230,6 @@ struct LoadedPlugin {
     /// `Some(error)` if `init` was run (on approval) but failed; the plugin
     /// is then treated as inactive even though the hook set was approved.
     init_error: Option<String>,
-    /// Staging slot the `peckboard_register_provider` host function writes
-    /// into. `sync_plugin_providers` clears it, dispatches the plugin's
-    /// `provider.register` hook, then applies whatever the plugin staged.
-    pending_provider: PendingProviderSlot,
     /// Host-side runtime counters (calls, errors, busy time), shared with
     /// [`PluginCell::call_handle`]; snapshotted into the catalog entry.
     stats: Arc<PluginRuntimeStats>,
@@ -695,13 +651,12 @@ struct PluginInstance {
     user: Arc<std::sync::RwLock<Option<super::api::UserContext>>>,
 }
 
-/// A pool of instances for one plugin's non-provider surface. Dispatch
+/// A pool of instances for one plugin. Dispatch
 /// checks an instance out, runs the wasm call on it (blocking pool), and
 /// returns it on guard drop. The pool starts at one instance and grows on
 /// contention up to `cap` — the manifest's `concurrency`, default 1, so a
 /// plugin must opt in to concurrent calls (guest state is per-instance;
-/// plugins doing read–modify–write against the store would race). The
-/// `provider.*` family runs on its own dedicated instance, never the pool.
+/// plugins doing read–modify–write against the store would race).
 struct PluginPool {
     /// Idle instances. Invariant: `sem` permits == `idle.len()` — a permit
     /// is added only after a push, and a pop happens only after an acquire.
@@ -836,9 +791,7 @@ impl PluginPool {
 /// incident 2026-07-31: an env-var `blocking_lock` inside diff-viewer's exec
 /// host call panicked on a runtime worker and poisoned the extism instance
 /// lock, wedging the plugin). `f` gets the instance too, so context landing
-/// targets the checked-out instance's own slots. Provider dispatches
-/// (`provider.send` & co) keep their own spawn_blocking shape with custom
-/// budgets on the dedicated provider cell; every other hook dispatch funnels
+/// targets the checked-out instance's own slots. Every hook dispatch funnels
 /// through here.
 async fn with_instance_blocking<F>(pool: Arc<PluginPool>, f: F) -> Result<String, extism::Error>
 where
@@ -892,27 +845,16 @@ pub struct PluginManager {
     /// until then, so the live host functions refuse rather than act — and
     /// always `None` for `empty()`/headless managers.
     live: Arc<std::sync::RwLock<Option<Arc<dyn super::api::LiveHost>>>>,
-    /// Shared host-side state of in-flight plugin-provider turns; wired into
-    /// every plugin's provider host functions and into each
-    /// [`crate::provider::plugin_provider::PluginProviderAdapter`] this
-    /// manager registers.
+    /// Shared host-side state of in-flight native provider turns (see
+    /// [`crate::provider::crate_provider`]); one per manager so
+    /// cancel/interrupt key off session id.
     provider_runtime: Arc<crate::provider::plugin_provider::PluginProviderRuntime>,
-    /// Late-bound registry plugin providers are applied to (see
-    /// [`PluginManager::set_provider_registry`]). `Weak` because the registry
-    /// (via a registered adapter) holds an `Arc` back to this manager. Shared
-    /// (`Arc`) into every plugin's host functions — `peckboard_list_models`
-    /// reads this same slot, so a registry bound after plugin load is seen.
+    /// Late-bound provider registry (see
+    /// [`PluginManager::set_provider_registry`]). `Weak` because registered
+    /// crate providers hold an `Arc` back to this manager. Shared (`Arc`)
+    /// into every plugin's host functions — `peckboard_list_models` reads
+    /// this same slot, so a registry bound after plugin load is seen.
     provider_registry: super::host::ProviderRegistrySlot,
-    /// `Weak` self-reference, bound with the registry — lets
-    /// `sync_plugin_providers` hand each adapter the `Arc<PluginManager>` it
-    /// dispatches through while callers only hold `&PluginManager`.
-    self_weak: std::sync::RwLock<Option<std::sync::Weak<PluginManager>>>,
-    /// provider id → owning plugin id, for every provider this manager has
-    /// registered — what `sync_plugin_providers` reconciles against.
-    plugin_providers: Mutex<HashMap<String, String>>,
-    /// Per-call budget for `provider.send` dispatches; also the floor for a
-    /// provider plugin's extism instance timeout (set at load).
-    provider_send_timeout: Duration,
     /// Ceiling applied to a manifest-declared `call_timeout_secs` (default
     /// [`MAX_CALL_TIMEOUT`]). Tests shrink it to provoke real epoch-timeout
     /// traps in seconds instead of minutes.
@@ -932,9 +874,6 @@ impl PluginManager {
                 crate::provider::plugin_provider::PluginProviderRuntime::new(),
             ),
             provider_registry: Arc::new(std::sync::RwLock::new(None)),
-            self_weak: std::sync::RwLock::new(None),
-            plugin_providers: Mutex::new(HashMap::new()),
-            provider_send_timeout: DEFAULT_PROVIDER_SEND_TIMEOUT,
             max_call_timeout: MAX_CALL_TIMEOUT,
         }
     }
@@ -949,18 +888,10 @@ impl PluginManager {
             .unwrap_or_else(|| self.plugins_dir.clone())
     }
 
-    /// Shared host-side turn runtime crate providers and WASM adapters both
-    /// drive. One instance per manager so cancel/interrupt key off session id.
+    /// Shared host-side turn runtime the native crate providers drive. One
+    /// instance per manager so cancel/interrupt key off session id.
     pub fn provider_runtime(&self) -> Arc<crate::provider::plugin_provider::PluginProviderRuntime> {
         self.provider_runtime.clone()
-    }
-
-    /// Override the `provider.send` per-call budget (default 300s). Must be
-    /// called before `load_all`: the budget is baked into each provider
-    /// plugin's extism instance timeout at load time.
-    pub fn with_provider_send_timeout(mut self, timeout: Duration) -> Self {
-        self.provider_send_timeout = timeout.max(CALL_TIMEOUT);
-        self
     }
 
     /// Override the ceiling for a manifest-declared `call_timeout_secs`
@@ -972,20 +903,16 @@ impl PluginManager {
         self
     }
 
-    /// Bind the provider registry that `sync_plugin_providers` applies
-    /// plugin-registered providers to. Called once from `main.rs` alongside
-    /// `set_live_host`. Both sides are stored weakly: a registered adapter
-    /// holds an `Arc` back to this manager, so strong references here would
-    /// cycle.
+    /// Bind the provider registry that `peckboard_list_models` and provider
+    /// MCP calls resolve the catalog from. Called once from `main.rs`
+    /// alongside `set_live_host`. Stored weakly: registered crate providers
+    /// hold an `Arc` back to this manager, so a strong reference would cycle.
     pub fn set_provider_registry(
-        self: &Arc<Self>,
+        &self,
         registry: &Arc<crate::provider::registry::ProviderRegistry>,
     ) {
         if let Ok(mut guard) = self.provider_registry.write() {
             *guard = Some(Arc::downgrade(registry));
-        }
-        if let Ok(mut guard) = self.self_weak.write() {
-            *guard = Some(Arc::downgrade(self));
         }
     }
     /// The registry bound by [`PluginManager::set_provider_registry`], if any.
@@ -1033,9 +960,6 @@ impl PluginManager {
                 crate::provider::plugin_provider::PluginProviderRuntime::new(),
             ),
             provider_registry: Arc::new(std::sync::RwLock::new(None)),
-            self_weak: std::sync::RwLock::new(None),
-            plugin_providers: Mutex::new(HashMap::new()),
-            provider_send_timeout: DEFAULT_PROVIDER_SEND_TIMEOUT,
             max_call_timeout: MAX_CALL_TIMEOUT,
         }
     }
@@ -1081,8 +1005,9 @@ impl PluginManager {
         Ok(())
     }
 
-    /// Write the first-party provider `.wasm` files into the plugins dir,
-    /// overwriting whatever was there so a binary upgrade refreshes them.
+    /// Write the embedded first-party `.wasm` files (`session-control`) into
+    /// the plugins dir, overwriting whatever was there so a binary upgrade
+    /// refreshes them.
     fn extract_first_party_plugins(&self) -> anyhow::Result<()> {
         for name in FirstPartyWasm::iter() {
             let Some(file) = FirstPartyWasm::get(name.as_ref()) else {
@@ -1091,28 +1016,20 @@ impl PluginManager {
             if !name.ends_with(".wasm") {
                 continue;
             }
-            let stem = name.trim_end_matches(".wasm");
-            if crate::plugin::crates::is_crate_provider_id(stem) {
-                continue;
-            }
             let dest = self.plugins_dir.join(name.as_ref());
             std::fs::write(&dest, file.data.as_ref())?;
         }
         Ok(())
     }
 
-    /// Auto-approve first-party provider plugins so they register models
-    /// without an operator click. Same grant they had as compiled-in
-    /// builtins.
+    /// Auto-approve the embedded first-party plugins so they run without an
+    /// operator click.
     async fn approve_first_party(&self) {
         for id in FIRST_PARTY_PLUGIN_IDS {
-            if crate::plugin::crates::is_crate_provider_id(id) {
-                continue;
-            }
             match self.decide(id, true).await {
-                Ok(Some(_)) => info!("First-party provider plugin '{id}' approved"),
-                Ok(None) => warn!("First-party provider plugin '{id}' was not loaded"),
-                Err(e) => warn!("First-party provider plugin '{id}' approve failed: {e}"),
+                Ok(Some(_)) => info!("First-party plugin '{id}' approved"),
+                Ok(None) => warn!("First-party plugin '{id}' was not loaded"),
+                Err(e) => warn!("First-party plugin '{id}' approve failed: {e}"),
             }
         }
     }
@@ -1145,17 +1062,12 @@ impl PluginManager {
         let granted_permissions: Arc<std::sync::RwLock<std::collections::HashSet<String>>> =
             Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
         // Trusted-context slots for the FIRST pooled instance. Every extra
-        // pooled instance — and the dedicated provider instance — gets its
-        // own pair (see `PluginInstance`), so concurrent calls never share
-        // context state.
+        // pooled instance gets its own pair (see `PluginInstance`), so
+        // concurrent calls never share context state.
         let invocation: Arc<std::sync::RwLock<Option<super::api::InvocationContext>>> =
             Arc::new(std::sync::RwLock::new(None));
         let user: Arc<std::sync::RwLock<Option<super::api::UserContext>>> =
             Arc::new(std::sync::RwLock::new(None));
-        // Staging slot `peckboard_register_provider` writes into; applied by
-        // `sync_plugin_providers` after a `provider.register` dispatch.
-        // Shared plugin-wide: registration is idempotent per plugin.
-        let pending_provider: PendingProviderSlot = Arc::new(std::sync::RwLock::new(None));
 
         // Building the sandboxed instance is repeatable AND parameterized by
         // context slots: the manifest export may declare a larger
@@ -1173,9 +1085,7 @@ impl PluginManager {
             let granted_permissions = granted_permissions.clone();
             let live = self.live.clone();
             let data_dir = self.data_dir();
-            let provider_runtime = self.provider_runtime.clone();
             let provider_registry = self.provider_registry.clone();
-            let pending_provider = pending_provider.clone();
             Arc::new(
                 move |call_timeout: Duration, invocation, user| -> anyhow::Result<Plugin> {
                     let manifest = ExtismManifest::new([wasm.clone()])
@@ -1193,8 +1103,6 @@ impl PluginManager {
                             live.clone(),
                             user.clone(),
                             data_dir.clone(),
-                            provider_runtime.clone(),
-                            pending_provider.clone(),
                             provider_registry.clone(),
                         ),
                         None => Vec::new(),
@@ -1316,64 +1224,12 @@ impl PluginManager {
             }
         }
 
-        // A provider plugin needs all three legs to function: the register
-        // hook (so core asks it for its catalog), the send hook (so turns can
-        // be dispatched), and the `register_provider` permission (which gates
-        // the provider host functions). Require them together so a
-        // half-declared provider fails at load, not silently at runtime.
-        if plugin_manifest
-            .hooks
-            .iter()
-            .any(|h| h == PROVIDER_REGISTER_HOOK)
-        {
-            if !plugin_manifest
-                .permissions
-                .iter()
-                .any(|p| p == "register_provider")
-            {
-                return Err(anyhow::anyhow!(
-                    "plugin '{name}' declares {PROVIDER_REGISTER_HOOK} but not the \
-                     'register_provider' permission",
-                ));
-            }
-            if !plugin_manifest
-                .hooks
-                .iter()
-                .any(|h| h == PROVIDER_SEND_HOOK)
-            {
-                return Err(anyhow::anyhow!(
-                    "plugin '{name}' declares {PROVIDER_REGISTER_HOOK} but not the \
-                     '{PROVIDER_SEND_HOOK}' hook",
-                ));
-            }
-        }
-
-        // `provider.models` and `provider.interrupt` only mean anything on a
-        // plugin that actually registers a provider — core dispatches them to
-        // the owner of a registered provider, so a plugin declaring one
-        // without the register hook has silently dead code.
-        for optional in [PROVIDER_MODELS_HOOK, PROVIDER_INTERRUPT_HOOK] {
-            if plugin_manifest.hooks.iter().any(|h| h == optional)
-                && !plugin_manifest
-                    .hooks
-                    .iter()
-                    .any(|h| h == PROVIDER_REGISTER_HOOK)
-            {
-                return Err(anyhow::anyhow!(
-                    "plugin '{name}' declares {optional} but not the \
-                     '{PROVIDER_REGISTER_HOOK}' hook",
-                ));
-            }
-        }
-
         // Resolve the per-call budget. A plugin may declare a larger budget
         // than the 15 s default for slow host-side tool work (see
         // `PluginManifest::call_timeout_secs`); extism fixes the timeout at
         // construction, so rebuild the instance with the clamped budget when
         // one was declared. Not part of the approval grant: a timeout is not
-        // a capability — the ceiling bounds it. (`provider.send` runs on a
-        // dedicated second instance with the provider budget, built below —
-        // the main instance keeps the ordinary clamp.)
+        // a capability — the ceiling bounds it.
         let call_timeout = plugin_manifest
             .call_timeout_secs
             .map(|s| Duration::from_secs(s).clamp(CALL_TIMEOUT, self.max_call_timeout))
@@ -1480,54 +1336,13 @@ impl PluginManager {
             })
         };
         let pool = PluginPool::new(concurrency, first_instance, pool_build);
-        // Provider plugins get a dedicated instance for the `provider.*`
-        // hook family (send/register/models/interrupt), with the
-        // provider-send budget — NEVER pooled: one turn at a time per
-        // plugin, and `provider.interrupt`'s semantics (it lands once the
-        // in-flight send returns) depend on that. Shares the plugin's stats
-        // cell; its context slots are its own and stay empty (provider hooks
-        // land no user/invocation context).
-        let provider_plugin = if plugin_manifest
-            .hooks
-            .iter()
-            .any(|h| h == PROVIDER_SEND_HOOK)
-        {
-            let provider_timeout = call_timeout.max(self.provider_send_timeout);
-            let p_invocation: Arc<std::sync::RwLock<Option<super::api::InvocationContext>>> =
-                Arc::new(std::sync::RwLock::new(None));
-            let p_user: Arc<std::sync::RwLock<Option<super::api::UserContext>>> =
-                Arc::new(std::sync::RwLock::new(None));
-            let mut provider_instance =
-                build_plugin(provider_timeout, p_invocation.clone(), p_user.clone())?;
-            if approval == ApprovalState::Approved && init_error.is_none() {
-                let init_config = read_plugin_config(&self.plugins_dir, &name);
-                if let Err(e) = run_init(&mut provider_instance, init_config) {
-                    warn!("Plugin '{name}' provider-instance init failed: {e}");
-                    init_error = Some(e);
-                }
-            }
-            let rebuild = build_plugin.clone();
-            Some(Arc::new(Mutex::new(PluginCell {
-                plugin: provider_instance,
-                name: name.clone(),
-                plugins_dir: self.plugins_dir.clone(),
-                rebuild: Box::new(move || {
-                    rebuild(provider_timeout, p_invocation.clone(), p_user.clone())
-                }),
-                stats: stats.clone(),
-            })))
-        } else {
-            None
-        };
         Ok(LoadedPlugin {
             name,
             manifest: plugin_manifest,
             pool,
             hooks_canonical,
             approval,
-            provider_plugin,
             init_error,
-            pending_provider,
             stats,
             wasm_bytes,
         })
@@ -1780,142 +1595,6 @@ impl PluginManager {
             }
         });
     }
-    /// Run one agent turn on `plugin_id`'s provider by dispatching the
-    /// `provider.send` hook. The extism call runs on a dedicated blocking
-    /// thread with the provider-send budget (default 300s — deliberately
-    /// above the normal 2–180s hook clamp; the plugin's instance timeout was
-    /// raised to match at load). Holding the per-plugin mutex for the whole
-    /// turn serialises every other dispatch to that plugin — one turn at a
-    /// time per plugin (v1).
-    ///
-    /// While the call is in flight the plugin streams events through the
-    /// `peckboard_emit_provider_event` host function; this method only
-    /// reports how the CALL ended. `Err` on inactive plugin, trap, timeout,
-    /// or an explicit `Verdict::Cancel`.
-    pub async fn dispatch_provider_send(
-        &self,
-        plugin_id: &str,
-        payload: serde_json::Value,
-    ) -> Result<(), String> {
-        let target: Option<Arc<Mutex<PluginCell>>> = {
-            let plugins = self.plugins.lock().await;
-            plugins
-                .iter()
-                .find(|p| {
-                    p.name == plugin_id
-                        && p.is_active()
-                        && p.manifest.hooks.iter().any(|h| h == PROVIDER_SEND_HOOK)
-                })
-                // Always the dedicated provider instance — built whenever
-                // the manifest declares provider.send (validated at load).
-                .and_then(|p| p.provider_plugin.clone())
-        };
-        let Some(plugin) = target else {
-            return Err(format!(
-                "plugin '{plugin_id}' is not active or does not handle {PROVIDER_SEND_HOOK}"
-            ));
-        };
-        let call_input =
-            serde_json::json!({ "hook": PROVIDER_SEND_HOOK, "payload": payload }).to_string();
-        let call = tokio::task::spawn_blocking(move || {
-            // A blocking-pool thread, never an async worker — safe to block
-            // on the plugin mutex and safe for the provider host functions
-            // to `block_on` the runtime while the wasm call is executing.
-            let mut guard = plugin.blocking_lock();
-            guard.call_handle(call_input)
-        });
-        // The extism instance timeout traps the wasm at the provider-send
-        // budget; this outer window is only a backstop for that trap
-        // failing to fire (e.g. the plugin stuck inside a host call).
-        let budget = self.provider_send_timeout + Duration::from_secs(15);
-        let joined = tokio::time::timeout(budget, call)
-            .await
-            .map_err(|_| {
-                format!(
-                    "{PROVIDER_SEND_HOOK} exceeded its {}s budget",
-                    self.provider_send_timeout.as_secs()
-                )
-            })?
-            .map_err(|e| format!("{PROVIDER_SEND_HOOK} task failed: {e}"))?;
-        let output = joined.map_err(|e| format!("{PROVIDER_SEND_HOOK} failed: {e}"))?;
-        match serde_json::from_str::<Verdict>(&output) {
-            Ok(Verdict::Cancel { reason, .. }) => Err(reason),
-            _ => Ok(()),
-        }
-    }
-
-    /// Ask `plugin_id` for a fresh model catalog through the optional
-    /// `provider.models` hook. Backs the plugin adapter's
-    /// [`crate::provider::agent::AgentProvider::dynamic_models`], so it only
-    /// ever runs on the read-only catalog path (`/api/models`, the MCP
-    /// `list_models` tool) — never on the dispatch hot path.
-    ///
-    /// `None` means "serve the catalog captured at registration": the plugin
-    /// is inactive, doesn't declare the hook, is busy (below), failed,
-    /// answered with anything but a `Verdict::Allow` carrying
-    /// `{ models: [...] }`, or handed back a catalog that would not have
-    /// passed registration validation.
-    ///
-    /// The instance is taken with `try_lock`, never awaited: a plugin running
-    /// a `provider.send` turn holds its single extism instance for up to the
-    /// entire provider-send budget, and listing models must not stall behind
-    /// a turn.
-    pub async fn dispatch_provider_models(
-        &self,
-        plugin_id: &str,
-    ) -> Option<Vec<crate::provider::stream::ModelInfo>> {
-        let target: Arc<Mutex<PluginCell>> = {
-            let plugins = self.plugins.lock().await;
-            plugins
-                .iter()
-                .find(|p| {
-                    p.name == plugin_id
-                        && p.is_active()
-                        && p.manifest.hooks.iter().any(|h| h == PROVIDER_MODELS_HOOK)
-                })
-                .and_then(|p| p.provider_plugin.clone())?
-        };
-        let provider_id = {
-            let owned = self.plugin_providers.lock().await;
-            owned
-                .iter()
-                .find(|(_, plug)| plug.as_str() == plugin_id)
-                .map(|(prov, _)| prov.clone())?
-        };
-        let call_input = serde_json::json!({
-            "hook": PROVIDER_MODELS_HOOK,
-            "payload": { "provider_id": provider_id },
-        })
-        .to_string();
-        // `try_lock` inside the blocking thread: the wasm call may run for the
-        // whole instance budget, which must never happen on an async worker.
-        let output = tokio::task::spawn_blocking(move || {
-            let mut guard = target.try_lock().ok()?;
-            Some(guard.call_handle(call_input))
-        })
-        .await
-        .ok()??;
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => {
-                warn!("Plugin '{plugin_id}' failed on {PROVIDER_MODELS_HOOK}: {e}");
-                return None;
-            }
-        };
-        let payload = match serde_json::from_str::<Verdict>(&output) {
-            Ok(Verdict::Allow {
-                payload: Some(payload),
-            }) => payload,
-            _ => return None,
-        };
-        let models: Vec<crate::provider::stream::ModelInfo> =
-            serde_json::from_value(payload.get("models")?.clone()).ok()?;
-        if let Err(e) = crate::provider::plugin_provider::validate_refresh_models(&models) {
-            warn!("Plugin '{plugin_id}' returned an invalid {PROVIDER_MODELS_HOOK} catalog: {e}");
-            return None;
-        }
-        Some(models)
-    }
     /// Call `hook` on exactly one plugin and return the payload it answered
     /// with. For request/response hooks addressed to a known owner (the
     /// terminal host resolver): `Err` when the plugin is not active, does
@@ -2012,221 +1691,6 @@ impl PluginManager {
         })
     }
 
-    /// Tell `plugin_id` that the user interrupted the turn running on
-    /// `provider_id` for `session_id`, through the optional
-    /// `provider.interrupt` hook. Fire-and-forget: this returns immediately
-    /// and the dispatch runs in a background task. No-op for a plugin that
-    /// doesn't declare the hook (every plugin registered before it existed).
-    ///
-    /// This is NOT what stops the turn. The caller
-    /// (`PluginProviderAdapter::interrupt`) has already set the cooperative
-    /// stop flag the plugin polls, and the per-call WASM timeout is the hard
-    /// backstop. A plugin gets ONE extism instance, so this dispatch waits on
-    /// the same per-plugin mutex the in-flight `provider.send` call holds and
-    /// therefore lands once that call has returned; its job is releasing what
-    /// the turn owns OUTSIDE the wasm (an upstream request, a remote session),
-    /// not preempting it.
-    pub fn dispatch_provider_interrupt(
-        &self,
-        plugin_id: &str,
-        session_id: &str,
-        provider_id: &str,
-    ) {
-        let plugins = self.plugins.clone();
-        let plugin_id = plugin_id.to_string();
-        let call_input = serde_json::json!({
-            "hook": PROVIDER_INTERRUPT_HOOK,
-            "payload": { "session_id": session_id, "provider_id": provider_id },
-        })
-        .to_string();
-        // Same shape as `dispatch_provider_send`: the wasm trap fires at the
-        // instance budget, this window only backstops that failing to fire.
-        let budget = self.provider_send_timeout + Duration::from_secs(15);
-        tokio::spawn(async move {
-            let target: Option<Arc<Mutex<PluginCell>>> = {
-                let loaded = plugins.lock().await;
-                loaded
-                    .iter()
-                    .find(|p| {
-                        p.name == plugin_id
-                            && p.is_active()
-                            && p.manifest
-                                .hooks
-                                .iter()
-                                .any(|h| h == PROVIDER_INTERRUPT_HOOK)
-                    })
-                    .and_then(|p| p.provider_plugin.clone())
-            };
-            let Some(plugin) = target else {
-                return;
-            };
-            let call = tokio::task::spawn_blocking(move || {
-                let mut guard = plugin.blocking_lock();
-                guard.call_handle(call_input)
-            });
-            match tokio::time::timeout(budget, call).await {
-                Ok(Ok(Ok(_))) => {}
-                Ok(Ok(Err(e))) => {
-                    warn!("Plugin '{plugin_id}' failed on {PROVIDER_INTERRUPT_HOOK}: {e}")
-                }
-                Ok(Err(e)) => {
-                    warn!("Plugin '{plugin_id}' {PROVIDER_INTERRUPT_HOOK} task failed: {e}")
-                }
-                Err(_) => warn!(
-                    "Plugin '{plugin_id}' {PROVIDER_INTERRUPT_HOOK} exceeded its {}s budget",
-                    budget.as_secs()
-                ),
-            }
-        });
-    }
-
-    /// Reconcile plugin-registered AI providers against the current plugin
-    /// set. Called after startup `load_all` and after any change to the set
-    /// (approve/deny, install, uninstall):
-    ///
-    /// 1. Unregister providers whose owning plugin is gone or inactive (and
-    ///    flag its in-flight turns to stop).
-    /// 2. Dispatch `provider.register` to every active declaring plugin that
-    ///    doesn't already own a provider; the plugin stages a registration
-    ///    via `peckboard_register_provider`, which is validated (id charset,
-    ///    collision — a plugin can never displace a provider it doesn't own,
-    ///    native ones included) and applied to the bound registry as a
-    ///    [`crate::provider::plugin_provider::PluginProviderAdapter`].
-    ///
-    /// Plugins that already own a provider are not re-dispatched — their
-    /// catalog is fixed for the life of the loaded instance (a reinstall
-    /// reloads it), and re-dispatching would block behind any in-flight
-    /// `provider.send` turn on the per-plugin mutex.
-    ///
-    /// No-op until [`PluginManager::set_provider_registry`] binds a registry
-    /// (which also stores the `Weak` self-reference the adapters dispatch
-    /// through).
-    pub async fn sync_plugin_providers(&self) {
-        let Some(registry) = self
-            .provider_registry
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|w| w.upgrade())
-        else {
-            return;
-        };
-        let Some(self_arc) = self
-            .self_weak
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .and_then(|w| w.upgrade())
-        else {
-            return;
-        };
-
-        // Plugins currently active and declaring the register hook.
-        let mut targets: Vec<(String, Arc<Mutex<PluginCell>>, PendingProviderSlot)> = {
-            let plugins = self.plugins.lock().await;
-            plugins
-                .iter()
-                .filter(|p| {
-                    p.is_active() && p.manifest.hooks.iter().any(|h| h == PROVIDER_REGISTER_HOOK)
-                })
-                // The dedicated provider instance always exists here: the
-                // register hook requires provider.send (validated at load),
-                // which builds it.
-                .filter_map(|p| {
-                    let cell = p.provider_plugin.clone()?;
-                    Some((p.name.clone(), cell, p.pending_provider.clone()))
-                })
-                .collect()
-        };
-        {
-            let mut owned = self.plugin_providers.lock().await;
-            // 1. Providers of plugins that are gone or inactive.
-            let active: std::collections::HashSet<&str> =
-                targets.iter().map(|(n, ..)| n.as_str()).collect();
-            let stale: Vec<(String, String)> = owned
-                .iter()
-                .filter(|(_, plugin)| !active.contains(plugin.as_str()))
-                .map(|(prov, plug)| (prov.clone(), plug.clone()))
-                .collect();
-            for (provider_id, plugin_id) in stale {
-                registry.unregister(&provider_id).await;
-                self.provider_runtime.request_stop_for_plugin(&plugin_id);
-                owned.remove(&provider_id);
-            }
-            // 2. Only dispatch to plugins that don't already own a provider.
-            let registered: std::collections::HashSet<String> = owned.values().cloned().collect();
-            targets.retain(|(n, ..)| !registered.contains(n));
-        }
-
-        for (name, plugin, slot) in targets {
-            if let Ok(mut staged) = slot.write() {
-                *staged = None;
-            }
-            let call_input =
-                serde_json::json!({ "hook": PROVIDER_REGISTER_HOOK, "payload": {} }).to_string();
-            let result = tokio::task::spawn_blocking(move || {
-                let mut guard = plugin.blocking_lock();
-                guard.call_handle(call_input)
-            })
-            .await;
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    warn!("Plugin '{name}' failed on {PROVIDER_REGISTER_HOOK}: {e}");
-                    continue;
-                }
-                Err(e) => {
-                    warn!("Plugin '{name}' {PROVIDER_REGISTER_HOOK} task failed: {e}");
-                    continue;
-                }
-            }
-            let Some(reg) = slot.read().ok().and_then(|s| s.clone()) else {
-                info!("Plugin '{name}' handled {PROVIDER_REGISTER_HOOK} without registering");
-                continue;
-            };
-            // The host function already shape-validated; re-check so a
-            // bypassed slot write can't smuggle a bad id in.
-            if let Err(e) = crate::provider::plugin_provider::validate_registration(&reg) {
-                warn!("Plugin '{name}' provider registration invalid: {e}");
-                continue;
-            }
-            let mut owned = self.plugin_providers.lock().await;
-            // A plugin may never displace a provider it doesn't own —
-            // native providers and other plugins' providers included.
-            if !owned.contains_key(&reg.id) && registry.get_info(&reg.id).await.is_some() {
-                warn!(
-                    "Plugin '{name}' tried to register provider '{}', which already exists — skipped",
-                    reg.id
-                );
-                continue;
-            }
-            if owned.get(&reg.id).is_some_and(|p| p != &name) {
-                warn!(
-                    "Plugin '{name}' tried to register provider '{}', owned by another plugin — skipped",
-                    reg.id
-                );
-                continue;
-            }
-            let adapter = Arc::new(
-                crate::provider::plugin_provider::PluginProviderAdapter::new(
-                    &reg,
-                    name.clone(),
-                    self_arc.clone(),
-                    self.provider_runtime.clone(),
-                ),
-            );
-            let info = crate::provider::registry::ProviderInfo {
-                id: reg.id.clone(),
-                display_name: reg.display_name.clone(),
-                models: reg.models.clone(),
-                effort_levels: reg.effort_levels.clone(),
-                capabilities: crate::provider::plugin_provider::effective_capabilities(&reg),
-            };
-            registry.register(adapter, info).await;
-            owned.insert(reg.id.clone(), name.clone());
-            info!("Plugin '{name}' registered provider '{}'", reg.id);
-        }
-    }
     /// Dispatch a public HTTP request to whichever loaded plugin owns
     /// the route, returning the plugin's complete HTTP response.
     ///
@@ -2560,15 +2024,12 @@ impl PluginManager {
         // (up to 2s) `init` call.
         let target = {
             let plugins = self.plugins.lock().await;
-            plugins.iter().find(|p| p.name == plugin_id).map(|p| {
-                (
-                    p.pool.clone(),
-                    p.provider_plugin.clone(),
-                    p.hooks_canonical.clone(),
-                )
-            })
+            plugins
+                .iter()
+                .find(|p| p.name == plugin_id)
+                .map(|p| (p.pool.clone(), p.hooks_canonical.clone()))
         };
-        let Some((pool, provider_plugin, hooks_canonical)) = target else {
+        let Some((pool, hooks_canonical)) = target else {
             return Ok(None);
         };
 
@@ -2582,10 +2043,9 @@ impl PluginManager {
                 .await?;
         }
 
-        // Approving runs the deferred `init` — on every pooled instance (the
+        // Approving runs the deferred `init` on every pooled instance (the
         // plugin was inert until now, so they are all idle; in practice just
-        // the first) and on the provider instance too, when the plugin has
-        // one. Denying leaves the plugin inert with `init` never run.
+        // the first). Denying leaves the plugin inert with `init` never run.
         let mut init_error = None;
         let new_state = if approve {
             let init_config = read_plugin_config(&self.plugins_dir, plugin_id);
@@ -2593,13 +2053,6 @@ impl PluginManager {
                 let mut guard = inst.cell.lock().await;
                 if let Err(e) = run_init(&mut guard.plugin, init_config.clone()) {
                     warn!("Plugin '{plugin_id}' init failed on approval: {e}");
-                    init_error = init_error.or(Some(e));
-                }
-            }
-            if let Some(pp) = provider_plugin {
-                let mut guard = pp.lock().await;
-                if let Err(e) = run_init(&mut guard.plugin, init_config) {
-                    warn!("Plugin '{plugin_id}' provider-instance init failed on approval: {e}");
                     init_error = init_error.or(Some(e));
                 }
             }
@@ -3572,10 +3025,6 @@ mod tests {
             "http.request.before",
             "mcp.tool.call.before",
             "mcp.tool.invoke",
-            "provider.interrupt",
-            "provider.models",
-            "provider.register",
-            "provider.send",
             "question.pending",
             "session.agent.ended",
             "session.message.before",
@@ -3592,13 +3041,14 @@ mod tests {
         }
         // The hook constants and the allowlist agree.
         assert!(ALLOWED_HOOKS.contains(&HTTP_REQUEST_HOOK));
-        assert!(ALLOWED_HOOKS.contains(&PROVIDER_REGISTER_HOOK));
-        assert!(ALLOWED_HOOKS.contains(&PROVIDER_SEND_HOOK));
-        assert!(ALLOWED_HOOKS.contains(&PROVIDER_MODELS_HOOK));
         assert!(ALLOWED_HOOKS.contains(&crate::plugin::hooks::TIMER_TICK_HOOK));
-        assert!(ALLOWED_HOOKS.contains(&PROVIDER_INTERRUPT_HOOK));
         assert!(ALLOWED_HOOKS.contains(&crate::plugin::hooks::TERMINAL_HOST_RESOLVE_HOOK));
         assert!(ALLOWED_HOOKS.contains(&crate::plugin::hooks::TERMINAL_HOSTS_LIST_HOOK));
+        // Providers are native crates: no WASM plugin may hook their turns.
+        assert!(
+            !ALLOWED_HOOKS.iter().any(|h| h.starts_with("provider.")),
+            "provider.* hooks must stay out of ALLOWED_HOOKS"
+        );
     }
 
     #[test]
@@ -3611,7 +3061,6 @@ mod tests {
             );
         }
         for required in [
-            "register_provider",
             "http_request",
             "data_store",
             "provide_mcp_tools",
@@ -3622,6 +3071,10 @@ mod tests {
                 "ALLOWED_PERMISSIONS is missing '{required}'"
             );
         }
+        assert!(
+            !ALLOWED_PERMISSIONS.contains(&"register_provider"),
+            "WASM plugins can no longer register providers"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Peckboard Cursor Plugin
 
-Drives sessions through the cursor-agent CLI in print mode. WASM Extism plugin that registers the `cursor` AI provider with the built-in seed catalog (`auto`, Composer, Opus/Sonnet thinking, …); Send drives a real turn: CLI spawn (or HTTP for Ollama) via host ABI, stream parse, ProviderEvent emit.
+Drives sessions through the cursor-agent CLI in print mode. Native provider crate that registers the `cursor` AI provider with the built-in seed catalog (`auto`, Composer, Opus/Sonnet thinking, …); Send drives a real turn: CLI spawn via the host ABI, stream parse, ProviderEvent emit.
 
 ## Model Catalog
 
@@ -8,11 +8,12 @@ At runtime this plugin prefers the live CLI/HTTP model list (`discover_models`, 
 
 ## Build
 
-```bash
-./build.sh
-# → target/wasm32-unknown-unknown/release/peckboard_cursor_plugin.wasm
-```
+The crate is bundled into Peckboard as a native library. It also builds as
+the signed standalone `peckboard-provider-cursor` executable:
 
-Install via the Peckboard plugin registry (id `cursor`), or drop the `.wasm` into `<dataDir>/plugins/cursor.wasm` and restart.
+```bash
+cargo build --release --features provider-executable
+# → target/release/peckboard-provider-cursor
+```
 
 Repository: https://github.com/PeckBoard/cursor

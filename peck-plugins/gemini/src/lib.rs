@@ -1,6 +1,5 @@
-//! Peckboard Gemini CLI provider plugin (WASM / native crate hooks).
-
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
+//! Peckboard Gemini CLI provider: a native crate bundled into Peckboard and
+//! built as the `peckboard-provider-gemini` executable.
 
 mod argv;
 mod catalog_cache;
@@ -13,52 +12,6 @@ mod models;
 mod parser;
 mod send;
 mod settings;
-
-use serde::Deserialize;
-
-#[cfg(target_arch = "wasm32")]
-mod entry {
-    use super::*;
-    use extism_pdk::*;
-
-    #[plugin_fn]
-    pub fn manifest() -> FnResult<String> {
-        Ok(crate::manifest::manifest_json())
-    }
-
-    #[plugin_fn]
-    pub fn init(_config: String) -> FnResult<String> {
-        Ok(serde_json::json!({ "ok": true }).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn shutdown() -> FnResult<String> {
-        Ok(serde_json::json!({ "ok": true }).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn handle(input: String) -> FnResult<String> {
-        let call: HookCall = serde_json::from_str(&input)?;
-        Ok(dispatch_hook(&call.hook, call.payload))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct HookCall {
-    hook: String,
-    #[serde(default)]
-    payload: serde_json::Value,
-}
-
-fn dispatch_hook(hook: &str, payload: serde_json::Value) -> String {
-    match hook {
-        "provider.register" => handle_register(),
-        "provider.send" => handle_send(payload),
-        "provider.models" => handle_models(),
-        "provider.interrupt" => skip(),
-        _ => skip(),
-    }
-}
 
 pub fn registration() -> serde_json::Value {
     serde_json::json!({
@@ -76,20 +29,6 @@ pub fn registration() -> serde_json::Value {
             "answer_transport": "new_turn",
         },
     })
-}
-
-fn handle_register() -> String {
-    match host::call_host(host::HostFn::RegisterProvider, &registration()) {
-        Ok(_) => allow(serde_json::json!({ "ok": true })),
-        Err(error) => cancel(&error),
-    }
-}
-
-fn handle_send(payload: serde_json::Value) -> String {
-    match send::run(&payload) {
-        Ok(()) => allow(serde_json::json!({ "ok": true })),
-        Err(error) => cancel(&error),
-    }
 }
 
 fn discover_models(cli: &str) -> Option<Vec<serde_json::Value>> {
@@ -113,22 +52,6 @@ fn model_catalog() -> Vec<serde_json::Value> {
         settings::str_list("additional_models"),
         models::model_json,
     )
-}
-
-fn handle_models() -> String {
-    allow(serde_json::json!({ "models": model_catalog() }))
-}
-
-fn allow(value: serde_json::Value) -> String {
-    serde_json::json!({ "verdict": "allow", "payload": value }).to_string()
-}
-
-fn cancel(reason: &str) -> String {
-    serde_json::json!({ "verdict": "cancel", "reason": reason }).to_string()
-}
-
-fn skip() -> String {
-    serde_json::json!({ "verdict": "skip" }).to_string()
 }
 
 pub fn send_turn(payload: &serde_json::Value) -> Result<(), String> {
@@ -158,13 +81,5 @@ mod tests {
             registration["capabilities"]["supports_mid_stream_injection"],
             false
         );
-    }
-
-    #[test]
-    fn unknown_hooks_are_tolerated() {
-        let result: serde_json::Value =
-            serde_json::from_str(&dispatch_hook("provider.future", serde_json::Value::Null))
-                .unwrap();
-        assert_eq!(result["verdict"], "skip");
     }
 }

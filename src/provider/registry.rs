@@ -77,9 +77,9 @@ pub enum AnswerTransport {
 /// Claude.
 ///
 /// The serde field defaults double as the conservative defaults for
-/// plugin-registered providers that omit the optional `capabilities`
-/// field ([`Default`] matches them): promise nothing the
-/// `PluginProviderAdapter` can't deliver. Native providers always
+/// registrations that omit the optional `capabilities` field
+/// ([`Default`] matches them): promise nothing a provider can't deliver.
+/// Native providers always
 /// construct the struct explicitly. The WEB fallback for a provider
 /// entry missing capabilities entirely is the opposite — today's
 /// Claude-shaped assumptions — so old payloads keep current behavior.

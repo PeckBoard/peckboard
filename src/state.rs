@@ -181,10 +181,9 @@ pub struct AppState {
     pub config: Config,
     pub db: Db,
     pub plugins: Arc<PluginManager>,
-    /// Empty catalog of statically-linked Rust plugins. First-party AI
-    /// providers ship as WASM (`peck-plugins-wasm/`) and register through
-    /// `provider.register`. Kept so `/api/plugins` can still merge the two
-    /// catalogs without a schema change.
+    /// Catalog of statically-linked Rust plugins: the first-party AI
+    /// provider crates (`plugin::crates`) register here at boot, and
+    /// `/api/plugins` merges it with the WASM plugin catalog.
     pub builtin_plugins: Arc<BuiltinPluginRegistry>,
     pub jwt_secret: Vec<u8>,
     /// AES-256-GCM key for the SSH key vault (`service::ssh_keys`).

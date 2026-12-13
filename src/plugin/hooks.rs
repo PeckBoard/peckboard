@@ -455,54 +455,6 @@ pub const QUESTION_PENDING_HOOK: &str = "question.pending";
 /// watchdogs, and deadlines — without core knowing about any of them.
 /// Notification only. Payload: `{ now }` (RFC 3339).
 pub const TIMER_TICK_HOOK: &str = "timer.tick";
-/// Dispatched (per declaring plugin) when core wants the plugin to register
-/// its AI provider: at startup after plugins load, and again whenever the
-/// plugin set changes (approve/deny, install, uninstall). The plugin responds
-/// by calling the `peckboard_register_provider` host function with its
-/// provider id + model catalog; core applies the staged registration to the
-/// `ProviderRegistry` when the dispatch returns. Payload: `{}`.
-pub const PROVIDER_REGISTER_HOOK: &str = "provider.register";
-
-/// Dispatched to run ONE agent turn on a plugin-registered provider. The
-/// call runs on a dedicated blocking thread with the provider-send budget
-/// (default 300s) rather than the normal 15 s default hook budget; while it is in
-/// flight the plugin streams `ProviderEvent`s via
-/// `peckboard_emit_provider_event` and polls `peckboard_provider_should_stop`
-/// between chunks. Payload:
-/// `{ session_id, provider_id, spawn_config, message: { text, attachments },
-/// conversation_id }`.
-pub const PROVIDER_SEND_HOOK: &str = "provider.send";
-
-/// Optional companion to [`PROVIDER_REGISTER_HOOK`]: dispatched on the
-/// read-only catalog path (`/api/models`, the MCP `list_models` tool) so a
-/// provider plugin can refresh its model list from its settings WITHOUT
-/// being re-registered. This is the plugin-side equivalent of
-/// [`crate::provider::agent::AgentProvider::dynamic_models`].
-///
-/// The plugin answers with `Verdict::Allow { payload: { models: [...] } }`
-/// (the same `ModelInfo` shape as `provider.register`); any other verdict,
-/// an empty list, or an invalid model id leaves the statically registered
-/// catalog in place. Payload: `{ provider_id }`.
-///
-/// Dispatch is **non-blocking**: core takes the plugin instance with a
-/// `try_lock`, so a catalog request never waits behind an in-flight
-/// `provider.send` turn (which can hold the instance for the whole
-/// provider-send budget). A busy plugin simply serves its static catalog.
-pub const PROVIDER_MODELS_HOOK: &str = "provider.models";
-
-/// Optional companion to [`PROVIDER_SEND_HOOK`]: dispatched when the user
-/// interrupts a turn running on a plugin-registered provider, so the plugin
-/// can release whatever the turn owns outside the wasm (an upstream job, a
-/// remote session).
-///
-/// It does NOT replace the cooperative stop flag. Core sets that flag first
-/// — it is what actually ends the turn, and the per-call WASM timeout is the
-/// hard backstop. Because extism gives a plugin ONE instance, this hook
-/// necessarily serialises behind the in-flight `provider.send` call on the
-/// per-plugin mutex, so it lands once that call has returned: treat it as a
-/// cleanup/notification signal, not as a way to abort the turn. Payload:
-/// `{ session_id, provider_id }`; the verdict is ignored.
-pub const PROVIDER_INTERRUPT_HOOK: &str = "provider.interrupt";
 
 /// Resolve one of the plugin's SSH hosts into connection details for an
 /// interactive core terminal (`crate::terminal`). Dispatched to ONE plugin

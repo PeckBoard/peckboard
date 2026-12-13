@@ -1,37 +1,13 @@
-//! Provider host calls shared by the native and WASM hooks.
+//! Provider host calls.
 
 use serde_json::{Value, json};
 
 macro_rules! host_calls {
     ($($name:ident => $host_name:ident),+ $(,)?) => {
-        #[cfg(target_arch = "wasm32")]
-        mod ffi {
-            use extism_pdk::*;
-
-            #[host_fn]
-            extern "ExtismHost" {
-                $(pub fn $host_name(input: String) -> String;)+
-            }
-        }
-
         $(
             #[allow(dead_code)]
             pub fn $name(input: &Value) -> Result<Value, String> {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    peck_plugin_native_host::call_json(stringify!($host_name), input)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let output = unsafe { ffi::$host_name(input.to_string()) }
-                        .map_err(|error| error.to_string())?;
-                    let output: Value = serde_json::from_str(&output)
-                        .map_err(|error| format!("host returned invalid JSON: {error}"))?;
-                    if let Some(error) = output["error"].as_str() {
-                        return Err(error.to_owned());
-                    }
-                    Ok(output)
-                }
+                peck_plugin_native_host::call_json(stringify!($host_name), input)
             }
         )+
     };
@@ -48,17 +24,10 @@ host_calls! {
     setting => peckboard_get_plugin_setting,
     store_get => peckboard_store_get,
     store_put => peckboard_store_put,
-    register_provider => peckboard_register_provider,
 }
-// Permission prompts are available only through the native Antigravity host.
+// Permission prompts go through the native Antigravity host.
 pub fn permission_call(method: &str, input: &Value) -> Result<Value, String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return peck_plugin_native_host::call_json(method, input);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (method, input);
-        Err("interactive approval unavailable".to_owned())
-    }
+    peck_plugin_native_host::call_json(method, input)
 }
 pub fn cli_path() -> String {
     setting(&json!({"key": "cli_path"}))
@@ -69,37 +38,33 @@ pub fn cli_path() -> String {
 }
 
 pub fn cli_executable(cli: &str) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::path::Path;
+    use std::path::Path;
 
-        let configured = Path::new(cli);
-        let candidate = if configured.components().count() > 1 || configured.is_absolute() {
-            Some(configured.to_owned())
-        } else if cli == "agy" || (cfg!(windows) && cli == "agy.exe") {
-            let base_var = if cfg!(windows) {
-                "LOCALAPPDATA"
-            } else {
-                "HOME"
-            };
-            installed_executable(
-                cfg!(windows),
-                std::env::var_os("PATH").as_deref(),
-                std::env::var_os(base_var).as_deref(),
-            )
+    let configured = Path::new(cli);
+    let candidate = if configured.components().count() > 1 || configured.is_absolute() {
+        Some(configured.to_owned())
+    } else if cli == "agy" || (cfg!(windows) && cli == "agy.exe") {
+        let base_var = if cfg!(windows) {
+            "LOCALAPPDATA"
         } else {
-            None
+            "HOME"
         };
-        if let Some(path) = candidate {
-            // The probe enters a temporary cwd and a turn enters the project cwd.
-            let absolute = std::path::absolute(&path).unwrap_or(path);
-            return absolute.to_str().unwrap_or(cli).to_owned();
-        }
+        installed_executable(
+            cfg!(windows),
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os(base_var).as_deref(),
+        )
+    } else {
+        None
+    };
+    if let Some(path) = candidate {
+        // The probe enters a temporary cwd and a turn enters the project cwd.
+        let absolute = std::path::absolute(&path).unwrap_or(path);
+        return absolute.to_str().unwrap_or(cli).to_owned();
     }
     cli.to_owned()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn installed_executable(
     windows: bool,
     path: Option<&std::ffi::OsStr>,
@@ -132,7 +97,7 @@ fn installed_executable(
         })
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::installed_executable;
 

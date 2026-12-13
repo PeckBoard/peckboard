@@ -6,10 +6,8 @@
 //! startup registers its capabilities through a [`PluginInitContext`] that
 //! gates each action on a permission grant.
 //!
-//! Agent providers are **not** built-in plugins — they ship as first-party
-//! WASM (`peck-plugins-wasm/`) and register through `provider.register`.
-//! This catalog is empty at boot unless a remaining in-process plugin
-//! registers itself.
+//! The first-party agent provider crates (`super::crates`) register their
+//! catalog entries here at boot; they run as native code, never as WASM.
 //!
 //! The catalog itself ([`BuiltinPluginRegistry`]) is read-only at runtime:
 //! everything is registered once during startup, then the catalog is just

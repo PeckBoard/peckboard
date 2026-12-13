@@ -1,6 +1,6 @@
 # Peckboard Codex Plugin
 
-Drives sessions via the OpenAI Codex CLI (`codex exec --json`). Sign in with ChatGPT under Settings → Codex Accounts. WASM Extism plugin that registers the `codex` AI provider with the built-in seed catalog (`gpt-5.6-luna`, `gpt-5.6-terra`, …); Send drives a real turn: CLI spawn (or HTTP for Ollama) via host ABI, stream parse, ProviderEvent emit.
+Drives sessions via the OpenAI Codex CLI (`codex exec --json`). Sign in with ChatGPT under Settings → Codex Accounts. Native provider crate that registers the `codex` AI provider with the built-in seed catalog (`gpt-5.6-luna`, `gpt-5.6-terra`, …); Send drives a real turn: CLI spawn via the host ABI, stream parse, ProviderEvent emit.
 
 ## Model Catalog
 
@@ -8,11 +8,12 @@ At runtime this plugin prefers the live CLI/HTTP model list (`discover_models`, 
 
 ## Build
 
-```bash
-./build.sh
-# → target/wasm32-unknown-unknown/release/peckboard_codex_plugin.wasm
-```
+The crate is bundled into Peckboard as a native library. It also builds as
+the signed standalone `peckboard-provider-codex` executable:
 
-Install via the Peckboard plugin registry (id `codex`), or drop the `.wasm` into `<dataDir>/plugins/codex.wasm` and restart.
+```bash
+cargo build --release --features provider-executable
+# → target/release/peckboard-provider-codex
+```
 
 Repository: https://github.com/PeckBoard/codex

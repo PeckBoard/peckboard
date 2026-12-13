@@ -103,8 +103,7 @@ pub fn run(payload: &Value) -> Result<(), String> {
     // template has no tool support (e.g. gemma-based models), and a
     // non-vision model has nowhere to put images. A failed probe falls back
     // to permissive defaults so an unreachable `/api/show` never breaks an
-    // otherwise-working setup. One probe per turn (the plugin has no clock
-    // on wasm32-unknown-unknown, so the old 30 s TTL degrades to this).
+    // otherwise-working setup. One probe per turn.
     let caps = model_capabilities(&base, &model, &headers);
     let supports_tools = capability_present(&caps, "tools");
     let supports_vision = capability_present(&caps, "vision");

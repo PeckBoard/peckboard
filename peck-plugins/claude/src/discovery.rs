@@ -160,10 +160,8 @@ pub fn merge_always_offered(mut models: Vec<Value>) -> Vec<Value> {
 }
 
 /// Bedrock ARNs advertised via the standard `ANTHROPIC_DEFAULT_*_MODEL` env
-/// vars become picker entries ("Bedrock: <arn tail>"). Native builds only —
-/// WASM has no environment.
+/// vars become picker entries ("Bedrock: <arn tail>").
 pub fn push_bedrock_env_models(models: &mut Vec<Value>) {
-    #[cfg(not(target_arch = "wasm32"))]
     for (env_var, tier) in &[
         ("ANTHROPIC_DEFAULT_OPUS_MODEL", 3),
         ("ANTHROPIC_DEFAULT_SONNET_MODEL", 2),
@@ -185,8 +183,6 @@ pub fn push_bedrock_env_models(models: &mut Vec<Value>) {
             }));
         }
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = models;
 }
 
 #[cfg(test)]
@@ -268,7 +264,6 @@ mod tests {
         assert!(ids.contains(&"claude-haiku-4-5"));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn bedrock_env_models_become_picker_entries() {
         // Process-global env: use a value no other test touches.

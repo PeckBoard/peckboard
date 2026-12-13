@@ -1,12 +1,13 @@
-//! Integration test for the openai-compat WASM plugin provider.
+//! Integration test for the openai-compat provider (the native crate
+//! provider registered at boot by `plugin::crates`).
 //!
 //! Builds a minimal tokio TCP stub that speaks just enough of the
-//! OpenAI /chat/completions API to drive one full turn through the plugin,
+//! OpenAI /chat/completions API to drive one full turn through the provider,
 //! then asserts the expected event kinds + usage_events row land in the DB.
-//!
-//! Skips when the plugin WASM isn't built (run `peck-plugins/openai-compat/build.sh` first).
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,12 +25,6 @@ use tokio::sync::mpsc;
 const PLUGIN_ID: &str = "openai-compat";
 const PROVIDER_ID: &str = "openai-compat";
 const MODEL_ID: &str = "stub-model";
-
-fn plugin_wasm() -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../peck-plugins/openai-compat/dist/plugin.wasm");
-    p.exists().then_some(p)
-}
 
 /// Minimal stub: reads one HTTP request, serves a canned chat/completions JSON.
 async fn spawn_stub_server() -> String {
@@ -89,14 +84,6 @@ fn find_subseq(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 async fn setup(data_dir: &Path, base_url: &str) -> (Db, Arc<PluginManager>, Arc<ProviderRegistry>) {
-    let plugins_dir = data_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(
-        plugin_wasm().unwrap(),
-        plugins_dir.join(format!("{PLUGIN_ID}.wasm")),
-    )
-    .unwrap();
-
     let db = Db::open(data_dir).unwrap();
     let ts = chrono::Utc::now().to_rfc3339();
     db.create_folder(NewFolder {
@@ -119,7 +106,7 @@ async fn setup(data_dir: &Path, base_url: &str) -> (Db, Arc<PluginManager>, Arc<
     .await
     .unwrap();
 
-    // Seed settings before sync so provider.register reads them.
+    // Seed settings before registration so the provider reads them.
     db.set_plugin_setting(
         PLUGIN_ID,
         "base_url",
@@ -138,18 +125,8 @@ async fn setup(data_dir: &Path, base_url: &str) -> (Db, Arc<PluginManager>, Arc<
     .await
     .unwrap();
 
-    let plugins = Arc::new(PluginManager::new(data_dir, db.clone()));
-    plugins.load_all().await.unwrap();
-    let info = plugins
-        .decide(PLUGIN_ID, true)
-        .await
-        .unwrap()
-        .expect("openai-compat plugin must load");
-    assert_eq!(info.status, "approved", "plugin must be active: {info:?}");
-
     let registry = Arc::new(ProviderRegistry::new());
-    plugins.set_provider_registry(&registry);
-    plugins.sync_plugin_providers().await;
+    let plugins = common::load_first_party_providers(data_dir, db.clone(), &registry).await;
     (db, plugins, registry)
 }
 
@@ -193,24 +170,27 @@ async fn run_turn(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn openai_compat_registers_and_drives_a_turn() {
-    let Some(_) = plugin_wasm() else {
-        eprintln!("SKIP openai_compat_registers_and_drives_a_turn: wasm not built");
-        return;
-    };
     let base_url = spawn_stub_server().await;
     let dir = tempfile::tempdir().unwrap();
     let (db, plugins, registry) = setup(dir.path(), &base_url).await;
 
-    // Provider registered with the configured model.
+    // Provider registered natively; the configured model comes through the
+    // settings-driven catalog refresh.
     let info = registry
         .get_info(PROVIDER_ID)
         .await
         .expect("openai-compat provider registered");
-    assert_eq!(info.display_name, "OpenAI Stub");
+    assert_eq!(info.display_name, "OpenAI-Compatible");
+    let models = registry
+        .get_provider(PROVIDER_ID)
+        .await
+        .expect("openai-compat provider registered")
+        .dynamic_models()
+        .await
+        .expect("settings-driven catalog");
     assert!(
-        info.models.iter().any(|m| m.id == MODEL_ID),
-        "model {MODEL_ID} must be registered: {:?}",
-        info.models
+        models.iter().any(|m| m.id == MODEL_ID),
+        "model {MODEL_ID} must be in the catalog: {models:?}"
     );
 
     let broadcaster = Broadcaster::new();
@@ -248,37 +228,24 @@ async fn openai_compat_registers_and_drives_a_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn openai_compat_resumes_conversation() {
-    let Some(_) = plugin_wasm() else {
-        eprintln!("SKIP openai_compat_resumes_conversation: wasm not built");
-        return;
-    };
+async fn openai_compat_runs_a_second_turn_on_the_same_session() {
     let base_url = spawn_stub_server().await;
     let dir = tempfile::tempdir().unwrap();
     let (db, plugins, registry) = setup(dir.path(), &base_url).await;
     let broadcaster = Broadcaster::new();
 
-    // Turn 1: no conversation_id yet.
     let done = run_turn(&db, &plugins, &registry, &broadcaster, "turn 1", None).await;
-    assert!(done.completed);
+    assert!(done.completed, "first turn must complete: {:?}", done.error);
 
-    // Completed event carries conversation_id; session row persists it.
+    // openai-compat keeps its chat history in its own store, keyed by
+    // session, and issues no conversation id: the second turn continues the
+    // same session without one.
     let session = db.get_session("s1").await.unwrap().unwrap();
-    let conv_id = session.conversation_id.expect("conversation_id persisted");
-
-    // Turn 2: resume with stored conversation_id.
-    let done2 = run_turn(
-        &db,
-        &plugins,
-        &registry,
-        &broadcaster,
-        "turn 2",
-        Some(conv_id.clone()),
-    )
-    .await;
+    assert_eq!(session.conversation_id, None);
+    let done2 = run_turn(&db, &plugins, &registry, &broadcaster, "turn 2", None).await;
     assert!(
         done2.completed,
-        "resume turn must complete: {:?}",
+        "second turn must complete: {:?}",
         done2.error
     );
 

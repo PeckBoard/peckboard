@@ -41,7 +41,6 @@ pub fn probe_cli_models(cli: &str) -> Option<Vec<Value>> {
         .find_map(|line| parse_session_models(line, SESSION_REQUEST_ID))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn discovery_workspace() -> Option<PathBuf> {
     let root = std::env::temp_dir();
     let isolated = root.join("peckboard-gemini-model-discovery");
@@ -50,14 +49,6 @@ fn discovery_workspace() -> Option<PathBuf> {
     } else {
         Some(root)
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn discovery_workspace() -> Option<PathBuf> {
-    // `std::env::temp_dir()` panics on wasm32-unknown-unknown. First-party
-    // providers run natively; a WASM-loaded copy must fail closed into the
-    // existing last-good/seed fallback instead of trapping the plugin.
-    None
 }
 
 fn discovery_requests(cwd: &str) -> String {

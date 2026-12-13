@@ -1,14 +1,15 @@
-//! First-party provider for Google's Antigravity ACP server.
+//! First-party provider for Google's Antigravity ACP server: a native crate
+//! bundled into Peckboard and built as the `peckboard-provider-antigravity`
+//! executable.
 
 mod events;
 mod host;
 mod models;
-#[cfg(not(target_arch = "wasm32"))]
 mod probe;
 mod protocol;
 mod turn;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests;
 
 use serde_json::{Value, json};
@@ -65,7 +66,6 @@ pub fn send_turn(payload: &Value) -> Result<(), String> {
 }
 
 /// The native host supplies the sandboxed command for the ACP discovery child.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn refresh_models(
     command: impl FnOnce(&str, &std::path::Path) -> std::process::Command,
 ) -> Option<Value> {
@@ -75,7 +75,7 @@ pub fn refresh_models(
 
 /// Standalone model hooks run in fresh processes. Ask the package host for
 /// the raw ACP session so catalog settings and the stored fallback stay fresh.
-#[cfg(all(not(target_arch = "wasm32"), feature = "provider-executable"))]
+#[cfg(feature = "provider-executable")]
 pub fn refresh_packaged_models(
     command: impl FnOnce(&str, &std::path::Path) -> std::process::Command,
 ) -> Option<Value> {
@@ -98,48 +98,4 @@ pub fn refresh_packaged_models(
         session
     });
     Some(Value::Array(models))
-}
-#[cfg(target_arch = "wasm32")]
-mod entry {
-    use super::*;
-    use extism_pdk::*;
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct HookCall {
-        hook: String,
-        #[serde(default)]
-        payload: Value,
-    }
-
-    #[plugin_fn]
-    pub fn manifest() -> FnResult<String> {
-        Ok(manifest_json())
-    }
-
-    #[plugin_fn]
-    pub fn init(_config: String) -> FnResult<String> {
-        Ok(json!({"ok": true}).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn shutdown() -> FnResult<String> {
-        Ok(json!({"ok": true}).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn handle(input: String) -> FnResult<String> {
-        let call: HookCall = serde_json::from_str(&input)?;
-        let result = match call.hook.as_str() {
-            "provider.register" => host::register_provider(&registration()),
-            "provider.models" => Ok(json!({"models": models::catalog(|_| None)})),
-            "provider.send" => send_turn(&call.payload).map(|()| json!({"ok": true})),
-            _ => return Ok(json!({"verdict": "skip"}).to_string()),
-        };
-        Ok(match result {
-            Ok(payload) => json!({"verdict": "allow", "payload": payload}),
-            Err(reason) => json!({"verdict": "cancel", "reason": reason}),
-        }
-        .to_string())
-    }
 }

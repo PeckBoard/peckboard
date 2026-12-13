@@ -1,7 +1,6 @@
 //! Shared helpers for integration tests that need first-party providers.
-//! Product AI backends are plugins: first-party providers are trusted
-//! crate plugins registered natively at boot, third-party providers load
-//! as WASM. There is no hand-rolled `AgentProvider` in `src/provider/`.
+//! Product AI backends are trusted crate plugins registered natively at
+//! boot. There is no hand-rolled `AgentProvider` in `src/provider/`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,8 +12,8 @@ use peckboard::provider::registry::ProviderRegistry;
 
 /// Mirror the boot sequence in `server.rs`: load WASM plugins from
 /// `data_dir/plugins`, register the bundled crate plugins (which installs a
-/// native `CrateAgentProvider` for each first-party provider id), then apply
-/// any WASM-registered providers.
+/// native `CrateAgentProvider` for each first-party provider id), then bind
+/// the provider registry.
 pub async fn load_first_party_providers(
     data_dir: &Path,
     db: Db,
@@ -35,6 +34,5 @@ pub async fn load_first_party_providers(
     )
     .await;
     plugins.set_provider_registry(registry);
-    plugins.sync_plugin_providers().await;
     plugins
 }
