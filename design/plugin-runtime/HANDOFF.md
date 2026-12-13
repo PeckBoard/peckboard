@@ -955,3 +955,10 @@ New or changed tests:
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 5.1G (all `target/verify`, from A7), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 64 GB free.
+
+### Coordinator Note: Start of the Plugin Ports (2026-12-13)
+
+- **Current SDK tag: `plugin-sdk-v1.0.0-rc.2`** (unchanged: nothing under `peckboard-plugin-sdk/` changed after it). Rust: `peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.2" }`. TypeScript: `https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.2/peckboard-plugin-sdk.tgz`. Workflow: `PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.2` with `sdk-tag: plugin-sdk-v1.0.0-rc.2`.
+- **Smoke binary: `.wt-plugin-runtime/.tooling/bin/peckboard-1ccd1d7b`** (built from commit `1ccd1d7b`, which includes A6c; SHA-256 `dcbb9cf40eb8b02b89696d2ac04fb5e657d29e45b0c106e94a96799777ae8025`). The `echo` and `session-control` scenarios pass against it. Use it for every port: `node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b <component> scripts/plugin-smoke/<id>.json` from inside the worktree. Do not rebuild the server in a port card.
+- Cross-platform CI: "Plugin Smoke (Cross-Platform)" is green on macOS 15 and Windows 2025 for `771fa8d1`; "Plugin Runtime Tests" is green on all three systems.
+- Up to three cards run at once from here. You share the worktree: commit by path only, never touch files outside your card, and expect other sessions to be changing `web/`, `src/` and other plugin folders while you work. `session-control` and `ssh-fleet` style ports still name rc.1 or rc.2 in their own repositories; the coordinator aligns tags at release.
