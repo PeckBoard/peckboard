@@ -1,0 +1,242 @@
+{
+  "description": "github-bridge (B4) against a fixture GitHub REST API on loopback (Bearer token, repository smoke/repo), reached through the origin in setting github_api_base. Granted as requested. gh_status reads the secret token and the rate limit (settings, secrets, http); gh_import_issues creates a card for the issue and skips the pull request (cards, store); gh_link_pr comments on the issue; the authed PRs & CI feed fetches the linked PR (user-authority); moving the card to done fires card.step.after, which closes the issue on the fixture. Then the operator narrows the grant: without loopback the GitHub call is DENIED by the network guard; without the secret the token read is DENIED; both reported by the tools and audited.",
+  "component": "peck-plugins/github-bridge/dist/github-bridge.wasm",
+  "plugin": "github-bridge",
+  "fixture": "scripts/plugin-smoke/fixtures/github.mjs",
+  "settings": {
+    "github_api_base": "${FIXTURE}",
+    "github_token": "ghp_smoke_token",
+    "repo": "smoke/repo"
+  },
+  "steps": [
+    {
+      "name": "create a project for imported cards",
+      "http": {
+        "method": "POST",
+        "path": "/api/projects",
+        "body": {
+          "name": "GitHub Bridge Smoke",
+          "folder_id": "${FOLDER_ID}",
+          "workflow": "task",
+          "worker_count": 0
+        }
+      },
+      "expect": { "body": { "id": { "$exists": true } } },
+      "save": { "PROJECT_ID": "body.id" }
+    },
+    {
+      "name": "operator sets project_id",
+      "http": {
+        "method": "PUT",
+        "path": "/api/plugins/github-bridge/settings",
+        "body": { "updates": { "project_id": "${PROJECT_ID}" } }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "gh_status: settings, secret token, rate limit over http (settings, secrets, http)",
+      "mcp": { "tool": "gh_status", "arguments": {} },
+      "expect": {
+        "json": {
+          "configured": true,
+          "repo": "smoke/repo",
+          "project_id": "${PROJECT_ID}",
+          "mapping_count": 0,
+          "rate_limit": { "remaining": 4999, "limit": 5000 }
+        }
+      }
+    },
+    {
+      "name": "gh_import_issues: one card for issue #1, the PR skipped (cards, store)",
+      "mcp": { "tool": "gh_import_issues", "arguments": {} },
+      "expect": { "json": { "imported": 1, "skipped": 1, "issues": [1] } }
+    },
+    {
+      "name": "the imported card exists in the project",
+      "http": { "method": "GET", "path": "/api/projects/${PROJECT_ID}/cards" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "$contains": { "title": "#1 Smoke issue", "step": "backlog" }
+        }
+      },
+      "save": { "CARD_ID": "body.0.id" }
+    },
+    {
+      "name": "allowed GitHub call audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "http",
+            "detail": {
+              "$regex": "GET http://127\\.0\\.0\\.1:\\d+/repos/smoke/repo/issues"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "gh_link_pr: PR #5 linked to the mapped card, comment posted",
+      "mcp": {
+        "tool": "gh_link_pr",
+        "arguments": { "card_id": "${CARD_ID}", "pr_number": 5 }
+      },
+      "expect": { "json": { "ok": true, "issue_number": 1, "pr_number": 5 } }
+    },
+    {
+      "name": "PR link comment reached GitHub",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "method": "POST",
+            "path": "/repos/smoke/repo/issues/1/comments",
+            "headers": { "authorization": "Bearer ghp_smoke_token" },
+            "body": { "body": { "$regex": "#5" } }
+          }
+        }
+      }
+    },
+    {
+      "name": "authed PRs & CI feed (http.request.authed, user-authority)",
+      "http": { "method": "GET", "path": "/api/plugin-ui/github-bridge/prs" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "configured": true,
+          "error": null,
+          "prs": [
+            {
+              "number": 5,
+              "repo": "smoke/repo",
+              "card_id": "${CARD_ID}",
+              "title": "Smoke PR",
+              "author": "smoke-dev",
+              "checks": { "state": "success", "passed": 1 }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "move the card to done (fires card.step.after)",
+      "http": {
+        "method": "PUT",
+        "path": "/api/projects/${PROJECT_ID}/cards/${CARD_ID}",
+        "body": { "step": "done" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "card.step.after closed the issue on GitHub",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "method": "PATCH",
+            "path": "/repos/smoke/repo/issues/1",
+            "body": { "state": "closed" }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops loopback",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/github-bridge/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "settings",
+              "secrets",
+              "http",
+              "cards",
+              "user-authority"
+            ],
+            "network": {
+              "hosts": ["api.github.com"],
+              "origin_settings": ["github_api_base"],
+              "lan": true,
+              "loopback": false
+            },
+            "secrets": ["github_token"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "gh_sync_card: GitHub on loopback DENIED by the network guard",
+      "mcp": {
+        "tool": "gh_sync_card",
+        "arguments": { "card_id": "${CARD_ID}" }
+      },
+      "expect": { "json": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "network denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "http" }
+        }
+      }
+    },
+    {
+      "name": "operator drops the secret",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/github-bridge/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "settings",
+              "http",
+              "cards",
+              "user-authority"
+            ],
+            "network": {
+              "hosts": ["api.github.com"],
+              "origin_settings": ["github_api_base"],
+              "lan": true,
+              "loopback": true
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "gh_status: token read DENIED, reported as token_error",
+      "mcp": { "tool": "gh_status", "arguments": {} },
+      "expect": {
+        "json": {
+          "configured": false,
+          "missing": ["github_token"],
+          "token_error": { "$regex": "denied" }
+        }
+      }
+    },
+    {
+      "name": "secret denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "settings",
+            "detail": { "$regex": "github_token" }
+          }
+        }
+      }
+    }
+  ]
+}
