@@ -343,3 +343,53 @@ Whole sequence: `.wt-plugin-runtime/.scratch/a2b/verify.sh` (not committed). No 
 ### Coordinator Note: SDK Tag rc.2 (2026-12-13)
 
 A2b changed the manifest crate (setting kind `string_list`, `placeholder`), so the current SDK tag is **`plugin-sdk-v1.0.0-rc.2`** (tag on `e758d0f4`; same TypeScript tarball as rc.1, URL `https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.2/peckboard-plugin-sdk.tgz`). New ports name rc.2 in `Cargo.toml` / `package.json` and in their `release.yml`. `notifier` was bumped to rc.2 and its `component-port` branch pushed by the coordinator.
+
+## A3: Port of `session-control`, Embedded Component (2026-12-13)
+
+Not pushed, no tag. Commits:
+
+- `peck-plugins/session-control` (`component-port`) `f0243b1`: port, 0.5.6 → 1.0.0. `manifest.json` (generated once from the old `manifest()` export, tool texts and schemas unchanged): capabilities `store`, `sessions-read`, `sessions-control`, `sessions-orchestrate`, `sessions-write`, `questions`, `models`, `projects`, `user-authority`; the six hooks; 20 MCP tools; routes public `GET /plugin-api/v1/orchestrators` + 9 authed `/api/plugin-ui/session-control/…`; `ui.items` the Orchestrators sidebar item (`"kind": "sidebar"`); `concurrency` 4. `src/host.rs` calls `peckboard_plugin_sdk::host::*` (23 imports); `src/lib.rs` `impl Plugin` + `export_plugin!`; `src/manifest.rs` is now test-only over `manifest.json`; the engine lease runs on every target; approval tokens get a random suffix (`getrandom` 0.4). `Cargo.toml` SDK git dependency `plugin-sdk-v1.0.0-rc.1`, `Cargo.lock` pinned to its commit `2a43efd6`; `build.sh` builds `wasm32-wasip2` and packs to `dist/`; `release.yml` calls `build-plugin.yml@plugin-sdk-v1.0.0-rc.1` (`language: rust`).
+- `feat/plugin-runtime`, next commit: `peck-plugins-components/session-control.wasm` (501,492 B, SHA-256 `0d773b45fefeaa21ebc0e5f682ce851ad82ec895defcdb1cd366e398c7bbe242`) and `peck-plugins-components/session-control.version` (`1.0.0`); `design/plugin-runtime/port-notes/session-control.md` (manifest table, state audit, decisions for A5c, tests, lines changed); this section. `peck-plugins-wasm/` untouched.
+
+No SDK fix was needed.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+P=.wt-plugin-runtime/peck-plugins/session-control
+env -C $P cargo fmt --check
+env -C $P cargo clippy --all-targets -- -D warnings
+env -C $P cargo clippy --release --target wasm32-wasip2 -- -D warnings
+env -C $P cargo test                                                    # 44 (31 before the port)
+cargo build --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml
+env -C $P cargo build --release --target wasm32-wasip2
+$CARGO_TARGET_DIR/debug/peck-plugin pack $CARGO_TARGET_DIR/wasm32-wasip2/release/peckboard_session_control_plugin.wasm $P/manifest.json -o $P/dist/session-control.wasm
+$CARGO_TARGET_DIR/debug/peck-plugin check --repo $P $P/dist/session-control.wasm          # ok: session-control 1.0.0
+cargo run --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load -- $P/dist/session-control.wasm   # loaded (also on peck-plugins-components/session-control.wasm)
+$CARGO_TARGET_DIR/debug/examples/call $P/dist/session-control.wasm <hook> '<payload>'   # all six hooks, 3 tools, 3 routes: ok
+git -C $P checkout -- Cargo.lock   # building inside peck-plugins/ rewrites it to the local override
+```
+
+Whole sequence: `.wt-plugin-runtime/.scratch/a3/verify.sh` (not committed). Two builds from the same sources gave the same SHA-256 (the Rust build is reproducible here).
+
+### Facts the Next Cards Need
+
+- **A5c (embedding)**: take `peck-plugins-components/session-control.wasm`; `.version` holds `1.0.0`. The old blob `peck-plugins-wasm/session-control.wasm` (0.5.6, Extism) is still what the server and `tests/session_control_plugin.rs` load.
+- **Route declarations are full request paths**, not paths below a prefix (the manifest field's doc says "below the plugin's route prefix"; no rule exists). The plugin matches the full `path` of the payload (`page.rs` `PAGE_PATH`, `API_PREFIX`); A5c must keep passing it.
+- **UI item shape**: `{ "kind": "sidebar", "id", "label", "icon", "path" }` (old `sidebar_items` entry plus `kind`). A5c / A7 define `kind` → server list mapping; other plugins (project / session / folder items, panels) should follow the same `kind` convention.
+- Old tool `title` fields were dropped (the server never read them; `McpTool` has no `title`).
+- `projects` is new for this plugin: the old `list_folders` host function was ungated.
+- **Rust plugin lockfiles**: generate the committed `Cargo.lock` from outside `peck-plugins/` (`env -C .wt-plugin-runtime cargo generate-lockfile --manifest-path peck-plugins/<id>/Cargo.toml`), so it names the git tag; builds inside `peck-plugins/` rewrite it to the path override (also `--locked` fails there, use no flag). Restore before committing. Fetching the tag downloads the `PeckBoard/peckboard` repository once into `~/.cargo/git` (done now).
+- Rust release profile for components: `strip = "debuginfo"`, not `strip = true` (copied from the SDK fixture; the old Extism profile used `true`).
+- The runtime's stub host answers `store_put_if_absent` with `{"stub":true}`, so the engine reports `skipped: busy` on `timer.tick` under the `call` example; expected.
+
+### Not Done in A3
+
+- `smoke.json` (A7 harness).
+- CI of `component-port`: the coordinator pushes it and records whether the artifact passes `peck-plugin check` (no SDK fix pending, so the published rc.1 tool should accept it).
+- The server still runs the Extism build until A5c / A5d.
+
+### Disk
+
+`du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 7.4G. `df -h /`: 53 GB free.
