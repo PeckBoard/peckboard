@@ -896,3 +896,11 @@ A7's server code went in as `wip:` (`HUSKY=0`) while the review's work was uncom
 
 - The cross-platform workflow run (coordinator pushes `ci/plugin-smoke`).
 - No audit viewer UI (A8).
+
+### Commits
+
+`77c52385` (`wip:`, server / web / tests / migration / docs), `a32c5a50` (smoke harness, scenarios, workflow; `HUSKY=0`, no Rust), `ccab3309` (registry test lint fix + this section; **with** the hook: `cargo test --lib` 1725 passed), and this Disk note (`HUSKY=0`, Markdown only).
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 5.1G (all `target/verify`), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 64 GB free.
