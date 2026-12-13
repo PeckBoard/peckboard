@@ -399,3 +399,59 @@ Whole sequence: `.wt-plugin-runtime/.scratch/a3/verify.sh` (not committed). Two 
 Reviewer re-ran `.scratch/a3/verify.sh`: fmt, clippy (native and wasm32-wasip2), 44 in-crate tests, pack, `peck-plugin check --repo` (`ok: session-control 1.0.0`), `load` (`loaded`) and the `call` hooks/tools/routes all green. The fresh pack has the same sha256 as the committed `peck-plugins-components/session-control.wasm` (`0d773b45…`); version file `1.0.0`; `peck-plugins-wasm/` untouched. Manifest: 9 capabilities, 6 hooks, 20 `mcp_tools` (names identical to `702bcd6`), 1 public + 9 authed routes, sidebar item, `concurrency` 4. SDK tag `plugin-sdk-v1.0.0-rc.1` resolves to `2a43efd6`, matching the lock pin; no SDK changes since the tag. No server code parses the approval token format, so the added random suffix is safe.
 
 No fixes. Note: the git-ignored `peck-plugins/.cargo/config.toml` patch makes any local cargo run rewrite the plugin's `Cargo.lock` (drops the git `source` line of `peckboard-plugin-sdk`); restore it with `git restore -- Cargo.lock` before committing in the plugin repo.
+
+## A4: Neutral Host Module (2026-12-13)
+
+Not pushed, no tag. Commit `c9a2c3d0` on `feat/plugin-runtime` (made with the pre-commit hook: server `cargo test --lib` 1706 passed).
+
+What moved: every `*_impl` host operation, `LiveHost`, `LiveAttachment`, `InvocationContext`, `UserContext`, `TrustedCaller`, `PreparedExec` / `prepare_exec`, `is_blocked_fetch_ip`, `folder_id_for_path` and their request structs, constants and private helpers, from `src/plugin/host.rs` (8542 → 4901 lines) to `src/plugin/api/`:
+
+| File                      | Contents                                                                                                                                                                                                                                                              |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mod.rs`                  | Module docs; re-exports `LiveHost`, `LiveAttachment` (`pub`), `InvocationContext`, `UserContext`, `TrustedCaller` (`pub(crate)`); shared helpers `error_json`, `validate_id`, `encode_doc` / `decode_doc`, `session_visible_to`, `fetch_*_session`, `require_session` |
+| `context.rs`              | The context types and the `LiveHost` trait                                                                                                                                                                                                                            |
+| `cards.rs`                | `list_cards`, `create_card`, `update_card`                                                                                                                                                                                                                            |
+| `settings.rs`             | own plugin settings get / set / list                                                                                                                                                                                                                                  |
+| `projects.rs`             | `list_projects`, `list_folders`, `folder_id_for_path`, `expand_home_path`                                                                                                                                                                                             |
+| `models.rs`               | `list_models`                                                                                                                                                                                                                                                         |
+| `store.rs`                | `store_*`, `notify_store_changed`                                                                                                                                                                                                                                     |
+| `sessions_read.rs`        | `get_session`, `list_sessions`, `list_sessions_brief`, `list_all_sessions`, `session_events`, `read_session_events`, `session_meta_get`                                                                                                                               |
+| `sessions_write.rs`       | `create_session`, `update_session`, `session_meta_set`, `set_session_system_prompt`, `append_event`, `dispatch_capture`, `resume_session`, `deliver_message`                                                                                                          |
+| `sessions_control.rs`     | interrupt, terminate, clear, `set_session_model`, `send_message`                                                                                                                                                                                                      |
+| `sessions_orchestrate.rs` | the five `orchestrate_*`                                                                                                                                                                                                                                              |
+| `files.rs`                | `list_project_files`, `read_file`, `read_file_base64`, `write_file`, `caller_folder_root`                                                                                                                                                                             |
+| `http.rs`                 | `http_fetch`, `http_request`, `is_blocked_fetch_ip`, `perform_outbound_http`                                                                                                                                                                                          |
+| `exec.rs`                 | `exec_impl`, `prepare_exec`, `PreparedExec`, masking helpers                                                                                                                                                                                                          |
+| `questions.rs`            | `ask_user`, `get_answer`, `session_questions`, `answer_question`                                                                                                                                                                                                      |
+| `ssh_keys.rs`             | `ssh_key_list`                                                                                                                                                                                                                                                        |
+
+What stayed in `host.rs` (Extism side, deleted at cutover): `HostState`, `ProviderRegistrySlot`, the `state_*` accessors, `effective_context`, `trusted_caller`, `state_ssh_context`, every `host_fn!`, `SSH_TERM_RETIRED`, `register_provider_impl` (provider-only), `host_functions`, and the whole `#[cfg(test)] mod tests` (unchanged except its `use` lines).
+
+How: a line-range split script (`.scratch/a4/split.py`, not committed). `.scratch/a4/verify_move.py` checks that all 147 moved items appear in their target file unchanged, ignoring whitespace, rustfmt trailing commas and the added visibility: 0 mismatches. The only non-import edits to code: private items used from another file became `pub(in crate::plugin)`, as did `UserContext::as_invocation` and the `TrustedCaller` field (so `host.rs::trusted_caller` and the tests can still build the proof token; nothing outside `crate::plugin` can). Callers updated to `crate::plugin::api::…`: `common_tools/{cli,host_bridge,mod}.rs`, `background/{mod,tests}.rs`, `link_preview/ssrf.rs`, `routes/system_prompts.rs`, `handlers/{misc,folders,background,common_tools}.rs`, `mcp_server/spawn.rs`, `provider/crate_provider.rs`, `plugin/{manager,session_control_auth}.rs`, plus `tests/{app_manager_plugin,common_tools_plugin,dispatch_clear_first,experts_plugin,mcp_worker_role_gate,session_control_plugin}.rs` (import line only: `peckboard::plugin::api::LiveHost`). Doc comments that named `plugin::host::*_impl` now name `plugin::api`.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib -- plugin::   # 155 passed
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_approvals --test plugin_http_routes --test plugins_endpoint --test session_control_plugin --test mcp_worker_role_gate   # 11 + 4 + 13 + 4 + 6 passed
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --all-targets --no-deps   # no new warnings
+cargo fmt --manifest-path .wt-plugin-runtime/Cargo.toml --check
+```
+
+Clippy: the only warnings in touched files are pre-existing lints on code that moved without changes: `collapsible_if` at `api/cards.rs:201,209` (previously in `host.rs`) and `type_complexity` on `host.rs` `state_permission_and_live` (unchanged).
+
+### Facts the Next Cards Need
+
+- **A5a+ / `HostApi`**: build on `crate::plugin::api::<group>::*_impl`. The groups follow the plan's capability list. `session_meta_get` sits in `sessions_read` and `session_meta_set` in `sessions_write`, matching their old gates.
+- **Tests for the impls are still in `host.rs` `mod tests`** (about 3,100 lines; most test `api` functions, three test Extism accessors: `ssh_key_list_host_fn_gate_reflects_granted_permissions`, `trusted_caller_requires_invocation_or_authed_user_authority`, `list_models_host_fn_gate_reflects_models_read`). They stayed there so this card edits no test beyond imports. **A5c must move the other tests to `src/plugin/api/` before it deletes `host.rs`**. They need `RecordingLive`, `setup`, `inv`, `inv_user` and the exec fixtures, and they construct `TrustedCaller(...)` directly, which works anywhere inside `crate::plugin`.
+- `crate::plugin::api::LiveHost` / `LiveAttachment` are the public paths. `peckboard::plugin::host::LiveHost` no longer exists.
+- Coordinator merge note: a `src/plugin/host.rs` change made on `main` to a `*_impl` function goes into the matching `src/plugin/api/<group>.rs`.
+
+### Not Done in A4
+
+- Nothing in scope. Unit tests for the impls were not moved out of `host.rs` (see above).
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.4G. `df -h /`: 54 GB free.
