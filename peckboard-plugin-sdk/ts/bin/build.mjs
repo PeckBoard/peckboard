@@ -3,18 +3,22 @@
 // packed WebAssembly component.
 //
 //   peck-plugin-build [--entry src/index.ts] [--manifest manifest.json]
-//                     [--out dist/<id>.wasm] [--peck-plugin <path>] [--keep]
+//                     [--out dist/<id>.wasm] [--peck-plugin <path>]
+//                     [--backend starlingmonkey|quickjs] [--keep]
 //
 // Steps (all inside `<project>/.peck-build/`, removed afterwards unless
 // `--keep`):
 //   1. `peck-plugin wit <manifest> -o .peck-build/wit`: the contract world
 //      narrowed to the manifest's capabilities, plus `imports.json`.
 //   2. Generate `.peck-build/entry.ts`: imports exactly those contract
-//      functions, registers them for `hostCall`, and exports `init`,
+//      functions, registers them for `hostCall`, and exports `setup`,
 //      `handle`, `shutdown` around the plugin's entry module.
-//   3. `jco componentize` (StarlingMonkey, the toolchain chosen in the
-//      `ts-toolchain` experiment) with WASI HTTP disabled.
+//   3. `jco componentize` with the chosen JavaScript engine (see
+//      `BACKENDS`; the `ts-toolchain` experiment measured both).
 //   4. `peck-plugin pack` (embeds the manifest, runs every static check).
+//
+// The backend is taken from `--backend`, then `"peckPlugin": {"backend"}`
+// in the project's `package.json`, then `DEFAULT_BACKEND`.
 //
 // `peck-plugin` is taken from `--peck-plugin`, then `$PECK_PLUGIN`, then
 // `PATH`. Install it with
@@ -31,8 +35,8 @@ import {
 import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
 
+import { BACKENDS, DEFAULT_BACKEND } from "./backends.mjs";
 import { entrySource } from "./entry.mjs";
 
 const require = createRequire(import.meta.url);
@@ -40,7 +44,7 @@ const require = createRequire(import.meta.url);
 function usage(msg) {
   if (msg) console.error(`peck-plugin-build: ${msg}`);
   console.error(
-    "usage: peck-plugin-build [--entry src/index.ts] [--manifest manifest.json] [--out dist/<id>.wasm] [--peck-plugin <path>] [--keep]",
+    "usage: peck-plugin-build [--entry src/index.ts] [--manifest manifest.json] [--out dist/<id>.wasm] [--peck-plugin <path>] [--backend starlingmonkey|quickjs] [--keep]",
   );
   process.exit(2);
 }
@@ -52,6 +56,7 @@ function parseArgs(argv) {
     out: null,
     peckPlugin: null,
     keep: false,
+    backend: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -63,6 +68,7 @@ function parseArgs(argv) {
     else if (a === "--manifest") opts.manifest = next();
     else if (a === "--out" || a === "-o") opts.out = next();
     else if (a === "--peck-plugin") opts.peckPlugin = next();
+    else if (a === "--backend") opts.backend = next();
     else if (a === "--keep") opts.keep = true;
     else if (a === "--help" || a === "-h") usage();
     else usage(`unknown argument '${a}'`);
@@ -101,6 +107,13 @@ function jcoBin() {
   }
 }
 
+function projectBackend(root) {
+  const pkgPath = path.join(root, "package.json");
+  if (!existsSync(pkgPath)) return null;
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+  return pkg.peckPlugin?.backend ?? null;
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const root = process.cwd();
@@ -115,6 +128,11 @@ function main() {
   );
   const peckPlugin =
     opts.peckPlugin ?? process.env.PECK_PLUGIN ?? "peck-plugin";
+  const backend = opts.backend ?? projectBackend(root) ?? DEFAULT_BACKEND;
+  if (!Object.hasOwn(BACKENDS, backend))
+    usage(
+      `unknown backend '${backend}' (one of: ${Object.keys(BACKENDS).join(", ")})`,
+    );
 
   const work = path.join(root, ".peck-build");
   rmSync(work, { recursive: true, force: true });
@@ -145,13 +163,9 @@ function main() {
       "plugin",
       "-o",
       component,
-      "--bundle-config",
-      fileURLToPath(new URL("./rolldown.config.mjs", import.meta.url)),
-      "--disable",
-      "http",
-      "fetch-event",
+      ...BACKENDS[backend],
     ],
-    "jco componentize",
+    `jco componentize (${backend})`,
   );
   run(
     peckPlugin,

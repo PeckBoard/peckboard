@@ -1,6 +1,6 @@
-// Test guest built with the TypeScript plugin SDK (StarlingMonkey through
-// `peck-plugin-build`). Hook `mcp.tool.invoke`; the payload's `op` selects
-// the behaviour:
+// Test guest built with the TypeScript plugin SDK (`peck-plugin-build`,
+// either backend). Hook `mcp.tool.invoke`; the payload's `op` selects the
+// behaviour:
 //
 // - `echo`: return the payload.
 // - `store` `{key, value}`: `store_put` then `store_get`; returns the reply.
@@ -9,16 +9,16 @@
 // - `loop`: never return.
 // - `alloc` `{bytes}`: allocate and touch `bytes` bytes.
 // - `counter`: per-instance call counter.
-// - `inits`: how many times `init` ran in this instance.
+// - `setups`: how many times `setup` ran in this instance.
 // - `verdict` `{cancel?}`: a cancel verdict with that reason, else skip.
 import { Verdict, hostCall, httpRequest, log } from "peckboard-plugin-sdk";
 
-let inits = 0;
+let setups = 0;
 let counter = 0;
 const kept: Uint8Array[] = [];
 
-export function init(): void {
-  inits += 1;
+export function setup(): void {
+  setups += 1;
   log("info", "sdk-ts fixture initialised");
 }
 
@@ -53,8 +53,8 @@ export function handle(hook: string, payload: string): unknown {
     case "counter":
       counter += 1;
       return String(counter);
-    case "inits":
-      return String(inits);
+    case "setups":
+      return String(setups);
     case "verdict":
       return v.cancel ? Verdict.cancel(v.cancel) : Verdict.skip();
     default:

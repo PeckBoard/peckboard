@@ -54,7 +54,7 @@ fn inspect_json_lists_imports_and_manifest() {
     assert!(names.contains(&"peckboard:plugin/store@1.0.0"), "{names:?}");
     assert_eq!(
         v["exports"],
-        serde_json::json!(["init", "handle", "shutdown"])
+        serde_json::json!(["setup", "handle", "shutdown"])
     );
     assert_eq!(v["problems"], serde_json::json!([]));
 }

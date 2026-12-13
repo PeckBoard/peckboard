@@ -1,7 +1,7 @@
 //! `cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- <component> [--imports]`
 //!
 //! Instantiate a component against a stub host with every capability its
-//! manifest requests granted, call `init`, print `loaded` and exit 0; or
+//! manifest requests granted, call `setup`, print `loaded` and exit 0; or
 //! print the error and exit 1. `--imports` also prints the component's
 //! effective imports to stderr.
 

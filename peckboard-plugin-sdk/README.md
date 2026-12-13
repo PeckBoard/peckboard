@@ -2,13 +2,13 @@
 
 A Peckboard plugin is a WebAssembly component of the world `peckboard:plugin@1.0.0` with its manifest in the custom section `peckboard-manifest`. This directory holds everything needed to build one:
 
-| Path        | What                                                                                                  |
-| ----------- | ----------------------------------------------------------------------------------------------------- |
-| `wit/`      | The contract (`plugin.wit`): exports `init`, `handle`, `shutdown`; one interface per capability group |
-| `manifest/` | Crate `peckboard-plugin-manifest`: manifest types, validation, capability and import rules            |
-| `rust/`     | Crate `peckboard-plugin-sdk`: Rust guest SDK                                                          |
-| `ts/`       | npm package `peckboard-plugin-sdk`: TypeScript guest SDK and the `peck-plugin-build` script           |
-| `tool/`     | Crate `peckboard-plugin-tool`, binary `peck-plugin`: `pack`, `inspect`, `check`, `wit`                |
+| Path        | What                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------ |
+| `wit/`      | The contract (`plugin.wit`): exports `setup`, `handle`, `shutdown`; one interface per capability group |
+| `manifest/` | Crate `peckboard-plugin-manifest`: manifest types, validation, capability and import rules             |
+| `rust/`     | Crate `peckboard-plugin-sdk`: Rust guest SDK                                                           |
+| `ts/`       | npm package `peckboard-plugin-sdk`: TypeScript guest SDK and the `peck-plugin-build` script            |
+| `tool/`     | Crate `peckboard-plugin-tool`, binary `peck-plugin`: `pack`, `inspect`, `check`, `wit`                 |
 
 Every import is `func(input: string) -> result<string, string>` with the JSON shapes of the Extism-era `peckboard_*` host functions. A component may import only the functions whose capability its manifest requests; `peck-plugin check` refuses anything else, and so does Peckboard at install.
 
@@ -22,7 +22,7 @@ peck-plugin inspect dist/<id>.wasm [--json]                         # manifest, 
 peck-plugin wit manifest.json -o <dir>                              # contract narrowed to the manifest (used by the TS build)
 ```
 
-`check` does not run the component. To instantiate it and run `init` against a stub host: `cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- dist/<id>.wasm`.
+`check` does not run the component. To instantiate it and run `setup` against a stub host: `cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- dist/<id>.wasm`. To deliver hook payloads to it as well: `--example call -- dist/<id>.wasm <hook> '<payload-json>'…`.
 
 ## Rust Plugins
 
@@ -73,7 +73,7 @@ Build: `cargo build --release --target wasm32-wasip2`, then `peck-plugin pack ta
 }
 ```
 
-`src/index.ts` exports `handle` (and optionally `init`, `shutdown`):
+`src/index.ts` exports `handle` (and optionally `setup`, `shutdown`):
 
 ```ts
 import { Verdict, hostCall } from "peckboard-plugin-sdk";
@@ -84,10 +84,21 @@ export function handle(hook: string, payload: string): unknown {
 }
 ```
 
-Build: `npm ci && PECK_PLUGIN=$(command -v peck-plugin) npm run build` → `dist/<id>.wasm`. `peck-plugin-build` narrows the contract to the manifest's capabilities (`peck-plugin wit`), generates the entry that registers exactly those imports for `hostCall`, runs `jco componentize` (StarlingMonkey; WASI HTTP disabled) and `peck-plugin pack`. `handle` may return a string or any JSON value; a thrown error fails the call with its message. Host functions are called synchronously. In unit tests outside a component, install fakes with `setHostFunctionsForTesting`.
+Build: `npm ci && PECK_PLUGIN=$(command -v peck-plugin) npm run build` → `dist/<id>.wasm`. `peck-plugin-build` narrows the contract to the manifest's capabilities (`peck-plugin wit`), generates the entry that registers exactly those imports for `hostCall`, runs `jco componentize` with the chosen JavaScript engine and `peck-plugin pack`. `handle` may return a string or any JSON value; a thrown error fails the call with its message. Host functions are called synchronously. In unit tests outside a component, install fakes with `setHostFunctionsForTesting`.
 
-The toolchain choice and its limits are in `design/plugin-runtime/experiments/ts-toolchain.md`; sizes, start times and memory in `design/plugin-runtime/foundation-report.md`.
+### JavaScript Engine
+
+Two backends build the same world from the same entry:
+
+| Backend             | Component (SDK fixture) | Web API                                                                                                                                                                                                   |
+| ------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `quickjs` (default) | about 1.6 MB            | ES2023 language; `console`, `URL`, `URLSearchParams` supplied by the SDK and `TextEncoder` / `TextDecoder` by jco when the code names them; no `structuredClone`, `crypto`, `fetch`, `setTimeout`, `Intl` |
+| `starlingmonkey`    | about 12 MB             | SpiderMonkey with most of the Web API (`structuredClone`, `crypto`, `TextEncoder`, `URL`, …; no `Intl`); needs more memory per instance                                                                   |
+
+Switch with `peck-plugin-build --backend starlingmonkey`, or for every build of the plugin with `"peckPlugin": { "backend": "starlingmonkey" }` in its `package.json` (the flag wins). In CI, the workflow input `backend` passes the flag. Switch when a plugin needs a Web API QuickJS lacks; the build then still checks and packs the same way.
+
+The toolchain choice, the engine probes on real plugins and their limits are in `design/plugin-runtime/experiments/ts-toolchain.md`; sizes, start times and memory in `design/plugin-runtime/foundation-report.md`.
 
 ## CI
 
-Plugin repositories call the reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml@<SDK tag>` (inputs `sdk-tag`, `language`); it builds, packs, checks, uploads `<id>.wasm` and its SHA-256, and releases on `v<version>` tags.
+Plugin repositories call the reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml@<SDK tag>` (inputs `sdk-tag`, `language`, optional `backend` for TypeScript); it builds, packs, checks, uploads `<id>.wasm` and its SHA-256, and releases on `v<version>` tags.

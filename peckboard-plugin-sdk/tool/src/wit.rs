@@ -44,7 +44,7 @@ pub fn narrowed_wit(allowed: &[Import]) -> String {
     for iface in used {
         out.push_str(&format!("  import {iface};\n"));
     }
-    out.push_str("\n  export init: func() -> result<_, string>;\n");
+    out.push_str("\n  export setup: func() -> result<_, string>;\n");
     out.push_str(
         "  export handle: func(hook: string, payload: string) -> result<string, string>;\n",
     );

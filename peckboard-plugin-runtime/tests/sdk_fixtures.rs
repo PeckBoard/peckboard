@@ -1,10 +1,11 @@
-//! Guests built with the plugin SDKs: `fixtures/sdk-rust.wasm` (Rust SDK)
-//! and `fixtures/sdk-ts.wasm` (TypeScript SDK, StarlingMonkey). Rebuild
-//! both with `fixtures/build-sdk-fixtures.sh`.
+//! Guests built with the plugin SDKs: `fixtures/sdk-rust.wasm` (Rust SDK),
+//! `fixtures/sdk-ts.wasm` (TypeScript SDK, StarlingMonkey backend) and
+//! `fixtures/sdk-ts-quickjs.wasm` (the same TypeScript sources, QuickJS
+//! backend). Rebuild all with `fixtures/build-sdk-fixtures.sh`.
 //!
 //! These are the qualification checks of the `ts-toolchain` experiment:
 //! granted and denied `http`, a store round trip, a deadline and the
-//! memory limit, for each SDK.
+//! memory limit, for each SDK and TypeScript backend.
 
 mod common;
 
@@ -20,13 +21,17 @@ use serde_json::json;
 enum Sdk {
     Rust,
     Ts,
+    TsQuickJs,
 }
+
+const ALL: [Sdk; 3] = [Sdk::Rust, Sdk::Ts, Sdk::TsQuickJs];
 
 impl Sdk {
     fn bytes(self) -> Vec<u8> {
         let name = match self {
             Sdk::Rust => "sdk-rust.wasm",
             Sdk::Ts => "sdk-ts.wasm",
+            Sdk::TsQuickJs => "sdk-ts-quickjs.wasm",
         };
         let path = format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read(&path)
@@ -72,26 +77,32 @@ async fn components_import_only_what_the_manifest_allows() {
             "peckboard:plugin/log@1.0.0: log",
         ]
     );
-    let ts = load(Sdk::Ts, |_| {}, |_| {}).await;
-    assert_eq!(
-        contract_imports(&ts),
-        [
-            "peckboard:plugin/store@1.0.0: store-put,store-get,store-list,store-delete,store-put-if-absent",
-            "peckboard:plugin/http@1.0.0: http-request",
-            "peckboard:plugin/scope@1.0.0: caller-scope",
-            "peckboard:plugin/log@1.0.0: log",
-        ]
-    );
-    for l in [&rust, &ts] {
-        assert!(
-            l.plugin
-                .effective_imports()
-                .iter()
-                .all(|i| !i.name.starts_with("wasi:http") && !i.name.starts_with("wasi:sockets")),
-            "{:?}",
-            l.plugin.effective_imports()
+    for sdk in [Sdk::Ts, Sdk::TsQuickJs] {
+        let ts = load(sdk, |_| {}, |_| {}).await;
+        assert_eq!(
+            contract_imports(&ts),
+            [
+                "peckboard:plugin/store@1.0.0: store-put,store-get,store-list,store-delete,store-put-if-absent",
+                "peckboard:plugin/http@1.0.0: http-request",
+                "peckboard:plugin/scope@1.0.0: caller-scope",
+                "peckboard:plugin/log@1.0.0: log",
+            ],
+            "{sdk:?}"
         );
+        check_no_network_wasi(&ts);
     }
+    check_no_network_wasi(&rust);
+}
+
+fn check_no_network_wasi(l: &Loaded) {
+    assert!(
+        l.plugin
+            .effective_imports()
+            .iter()
+            .all(|i| !i.name.starts_with("wasi:http") && !i.name.starts_with("wasi:sockets")),
+        "{:?}",
+        l.plugin.effective_imports()
+    );
 }
 
 async fn granted_and_denied_http(sdk: Sdk) {
@@ -148,6 +159,11 @@ async fn ts_http_granted_and_denied() {
     granted_and_denied_http(Sdk::Ts).await;
 }
 
+#[tokio::test]
+async fn ts_quickjs_http_granted_and_denied() {
+    granted_and_denied_http(Sdk::TsQuickJs).await;
+}
+
 async fn store_round_trip(sdk: Sdk) {
     let l = load(sdk, |_| {}, |_| {}).await;
     let r = call(
@@ -172,6 +188,11 @@ async fn ts_store_round_trip() {
     store_round_trip(Sdk::Ts).await;
 }
 
+#[tokio::test]
+async fn ts_quickjs_store_round_trip() {
+    store_round_trip(Sdk::TsQuickJs).await;
+}
+
 async fn deadline(sdk: Sdk) {
     let l = load(sdk, |m| m.concurrency = 1, |_| {}).await;
     // Create the instance first, so the deadline measures only the call.
@@ -182,7 +203,7 @@ async fn deadline(sdk: Sdk) {
     assert_eq!(r, Err(CallError::Deadline), "{sdk:?}");
     assert!(took < Duration::from_millis(800), "{sdk:?}: {took:?}");
     // The instance was discarded; a fresh one serves the next call.
-    assert_eq!(call(&l.plugin, json!({"op": "inits"})).await.unwrap(), "1");
+    assert_eq!(call(&l.plugin, json!({"op": "setups"})).await.unwrap(), "1");
     assert_eq!(l.plugin.instances_created(), 2, "{sdk:?}");
 }
 
@@ -194,6 +215,11 @@ async fn rust_deadline() {
 #[tokio::test]
 async fn ts_deadline() {
     deadline(Sdk::Ts).await;
+}
+
+#[tokio::test]
+async fn ts_quickjs_deadline() {
+    deadline(Sdk::TsQuickJs).await;
 }
 
 async fn memory_limit(sdk: Sdk, budget_mib: u32) {
@@ -230,8 +256,13 @@ async fn ts_memory_limit() {
 }
 
 #[tokio::test]
-async fn verdicts_and_init() {
-    for sdk in [Sdk::Rust, Sdk::Ts] {
+async fn ts_quickjs_memory_limit() {
+    memory_limit(Sdk::TsQuickJs, 128).await;
+}
+
+#[tokio::test]
+async fn verdicts_and_setup() {
+    for sdk in ALL {
         let l = load(sdk, |_| {}, |_| {}).await;
         let skip = call(&l.plugin, json!({"op": "verdict"})).await.unwrap();
         assert_eq!(skip, r#"{"verdict":"skip"}"#, "{sdk:?}");
@@ -239,8 +270,8 @@ async fn verdicts_and_init() {
             .await
             .unwrap();
         assert_eq!(cancel, r#"{"verdict":"cancel","reason":"no"}"#, "{sdk:?}");
-        assert_eq!(call(&l.plugin, json!({"op": "inits"})).await.unwrap(), "1");
-        // `init` logged through the always-allowed `log` import.
+        assert_eq!(call(&l.plugin, json!({"op": "setups"})).await.unwrap(), "1");
+        // `setup` logged through the always-allowed `log` import.
         assert_eq!(l.host.calls_to(Import::Log), 1, "{sdk:?}");
         let r = call(&l.plugin, json!({"op": "nope"})).await;
         assert!(

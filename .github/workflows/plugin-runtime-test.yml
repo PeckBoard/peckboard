@@ -61,6 +61,6 @@ jobs:
       - name: Load examples
         shell: bash
         run: |
-          for f in echo sdk-rust sdk-ts; do
+          for f in echo sdk-rust sdk-ts sdk-ts-quickjs; do
             cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- "peckboard-plugin-runtime/fixtures/$f.wasm"
           done

@@ -6,7 +6,7 @@
 //!
 //! - cold compile: `load` with an empty code cache (process cache cleared);
 //! - cached load: `load` with the code cache on disk (process cache cleared);
-//! - new instance: `warm` on a freshly loaded plugin (instantiate + `init`),
+//! - new instance: `warm` on a freshly loaded plugin (instantiate + `setup`),
 //!   code cache warm;
 //! - pooled call: one `echo` call on an idle pooled instance (mean of 200);
 //! - idle instance RSS: growth of the process's resident memory per idle

@@ -14,7 +14,7 @@
 //! - `spin-thread` `{ms}`: `spin`, then `thread`.
 //! - `trap`: panic (traps; the instance is discarded).
 //! - `counter`: per-instance call counter.
-//! - `inits`: how many times `init` ran in this instance.
+//! - `setups`: how many times `setup` ran in this instance.
 //! - `exit`: `std::process::exit(3)`.
 //! - `env`: number of environment variables.
 //! - `fs`: try to list `/`.
@@ -31,7 +31,7 @@ wit_bindgen::generate!({
 });
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
-static INITS: AtomicU64 = AtomicU64::new(0);
+static SETUPS: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! dispatch {
     ($iface:expr, $func:expr, $input:expr; $($m:ident :: $f:ident),* $(,)?) => {{
@@ -96,8 +96,8 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a Value {
 struct Echo;
 
 impl Guest for Echo {
-    fn init() -> Result<(), String> {
-        INITS.fetch_add(1, Ordering::SeqCst);
+    fn setup() -> Result<(), String> {
+        SETUPS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -139,7 +139,7 @@ impl Guest for Echo {
             }
             "trap" => panic!("trap requested"),
             "counter" => Ok((COUNTER.fetch_add(1, Ordering::SeqCst) + 1).to_string()),
-            "inits" => Ok(INITS.load(Ordering::SeqCst).to_string()),
+            "setups" => Ok(SETUPS.load(Ordering::SeqCst).to_string()),
             "exit" => std::process::exit(3),
             "env" => Ok(std::env::vars().count().to_string()),
             "fs" => match std::fs::read_dir("/") {

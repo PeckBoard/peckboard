@@ -8,7 +8,7 @@
 //! - `loop`: never return.
 //! - `spin` `{ms}`: busy-loop for `ms` milliseconds.
 //! - `alloc` `{bytes}`: allocate and touch `bytes` bytes.
-//! - `inits`: how many times `init` ran in this instance.
+//! - `setups`: how many times `setup` ran in this instance.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use peckboard_plugin_sdk::{Plugin, Verdict, export_plugin, host};
 use serde_json::{Value, json};
 
-static INITS: AtomicU64 = AtomicU64::new(0);
+static SETUPS: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture;
 
 impl Plugin for Fixture {
-    fn init() -> Result<(), String> {
-        INITS.fetch_add(1, Ordering::SeqCst);
+    fn setup() -> Result<(), String> {
+        SETUPS.fetch_add(1, Ordering::SeqCst);
         host::log_at("info", "sdk-rust fixture initialised");
         Ok(())
     }
@@ -62,7 +62,7 @@ impl Plugin for Fixture {
                 buf.resize(n, 1);
                 Ok(std::hint::black_box(buf).len().to_string())
             }
-            "inits" => Ok(INITS.load(Ordering::SeqCst).to_string()),
+            "setups" => Ok(SETUPS.load(Ordering::SeqCst).to_string()),
             other => Err(format!("unknown op '{other}'")),
         }
     }

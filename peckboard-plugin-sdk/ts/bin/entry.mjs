@@ -1,7 +1,7 @@
 // The entry module `peck-plugin-build` generates around a plugin's own
 // entry. It imports exactly the contract functions in `imports` (from
 // `peck-plugin wit`'s `imports.json`), registers them for the SDK's
-// `hostCall`, and exports the world's `init`, `handle` and `shutdown`.
+// `hostCall`, and exports the world's `setup`, `handle` and `shutdown`.
 
 /**
  * @param {{module: string, js: string, legacy: string}[]} imports
@@ -38,21 +38,21 @@ function errorText(e: any): string {
 const p: any = plugin;
 
 // Host calls are synchronous and exports cannot await: a Promise returned by
-// init or handle would otherwise be dropped (or stringified as {}).
+// setup or handle would otherwise be dropped (or stringified as {}).
 function notAsync(name: string, r: unknown): void {
   if (r && typeof (r as any).then === "function")
     throw \`\${name} returned a Promise; plugin exports must be synchronous (host calls are synchronous, drop async/await)\`;
 }
 
-export function init(): void {
-  if (typeof p.init !== "function") return;
+export function setup(): void {
+  if (typeof p.setup !== "function") return;
   let r: unknown;
   try {
-    r = p.init();
+    r = p.setup();
   } catch (e) {
     throw errorText(e);
   }
-  notAsync("init", r);
+  notAsync("setup", r);
 }
 
 export function handle(hook: string, payload: string): string {

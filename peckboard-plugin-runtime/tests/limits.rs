@@ -46,7 +46,7 @@ async fn memory_budget_spans_all_memories() {
         .unwrap();
     let r = call(&l.plugin, json!({})).await;
     assert!(
-        matches!(&r, Err(CallError::Init(e)) if e.contains("memory budget")),
+        matches!(&r, Err(CallError::Setup(e)) if e.contains("memory budget")),
         "{r:?}"
     );
 }
@@ -69,7 +69,7 @@ async fn trap_replaces_the_instance() {
         call(&l.plugin, json!({"op": "counter"})).await.unwrap(),
         "1"
     );
-    assert_eq!(call(&l.plugin, json!({"op": "inits"})).await.unwrap(), "1");
+    assert_eq!(call(&l.plugin, json!({"op": "setups"})).await.unwrap(), "1");
     assert_eq!(l.plugin.instances_created(), 2);
 }
 
@@ -99,10 +99,10 @@ async fn wasi_shims_deny_environment_and_filesystem() {
 }
 
 #[tokio::test]
-async fn init_runs_once_per_instance_and_instances_are_reused() {
+async fn setup_runs_once_per_instance_and_instances_are_reused() {
     let l = load_fixture(|m| m.concurrency = 2).await;
     for _ in 0..5 {
-        assert_eq!(call(&l.plugin, json!({"op": "inits"})).await.unwrap(), "1");
+        assert_eq!(call(&l.plugin, json!({"op": "setups"})).await.unwrap(), "1");
     }
     assert_eq!(l.plugin.instances_created(), 1);
 }

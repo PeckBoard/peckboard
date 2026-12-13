@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { BACKENDS, DEFAULT_BACKEND } from "../bin/backends.mjs";
 import { entrySource } from "../bin/entry.mjs";
 import {
   HostError,
@@ -103,14 +115,14 @@ test("generated entry imports exactly the given functions", () => {
   );
   assert.match(src, /import \* as plugin from "\.\.\/src\/index\.ts";/);
   assert.doesNotMatch(src, /http/);
-  for (const name of ["init", "handle", "shutdown"])
+  for (const name of ["setup", "handle", "shutdown"])
     assert.match(src, new RegExp(`export function ${name}\\(`));
 });
 
-test("generated entry refuses a Promise from handle or init", () => {
+test("generated entry refuses a Promise from handle or setup", () => {
   const src = entrySource([], "./plugin");
   assert.match(src, /function notAsync\(/);
-  assert.match(src, /notAsync\("init", r\);/);
+  assert.match(src, /notAsync\("setup", r\);/);
   assert.match(src, /notAsync\("handle", r\);/);
   // Run the generated checks without a TypeScript compiler: strip the
   // imports and the few type annotations, then evaluate.
@@ -120,16 +132,104 @@ test("generated entry refuses a Promise from handle or init", () => {
     .replace(/\((\w+): any\)/g, "($1)")
     .replace(/\(r as any\)/g, "r")
     .replace(/: (string|unknown|void|any)\b/g, "");
-  const run = new Function("plugin", `${js}\nreturn { init, handle };`);
+  const run = new Function("plugin", `${js}\nreturn { setup, handle };`);
   const sync = run({ handle: () => ({ ok: 1 }) });
   assert.equal(sync.handle("h", "{}"), '{"ok":1}');
   const asyncPlugin = run({
-    init: async () => {},
+    setup: async () => {},
     handle: async () => ({ ok: 1 }),
   });
   assert.throws(
     () => asyncPlugin.handle("h", "{}"),
     /handle returned a Promise/,
   );
-  assert.throws(() => asyncPlugin.init(), /init returned a Promise/);
+  assert.throws(() => asyncPlugin.setup(), /setup returned a Promise/);
+});
+
+test("both JavaScript backends are selectable and the default is one of them", () => {
+  assert.deepEqual(Object.keys(BACKENDS).sort(), ["quickjs", "starlingmonkey"]);
+  assert.ok(Object.hasOwn(BACKENDS, DEFAULT_BACKEND));
+  for (const [name, args] of Object.entries(BACKENDS)) {
+    assert.deepEqual(args.slice(0, 2), ["--backend", name]);
+  }
+  // StarlingMonkey would otherwise import wasi:http, which is never linked.
+  assert.deepEqual(BACKENDS.starlingmonkey.slice(-3), [
+    "--disable",
+    "http",
+    "fetch-event",
+  ]);
+  for (const args of Object.values(BACKENDS)) {
+    const i = args.indexOf("--bundle-config");
+    assert.ok(i > 0 && existsSync(args[i + 1]), args[i + 1]);
+  }
+});
+
+test("the QuickJS URL and URLSearchParams follow WHATWG", async () => {
+  const { default: USP } = await import("../src/url-search-params.js");
+  const { default: U } = await import("../src/url.js");
+  const p = new USP({ state: "open", labels: "bug,help wanted" });
+  p.set("per_page", "100");
+  assert.equal(
+    p.toString(),
+    "state=open&labels=bug%2Chelp+wanted&per_page=100",
+  );
+  const u = new U("https://API.example.com:443/a/../b?x=1#f");
+  assert.equal(u.href, "https://api.example.com/b?x=1#f");
+  assert.equal(u.searchParams.get("x"), "1");
+  assert.throws(() => new U("not a url"), TypeError);
+});
+test("the QuickJS console writes through the log import", async () => {
+  const seen = [];
+  setHostFunctionsForTesting({
+    log: (input) => {
+      seen.push(JSON.parse(input));
+      return "{}";
+    },
+  });
+  const { default: con } = await import("../src/console.js");
+  con.log("a", 1, { b: [2] });
+  con.warn("w");
+  con.error(new Error("boom"));
+  con.assert(true, "never");
+  con.assert(false, "asserted");
+  assert.deepEqual(seen.slice(0, 2), [
+    { level: "info", message: 'a 1 {"b":[2]}' },
+    { level: "warn", message: "w" },
+  ]);
+  assert.equal(seen[2].level, "error");
+  assert.match(seen[2].message, /boom/);
+  assert.deepEqual(seen[3], {
+    level: "error",
+    message: "Assertion failed asserted",
+  });
+  assert.equal(seen.length, 4);
+  setHostFunctionsForTesting({});
+});
+
+test("peck-plugin-build refuses an unknown backend, from the flag or package.json", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "peck-build-"));
+  try {
+    mkdirSync(path.join(dir, "src"));
+    writeFileSync(path.join(dir, "manifest.json"), '{"id":"x"}');
+    writeFileSync(path.join(dir, "src/index.ts"), "");
+    const build = fileURLToPath(new URL("../bin/build.mjs", import.meta.url));
+    const flag = spawnSync(process.execPath, [build, "--backend", "nope"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(flag.status, 2);
+    assert.match(flag.stderr, /unknown backend 'nope'/);
+    writeFileSync(
+      path.join(dir, "package.json"),
+      '{"peckPlugin":{"backend":"spidermonkey"}}',
+    );
+    const pkg = spawnSync(process.execPath, [build], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(pkg.status, 2);
+    assert.match(pkg.stderr, /unknown backend 'spidermonkey'/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

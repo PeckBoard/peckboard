@@ -15,6 +15,7 @@
 #       with:
 #         sdk-tag: plugin-sdk-v1.0.0-rc.1
 #         language: typescript   # or rust
+#         backend: quickjs       # TypeScript only, optional: starlingmonkey | quickjs
 #
 # The workflow installs `peck-plugin` from the Peckboard repository at
 # `sdk-tag` (cached per tag), checks that the plugin consumes the SDK at that
@@ -50,6 +51,11 @@ on:
         required: false
         type: string
         default: "src/index.ts"
+      backend:
+        description: "TypeScript JavaScript engine: starlingmonkey or quickjs. Empty: the package.json `peckPlugin.backend`, else the SDK default"
+        required: false
+        type: string
+        default: ""
       node-version:
         required: false
         type: string
@@ -155,11 +161,20 @@ jobs:
 
       - name: Build (TypeScript)
         if: inputs.language == 'typescript'
+        env:
+          BACKEND: ${{ inputs.backend }}
         run: |
           set -euo pipefail
           npm ci
+          backend_args=()
+          case "$BACKEND" in
+            "") ;;
+            starlingmonkey|quickjs) backend_args=(--backend "$BACKEND") ;;
+            *) echo "::error::backend must be starlingmonkey or quickjs"; exit 1 ;;
+          esac
           npx --no-install peck-plugin-build --manifest "${{ inputs.manifest }}" \
-            --entry "${{ inputs.ts-entry }}" --out "dist/${{ steps.meta.outputs.id }}.wasm"
+            --entry "${{ inputs.ts-entry }}" --out "dist/${{ steps.meta.outputs.id }}.wasm" \
+            "${backend_args[@]}"
 
       - name: Check
         run: |

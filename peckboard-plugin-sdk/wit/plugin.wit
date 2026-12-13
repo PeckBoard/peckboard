@@ -166,7 +166,7 @@ world plugin {
   import log;
 
   /// Called once per instance, before its first `handle`.
-  export init: func() -> result<_, string>;
+  export setup: func() -> result<_, string>;
   /// One hook delivery. `payload` and the success value are JSON.
   export handle: func(hook: string, payload: string) -> result<string, string>;
   /// Called before an idle instance is dropped at unload (best effort).

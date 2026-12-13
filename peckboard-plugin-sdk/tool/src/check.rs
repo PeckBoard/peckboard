@@ -7,7 +7,7 @@ use peckboard_plugin_manifest::{Manifest, check_effective_imports};
 use crate::component::{Analysis, ExportKind, analyze};
 
 /// Exports every plugin component must have (component functions).
-pub const REQUIRED_EXPORTS: &[&str] = &["init", "handle", "shutdown"];
+pub const REQUIRED_EXPORTS: &[&str] = &["setup", "handle", "shutdown"];
 
 /// Result of checking a component.
 #[derive(Debug)]

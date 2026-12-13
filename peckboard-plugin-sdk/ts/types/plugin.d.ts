@@ -42,7 +42,7 @@ declare module 'peckboard:plugin/plugin@1.0.0' {
   *
   * @throws {string} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  export function init(): void;
+  export function setup(): void;
   /**
   * One hook delivery. `payload` and the success value are JSON.
   *

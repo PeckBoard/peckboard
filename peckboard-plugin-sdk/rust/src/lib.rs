@@ -60,7 +60,7 @@ pub mod bindings {
 pub trait Plugin {
     /// Called once per instance before its first [`Plugin::handle`]. An
     /// error discards the instance and fails the call that needed it.
-    fn init() -> Result<(), String> {
+    fn setup() -> Result<(), String> {
         Ok(())
     }
 
@@ -72,15 +72,15 @@ pub trait Plugin {
     fn shutdown() {}
 }
 
-/// Export a [`Plugin`] implementation as the component's `init`, `handle`
+/// Export a [`Plugin`] implementation as the component's `setup`, `handle`
 /// and `shutdown`. Use once per plugin crate (a `cdylib`). The crate must
 /// depend on this SDK under its own name, `peckboard-plugin-sdk`.
 #[macro_export]
 macro_rules! export_plugin {
     ($ty:ident) => {
         impl $crate::bindings::Guest for $ty {
-            fn init() -> ::core::result::Result<(), ::std::string::String> {
-                <$ty as $crate::Plugin>::init()
+            fn setup() -> ::core::result::Result<(), ::std::string::String> {
+                <$ty as $crate::Plugin>::setup()
             }
             fn handle(
                 hook: ::std::string::String,

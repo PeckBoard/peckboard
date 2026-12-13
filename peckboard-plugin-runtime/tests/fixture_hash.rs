@@ -1,7 +1,8 @@
 //! Each committed fixture component must match its sources:
 //! `fixtures/echo.wasm` (rebuild with `fixtures/build-echo.sh`, which
 //! rewrites `fixtures/SOURCE-HASH`) and the SDK fixtures
-//! `fixtures/sdk-rust.wasm` / `fixtures/sdk-ts.wasm` (rebuild with
+//! `fixtures/sdk-rust.wasm`, `fixtures/sdk-ts.wasm` (StarlingMonkey) and
+//! `fixtures/sdk-ts-quickjs.wasm` (QuickJS) (rebuild with
 //! `fixtures/build-sdk-fixtures.sh`, which rewrites
 //! `fixtures/SDK-SOURCE-HASH`).
 
@@ -40,19 +41,33 @@ const SDK: &[Fixture] = &[
     },
     Fixture {
         component: "fixtures/sdk-ts.wasm",
-        sources: &[
-            "fixtures/sdk-ts/package.json",
-            "fixtures/sdk-ts/manifest.json",
-            "fixtures/sdk-ts/src/index.ts",
-            "../peckboard-plugin-sdk/ts/package.json",
-            "../peckboard-plugin-sdk/ts/package-lock.json",
-            "../peckboard-plugin-sdk/ts/src/index.js",
-            "../peckboard-plugin-sdk/ts/bin/build.mjs",
-            "../peckboard-plugin-sdk/ts/bin/entry.mjs",
-            "../peckboard-plugin-sdk/tool/src/wit.rs",
-            "../peckboard-plugin-sdk/wit/plugin.wit",
-        ],
+        sources: TS_SOURCES,
     },
+    Fixture {
+        component: "fixtures/sdk-ts-quickjs.wasm",
+        sources: TS_SOURCES,
+    },
+];
+
+/// Both TypeScript fixtures are built from the same sources, one per
+/// backend of `peck-plugin-build`.
+const TS_SOURCES: &[&str] = &[
+    "fixtures/sdk-ts/package.json",
+    "fixtures/sdk-ts/manifest.json",
+    "fixtures/sdk-ts/src/index.ts",
+    "../peckboard-plugin-sdk/ts/package.json",
+    "../peckboard-plugin-sdk/ts/package-lock.json",
+    "../peckboard-plugin-sdk/ts/src/index.js",
+    "../peckboard-plugin-sdk/ts/src/console.js",
+    "../peckboard-plugin-sdk/ts/src/url.js",
+    "../peckboard-plugin-sdk/ts/src/url-search-params.js",
+    "../peckboard-plugin-sdk/ts/bin/build.mjs",
+    "../peckboard-plugin-sdk/ts/bin/backends.mjs",
+    "../peckboard-plugin-sdk/ts/bin/entry.mjs",
+    "../peckboard-plugin-sdk/ts/bin/rolldown.config.mjs",
+    "../peckboard-plugin-sdk/ts/bin/rolldown.quickjs.config.mjs",
+    "../peckboard-plugin-sdk/tool/src/wit.rs",
+    "../peckboard-plugin-sdk/wit/plugin.wit",
 ];
 
 fn hex(b: &[u8]) -> String {

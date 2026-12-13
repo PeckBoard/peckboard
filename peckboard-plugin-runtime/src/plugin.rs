@@ -55,7 +55,7 @@ pub enum LoadError {
     /// Imports beyond the requested capabilities or the linkable set.
     #[error("imports refused: {}", .0.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("; "))]
     Imports(Vec<ImportViolation>),
-    /// Missing or mistyped `init`, `handle` or `shutdown`.
+    /// Missing or mistyped `setup`, `handle` or `shutdown`.
     #[error("exports: {0}")]
     Exports(String),
     /// The linker cannot satisfy the component.
@@ -75,9 +75,9 @@ pub enum CallError {
     /// The guest trapped (or exited); the instance was discarded.
     #[error("plugin trapped: {0}")]
     Trap(String),
-    /// `init` failed for a new instance.
-    #[error("plugin init failed: {0}")]
-    Init(String),
+    /// `setup` failed for a new instance.
+    #[error("plugin setup failed: {0}")]
+    Setup(String),
     /// `handle` returned an error.
     #[error("{0}")]
     Guest(String),
@@ -188,12 +188,12 @@ pub struct LoadSpec {
 
 #[derive(Clone, Copy)]
 struct Exports {
-    init: ComponentExportIndex,
+    setup: ComponentExportIndex,
     handle: ComponentExportIndex,
     shutdown: ComponentExportIndex,
 }
 
-type InitFn = TypedFunc<(), (Result<(), String>,)>;
+type SetupFn = TypedFunc<(), (Result<(), String>,)>;
 type HandleFn = TypedFunc<(String, String), (Result<String, String>,)>;
 type ShutdownFn = TypedFunc<(), ()>;
 
@@ -270,7 +270,7 @@ impl PluginHost {
     /// Load a component: read and validate its manifest, check the grant,
     /// compile (cached), check imports against the requested capabilities
     /// and the linkable set, check exports, and pre-link. No plugin code
-    /// runs; the first instance (and its `init`) is created on first use or
+    /// runs; the first instance (and its `setup`) is created on first use or
     /// by [`Plugin::warm`].
     pub async fn load(&self, spec: LoadSpec) -> Result<Arc<Plugin>, LoadError> {
         let manifest = match spec.manifest {
@@ -384,7 +384,7 @@ fn find_exports(component: &Component) -> Result<Exports, LoadError> {
             .ok_or_else(|| LoadError::Exports(format!("missing export '{name}'")))
     };
     Ok(Exports {
-        init: get("init")?,
+        setup: get("setup")?,
         handle: get("handle")?,
         shutdown: get("shutdown")?,
     })
@@ -555,7 +555,7 @@ impl Plugin {
         (join, cancel)
     }
 
-    /// Create one instance (running `init`) if none exists yet. `init` runs
+    /// Create one instance (running `setup`) if none exists yet. `setup` runs
     /// on the plugin runtime like every other guest call; dropping the
     /// returned future aborts it and fires its token.
     pub async fn warm(self: &Arc<Self>) -> Result<(), CallError> {
@@ -585,7 +585,7 @@ impl Plugin {
         if self.idle_instances() > 0 {
             return Ok(());
         }
-        let info = self.call_info("init".into(), deadline, None);
+        let info = self.call_info("setup".into(), deadline, None);
         let fut = self.instantiate(info, cancel.clone());
         let inst = match tokio::time::timeout_at(deadline.into(), fut).await {
             Ok(r) => r?,
@@ -644,28 +644,28 @@ impl Plugin {
             if store.data().deadline_hit {
                 CallError::Deadline
             } else if store.data().limiter.refused {
-                CallError::Init(format!("memory budget exceeded: {e:#}"))
+                CallError::Setup(format!("memory budget exceeded: {e:#}"))
             } else {
-                CallError::Init(format!("{e:#}"))
+                CallError::Setup(format!("{e:#}"))
             }
         })?;
-        let init: InitFn = instance
-            .get_typed_func(&mut store, self.exports.init)
-            .map_err(|e| CallError::Init(format!("init: {e:#}")))?;
+        let setup: SetupFn = instance
+            .get_typed_func(&mut store, self.exports.setup)
+            .map_err(|e| CallError::Setup(format!("setup: {e:#}")))?;
         let handle: HandleFn = instance
             .get_typed_func(&mut store, self.exports.handle)
-            .map_err(|e| CallError::Init(format!("handle: {e:#}")))?;
+            .map_err(|e| CallError::Setup(format!("handle: {e:#}")))?;
         let shutdown: ShutdownFn = instance
             .get_typed_func(&mut store, self.exports.shutdown)
-            .map_err(|e| CallError::Init(format!("shutdown: {e:#}")))?;
-        match init.call_async(&mut store, ()).await {
+            .map_err(|e| CallError::Setup(format!("shutdown: {e:#}")))?;
+        match setup.call_async(&mut store, ()).await {
             Ok((Ok(()),)) => {}
-            Ok((Err(e),)) => return Err(CallError::Init(e)),
+            Ok((Err(e),)) => return Err(CallError::Setup(e)),
             Err(e) if store.data().deadline_hit => {
                 let _ = e;
                 return Err(CallError::Deadline);
             }
-            Err(e) => return Err(CallError::Init(describe_trap(&e))),
+            Err(e) => return Err(CallError::Setup(describe_trap(&e))),
         }
         store.data_mut().end();
         self.live.fetch_add(1, Ordering::AcqRel);

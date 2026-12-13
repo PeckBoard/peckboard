@@ -30,6 +30,7 @@
     "types": "jco guest-types ../wit --world-name plugin -o types"
   },
   "dependencies": {
-    "@bytecodealliance/jco": "1.43.0"
+    "@bytecodealliance/jco": "1.43.0",
+    "whatwg-url": "14.2.0"
   }
 }

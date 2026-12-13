@@ -10,7 +10,7 @@ With Wasmtime 51.0.1, can a guest export called with `TypedFunc::call_async` cal
 
 - Engine: `Config::epoch_interruption(true)`, component model, `async` feature (no `component-model-async`; the guest-side async ABI is not used). In 51 no separate `async_support` switch is needed: an engine with the `async` feature runs `call_async` and `func_wrap_async` as soon as they are used.
 - Every contract import is registered with `func_wrap_async` (`peckboard-plugin-runtime/src/store.rs`, `build_linker`). The closure clones the plugin's `Guard` and the store's active call out of the `StoreContextMut` and returns a `Box<dyn Future + Send>` that awaits `Guard::call` → `HostApi` method.
-- Exports `init`, `handle`, `shutdown` are called with `TypedFunc::call_async` (post-return is automatic in 51).
+- Exports `setup` (named `init` until A2c), `handle`, `shutdown` are called with `TypedFunc::call_async` (post-return is automatic in 51).
 - Store epoch callback (`store.epoch_deadline_callback`) returns `UpdateDeadline::Yield(1)` until the call's deadline, then an error.
 - Guest: `peckboard-plugin-runtime/fixtures/echo` (Rust, `wasm32-wasip2`, wit-bindgen 0.64).
 

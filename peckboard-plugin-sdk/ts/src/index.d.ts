@@ -66,7 +66,7 @@ export declare const Verdict: {
  * through) or any other value (serialized as JSON); throwing fails the
  * call with the error's message. */
 export interface PluginModule {
-  init?(): void;
+  setup?(): void;
   handle(hook: string, payload: string): unknown;
   shutdown?(): void;
 }
