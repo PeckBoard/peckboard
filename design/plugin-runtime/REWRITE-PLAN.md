@@ -1,6 +1,6 @@
 # Plugin System Rewrite: Execution Plan
 
-Draft 6 (2026-12-13), revised after reviews 1 to 5 (`rewrite-review-1.md` 29 findings, `rewrite-review-2.md` 13, `rewrite-review-3.md` 6, `rewrite-review-4.md` 3, `rewrite-review-5.md` 1); change logs at the end. Supersedes `PLAN.md` (the prototype plan; the owner chose to skip the prototype). Its open questions are folded into the first cards here as experiments with decision points.
+Draft 7 (2026-12-13). Draft 6 passed review with zero findings and was approved by the owner; Draft 7 adds one owner instruction given after approval ("update all plugins, and then test them in the test peckboard", confirmed as: test on pb-test-01 before release), which is C3 step 4 and one pass criterion. Supersedes `PLAN.md` (the prototype plan; the owner chose to skip the prototype). Its open questions are folded into the first cards here as experiments with decision points.
 
 Evidence, all in `design/plugin-system/`: `rewrite-surface.md` (everything the old system touches, verified at GitHub `main` `d7448c32`, version 0.1.192), `inventory.md` (the 32 owned plugin ids, with `snapshots/`), `alternatives.md`, `alternatives-2.md` (web research; claims marked [unverified] there stay unverified). `current.md` is provisional and loses to the first two.
 
@@ -227,11 +227,16 @@ If a port needs an SDK fix, the worker makes it in `.wt-plugin-runtime/peckboard
 1. Independent review of the branch diff; fix findings.
 2. Scratch server with all plugins installed and granted: each plugin page and one flow per plugin in the browser. Upgrade test: build a data dir with released 0.1.193 and old plugins installed (scratch, never the real one), dump `plugin_settings`, `plugin_data`, `plugin_session_meta`; start the new binary with `PECKBOARD_NO_RESUME=1`, dump again **before any grant**: the three dumps are identical; then legacy rows, one-click update and consent work for three plugins of different kinds.
 3. CI: macOS arm64 and Windows x86_64 server builds green; the runtime test job green on all three systems; `plugin-smoke-cross.yml` green after pushing the release candidate commit to `ci/plugin-smoke`.
-4. Publish SDK tag `plugin-sdk-v1.0.0` (tag on the branch, tarball on a GitHub release); point every plugin at it; merge each `component-port` to its default branch; tag; wait for the release asset; `peck-plugin check` and the `load` example on each downloaded asset; record SHA-256.
-5. Publish `registry-v2.json` (21 entries, `min_peckboard` 0.2.0, MCP server rows) and the updated validator. `registry.json` untouched.
-6. Final `origin/main` merge, full verify, bump to 0.2.0, release notes (one update and consent per plugin; old-format plugins no longer load; `config.json` plugin blocks no longer read; `*_configure` tools replaced by Settings; providers are not sandboxed; downgrade unsupported, with the manual step of moving `plugins/legacy/*.wasm` back). Merge to `main`, tag, confirm CI, send Infra the version and digest.
+4. **Test every ported plugin on the test Peckboard (pb-test-01) before anything is released** (owner instruction, 2026-12-13).
+   - Staging artifacts, invisible to released versions: in each plugin repository tag the `component-port` head `v<new major>.0.0-rc.1` (its CI attaches `<id>.wasm`; mark the GitHub release as a pre-release); write `registry-v2-staging.json` (21 entries pointing at those assets with their SHA-256, `min_peckboard` = the candidate's version) on a branch `staging` of `PeckBoard/plugins`. `registry.json` and the default branch are untouched.
+   - Candidate build: the Linux x86_64 binary from CI for the release-candidate commit, with its SHA-256. Ask the Infra session (`6661a639-6804-458a-8d60-920fe31ccedb`) to back up pb-test-01's data directory, install the candidate there (Infra does binary swaps) and set `PECKBOARD_PLUGIN_REGISTRY_URL` to the staging file's raw URL. pb-test-01 keeps whatever old plugins it has, so this is also a real upgrade.
+   - On pb-test-01, through the browser tools and the API: the instance starts; previously installed plugins show as "needs update"; `session-control` works embedded; then for each of the 21 registry plugins: install from the staging registry, read and accept the consent screen, open its page if it has one, and run its `smoke.json` scenario against pb-test-01 (C1 adds a `--server <url> --token <token>` mode to `plugin-smoke.mjs` for this). Plugins that need hardware or outside services (print-farm, homekit, nginx-manager, kaiad-manager, opensearch, github-bridge, notifier, ssh-fleet) are tested as far as pb-test-01 allows; what could not be exercised is listed per plugin, not skipped silently.
+   - Record the result per plugin in `design/plugin-runtime/pb-test-01.md` (installed, consent shown correctly, page renders, smoke result, denied call appears in the audit viewer, what was not exercised). A failure is fixed on the branches and the affected plugin re-tested; the release does not proceed with a failing plugin unless the owner accepts it by name.
+5. Publish SDK tag `plugin-sdk-v1.0.0` (tag on the branch, tarball on a GitHub release); point every plugin at it; merge each `component-port` to its default branch; tag the final version; wait for the release asset; `peck-plugin check` and the `load` example on each downloaded asset; record SHA-256.
+6. Publish `registry-v2.json` (21 entries, `min_peckboard` 0.2.0, MCP server rows) and the updated validator. `registry.json` untouched.
+7. Final `origin/main` merge, full verify, bump to 0.2.0, release notes (one update and consent per plugin; old-format plugins no longer load; `config.json` plugin blocks no longer read; `*_configure` tools replaced by Settings; providers are not sandboxed; downgrade unsupported, with the manual step of moving `plugins/legacy/*.wasm` back). Merge to `main`, tag, confirm CI, send Infra the version and digest.
 
-Recovery: plugin default branches and tags (step 4) and `registry-v2.json` (step 5) are read by no released Peckboard, and old releases keep installing old assets from old tags through the frozen `registry.json`. A failure in steps 4-6 is fixed forward; nothing needs rolling back for users.
+Recovery: the staging tags and staging registry (step 4), plugin default branches and final tags (step 5) and `registry-v2.json` (step 6) are read by no released Peckboard, and old releases keep installing old assets from old tags through the frozen `registry.json`. A failure in steps 4-7 is fixed forward; nothing needs rolling back for users. pb-test-01 is restored from Infra's backup if the candidate has to be withdrawn.
 
 ## Alternatives
 
@@ -277,6 +282,7 @@ Pass criteria:
 - **Clean-up:** `git grep -il extism` lists only release notes; `peck-plugins-wasm/` gone.
 - **Release gates:** full `scripts/verify.sh` green; C3 step 3 CI green.
 - **Upgrade:** the three table dumps are identical before any grant; three plugins work after update and consent.
+- **Test Peckboard:** on pb-test-01 running the candidate build, all 22 plugins are installed (21 from the staging registry, `session-control` embedded) and each has a recorded result in `pb-test-01.md` with no failure left open.
 
 Fail: any criterion unmet at C3, or the A2 stop without an owner decision.
 
