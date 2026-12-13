@@ -59,8 +59,9 @@ pub trait HostResolver: Send + Sync {
     async fn list_hosts(&self) -> Vec<HostEntry>;
 }
 
-/// The production resolver: dispatches the two terminal hooks to WASM
-/// plugins through the [`PluginManager`].
+/// The production resolver: dispatches the two terminal hooks to component
+/// plugins through the [`PluginManager`]. Both need capability `ssh` (old
+/// permission `ssh`); using a vault key needs `ssh-keys` (old `ssh_keys`).
 pub struct PluginHostResolver {
     plugins: Arc<PluginManager>,
 }
@@ -86,7 +87,7 @@ impl HostResolver for PluginHostResolver {
             .call_plugin_hook(
                 plugin_id,
                 TERMINAL_HOST_RESOLVE_HOOK,
-                "ssh",
+                crate::plugin::permissions::TERMINAL_HOSTS,
                 serde_json::json!({ "host_id": host_id }),
             )
             .await?;
@@ -98,7 +99,7 @@ impl HostResolver for PluginHostResolver {
         let label = str_field(&payload, "label");
         let key_ref_allowed = self
             .plugins
-            .plugin_has_permission(plugin_id, "ssh_keys")
+            .plugin_has_permission(plugin_id, crate::plugin::permissions::TERMINAL_KEYS)
             .await;
         Ok(ResolvedHost {
             conn,
@@ -111,7 +112,11 @@ impl HostResolver for PluginHostResolver {
         let mut out = Vec::new();
         for (plugin_id, payload) in self
             .plugins
-            .collect_hook(TERMINAL_HOSTS_LIST_HOOK, "ssh", serde_json::json!({}))
+            .collect_hook(
+                TERMINAL_HOSTS_LIST_HOOK,
+                crate::plugin::permissions::TERMINAL_HOSTS,
+                serde_json::json!({}),
+            )
             .await
         {
             let Some(hosts) = payload.get("hosts").and_then(serde_json::Value::as_array) else {

@@ -395,6 +395,30 @@ diesel::table! {
 }
 
 diesel::table! {
+    plugin_grants (plugin_id) {
+        plugin_id -> Text,
+        sha256 -> Text,
+        status -> Text,
+        grant_json -> Text,
+        decided_at -> Text,
+    }
+}
+
+diesel::table! {
+    plugin_audit (id) {
+        id -> Integer,
+        plugin_id -> Text,
+        call_id -> BigInt,
+        hook -> Text,
+        import -> Text,
+        capability -> Nullable<Text>,
+        outcome -> Text,
+        detail -> Text,
+        at_ms -> BigInt,
+    }
+}
+
+diesel::table! {
     plugin_repositories (url) {
         url -> Text,
         label -> Text,

@@ -1,4 +1,6 @@
-//! A plugin's own settings namespace (`get` / `set` / `list`).
+//! A plugin's own settings namespace (`get` / `set`). Which keys a plugin
+//! may read or write is decided by the capability guard before these run
+//! (secret and origin settings, `plugin_writable`).
 
 use serde::Deserialize;
 
@@ -92,16 +94,6 @@ pub(crate) fn set_plugin_setting_impl(db: &Db, plugin_id: &str, input: &str) -> 
     }
     match db.set_plugin_setting_blocking(plugin_id, req.key.trim(), &req.value) {
         Ok(()) => serde_json::json!({ "ok": true }).to_string(),
-        Err(e) => error_json(e),
-    }
-}
-
-/// `peckboard_list_plugin_settings` — list all of the calling plugin's own
-/// stored settings as a `key → value` object (read, namespaced to
-/// `plugin_id`). Values are returned verbatim; never logs them.
-pub(crate) fn list_plugin_settings_impl(db: &Db, plugin_id: &str) -> String {
-    match db.list_plugin_settings_blocking(plugin_id) {
-        Ok(settings) => serde_json::json!({ "settings": settings }).to_string(),
         Err(e) => error_json(e),
     }
 }

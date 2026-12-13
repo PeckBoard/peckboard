@@ -229,9 +229,8 @@ impl Db {
     /// `f` on the calling thread, with no `spawn_blocking` and no `.await`.
     ///
     /// This is the bridge for synchronous callers that cannot enter the async
-    /// runtime — notably the WASM plugin host functions (`src/plugin/host.rs`),
-    /// which run inside a synchronous extism `Plugin::call` on a tokio worker
-    /// thread. Calling `with_conn` (or `Handle::block_on`) from there would
+    /// runtime — notably the plugin host operations (`src/plugin/api/`) and
+    /// other code on blocking or foreign threads. Calling `with_conn` (or `Handle::block_on`) from there would
     /// panic ("cannot block the current thread from within a runtime"); locking
     /// the inner `std::sync::Mutex` directly does not touch the runtime at all.
     ///

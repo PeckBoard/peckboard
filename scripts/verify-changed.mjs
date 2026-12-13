@@ -36,7 +36,10 @@ const RELEVANT = [
   /^src\//,
   /^tests\//,
   /^peck-plugins\/[^/]+\/(src\/|Cargo\.toml$|build\.rs$)/,
-  /^peck-plugins-wasm\//,
+  /^peck-plugins-components\//,
+  // The plugin runtime and its manifest crate are path dependencies.
+  /^peckboard-plugin-runtime\/(src\/|Cargo\.toml$)/,
+  /^peckboard-plugin-sdk\/manifest\/(src\/|Cargo\.toml$)/,
   /^peckboard-agent-protocol\//,
   // The relay/tunnel crate: its own tests + the box that links it.
   /^peckboard-relay\/(src\/|tests\/|examples\/|Cargo\.(toml|lock)$|build\.rs$)/,
@@ -61,7 +64,7 @@ const FULL = [
   /^Cargo\.(toml|lock)$/,
   /^peck-plugins\/[^/]+\/(Cargo\.toml|build\.rs)$/,
   // Prebuilt plugin blobs are include_bytes!'d / rust-embedded.
-  /^peck-plugins-wasm\//,
+  /^peck-plugins-components\//,
   /^peckboard-agent-protocol\//,
   /^tests\/common\//,
   /^web\/(index\.html|package(-lock)?\.json|vite\.config\.ts|tsconfig[^/]*\.json|eslint\.config\.[cm]?js)$/,

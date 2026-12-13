@@ -1,7 +1,7 @@
 //! Built-in plugin system.
 //!
-//! This is the in-process, statically-linked counterpart to the WASM extism
-//! plugins in [`super::manager`]. A built-in plugin is a Rust module that
+//! This is the in-process, statically-linked counterpart to the WebAssembly
+//! component plugins in [`super::manager`]. A built-in plugin is a Rust module that
 //! ships with Peckboard, declares the [`Permission`]s it needs, and at
 //! startup registers its capabilities through a [`PluginInitContext`] that
 //! gates each action on a permission grant.

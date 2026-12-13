@@ -1,4 +1,4 @@
-//! Synchronous shim replacing the WASM plugin's Extism FFI (`host.rs` in the
+//! Synchronous shim replacing the old WASM plugin's FFI (`host.rs` in the
 //! `common-tools` plugin). The plugin called Peckboard core over the FFI
 //! boundary; now that these tools live natively in core, the same JSON-in /
 //! JSON-out host functions are the `*_impl` free functions in

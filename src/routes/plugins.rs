@@ -51,7 +51,7 @@ fn admin_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/plugins/{plugin_id}", delete(uninstall_plugin))
         .route("/api/plugins/{plugin_id}/rollback", post(rollback_provider))
-        .route("/api/plugins/{plugin_id}/approval", post(decide_approval))
+        .route("/api/plugins/{plugin_id}/grants", post(record_grants))
         .route(
             "/api/plugins/repositories",
             post(add_repository).delete(remove_repository),
@@ -162,26 +162,39 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "wasm_plugins": wasm_plugins,
     }))
 }
-async fn decide_approval(
+/// Body of `POST /api/plugins/{id}/grants`.
+#[derive(serde::Deserialize)]
+struct GrantsBody {
+    /// `grant` (or `approve`) or `deny`.
+    decision: String,
+    /// The grant to record; omitted means everything the manifest requests.
+    #[serde(default)]
+    grant: Option<peckboard_plugin_runtime::manifest::Grant>,
+}
+
+/// POST /api/plugins/{id}/grants (admin) — record the operator's capability
+/// grant (or denial) for an installed plugin; the plugin starts (or stops)
+/// at once. 400 for a grant beyond what the manifest requests.
+async fn record_grants(
     State(state): State<Arc<AppState>>,
     Path(plugin_id): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    Json(body): Json<GrantsBody>,
 ) -> impl IntoResponse {
-    let approve = match body.get("decision").and_then(|v| v.as_str()) {
-        Some("approve") => true,
-        Some("deny") => false,
+    use crate::plugin::manager::GrantDecision;
+    let decision = match (body.decision.as_str(), body.grant) {
+        ("grant" | "approve", Some(g)) => GrantDecision::Grant(Box::new(g)),
+        ("grant" | "approve", None) => GrantDecision::All,
+        ("deny", _) => GrantDecision::Deny,
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "decision must be \"approve\" or \"deny\"" })),
+                Json(serde_json::json!({ "error": "decision must be \"grant\" or \"deny\"" })),
             ));
         }
     };
-
-    match state.plugins.decide(&plugin_id, approve).await {
+    match state.plugins.grant(&plugin_id, decision).await {
         Ok(Some(info)) => {
-            // Tell every connected client the decision so any open approval
-            // prompt updates (and other tabs drop the plugin from theirs).
+            // Tell every connected client so open prompts and lists update.
             state
                 .broadcaster
                 .broadcast(crate::ws::broadcaster::WsEvent {
@@ -196,18 +209,17 @@ async fn decide_approval(
             Json(serde_json::json!({ "error": "unknown plugin" })),
         )),
         Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )),
     }
 }
-
-/// DELETE /api/plugins/:plugin_id — uninstall an installed WASM plugin.
-/// Shuts the plugin down, removes it from the live set, deletes its
-/// `.wasm` from disk, and clears its stored approval + settings so a later
-/// reinstall starts clean. A crate plugin is compiled in, so uninstalling
-/// one just deactivates it (provider unregistered / wasm denied) and drops
-/// it from the installed set — reinstall from the registry re-activates.
+/// DELETE /api/plugins/:plugin_id — uninstall an installed component plugin
+/// (or remove a legacy file): stops it, deletes its component, its grant and
+/// its settings so a later reinstall starts clean. A crate plugin is compiled
+/// in, so uninstalling one just deactivates it (provider unregistered,
+/// session-control switched off) and drops it from the installed set —
+/// reinstall from the registry re-activates.
 async fn uninstall_plugin(
     State(state): State<Arc<AppState>>,
     Path(plugin_id): Path<String>,
@@ -810,9 +822,9 @@ async fn install_provider_release(
 /// `{"id": "api", "repository": "<resolved url>"}`. Core fetches that
 /// repository's index (or searches all repositories when `repository` is
 /// omitted), looks the id up there (never trusting a client-supplied
-/// download URL), downloads the `.wasm`, verifies its SHA-256, then loads
-/// it **inert** — it surfaces in the approval prompt and runs nothing
-/// until the operator approves its hooks.
+/// download URL), downloads the component, verifies its SHA-256, then
+/// installs it **pending** (`PluginManager::install`): it runs nothing until
+/// the operator grants it capabilities (`POST /api/plugins/{id}/grants`).
 async fn install_registry(
     State(state): State<Arc<AppState>>,
     Json(body): Json<serde_json::Value>,

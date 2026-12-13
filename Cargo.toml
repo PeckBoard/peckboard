@@ -69,26 +69,11 @@ if-addrs = "0.13"
 # mDNS
 mdns-sd = "0.12"
 
-# Plugin system (WASM)
-# 1.41+ is the first extism on wasmtime 49 (wasmtime-wasi replaces the
-# old wasi-common); older lines pin wasmtime 43, which has WASI sandbox
-# escapes (GHSA-f2pq-268w-886c among others). 1.42 is the first extism on
-# wasmtime 50.0.4: no wasmtime 49.x fixes the Cranelift miscompilations
-# RUSTSEC-2026-0634 / -0637 (GHSA-grwg-pjfq-cww7, GHSA-wpp4-fx5c-2pjv).
-#
-# Default features off: they only add extism's `http` / `register-http`
-# (built-in `http_request` host function and URL-sourced Wasm), which we
-# never use — no manifest sets `allowed_hosts`, so that host function
-# already refused every request, and Wasm comes from files or bytes. Its
-# ureq 3.6+ also hardwires aws-lc-rs through its `rustls` feature.
-# `wasmtime-default-features` keeps the engine feature set unchanged.
-extism = { version = "1.42", default-features = false, features = ["register-filesystem", "wasmtime-default-features"] }
-# Direct dep solely to construct `wasmtime::Config` for `PluginBuilder::
-# with_wasmtime_config` (shrinks the per-memory address-space reservation).
-# Must unify with extism's wasmtime (50.x); features are unioned with
-# extism's, so default-features can stay off here. 50.0.4 is the first
-# patched 50.x release.
-wasmtime = { version = "50.0.4", default-features = false }
+# Plugin system: WebAssembly components of the world `peckboard:plugin`,
+# run by the in-repo runtime crate (pinned Wasmtime, instance pools,
+# deadlines, capability guard; see design/plugin-runtime/). The manifest
+# crate is the same one the runtime re-exports (one copy in the graph).
+peckboard-plugin-runtime = { path = "peckboard-plugin-runtime" }
 
 # Embedded frontend assets
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
@@ -213,6 +198,14 @@ tokio = { version = "1", features = ["full", "test-util"] }
 # inspection inside a debugger, which we rarely use.
 [profile.dev]
 debug = "line-tables-only"
+
+# Plugin components are compiled by Cranelift at load (and in every test
+# that loads one); an unoptimised Cranelift makes that take seconds.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2
 
 # Shipped binaries: drop the symbol table (~36 MB of the ~160 MB Linux
 # binary). Panics still report file:line from the message; only symbolized

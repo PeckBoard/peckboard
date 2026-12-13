@@ -373,7 +373,11 @@ pub async fn run_server(
     // is already in the past (and has not executed). We don't tick more
     // often than the smallest practical schedule interval (1 minute),
     // so 30s gives us at most ~30s of slack between "due" and "fired".
+    // Plugin manifest schedules (`schedule.fire`) start with it: like
+    // `timer.tick` below they are background plugin work, so both are off
+    // under PECKBOARD_NO_RESUME, and they run only for approved plugins.
     if !no_resume {
+        state.plugins.enable_schedules().await;
         let sched_state = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));

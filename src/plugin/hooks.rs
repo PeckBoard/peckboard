@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::plugin::settings::SettingField;
-
-/// Verdict returned by a plugin for a hook call.
+/// Verdict returned by a plugin for a hook call (the JSON `handle` returns).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
@@ -22,19 +20,6 @@ pub enum Verdict {
     },
     /// This plugin has no opinion — pass through unchanged.
     Skip,
-    /// Defer a long-running host operation to core: the plugin returns the
-    /// operation to run (`op`) plus an opaque `resume` value it wants echoed
-    /// back. Core runs the op with the plugin instance **free** (so a slow op
-    /// does not hold the single-instance lock and freeze the plugin), then
-    /// re-enters the same `handle` export with the original payload plus
-    /// `{resume, op_result}` so the plugin can finalize (log, format the tool
-    /// result). Only honoured on the `mcp.tool.invoke` hook; every other hook
-    /// treats a defer as `Skip` (it has no core-side executor).
-    Defer {
-        op: serde_json::Value,
-        #[serde(default)]
-        resume: serde_json::Value,
-    },
 }
 
 impl Verdict {
@@ -86,130 +71,10 @@ impl HookResult {
         }
     }
 }
-
-/// Plugin manifest declaring a plugin's identity and which hooks it
-/// handles. `description`, `version`, and `repository` are **required**
-/// metadata: every plugin must describe itself, state its version, and
-/// point at its source repository so the operator can see — on the plugin's
-/// own card — what a plugin is, what release is running, and where it came
-/// from. A manifest missing any of them (or leaving it blank) fails to load
-/// with a clear error rather than surfacing a blank, anonymous plugin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginManifest {
-    /// Human-readable summary of what the plugin does. Required, non-empty.
-    pub description: String,
-    /// The plugin's own version string (e.g. `"0.2.0"`). Required,
-    /// non-empty. This is the plugin's self-reported version — distinct
-    /// from any version the registry advertises for it.
-    pub version: String,
-    /// URL of the plugin's source repository. Required, non-empty.
-    pub repository: String,
-    pub hooks: Vec<String>,
-    #[serde(default)]
-    pub http_routes: Vec<String>,
-    /// **Authenticated** routes this plugin serves, dispatched via the
-    /// [`HTTP_AUTHED_HOOK`] (`http.request.authed`) under the `/api/plugin-ui/*`
-    /// surface (which core guards with `require_auth`). Unlike `http_routes`
-    /// (the public, plugin-self-authenticated `/plugin-api/*` surface), these
-    /// run on behalf of the **logged-in user**: the plugin's handler receives a
-    /// trusted user context and may act under the user's authority (gated by the
-    /// `user_authority` permission). Use these for plugin-served app UI that
-    /// reads or writes the user's own data.
-    #[serde(default)]
-    pub ui_routes: Vec<String>,
-    /// UI panels this plugin contributes to Peckboard's web app. Each is
-    /// surfaced in the `/api/plugins` catalog and rendered by the host as
-    /// a sandboxed `<iframe>` pointed at the panel's [`UiPanel::path`].
-    /// Generic: core never interprets a panel's contents — the plugin
-    /// owns the page (served over its own `/plugin-api/*` surface).
-    #[serde(default)]
-    pub ui_panels: Vec<UiPanel>,
-    /// MCP tools this plugin contributes to the worker MCP server. Each is
-    /// merged into the `tools/list` exposed to workers, and a call to one is
-    /// dispatched back to this plugin via the terminal [`MCP_TOOL_INVOKE_HOOK`]
-    /// (`mcp.tool.invoke`) — so a plugin that declares any `mcp_tools` MUST
-    /// also list that hook. Generic: core never interprets a tool's meaning;
-    /// it routes the call (with the caller's scoped context) and returns
-    /// whatever the plugin produces.
-    #[serde(default)]
-    pub mcp_tools: Vec<PluginMcpTool>,
-    /// Left-rail entries this plugin contributes to the web app. Each opens
-    /// the plugin's own `/plugin-api/*` page (same iframe-sandbox model as
-    /// [`UiPanel`]). Surfaced in the `/api/plugins` catalog; requires the
-    /// `contribute_sidebar` permission. Generic: core renders the button and
-    /// embeds the page, nothing more.
-    #[serde(default)]
-    pub sidebar_items: Vec<SidebarItem>,
-    /// Full-page entries this plugin contributes to a **project** page. Same
-    /// iframe-sandbox model and `SidebarItem` shape as `sidebar_items`, but
-    /// rendered as a tab/section inside a single project's view. When the page
-    /// calls its `/api/plugin-ui/*` endpoints the host attaches the project's id
-    /// so the plugin's scoped host functions run in that project's folder.
-    /// Surfaced in the `/api/plugins` catalog; requires `contribute_sidebar`.
-    #[serde(default)]
-    pub project_items: Vec<SidebarItem>,
-    /// Full-page entries this plugin contributes to a **session** page. Same as
-    /// [`Self::project_items`] but scoped to a single session — the host
-    /// attaches the session's id so scoped host calls run in that session's
-    /// folder. Surfaced in the `/api/plugins` catalog; requires
-    /// `contribute_sidebar`.
-    #[serde(default)]
-    pub session_items: Vec<SidebarItem>,
-    /// Full-page entries this plugin contributes to a row of the **Folders**
-    /// page. Same as [`Self::project_items`] but scoped to a single registered
-    /// folder — the host attaches the folder's id (`x-peckboard-folder-id`) so
-    /// scoped host calls run in that folder. This is the surface for a page
-    /// whose subject IS the folder, with no project or session to borrow scope
-    /// from. Surfaced in the `/api/plugins` catalog; requires
-    /// `contribute_sidebar`.
-    #[serde(default)]
-    pub folder_items: Vec<SidebarItem>,
-    /// Host capabilities this plugin requests. Each must be in core's
-    /// `ALLOWED_PERMISSIONS` allowlist; the granted set gates the host
-    /// functions the plugin may call (see `src/plugin/host.rs`). Permissions
-    /// are part of what the operator approves — changing them re-prompts —
-    /// and a plugin is inert until its hook+permission grant is approved, so
-    /// whenever any plugin code runs, every declared permission is granted.
-    #[serde(default)]
-    pub permissions: Vec<String>,
-    /// Wall-clock budget for one call into this plugin, in seconds. The
-    /// Extism call timeout includes time spent inside host functions, so a
-    /// plugin whose tools legitimately wait on slow host-side work (e.g.
-    /// `peckboard_http_request` driving a certificate issuance) declares a
-    /// larger budget here. Clamped at load to core's [15 s default, 610 s max];
-    /// hooks on hot paths (message dispatch) should keep the default.
-    #[serde(default)]
-    pub call_timeout_secs: Option<u64>,
-    /// How many calls into this plugin may run concurrently, each on its own
-    /// wasm instance (guest memory is per-instance and ephemeral — durable
-    /// state must go through the store host functions). Default 1: calls
-    /// serialize, the behaviour every plugin was written against. Opt in only
-    /// if the plugin's state handling tolerates parallel `handle` calls (no
-    /// read-modify-write races against the store). Clamped at load to
-    /// [1, 4]; the `provider.*` family always runs on its own dedicated
-    /// single instance regardless. Cores older than 0.0.189 ignore this
-    /// field (calls stay serialized).
-    #[serde(default)]
-    pub concurrency: Option<u32>,
-    /// Operator-editable settings this plugin declares, rendered by the
-    /// Settings UI exactly like a built-in plugin's schema and stored in the
-    /// same `plugin_settings` rows the plugin reads back through
-    /// `peckboard_get_plugin_setting` — so a value saved in the form is what
-    /// the plugin's next call sees. Validated at load (key shape, uniqueness,
-    /// bounded count); an invalid block fails the load rather than surfacing
-    /// a broken form.
-    #[serde(default)]
-    pub settings: Vec<SettingField>,
-    /// Publisher-declared maturity; `experimental` shows a badge in the UI.
-    #[serde(default)]
-    pub stability: PluginStability,
-}
-
-/// How settled a plugin is, declared by its publisher in the manifest and/or
-/// the registry index (`"stability": "experimental"`). The UI shows an
-/// "Experimental" badge for anything not `stable`. Absent ⇒ `stable`; an
-/// unrecognised value also reads as `stable` so a newer index or manifest
-/// can add levels without failing to parse on older cores.
+/// How settled a plugin is, declared in the registry index
+/// (`"stability": "experimental"`). The UI shows an "Experimental" badge
+/// for anything not `stable`. Absent ⇒ `stable`; an unrecognised value also
+/// reads as `stable` so a newer index can add levels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginStability {
@@ -226,48 +91,6 @@ impl PluginStability {
     }
 }
 
-/// One MCP tool a plugin contributes, declared in the manifest's `mcp_tools`.
-/// Mirrors core's own `McpToolDef` so the two merge into one `tools/list`.
-/// `name` must be unique across core tools and other plugins (collisions are
-/// rejected/dropped, never silently shadowed). `input_schema` is the tool's
-/// JSON Schema for arguments.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginMcpTool {
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub input_schema: serde_json::Value,
-    /// Escape hatch: re-admit this specific tool to worker sessions even
-    /// though the declaring plugin holds a permission in
-    /// [`crate::plugin::manager::WORKER_FORBIDDEN_PLUGIN_PERMISSIONS`].
-    /// Default `false` — a tool from such a plugin is worker-denied unless
-    /// explicitly opted in here. Plugins that hold none of those
-    /// permissions (e.g. `common-tools`) are unaffected either way.
-    #[serde(default)]
-    pub worker_allowed: bool,
-}
-
-/// A left-rail entry a plugin contributes, declared in the manifest's
-/// `sidebar_items`. `id` is the plugin-local stable id (React key / test id);
-/// `label` is the button text; `icon` is an optional inline SVG string the
-/// host renders sandboxed (no icon → a default placeholder); `path` is the
-/// `/plugin-api/*` page opened when clicked (same constraint as
-/// [`UiPanel::path`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SidebarItem {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub icon: Option<String>,
-    pub path: String,
-    /// `folder_items` only: the page acts on ONE git repo, not the folder.
-    /// Folder-level surfaces (the Folders row, the repo-list header) skip
-    /// the item; the repo browser offers it per repo row instead, opening
-    /// the page with `?repo=<folder-relative path>` for the page to read.
-    #[serde(default)]
-    pub repo_scoped: bool,
-}
-
 /// A validated sidebar entry surfaced in the `/api/plugins` catalog: the
 /// declaring plugin plus the entry's metadata.
 #[derive(Debug, Clone, Serialize)]
@@ -278,23 +101,6 @@ pub struct SidebarItemEntry {
     pub icon: Option<String>,
     pub path: String,
     pub repo_scoped: bool,
-}
-
-/// A UI panel a plugin contributes to the web app, declared in the
-/// plugin manifest's `ui_panels`.
-///
-/// `id` is the plugin-local panel id (stable, used in test ids and as a
-/// React key); `title` is the human label shown in Settings. `path` is
-/// the page the host embeds in a sandboxed iframe — it MUST be a
-/// same-origin absolute path under the plugin-owned `/plugin-api/`
-/// prefix. The catalog ([`crate::plugin::manager::PluginManager::ui_panels`])
-/// drops any panel whose path escapes that prefix, so a plugin can't aim
-/// the iframe at an external site or an authenticated `/api/*` route.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiPanel {
-    pub id: String,
-    pub title: String,
-    pub path: String,
 }
 
 /// A validated UI panel as surfaced in the `/api/plugins` catalog: the
@@ -320,11 +126,9 @@ pub struct PluginMcpToolEntry {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
-    /// Resolved worker-role verdict: `false` means a worker session must
-    /// never dispatch this tool, whatever `tools/list` advertised — derived
     /// in [`crate::plugin::manager::PluginManager::mcp_tools`] from the
-    /// declaring plugin's permissions and this tool's manifest
-    /// `worker_allowed` override. Consulted by
+    /// capabilities the declaring plugin requests (`sessions-control`).
+    /// Consulted by [`crate::service::mcp_server::ToolGate`].
     /// [`crate::service::mcp_server::ToolGate`].
     pub worker_allowed: bool,
 }
@@ -536,117 +340,20 @@ pub enum PluginHttpOutcome {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The verdict JSON the SDKs produce parses; the retired `defer` does not.
     #[test]
-    fn manifest_parses_with_required_metadata() {
-        let m: PluginManifest = serde_json::from_str(
-            r#"{
-                "description": "Does a thing",
-                "version": "1.2.3",
-                "repository": "https://github.com/acme/plugin",
-                "hooks": ["http.request.before"]
-            }"#,
-        )
-        .expect("manifest with all required fields should parse");
-        assert_eq!(m.description, "Does a thing");
-        assert_eq!(m.version, "1.2.3");
-        assert_eq!(m.repository, "https://github.com/acme/plugin");
-        // Optional fields default when omitted.
-        assert!(m.http_routes.is_empty());
-        assert!(m.ui_panels.is_empty());
-    }
-
-    #[test]
-    fn manifest_parses_mcp_tools_and_defaults_empty() {
-        // mcp_tools is optional and defaults to empty.
-        let m: PluginManifest = serde_json::from_str(
-            r#"{ "description":"d","version":"1","repository":"r","hooks":[] }"#,
-        )
-        .unwrap();
-        assert!(m.mcp_tools.is_empty());
-        // When present, name/description/input_schema parse through.
-        let m: PluginManifest = serde_json::from_str(
-            r#"{ "description":"d","version":"1","repository":"r",
-                 "hooks":["mcp.tool.invoke"],
-                 "mcp_tools":[{"name":"do_thing","description":"x",
-                               "input_schema":{"type":"object"}}] }"#,
-        )
-        .unwrap();
-        assert_eq!(m.mcp_tools.len(), 1);
-        assert_eq!(m.mcp_tools[0].name, "do_thing");
-        assert!(m.mcp_tools[0].input_schema.is_object());
-    }
-    #[test]
-    fn manifest_parses_settings_and_defaults_empty() {
-        // settings is optional and defaults to empty.
-        let m: PluginManifest = serde_json::from_str(
-            r#"{ "description":"d","version":"1","repository":"r","hooks":[] }"#,
-        )
-        .unwrap();
-        assert!(m.settings.is_empty());
-        // When present, the settings-module field vocabulary parses through:
-        // a url field and a secret string, exactly what nginx-manager declares.
-        let m: PluginManifest = serde_json::from_str(
-            r#"{ "description":"d","version":"1","repository":"r","hooks":[],
-                 "settings":[
-                   {"key":"base_url","title":"URL","required":true,
-                    "type":"url","placeholder":"http://npm:81"},
-                   {"key":"api_key","title":"API key","required":true,
-                    "type":"string","secret":true}
-                 ] }"#,
-        )
-        .unwrap();
-        assert_eq!(m.settings.len(), 2);
-        assert_eq!(m.settings[0].key, "base_url");
-        assert!(m.settings[0].required);
-        assert!(matches!(
-            m.settings[0].kind,
-            crate::plugin::settings::FieldKind::Url { .. }
-        ));
-        assert!(matches!(
-            m.settings[1].kind,
-            crate::plugin::settings::FieldKind::String { secret: true, .. }
-        ));
-    }
-
-    #[test]
-    fn manifest_parses_model_setting_field() {
-        // `type: "model"` is part of the settings vocabulary for WASM/TS
-        // manifests too (story-writer's writer_model / reviewer_model).
-        let m: PluginManifest = serde_json::from_str(
-            r#"{ "description":"d","version":"1","repository":"r","hooks":[],
-                 "settings":[
-                   {"key":"writer_model","title":"Writer model","type":"model",
-                    "default":"claude:claude-opus-5-5","placeholder":"provider:model"}
-                 ] }"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            &m.settings[0].kind,
-            crate::plugin::settings::FieldKind::Model { default: Some(d), placeholder: Some(_) }
-                if d == "claude:claude-opus-5-5"
-        ));
-        // A misspelled `type` is rejected rather than silently dropped.
-        assert!(
-            serde_json::from_str::<PluginManifest>(
-                r#"{ "description":"d","version":"1","repository":"r","hooks":[],
-                     "settings":[{"key":"k","title":"t","type":"modle"}] }"#,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn manifest_rejects_missing_required_field() {
-        // No `description`/`version`/`repository` — required, so it must fail
-        // to deserialize rather than yield a blank, anonymous plugin.
-        let err = serde_json::from_str::<PluginManifest>(r#"{ "hooks": [] }"#)
-            .expect_err("manifest without required metadata must not parse");
-        assert!(
-            err.to_string().contains("description"),
-            "error should name the first missing field, got: {err}"
-        );
+    fn verdicts_parse_and_defer_is_gone() {
+        let v: Verdict = serde_json::from_str(r#"{"verdict":"skip"}"#).unwrap();
+        assert!(matches!(v, Verdict::Skip));
+        let v: Verdict = serde_json::from_str(r#"{"verdict":"allow","payload":{"a":1}}"#).unwrap();
+        assert!(matches!(v, Verdict::Allow { payload: Some(_) }));
+        let v: Verdict =
+            serde_json::from_str(r#"{"verdict":"cancel","reason":"no","data":{"x":1}}"#).unwrap();
+        assert!(matches!(v, Verdict::Cancel { data: Some(_), .. }));
+        assert!(serde_json::from_str::<Verdict>(r#"{"verdict":"defer","op":{}}"#).is_err());
     }
 }

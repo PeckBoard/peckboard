@@ -1,15 +1,15 @@
 //! Thread-local host-function injection for in-process crate plugins.
 //!
 //! First-party provider crates (`peck-plugins/{claude,mock,…}`) keep a
-//! single `send` loop that talks to the host through `call_host`. On
-//! wasm32 that is Extism FFI. On native, Peckboard installs a dispatcher
-//! for the duration of one `spawn_blocking` turn via [`with_host`].
+//! single `send` loop that talks to the host through `call_host`.
+//! Peckboard installs a dispatcher for the duration of one
+//! `spawn_blocking` turn via [`with_host`].
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
-/// JSON-string-in / JSON-string-out host function, same contract as the
-/// Extism `host_fn!` wrappers in `src/plugin/host.rs`.
+/// JSON-string-in / JSON-string-out host function, answered by
+/// `dispatch_crate_host` in the server (`src/provider/crate_provider.rs`).
 pub type HostFn = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
 
 thread_local! {
@@ -33,7 +33,7 @@ pub fn with_host<R>(host: HostFn, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Invoke the installed host by Extism function name. Returns the raw JSON
+/// Invoke the installed host by host-function name (`peckboard_*`). Returns the raw JSON
 /// string (including `{"error": …}` replies).
 pub fn call_raw(name: &str, input: &str) -> Result<String, String> {
     HOST.with(|slot| {

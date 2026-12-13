@@ -18,8 +18,8 @@ impl Db {
     }
 
     /// Synchronous twin of [`Db::list_ssh_keys`] for callers that cannot
-    /// enter the async runtime — the WASM plugin host functions
-    /// (`src/plugin/host.rs`), which run inside a synchronous extism call.
+    /// enter the async runtime — the plugin host operations
+    /// (`src/plugin/api/`), which run on blocking threads.
     pub(crate) fn list_ssh_keys_blocking(&self) -> anyhow::Result<Vec<SshKey>> {
         self.with_conn_blocking(|conn| {
             ssh_keys::table

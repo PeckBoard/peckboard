@@ -52,8 +52,8 @@ impl Db {
         .await
     }
     /// Synchronous twin of [`get_system_prompt_by_name`](Self::get_system_prompt_by_name),
-    /// for the `peckboard_set_session_system_prompt` host function — WASM host
-    /// functions run inside a blocking extism call and cannot await.
+    /// for the `set-session-system-prompt` host operation, which runs on a
+    /// blocking thread and cannot await.
     pub(crate) fn get_system_prompt_by_name_blocking(
         &self,
         name: &str,

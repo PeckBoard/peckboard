@@ -155,7 +155,7 @@ pub(crate) struct InvocationContext {
 /// authority. `None` outside an authenticated request.
 #[derive(Clone, Debug)]
 pub(crate) struct UserContext {
-    #[allow(dead_code)] // carried for audit / future per-user scoping
+    /// The `require_auth`-verified user the request runs for.
     pub user_id: String,
     /// Optional folder scope for this request, resolved by
     /// [`crate::plugin::manager::PluginManager::serve_http_authed`] from a
@@ -187,11 +187,11 @@ impl UserContext {
 /// Proof token: the bearer's caller context came from one of the two trusted
 /// slots — an in-flight `mcp.tool.invoke` (scope set host-side from the
 /// verified MCP token), or an authenticated plugin-UI request
-/// (`serve_http_authed`) made by a plugin granted `user_authority`. The
+/// (`serve_http_authed`) made by a plugin granted `user-authority`. The
 /// session-dispatch host functions take this instead of a bare
 /// `&InvocationContext`, so no call path can hand them a plugin-derived
-/// scope — only `trusted_caller` in [`crate::plugin::host`] constructs one
-/// (the field is private to `crate::plugin`). See CLAUDE.md "Enforce
+/// scope — only the caller resolution in [`super::server_host`] constructs
+/// one (the field is private to `crate::plugin`). See CLAUDE.md "Enforce
 /// Critical Invariants in the Type System"; `SessionLock` in
 /// `src/provider/manager.rs` is the sibling pattern.
 pub(crate) struct TrustedCaller(pub(in crate::plugin) InvocationContext);

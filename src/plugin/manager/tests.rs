@@ -1,0 +1,898 @@
+use std::sync::Weak;
+
+use peckboard_plugin_runtime::manifest::Capability;
+
+use super::*;
+use crate::db::models::{NewFolder, NewSession};
+
+/// The runtime's echo fixture (id `echo-fixture`): requests every
+/// capability, subscribes to `mcp.tool.invoke` and `schedule.fire`, and
+/// answers raw strings (`op` selects the behaviour; `call` calls any
+/// import).
+const ECHO: &[u8] = include_bytes!("../../../peckboard-plugin-runtime/fixtures/echo.wasm");
+const ECHO_ID: &str = "echo-fixture";
+
+fn manager(dir: &Path) -> (PluginManager, Db) {
+    let db = Db::in_memory().unwrap();
+    (PluginManager::new(dir, db.clone()), db)
+}
+
+/// Ask the fixture to call one import.
+async fn call_import(
+    mgr: &PluginManager,
+    iface: &str,
+    func: &str,
+    input: serde_json::Value,
+    scope: Option<CallScope>,
+) -> Result<String, String> {
+    mgr.call_raw(
+        ECHO_ID,
+        MCP_TOOL_INVOKE_HOOK,
+        serde_json::json!({ "op": "call", "iface": iface, "func": func, "input": input.to_string() }),
+        scope,
+    )
+    .await
+}
+
+fn user_scope() -> CallScope {
+    CallScope::User {
+        user_id: "u1".into(),
+        folder_id: Some("f1".into()),
+        project_id: None,
+        session_id: None,
+    }
+}
+
+// ── Install → pending → grant ────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_is_pending_until_granted_then_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+
+    let info = mgr.install(ECHO_ID, ECHO).await.unwrap();
+    assert_eq!(info.status, "pending");
+    assert!(info.granted.is_empty());
+    assert!(
+        tmp.path()
+            .join("plugins/components/echo-fixture.wasm")
+            .is_file()
+    );
+    assert!(db.get_plugin_grant(ECHO_ID).await.unwrap().is_none());
+    // Pending is inert: no listener, no tools, no call.
+    assert!(!mgr.has_listeners(MCP_TOOL_INVOKE_HOOK).await);
+    assert!(mgr.mcp_tools().await.is_empty());
+    assert!(
+        mgr.call_raw(ECHO_ID, MCP_TOOL_INVOKE_HOOK, serde_json::json!({}), None)
+            .await
+            .is_err()
+    );
+
+    let info = mgr
+        .grant(ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "approved");
+    assert!(info.granted.contains(&"store".to_string()));
+    let row = db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap();
+    assert_eq!(row.status, GRANT_GRANTED);
+    assert_eq!(row.sha256, sha256_hex(ECHO));
+    assert!(mgr.has_listeners(MCP_TOOL_INVOKE_HOOK).await);
+    let out = mgr
+        .call_raw(
+            ECHO_ID,
+            MCP_TOOL_INVOKE_HOOK,
+            serde_json::json!({ "op": "echo" }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("\"hook\":\"mcp.tool.invoke\""), "{out}");
+
+    // Deny: stays installed, stops.
+    let info = mgr
+        .grant(ECHO_ID, GrantDecision::Deny)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "denied");
+    assert!(!mgr.has_listeners(MCP_TOOL_INVOKE_HOOK).await);
+    assert_eq!(
+        db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap().status,
+        GRANT_DENIED
+    );
+
+    // Uninstall clears file and grant.
+    assert!(mgr.uninstall(ECHO_ID).await.unwrap());
+    assert!(
+        !tmp.path()
+            .join("plugins/components/echo-fixture.wasm")
+            .exists()
+    );
+    assert!(db.get_plugin_grant(ECHO_ID).await.unwrap().is_none());
+    assert!(!mgr.uninstall(ECHO_ID).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn install_refuses_bad_ids_and_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, _db) = manager(tmp.path());
+    assert!(mgr.install("../evil", ECHO).await.is_err());
+    assert!(mgr.install("session-control", ECHO).await.is_err());
+    // The manifest names another id.
+    assert!(mgr.install("other", ECHO).await.is_err());
+    // Not a component.
+    assert!(mgr.install(ECHO_ID, b"\0asm\x01\0\0\0").await.is_err());
+    assert!(
+        !tmp.path()
+            .join("plugins/components/echo-fixture.wasm")
+            .exists()
+    );
+    assert!(
+        mgr.grant("nope", GrantDecision::All)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(PluginManager::empty().install(ECHO_ID, ECHO).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_beyond_the_request_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    let mut wide = Grant::default();
+    wide.ssh_hosts = vec!["*".into()];
+    wide.exec_programs = vec!["rm".into()];
+    assert!(
+        mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(wide)))
+            .await
+            .is_err()
+    );
+    assert!(db.get_plugin_grant(ECHO_ID).await.unwrap().is_none());
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Pending));
+}
+
+/// The stored grant survives a restart for the same bytes; changed bytes
+/// load pending; a reinstall within the grant keeps running; a narrower
+/// grant than the request makes an upgrade `update_pending`.
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_and_reinstall_follow_the_stored_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::in_memory().unwrap();
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    mgr.grant(ECHO_ID, GrantDecision::All).await.unwrap();
+    mgr.shutdown().await;
+
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.load_all().await.unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
+    mgr.shutdown().await;
+
+    // Same component, different bytes, written behind the manager's back.
+    let mut changed = ECHO.to_vec();
+    changed.extend_from_slice(&[0, 4, 3, b'p', b'a', b'd']); // a trailing custom section "pad"
+    std::fs::write(
+        tmp.path().join("plugins/components/echo-fixture.wasm"),
+        &changed,
+    )
+    .unwrap();
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.load_all().await.unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Pending));
+
+    // An operator install of those bytes within the old grant keeps it.
+    let info = mgr.install(ECHO_ID, &changed).await.unwrap();
+    assert_eq!(info.status, "approved");
+    assert_eq!(
+        db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap().sha256,
+        sha256_hex(&changed)
+    );
+
+    // A narrower grant, then an upgrade: the request exceeds it.
+    let mut narrow = Grant::default();
+    narrow.capabilities.insert(Capability::Store);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(narrow)))
+        .await
+        .unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
+    let info = mgr.install(ECHO_ID, ECHO).await.unwrap();
+    assert_eq!(info.status, "update_pending");
+    // Disabled: its tool is gone (session-control, loaded by `load_all`,
+    // still listens on `mcp.tool.invoke`).
+    assert!(mgr.mcp_tools().await.iter().all(|t| t.plugin != ECHO_ID));
+    assert!(
+        mgr.call_raw(ECHO_ID, MCP_TOOL_INVOKE_HOOK, serde_json::json!({}), None)
+            .await
+            .is_err()
+    );
+    mgr.shutdown().await;
+}
+
+#[test]
+fn boot_status_rules() {
+    let m = read_manifest(ECHO).unwrap();
+    let full = Grant::full(&m);
+    let mut narrow = Grant::default();
+    narrow.capabilities.insert(Capability::Store);
+    assert_eq!(
+        boot_status(GRANT_GRANTED, true, Some(&full), &m),
+        PluginStatus::Approved
+    );
+    assert_eq!(
+        boot_status(GRANT_GRANTED, true, Some(&narrow), &m),
+        PluginStatus::Approved
+    );
+    assert_eq!(
+        boot_status(GRANT_DENIED, true, None, &m),
+        PluginStatus::Denied
+    );
+    assert_eq!(
+        boot_status(GRANT_GRANTED, false, Some(&full), &m),
+        PluginStatus::Pending
+    );
+    assert_eq!(
+        boot_status(GRANT_DENIED, false, None, &m),
+        PluginStatus::Pending
+    );
+    assert_eq!(
+        boot_status(GRANT_GRANTED, false, Some(&narrow), &m),
+        PluginStatus::UpdatePending
+    );
+    assert_eq!(
+        boot_status(GRANT_GRANTED, true, None, &m),
+        PluginStatus::Pending
+    );
+}
+
+// ── Boot: legacy files, embedded session-control ─────────────────────────
+
+#[test]
+fn legacy_files_move_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(dir.join("components")).unwrap();
+    std::fs::write(dir.join("notifier.wasm"), b"old").unwrap();
+    std::fs::write(dir.join("ssh-fleet.wasm"), b"old").unwrap();
+    std::fs::write(dir.join("openai-compat.wasm.superseded"), b"old").unwrap();
+    std::fs::write(dir.join("claude.wasm"), b"old").unwrap();
+    std::fs::write(dir.join("config.json"), b"{}").unwrap();
+    std::fs::write(dir.join(".api.wasm.tmp"), b"partial").unwrap();
+    std::fs::write(dir.join("components/echo-fixture.wasm"), b"new").unwrap();
+
+    let moved = move_legacy_files(&dir).unwrap();
+    assert_eq!(
+        moved,
+        [
+            "claude.wasm",
+            "notifier.wasm",
+            "openai-compat.wasm.superseded",
+            "ssh-fleet.wasm"
+        ]
+    );
+    for name in &moved {
+        assert!(!dir.join(name).exists());
+        assert_eq!(
+            std::fs::read(dir.join("legacy").join(name)).unwrap(),
+            b"old"
+        );
+    }
+    // Everything else stays.
+    assert!(dir.join("config.json").exists());
+    assert!(dir.join(".api.wasm.tmp").exists());
+    assert!(dir.join("components/echo-fixture.wasm").exists());
+    // Idempotent.
+    assert!(move_legacy_files(&dir).unwrap().is_empty());
+    // Listed as legacy: not superseded files, not crate-provider ids.
+    assert_eq!(list_legacy(&dir.join("legacy")), ["notifier", "ssh-fleet"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_all_moves_legacy_and_runs_embedded_session_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins = tmp.path().join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(plugins.join("notifier.wasm"), b"old runtime").unwrap();
+    std::fs::write(plugins.join("session-control.wasm"), b"old runtime").unwrap();
+    let (mgr, _db) = manager(tmp.path());
+    mgr.load_all().await.unwrap();
+
+    assert!(plugins.join("legacy/notifier.wasm").is_file());
+    assert!(!plugins.join("notifier.wasm").exists());
+    let list = mgr.wasm_plugins().await;
+    let notifier = list.iter().find(|p| p.name == "notifier").unwrap();
+    assert_eq!(notifier.status, "legacy");
+    // The old session-control blob is not listed as legacy: it is built in.
+    assert_eq!(
+        list.iter().filter(|p| p.name == "session-control").count(),
+        1
+    );
+    let sc = list.iter().find(|p| p.name == "session-control").unwrap();
+    assert_eq!(sc.status, "approved", "{:?}", sc.error);
+    assert!(sc.error.is_none(), "{:?}", sc.error);
+    assert!(mgr.has_listeners("timer.tick").await);
+    assert!(mgr.has_listeners("session.message.before").await);
+    assert!(!mgr.has_listeners("card.step.after").await);
+    let tools = mgr.mcp_tools().await;
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.name == "send_message" && t.plugin == "session-control")
+    );
+    // sessions-control (old `session_control`) hides every tool from workers.
+    assert!(tools.iter().all(|t| !t.worker_allowed));
+    let items = mgr.sidebar_items().await;
+    assert!(
+        items
+            .iter()
+            .any(|i| i.id == "orchestrators" && i.icon.is_some())
+    );
+    assert!(
+        mgr.plugin_has_permission("session-control", Capability::UserAuthority)
+            .await
+    );
+    assert!(
+        !mgr.plugin_has_permission("session-control", Capability::Ssh)
+            .await
+    );
+    // Built in: no grant changes, no uninstall.
+    assert!(
+        mgr.grant("session-control", GrantDecision::Deny)
+            .await
+            .is_err()
+    );
+    assert!(!mgr.uninstall("session-control").await.unwrap());
+
+    // The crate catalog switches it off and on.
+    mgr.set_embedded_active("session-control", false).await;
+    assert!(!mgr.has_listeners("timer.tick").await);
+    assert!(mgr.mcp_tools().await.is_empty());
+    mgr.set_embedded_active("session-control", true).await;
+    assert!(mgr.has_listeners("timer.tick").await);
+
+    // Legacy entries can be removed.
+    assert!(mgr.uninstall("notifier").await.unwrap());
+    assert!(!plugins.join("legacy/notifier.wasm").exists());
+    assert!(
+        mgr.wasm_plugins()
+            .await
+            .iter()
+            .all(|p| p.name != "notifier")
+    );
+    mgr.shutdown().await;
+}
+
+// ── Settings write rules (guard + host) ──────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_settings_follow_the_write_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    mgr.grant(ECHO_ID, GrantDecision::All).await.unwrap();
+    let set = |key: &str| serde_json::json!({ "key": key, "value": "x" });
+
+    // `plugin_writable`: written.
+    call_import(&mgr, "settings", "set-plugin-setting", set("note"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_plugin_setting_blocking(ECHO_ID, "note").unwrap(),
+        Some(serde_json::json!("x"))
+    );
+    // Secret, origin-of-a-network-grant, not writable, undeclared: refused
+    // before the host operation, nothing stored.
+    for key in ["api_key", "base_url", "label", "undeclared"] {
+        let r = call_import(&mgr, "settings", "set-plugin-setting", set(key), None).await;
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("denied")),
+            "{key}: {r:?}"
+        );
+        assert_eq!(
+            db.get_plugin_setting_blocking(ECHO_ID, key).unwrap(),
+            None,
+            "{key}"
+        );
+    }
+    // The operator writes the secret through the admin API (the DB here);
+    // the plugin may read it only while `secrets` names it in the grant.
+    db.set_plugin_setting(ECHO_ID, "api_key", &serde_json::json!("s3cret"))
+        .await
+        .unwrap();
+    let get = serde_json::json!({ "key": "api_key" });
+    let r = call_import(&mgr, "settings", "get-plugin-setting", get.clone(), None).await;
+    assert!(r.as_ref().is_ok_and(|v| v.contains("s3cret")), "{r:?}");
+
+    let m = read_manifest(ECHO).unwrap();
+    let mut no_secret = Grant::full(&m);
+    no_secret.secrets.clear();
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(no_secret)))
+        .await
+        .unwrap();
+    let r = call_import(&mgr, "settings", "get-plugin-setting", get, None).await;
+    assert!(r.as_ref().is_err_and(|e| e.contains("denied")), "{r:?}");
+    // A non-secret setting stays readable.
+    let r = call_import(
+        &mgr,
+        "settings",
+        "get-plugin-setting",
+        serde_json::json!({ "key": "note" }),
+        None,
+    )
+    .await;
+    assert!(r.is_ok(), "{r:?}");
+    mgr.shutdown().await;
+}
+
+// ── Old permission → capability ─────────────────────────────────────────
+
+/// The four checks core made on old permission strings, expressed through
+/// the capability that replaced each.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_permission_checks_use_their_capabilities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+    let ts = chrono::Utc::now().to_rfc3339();
+    db.create_folder(NewFolder {
+        id: "f1".into(),
+        name: "F".into(),
+        path: tmp.path().to_string_lossy().to_string(),
+        created_at: ts,
+    })
+    .await
+    .unwrap();
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    let m = read_manifest(ECHO).unwrap();
+
+    // Full grant: ssh-keys (old `ssh_keys`) and ssh (old `ssh`) hold.
+    mgr.grant(ECHO_ID, GrantDecision::All).await.unwrap();
+    assert!(
+        mgr.plugin_has_permission(ECHO_ID, permissions::TERMINAL_KEYS)
+            .await
+    );
+    assert!(
+        mgr.plugin_has_permission(ECHO_ID, permissions::TERMINAL_HOSTS)
+            .await
+    );
+    // sessions-control (old `session_control`): tools hidden from workers.
+    let tools = mgr.mcp_tools().await;
+    assert_eq!(tools.len(), 1);
+    assert!(!tools[0].worker_allowed);
+    // user-authority (old `user_authority`): a user request may create a
+    // session (the trusted-caller proof).
+    let r = call_import(
+        &mgr,
+        "sessions-write",
+        "create-session",
+        serde_json::json!({ "name": "made by plugin" }),
+        Some(user_scope()),
+    )
+    .await
+    .unwrap();
+    assert!(r.contains("made by plugin"), "{r}");
+
+    // Without user-authority the same request has no trusted caller, and
+    // without ssh-keys the terminal check fails.
+    let mut g = Grant::full(&m);
+    g.capabilities.remove(&Capability::UserAuthority);
+    g.capabilities.remove(&Capability::SshKeys);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(g)))
+        .await
+        .unwrap();
+    assert!(
+        !mgr.plugin_has_permission(ECHO_ID, permissions::TERMINAL_KEYS)
+            .await
+    );
+    assert!(
+        mgr.plugin_has_permission(ECHO_ID, permissions::TERMINAL_HOSTS)
+            .await
+    );
+    let r = call_import(
+        &mgr,
+        "sessions-write",
+        "create-session",
+        serde_json::json!({ "name": "refused" }),
+        Some(user_scope()),
+    )
+    .await
+    .unwrap();
+    assert!(r.contains("no trusted caller"), "{r}");
+    // An invocation scope does not need it.
+    let inv = CallScope::Invocation {
+        session_id: None,
+        project_id: None,
+        folder_id: Some("f1".into()),
+    };
+    let r = call_import(
+        &mgr,
+        "sessions-write",
+        "create-session",
+        serde_json::json!({ "name": "from a tool" }),
+        Some(inv),
+    )
+    .await
+    .unwrap();
+    assert!(r.contains("from a tool"), "{r}");
+
+    // Not granted at all: the guard refuses before the host runs.
+    let mut g = Grant::full(&m);
+    g.capabilities.remove(&Capability::SessionsWrite);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(g)))
+        .await
+        .unwrap();
+    let r = call_import(
+        &mgr,
+        "sessions-write",
+        "create-session",
+        serde_json::json!({ "name": "nope" }),
+        Some(user_scope()),
+    )
+    .await;
+    assert!(
+        r.as_ref().is_err_and(|e| e.contains("sessions-write")),
+        "{r:?}"
+    );
+    mgr.shutdown().await;
+}
+
+// ── No synchronous re-entry ──────────────────────────────────────────────
+
+/// A live host whose store notification calls back into the same plugin,
+/// the way the app's live host would dispatch a hook: on a spawned task.
+struct ReentrantLive {
+    mgr: std::sync::Mutex<Weak<PluginManager>>,
+    rt: tokio::runtime::Handle,
+    done: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<(Instant, Result<String, String>)>>>,
+}
+
+impl super::super::api::LiveHost for ReentrantLive {
+    fn dispatch_capture(&self, _: String, _: String, _: bool) {}
+    fn resume_session(&self, _: String, _: String) {}
+    fn notify_plugin_data(&self, _plugin_id: String, _collection: String) {
+        let mgr = self.mgr.lock().unwrap().upgrade().unwrap();
+        let tx = self.done.lock().unwrap().take();
+        self.rt.spawn(async move {
+            let r = mgr
+                .call_raw(
+                    ECHO_ID,
+                    MCP_TOOL_INVOKE_HOOK,
+                    serde_json::json!({ "op": "echo" }),
+                    None,
+                )
+                .await;
+            if let Some(tx) = tx {
+                let _ = tx.send((Instant::now(), r));
+            }
+        });
+    }
+}
+
+/// Invariant: no host operation synchronously dispatches a hook into
+/// plugins. With a pool of ONE instance, a host call whose side effect
+/// reaches back into the same plugin must return first; the nested call
+/// then gets the instance. A synchronous dispatch would deadlock until the
+/// deadline ("plugin busy").
+#[tokio::test(flavor = "multi_thread")]
+async fn no_host_operation_dispatches_a_hook_synchronously() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, _db) = manager(tmp.path());
+    let mgr = Arc::new(mgr);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let live = Arc::new(ReentrantLive {
+        mgr: std::sync::Mutex::new(Arc::downgrade(&mgr)),
+        rt: tokio::runtime::Handle::current(),
+        done: std::sync::Mutex::new(Some(tx)),
+    });
+    mgr.set_live_host(live);
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    let m = read_manifest(ECHO).unwrap();
+    let mut g = Grant::full(&m);
+    g.concurrency = Some(1);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(g)))
+        .await
+        .unwrap();
+
+    let started = Instant::now();
+    let outer = call_import(
+        &mgr,
+        "store",
+        "store-put",
+        serde_json::json!({ "collection": "c", "key": "k", "data": { "v": 1 } }),
+        None,
+    )
+    .await;
+    let outer_done = Instant::now();
+    assert!(
+        outer.as_ref().is_ok_and(|o| o.contains("\"ok\":true")),
+        "{outer:?}"
+    );
+    let (inner_done, inner) = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("nested call finished")
+        .unwrap();
+    assert!(inner.is_ok(), "nested call: {inner:?}");
+    assert!(
+        inner_done >= outer_done,
+        "the nested call waited for the instance"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no deadline was hit"
+    );
+    mgr.shutdown().await;
+}
+
+// ── Schedules ───────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schedules_start_only_when_enabled_and_for_approved_plugins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, _db) = manager(tmp.path());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    mgr.enable_schedules().await;
+    // Pending: nothing runs.
+    assert!(mgr.find(ECHO_ID).unwrap().schedules.is_empty());
+    mgr.grant(ECHO_ID, GrantDecision::All).await.unwrap();
+    assert_eq!(mgr.find(ECHO_ID).unwrap().schedules.len(), 1);
+    mgr.shutdown().await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, _db) = manager(tmp.path());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    mgr.grant(ECHO_ID, GrantDecision::All).await.unwrap();
+    // Not enabled (PECKBOARD_NO_RESUME): no schedule.
+    assert!(mgr.find(ECHO_ID).unwrap().schedules.is_empty());
+    mgr.enable_schedules().await;
+    assert_eq!(mgr.find(ECHO_ID).unwrap().schedules.len(), 1);
+    mgr.shutdown().await;
+}
+
+// ── Manifest → catalog ──────────────────────────────────────────────────
+
+#[test]
+fn settings_schema_maps_manifest_kinds_and_hides_hidden() {
+    let m = read_manifest(ECHO).unwrap();
+    let s = settings_schema(&m);
+    let keys: Vec<&str> = s.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["api_key", "base_url", "note", "label"],
+        "`state` is hidden"
+    );
+    assert!(matches!(
+        s.fields[0].kind,
+        FieldKind::String { secret: true, .. }
+    ));
+    assert!(matches!(s.fields[1].kind, FieldKind::Url { .. }));
+    assert_eq!(
+        s.fields[2].title, "note",
+        "an unlabelled setting shows its id"
+    );
+}
+
+#[test]
+fn hook_bits_cover_every_hook() {
+    for (h, _) in HOOKS {
+        assert!(hook_bit(h).is_some(), "{h}");
+    }
+    assert!(hook_bit("card.create.before").is_none());
+}
+
+#[tokio::test]
+async fn empty_manager_has_no_listeners_and_starts_no_runtime() {
+    let mgr = PluginManager::empty();
+    assert!(!mgr.has_listeners("timer.tick").await);
+    mgr.dispatch_notify("timer.tick", serde_json::json!({}));
+    assert!(matches!(
+        mgr.dispatch("session.message.before", serde_json::json!({ "a": 1 }))
+            .await,
+        HookResult::Allowed(_)
+    ));
+    assert!(mgr.host.get().is_none());
+}
+
+// ── Pure helpers (kept from the old manager) ────────────────────────────
+
+#[test]
+fn is_safe_plugin_id_accepts_only_bare_lowercase_ids() {
+    assert!(is_safe_plugin_id("api"));
+    assert!(is_safe_plugin_id("my-plugin_2"));
+    assert!(!is_safe_plugin_id(""));
+    assert!(!is_safe_plugin_id(".."));
+    assert!(!is_safe_plugin_id("../evil"));
+    assert!(!is_safe_plugin_id("a/b"));
+    assert!(!is_safe_plugin_id("a.wasm"));
+    assert!(!is_safe_plugin_id("API"));
+    assert!(!is_safe_plugin_id("a b"));
+    assert!(!is_safe_plugin_id(&"x".repeat(65)));
+}
+
+#[test]
+fn accept_item_icon_gates_shape_and_size() {
+    let svg = "  <svg viewBox=\"0 0 24 24\"><path d=\"M0 0h24\"/></svg>  ";
+    assert_eq!(accept_item_icon(Some(svg)).as_deref(), Some(svg.trim()));
+    assert_eq!(accept_item_icon(None), None);
+    assert_eq!(accept_item_icon(Some("   ")), None);
+    assert_eq!(accept_item_icon(Some("<img src=x>")), None);
+    assert_eq!(accept_item_icon(Some("iVBORw0KGgo=")), None);
+    let huge = format!("<svg>{}</svg>", "x".repeat(MAX_SIDEBAR_ICON_LEN));
+    assert_eq!(accept_item_icon(Some(&huge)), None);
+}
+
+#[tokio::test]
+async fn resolve_authed_scope_maps_session_header_to_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::in_memory().unwrap();
+    let ts = chrono::Utc::now().to_rfc3339();
+    db.create_folder(NewFolder {
+        id: "f1".into(),
+        name: "Repo".into(),
+        path: tmp.path().to_string_lossy().to_string(),
+        created_at: ts.clone(),
+    })
+    .await
+    .unwrap();
+    db.create_session(NewSession {
+        id: "s1".into(),
+        name: "S".into(),
+        folder_id: "f1".into(),
+        created_at: ts.clone(),
+        last_activity: ts.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mgr = PluginManager::new(tmp.path(), db);
+
+    let mut h = BTreeMap::new();
+    h.insert("x-peckboard-session-id".to_string(), "s1".to_string());
+    let scope = mgr.resolve_authed_scope(&h).await;
+    assert_eq!(scope.folder_id.as_deref(), Some("f1"));
+    assert_eq!(scope.session_id.as_deref(), Some("s1"));
+
+    let mut bad = BTreeMap::new();
+    bad.insert("x-peckboard-session-id".to_string(), "nope".to_string());
+    assert!(mgr.resolve_authed_scope(&bad).await.folder_id.is_none());
+    let none = mgr.resolve_authed_scope(&BTreeMap::new()).await;
+    assert!(none.folder_id.is_none() && none.session_id.is_none());
+
+    let mut fh = BTreeMap::new();
+    fh.insert("x-peckboard-folder-id".to_string(), "f1".to_string());
+    let fscope = mgr.resolve_authed_scope(&fh).await;
+    assert_eq!(fscope.folder_id.as_deref(), Some("f1"));
+    assert!(fscope.project_id.is_none() && fscope.session_id.is_none());
+
+    let mut bad_folder = BTreeMap::new();
+    bad_folder.insert("x-peckboard-folder-id".to_string(), "nope".to_string());
+    assert!(
+        mgr.resolve_authed_scope(&bad_folder)
+            .await
+            .folder_id
+            .is_none()
+    );
+
+    let mut both = BTreeMap::new();
+    both.insert("x-peckboard-session-id".to_string(), "s1".to_string());
+    both.insert("x-peckboard-folder-id".to_string(), "f1".to_string());
+    assert_eq!(
+        mgr.resolve_authed_scope(&both).await.session_id.as_deref(),
+        Some("s1")
+    );
+}
+
+#[test]
+fn route_matches_literal_and_method() {
+    let p = match_http_route("GET /plugin-api/health", "GET", "/plugin-api/health").unwrap();
+    assert!(p.is_empty());
+    assert!(match_http_route("get /plugin-api/health", "GET", "/plugin-api/health").is_some());
+    assert!(match_http_route("POST /plugin-api/health", "GET", "/plugin-api/health").is_none());
+    assert!(match_http_route("GET /plugin-api/health", "GET", "/plugin-api/other").is_none());
+}
+
+#[test]
+fn route_captures_params() {
+    let p = match_http_route("GET /plugin-api/cards/:id", "GET", "/plugin-api/cards/42").unwrap();
+    assert_eq!(p.get("id").map(String::as_str), Some("42"));
+    assert!(match_http_route("GET /plugin-api/cards/:id", "GET", "/plugin-api/cards").is_none());
+    assert!(
+        match_http_route(
+            "GET /plugin-api/cards/:id",
+            "GET",
+            "/plugin-api/cards/42/extra"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn route_method_wildcard_and_catch_all() {
+    assert!(match_http_route("* /plugin-api/x", "DELETE", "/plugin-api/x").is_some());
+    let p = match_http_route("* /plugin-api/*rest", "GET", "/plugin-api/a/b/c").unwrap();
+    assert_eq!(p.get("rest").map(String::as_str), Some("a/b/c"));
+    let p = match_http_route("GET /plugin-api/*rest", "GET", "/plugin-api").unwrap();
+    assert_eq!(p.get("rest").map(String::as_str), Some(""));
+}
+
+#[test]
+fn allow_string_body_is_verbatim() {
+    match verdict_to_outcome(serde_json::json!({ "status": 201, "body": "hello" }), "p") {
+        PluginHttpOutcome::Served {
+            status,
+            headers,
+            body,
+        } => {
+            assert_eq!(status, 201);
+            assert_eq!(body, b"hello");
+            assert!(!headers.iter().any(|(k, _)| k == "content-type"));
+        }
+        other => panic!("expected Served, got {other:?}"),
+    }
+}
+
+#[test]
+fn allow_json_body_sets_content_type_and_defaults_status() {
+    match verdict_to_outcome(serde_json::json!({ "body": { "ok": true } }), "p") {
+        PluginHttpOutcome::Served {
+            status,
+            headers,
+            body,
+        } => {
+            assert_eq!(status, 200);
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "content-type" && v == "application/json")
+            );
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v, serde_json::json!({ "ok": true }));
+        }
+        other => panic!("expected Served, got {other:?}"),
+    }
+}
+
+#[test]
+fn allow_respects_plugin_content_type() {
+    let outcome = verdict_to_outcome(
+        serde_json::json!({
+            "headers": { "Content-Type": "text/plain" },
+            "body": { "ignored": "as-json-but-typed-text" }
+        }),
+        "p",
+    );
+    let PluginHttpOutcome::Served { headers, .. } = outcome else {
+        panic!("expected Served");
+    };
+    let cts: Vec<_> = headers
+        .iter()
+        .filter(|(k, _)| k == "content-type")
+        .collect();
+    assert_eq!(cts.len(), 1);
+    assert_eq!(cts[0].1, "text/plain");
+}
+
+#[test]
+fn malformed_response_is_500() {
+    match verdict_to_outcome(serde_json::json!({ "status": "nope" }), "p") {
+        PluginHttpOutcome::Served { status, .. } => assert_eq!(status, 500),
+        other => panic!("expected Served 500, got {other:?}"),
+    }
+}
+
+#[test]
+fn ui_panel_path_must_stay_under_plugin_api() {
+    assert!(is_valid_panel_path("/plugin-api/v1/admin"));
+    assert!(is_valid_panel_path("/plugin-api/v1/admin?tab=keys"));
+    assert!(!is_valid_panel_path("https://evil.test/admin"));
+    assert!(!is_valid_panel_path("//evil.test/admin"));
+    assert!(!is_valid_panel_path("https://evil.test/plugin-api/x"));
+    assert!(!is_valid_panel_path("/api/projects"));
+    assert!(!is_valid_panel_path("/plugin-api"));
+    assert!(!is_valid_panel_path("plugin-api/v1/admin"));
+    assert!(!is_valid_panel_path(""));
+    assert!(!is_valid_panel_path("/plugin-api/../api/projects"));
+    assert!(!is_valid_panel_path("/plugin-api/..\\..\\api"));
+    assert!(!is_valid_panel_path("/plugin-api/\\evil"));
+}

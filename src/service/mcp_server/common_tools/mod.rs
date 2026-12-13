@@ -3,7 +3,7 @@
 //! These 15 MCP tools — math, web fetch/search/parse, project file
 //! read/write/edit/search/outline, git, run_tests, and the approval-gated
 //! run_command — used to live in a WASM plugin that called back into core over
-//! the Extism FFI. They now live natively in core: the pure logic is unchanged
+//! the old plugin FFI. They now live natively in core: the pure logic is unchanged
 //! (ported verbatim), and the FFI calls are replaced by [`host_bridge::HostCtx`],
 //! a synchronous shim over the same `crate::plugin::api` `*_impl` host functions.
 //!

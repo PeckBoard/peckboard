@@ -40,7 +40,7 @@ const RELEVANT = [
   /^web\/e2e\//,
   /^migrations\//,
   /^Cargo\.(toml|lock)$/,
-  /^peck-plugins-wasm\//,
+  /^peck-plugins-components\//,
   /^build\.rs$/,
   /^web\/(index\.html|package(-lock)?\.json|vite\.config\.ts|tsconfig[^/]*\.json)$/,
 ];
@@ -63,7 +63,7 @@ const ALWAYS_ALL = [
   /^src\/db\//,
   /^migrations\//,
   /^Cargo\.(toml|lock)$/,
-  /^peck-plugins-wasm\//,
+  /^peck-plugins-components\//,
   /^build\.rs$/,
 ];
 

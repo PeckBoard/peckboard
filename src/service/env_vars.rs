@@ -793,7 +793,7 @@ mod tests {
         // Regression (2026-07-31): this used tokio `blocking_lock`, which
         // panics when called on an async runtime worker — exactly where
         // plugin HTTP dispatch invoked it via the exec host function. The
-        // panic poisoned the extism instance lock and wedged the plugin.
+        // panic poisoned the plugin instance lock and wedged the plugin.
         let all = reg.all_cached_values_blocking();
         assert_eq!(all.get("id1").map(String::as_str), Some("v"));
     }

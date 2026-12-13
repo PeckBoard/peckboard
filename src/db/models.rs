@@ -845,19 +845,20 @@ pub struct PluginSessionMetaRow {
     pub updated_at: String,
 }
 
-// ── Plugin approvals ─────────────────────────────────────────────────
+// ── Plugin grants ────────────────────────────────────────────────────
 
-/// One operator decision on a WASM plugin's declared hook set. `hooks`
-/// is the canonical (sorted, newline-joined) hook list the decision was
-/// made against; `status` is `"approved"` or `"denied"`. A plugin whose
-/// currently-declared hooks no longer match `hooks` is treated as having
-/// no decision (pending) — see `PluginManager::load_plugin`.
+/// One operator decision on a component plugin (table `plugin_grants`).
+/// `sha256` names the exact component bytes the decision was made for;
+/// `status` is `"granted"` or `"denied"`; `grant_json` is the serialized
+/// `peckboard_plugin_manifest::Grant`. The retired `plugin_approvals` table
+/// is left in place and never read.
 #[derive(Queryable, Selectable, Insertable, Serialize, Debug, Clone)]
-#[diesel(table_name = plugin_approvals)]
-pub struct PluginApprovalRow {
+#[diesel(table_name = plugin_grants)]
+pub struct PluginGrantRow {
     pub plugin_id: String,
-    pub hooks: String,
+    pub sha256: String,
     pub status: String,
+    pub grant_json: String,
     pub decided_at: String,
 }
 

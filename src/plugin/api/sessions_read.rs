@@ -1,6 +1,5 @@
 //! Reading sessions (`get_session`, `list_sessions`, `list_sessions_brief`,
-//! `session_events`, `read_session_events`, `list_all_sessions`,
-//! `session_meta_get`).
+//! `session_events`, `read_session_events`, `list_all_sessions`).
 
 use serde::Deserialize;
 
@@ -11,11 +10,6 @@ use super::{
 use crate::db::Db;
 
 #[derive(Deserialize)]
-struct SessionMetaGetRequest {
-    session_id: String,
-}
-
-#[derive(Deserialize)]
 struct SessionEventsRequest {
     session_id: String,
     #[serde(default)]
@@ -23,18 +17,6 @@ struct SessionEventsRequest {
     #[serde(default)]
     limit: Option<i64>,
 }
-
-pub(crate) fn session_meta_get_impl(db: &Db, plugin_id: &str, input: &str) -> String {
-    let req: SessionMetaGetRequest = match serde_json::from_str(input) {
-        Ok(r) => r,
-        Err(e) => return error_json(format!("invalid request: {e}")),
-    };
-    match db.plugin_session_meta_get_blocking(req.session_id.trim(), plugin_id) {
-        Ok(raw) => serde_json::json!({ "value": decode_doc(raw) }).to_string(),
-        Err(e) => error_json(e),
-    }
-}
-
 /// Read a slim tail of a session's event log for visualization: the `seq`,
 /// `kind`, and (when the payload carries one) the tool `name` of each event
 /// after `after_seq` (default 0 → from the beginning), oldest-first, capped at

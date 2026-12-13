@@ -95,13 +95,16 @@ impl Db {
             .await
     }
 
-    /// Synchronous twin of [`append_event`], for WASM plugin host
-    /// functions that run inside a blocking extism call. Inserts ONE event
+    /// Synchronous twin of [`append_event`], for plugin host
+    /// operations that run on a blocking thread. Inserts ONE event
     /// row with the same seq/id/ts scheme as the async path — `seq` is the
     /// per-session `max(seq) + 1` (or 1 for the first), assigned atomically
     /// by [`insert_event_next_seq`], `id` a fresh uuid, `ts` millis since the
     /// Unix epoch. `data` is stored verbatim (already JSON-encoded by the
-    /// caller). Does NOT broadcast.
+    /// caller). Does NOT broadcast. Test-only since the plugin
+    /// `append_event` host function was retired (A5c); the tests below pin
+    /// the atomic seq assignment it shares with the async path.
+    #[cfg(test)]
     pub(crate) fn append_event_blocking(
         &self,
         session_id: &str,
@@ -113,8 +116,8 @@ impl Db {
         })
     }
 
-    /// Synchronous read of a session's events in `seq` order, for WASM plugin
-    /// host functions running inside a blocking extism call (e.g. resolving a
+    /// Synchronous read of a session's events in `seq` order, for plugin
+    /// host operations running on a blocking thread (e.g. resolving a
     /// plugin-emitted question's answer). Mirrors the async listing's ordering.
     pub(crate) fn list_events_by_session_blocking(
         &self,
@@ -131,8 +134,8 @@ impl Db {
         })
     }
 
-    /// Synchronous twin of [`events_since`], for WASM plugin host functions
-    /// running inside a blocking extism call. Returns the session's events
+    /// Synchronous twin of [`events_since`], for plugin host operations
+    /// running on a blocking thread. Returns the session's events
     /// with `seq` greater than `since_seq`, ordered by `seq` ascending, capped
     /// at `limit` rows.
     pub(crate) fn events_since_blocking(
@@ -154,8 +157,8 @@ impl Db {
         })
     }
 
-    /// Synchronous twin of [`events_tail`], for WASM plugin host functions
-    /// running inside a blocking extism call. Returns the session's last
+    /// Synchronous twin of [`events_tail`], for plugin host operations
+    /// running on a blocking thread. Returns the session's last
     /// `limit` events, oldest-first.
     pub(crate) fn events_tail_blocking(
         &self,

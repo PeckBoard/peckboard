@@ -1,15 +1,13 @@
 //! Runtime-neutral host operations.
 //!
 //! The plugin-facing capabilities (cards, store, sessions, files, HTTP,
-//! programs, questions, ...) implemented once, independent of the WASM
-//! runtime that calls them. Every operation is JSON-string-in /
-//! JSON-string-out and returns an `{"error": ...}` object instead of
-//! panicking. Permission checks and the derivation of the caller's context
-//! are the caller's job (today the Extism wrappers in
-//! [`crate::plugin::host`]); the scoped operations take the trusted
-//! [`InvocationContext`] / [`TrustedCaller`] they need as arguments. Core
-//! code (common MCP tools, background tasks, link previews, system prompts)
-//! calls the same functions directly.
+//! programs, questions, ...) implemented once. Every operation is
+//! JSON-string-in / JSON-string-out and returns an `{"error": ...}` object
+//! instead of panicking. Capability checks happen before they run (the
+//! plugin runtime's guard, see [`server_host`]); the scoped operations take
+//! the trusted [`InvocationContext`] / [`TrustedCaller`] they need as
+//! arguments. Core code (common MCP tools, background tasks, link previews,
+//! system prompts) calls the same functions directly.
 //!
 //! One file per capability group of the plugin manifest.
 
@@ -21,6 +19,7 @@ pub(crate) mod http;
 pub(crate) mod models;
 pub(crate) mod projects;
 pub(crate) mod questions;
+pub(crate) mod server_host;
 pub(crate) mod sessions_control;
 pub(crate) mod sessions_orchestrate;
 pub(crate) mod sessions_read;
@@ -28,6 +27,8 @@ pub(crate) mod sessions_write;
 pub(crate) mod settings;
 pub(crate) mod ssh_keys;
 pub(crate) mod store;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use context::{InvocationContext, TrustedCaller, UserContext};
 pub use context::{LiveAttachment, LiveHost};

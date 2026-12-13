@@ -3,8 +3,8 @@
 //! by plugin id and hold opaque per-plugin JSON core never queries into.
 //!
 //! Only the synchronous `*_blocking` twins exist for now — these back the
-//! `data_store` / `session_read` / `session_write` host functions in
-//! `src/plugin/host.rs`, which run inside a synchronous extism call. Add
+//! plugin store and session-meta host operations in `src/plugin/api/`,
+//! which run on blocking threads. Add
 //! async twins (via `with_conn`) if a route ever needs them.
 
 use diesel::prelude::*;

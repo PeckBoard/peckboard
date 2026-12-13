@@ -1,6 +1,6 @@
-//! Creating and changing sessions (`create_session`, `update_session`,
-//! `session_meta_set`, `set_session_system_prompt`, `append_event`,
-//! `dispatch_capture`, `resume_session`, `deliver_message`).
+//! Creating and changing sessions (`create_session`, `session_meta_set`,
+//! `set_session_system_prompt`, `dispatch_capture`, `resume_session`,
+//! `deliver_message`).
 
 use std::sync::Arc;
 
@@ -8,9 +8,7 @@ use serde::Deserialize;
 
 use super::context::{InvocationContext, LiveHost, TrustedCaller};
 use super::projects::folder_id_for_path;
-use super::{
-    encode_doc, error_json, fetch_owned_visible_session, fetch_visible_session, validate_id,
-};
+use super::{encode_doc, error_json, fetch_visible_session, validate_id};
 use crate::db::Db;
 
 #[derive(Deserialize)]
@@ -110,20 +108,6 @@ struct CreateSessionRequest {
 }
 
 #[derive(Deserialize)]
-struct UpdateSessionRequest {
-    session_id: String,
-    // Only generic, plugin-relevant fields are updatable. Expert-specific
-    // state (knowledge summary/area/scope) lives in `plugin_session_meta`, not
-    // these dormant core columns, so it is deliberately not exposed here.
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    model: Option<Option<String>>,
-    #[serde(default)]
-    effort: Option<Option<String>>,
-}
-
-#[derive(Deserialize)]
 struct SetSessionSystemPromptRequest {
     session_id: String,
     /// A raw prompt body. Wins over `name` — a raw body has no library name,
@@ -134,13 +118,6 @@ struct SetSessionSystemPromptRequest {
     /// recorded on the session, so the UI can show where the prompt came from.
     #[serde(default)]
     name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AppendEventRequest {
-    session_id: String,
-    kind: String,
-    data: serde_json::Value,
 }
 
 /// Whether a tool call comes from the global voice assistant (unscoped,
@@ -282,77 +259,6 @@ pub(crate) fn create_session_impl(db: &Db, input: &str, caller: &TrustedCaller) 
     }
 }
 
-/// `peckboard_update_session` — update generic fields of a session the plugin
-/// manages and the caller may see.
-pub(crate) fn update_session_impl(
-    db: &Db,
-    plugin_id: &str,
-    input: &str,
-    inv: &InvocationContext,
-    live: Option<Arc<dyn LiveHost>>,
-) -> String {
-    let req: UpdateSessionRequest = match serde_json::from_str(input) {
-        Ok(r) => r,
-        Err(e) => return error_json(format!("invalid request: {e}")),
-    };
-    // Authorize against the *current* row before writing; keep the row as
-    // the pre-patch snapshot for the model/effort change detection below.
-    let prior = match fetch_owned_visible_session(db, plugin_id, req.session_id.trim(), inv) {
-        Ok(s) => s,
-        Err(e) => return error_json(e),
-    };
-    // A model/effort change must recycle any live child process — it was
-    // spawned with the old `--model` and the old account's credential env,
-    // so reusing it would keep answering (and billing) as the old
-    // model/account. This path has no handover machinery (every change is a
-    // direct write), so recycle on any actual change; mirrors the plain-
-    // switch handling in the `PATCH /api/sessions/:id` route.
-    if let Err(e) =
-        crate::provider::registry::check_model(req.model.as_ref().and_then(|m| m.as_deref()))
-    {
-        return error_json(e);
-    }
-    let model_changed = matches!(&req.model, Some(m) if *m != prior.model);
-    let effort_changed = matches!(&req.effort, Some(e) if *e != prior.effort);
-    let update = crate::db::models::UpdateSession {
-        name: req.name,
-        model: req.model,
-        effort: req.effort,
-        last_activity: Some(chrono::Utc::now().to_rfc3339()),
-        project_id: None,
-        card_id: None,
-        conversation_id: None,
-        is_expert: None,
-        expert_kind: None,
-        knowledge_summary: None,
-        knowledge_area: None,
-        scope_path: None,
-        is_permanent: None,
-        system_prompt: None,
-        handover_run_id: None,
-        handover_to_model: None,
-        pending_handover_doc: None,
-        worker_step: None,
-        context_reset_ts: None,
-        model_autoswitch: None,
-        pending_plan_review: None,
-        is_temp: None,
-        system_prompt_name: None,
-    };
-    match db.update_session_blocking(req.session_id.trim(), update) {
-        Ok(Some(session)) => {
-            if (model_changed || effort_changed)
-                && let Some(live) = live
-            {
-                live.recycle_agent_after_turn(req.session_id.trim().to_string());
-            }
-            serde_json::json!({ "session": session }).to_string()
-        }
-        Ok(None) => error_json("session not found"),
-        Err(e) => error_json(e),
-    }
-}
-
 /// `peckboard_set_session_system_prompt` — set (or clear) the standing
 /// instructions a session's agent runs under. Mirrors core's MCP tool of the
 /// same name, down to the length cap and the error wording.
@@ -411,34 +317,6 @@ pub(crate) fn set_session_system_prompt_impl(
         })
         .to_string(),
         Ok(None) => error_json("session not found"),
-        Err(e) => error_json(e),
-    }
-}
-
-/// `peckboard_append_event` — persist one event onto a session the plugin
-/// manages and the caller may see (no broadcast; use `peckboard_broadcast`).
-pub(crate) fn append_event_impl(
-    db: &Db,
-    plugin_id: &str,
-    input: &str,
-    inv: &InvocationContext,
-) -> String {
-    let req: AppendEventRequest = match serde_json::from_str(input) {
-        Ok(r) => r,
-        Err(e) => return error_json(format!("invalid request: {e}")),
-    };
-    if req.kind.trim().is_empty() {
-        return error_json("kind is required");
-    }
-    if let Err(e) = fetch_owned_visible_session(db, plugin_id, req.session_id.trim(), inv) {
-        return error_json(e);
-    }
-    let data = match encode_doc(&req.data) {
-        Ok(d) => d,
-        Err(e) => return error_json(e),
-    };
-    match db.append_event_blocking(req.session_id.trim(), req.kind.trim(), &data) {
-        Ok(()) => serde_json::json!({ "ok": true }).to_string(),
         Err(e) => error_json(e),
     }
 }

@@ -8,7 +8,7 @@
 //! The shape here is deliberately provider-agnostic. Claude Code ≥ 2.1
 //! surfaces its list incrementally via the `TaskCreate` / `TaskUpdate` tools
 //! (assembled by [`TaskTracker`]); older CLIs used the replace-all `TodoWrite`
-//! tool. A third-party Extism provider could report work items differently
+//! tool. A third-party provider could report work items differently
 //! still. All of them normalize onto [`TodoStatus`] so downstream consumers
 //! (routes, frontend) never need to know which agent produced the snapshot.
 

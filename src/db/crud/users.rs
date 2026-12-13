@@ -28,8 +28,8 @@ impl Db {
         })
         .await
     }
-    /// Synchronous admin check, for WASM plugin host functions running inside
-    /// a blocking extism call. Unknown user → `false`.
+    /// Synchronous admin check, for plugin host operations running on a
+    /// blocking thread. Unknown user → `false`.
     pub(crate) fn user_is_admin_blocking(&self, id: &str) -> anyhow::Result<bool> {
         let id = id.to_string();
         self.read_blocking(move |conn| {

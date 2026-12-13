@@ -654,8 +654,8 @@ impl Db {
         .await
     }
 
-    /// Synchronous twin of [`create_session`], for WASM plugin host
-    /// functions that run inside a blocking extism call. Same insert +
+    /// Synchronous twin of [`create_session`], for plugin host operations
+    /// that run on a blocking thread. Same insert +
     /// return-the-row logic.
     pub(crate) fn create_session_blocking(&self, new: NewSession) -> anyhow::Result<Session> {
         self.with_conn_blocking(move |conn| {

@@ -8,7 +8,7 @@ import { test, expect, type APIRequestContext, type Page } from '../harness'
  * The backend reports each loaded plugin's approval status in the
  * `/api/plugins` catalog (`wasm_plugins[]`), and `App.tsx` surfaces any
  * with status `pending` as a modal prompt that POSTs the decision to
- * `/api/plugins/:id/approval`.
+ * `/api/plugins/:id/grants`.
  *
  * A real `.wasm` going pending → approved can't be compiled in CI (no
  * wasm32 toolchain — see `tests/plugin_http_routes.rs`), so this drives
@@ -72,7 +72,7 @@ test('approval prompt lists a pending plugin and approves it', async ({
 
   // Capture the approval decision the prompt POSTs.
   let approvalBody: { decision?: string } | null = null
-  await page.route('**/api/plugins/*/approval', async (route) => {
+  await page.route('**/api/plugins/*/grants', async (route) => {
     approvalBody = route.request().postDataJSON() as { decision?: string }
     await route.fulfill({
       contentType: 'application/json',
@@ -140,7 +140,7 @@ test('approval prompt can deny a pending plugin', async ({ request, page, baseUR
   })
 
   let approvalBody: { decision?: string } | null = null
-  await page.route('**/api/plugins/*/approval', async (route) => {
+  await page.route('**/api/plugins/*/grants', async (route) => {
     approvalBody = route.request().postDataJSON() as { decision?: string }
     await route.fulfill({
       contentType: 'application/json',

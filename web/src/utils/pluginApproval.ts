@@ -132,12 +132,13 @@ export function hookMeta(hook: string): HookMeta {
   return HOOK_META[hook] ?? { title: hook, description: 'Custom hook' }
 }
 
-/** POST an approve/deny decision for one plugin's declared hook set. */
+/** POST an approve/deny decision for one plugin: approving grants every
+ *  capability its manifest requests (the consent dialog of A8 narrows it). */
 export function decidePluginApproval(
   pluginId: string,
   decision: 'approve' | 'deny',
 ): Promise<Response> {
-  return authedFetch(`/api/plugins/${encodeURIComponent(pluginId)}/approval`, {
+  return authedFetch(`/api/plugins/${encodeURIComponent(pluginId)}/grants`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ decision }),

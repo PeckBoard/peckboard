@@ -7,8 +7,7 @@ use crate::db::models::*;
 use crate::db::schema::*;
 
 /// Load every stored setting for `plugin_id` as a `key → json_value` map.
-/// Shared by the async [`Db::list_plugin_settings`] and the synchronous
-/// [`Db::list_plugin_settings_blocking`] so both go through identical SQL.
+/// Used by the async [`Db::list_plugin_settings`].
 fn list_plugin_settings_query(
     conn: &mut SqliteConnection,
     plugin_id: &str,
@@ -90,17 +89,6 @@ impl Db {
         let plugin_id = plugin_id.to_string();
         self.with_conn(move |conn| list_plugin_settings_query(conn, &plugin_id))
             .await
-    }
-
-    /// Synchronous twin of [`Db::list_plugin_settings`] for plugin host
-    /// functions (`src/plugin/host.rs`), which run inside a synchronous
-    /// extism call and cannot enter the async runtime.
-    pub(crate) fn list_plugin_settings_blocking(
-        &self,
-        plugin_id: &str,
-    ) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-        let plugin_id = plugin_id.to_string();
-        self.with_conn_blocking(move |conn| list_plugin_settings_query(conn, &plugin_id))
     }
 
     /// Synchronous read of a single setting for plugin host functions.

@@ -204,7 +204,7 @@ pub fn display_name(id: &str) -> Option<&'static str> {
 }
 
 /// Live-activate one crate plugin after an install: providers register their
-/// native [`AgentProvider`]; session-control approves its embedded wasm.
+/// native [`AgentProvider`]; session-control's embedded component starts.
 pub async fn activate(
     id: &str,
     provider_registry: &Arc<ProviderRegistry>,
@@ -219,7 +219,7 @@ pub async fn activate(
                 .await;
         }
     } else if id == "session-control" {
-        let _ = plugins.decide(id, true).await;
+        plugins.set_embedded_active(id, true).await;
     }
 }
 
@@ -266,8 +266,8 @@ async fn activate_cached_package(
 }
 
 /// Live-deactivate one crate plugin after an uninstall: providers leave the
-/// registry (in-flight turns get a stop request); session-control's wasm is
-/// denied, which shuts its hooks down but keeps the file for reinstall.
+/// registry (in-flight turns get a stop request); session-control's embedded
+/// component stops (its stored data stays for a reinstall).
 /// Mock drops back to demo-only mode so the demo project keeps running.
 pub async fn deactivate(
     id: &str,
@@ -282,7 +282,7 @@ pub async fn deactivate(
             register_mock_demo_only(provider_registry, plugins, db).await;
         }
     } else {
-        let _ = plugins.decide(id, false).await;
+        plugins.set_embedded_active(id, false).await;
     }
 }
 
@@ -304,55 +304,19 @@ async fn register_mock_demo_only(
             .await;
     }
 }
-/// session-control's own release version (the crate versions independently
-/// of core). Read from the committed sidecar next to the embedded wasm —
-/// NOT from `peck-plugins/session-control/Cargo.toml`, which is a nested
-/// repo that CI checkouts don't have. Re-embedding the wasm must update the
-/// sidecar too.
+/// session-control's own release version (the component versions
+/// independently of core). Read from the committed sidecar next to the
+/// embedded component — NOT from `peck-plugins/session-control/Cargo.toml`,
+/// a nested repository CI checkouts don't have. Re-embedding the component
+/// must update the sidecar too (a test checks they agree).
 static SESSION_CONTROL_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let v = include_str!("../../peck-plugins-wasm/session-control.version").trim();
+    let v = include_str!("../../peck-plugins-components/session-control.version").trim();
     if v.is_empty() {
         env!("CARGO_PKG_VERSION").to_string()
     } else {
         v.to_string()
     }
 });
-
-/// Crate providers that replaced a registry WASM plugin with the same id.
-/// Upgraded installs seeded their installed set before the crate existed, so
-/// the crate would start inactive while the WASM is now skipped at load —
-/// leaving `<id>:*` sessions with no provider.
-const SUPERSEDED_WASM_IDS: &[&str] = &["openai-compat"];
-
-/// One-shot adoption: for each superseded id whose `.wasm` is still in the
-/// plugins dir, add the crate to the persisted installed set and rename the
-/// file to `<id>.wasm.superseded` (kept, never loaded) so a later uninstall
-/// of the crate sticks across reboots.
-async fn adopt_superseded_wasm(
-    db: &Db,
-    plugins_dir: &std::path::Path,
-    installed: &HashSet<String>,
-) -> HashSet<String> {
-    let mut set = installed.clone();
-    let mut changed = false;
-    for id in SUPERSEDED_WASM_IDS {
-        let wasm = plugins_dir.join(format!("{id}.wasm"));
-        if !wasm.is_file() {
-            continue;
-        }
-        let dest = plugins_dir.join(format!("{id}.wasm.superseded"));
-        if let Err(e) = std::fs::rename(&wasm, &dest) {
-            tracing::warn!("could not retire superseded plugin {}: {e}", wasm.display());
-            continue;
-        }
-        tracing::info!("registry plugin '{id}' superseded by the built-in provider; activating it");
-        changed |= set.insert(id.to_string());
-    }
-    if changed {
-        write_installed(db, &set).await;
-    }
-    set
-}
 
 /// Register every crate plugin into the builtin catalog (all of them — the
 /// catalog is the metadata source for both the installed list and the
@@ -364,8 +328,6 @@ pub async fn register_all(
     plugins: Arc<PluginManager>,
     installed: &HashSet<String>,
 ) {
-    let adopted = adopt_superseded_wasm(db, &plugins.data_dir().join("plugins"), installed).await;
-    let installed = &adopted;
     for spec in SPECS {
         registry
             .register_and_init(
@@ -382,10 +344,9 @@ pub async fn register_all(
         }
         activate(spec.id, &provider_registry, db, &plugins).await;
     }
-    // An uninstalled session-control may still be approved from an earlier
-    // life (approval persists); deny it so its hooks stay off.
+    // An uninstalled session-control stays off.
     if !installed.contains("session-control") {
-        let _ = plugins.decide("session-control", false).await;
+        plugins.set_embedded_active("session-control", false).await;
     }
 }
 
@@ -642,14 +603,14 @@ const SPECS: &[Spec] = &[
 
 #[cfg(test)]
 mod tests {
-    /// The committed session-control blob must be the build where hitting
-    /// max_fires_per_hour skips instead of pausing forever. A stale
+    /// The committed session-control component must be the build where
+    /// hitting max_fires_per_hour skips instead of pausing forever. A stale
     /// re-embed (the pre-0.4.7 build) carries the old "— auto-paused" log
     /// text. The bare word alone is no proof: the current build keeps an
     /// "auto-paused" literal to heal those legacy pauses.
     #[test]
     fn embedded_session_control_wasm_has_no_auto_pause() {
-        let wasm: &[u8] = include_bytes!("../../peck-plugins-wasm/session-control.wasm");
+        let wasm: &[u8] = include_bytes!("../../peck-plugins-components/session-control.wasm");
         let has = |needle: &[u8]| wasm.windows(needle.len()).any(|w| w == needle);
         assert!(
             !has("— auto-paused".as_bytes()),
@@ -755,23 +716,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"probe","models":{"
         assert_eq!(fs::read_to_string(sentinel).unwrap(), "protected");
     }
 
-    /// A leftover registry `openai-compat.wasm` activates the built-in crate
-    /// once, and is retired so a later uninstall sticks.
-    #[tokio::test]
-    async fn superseded_wasm_activates_crate_once() {
-        let db = crate::db::Db::in_memory().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("openai-compat.wasm"), b"x").unwrap();
-        let seeded: std::collections::HashSet<String> = ["ollama".to_string()].into();
-
-        let set = super::adopt_superseded_wasm(&db, dir.path(), &seeded).await;
-        assert!(set.contains("openai-compat") && set.contains("ollama"));
-        assert_eq!(super::installed_set(&db).await.unwrap(), set);
-        assert!(!dir.path().join("openai-compat.wasm").exists());
-        assert!(dir.path().join("openai-compat.wasm.superseded").exists());
-
-        // Second boot after the user uninstalled it: stays uninstalled.
-        let again = super::adopt_superseded_wasm(&db, dir.path(), &seeded).await;
-        assert_eq!(again, seeded);
+    /// The `.version` sidecar names the version the embedded component's
+    /// manifest declares.
+    #[test]
+    fn embedded_session_control_version_matches_its_manifest() {
+        let wasm: &[u8] = include_bytes!("../../peck-plugins-components/session-control.wasm");
+        let manifest = peckboard_plugin_runtime::manifest::read_manifest(wasm).unwrap();
+        assert_eq!(manifest.id, "session-control");
+        assert_eq!(manifest.version, *super::SESSION_CONTROL_VERSION);
     }
 }

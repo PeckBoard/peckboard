@@ -511,16 +511,6 @@ mod tests {
         assert_eq!(parse(r#","stability":"stable""#), PluginStability::Stable);
         // An unknown future level must not break parsing of the whole index.
         assert_eq!(parse(r#","stability":"beta""#), PluginStability::Stable);
-
-        // The plugin manifest carries the same optional field.
-        let manifest = |extra: &str| {
-            serde_json::from_str::<super::super::hooks::PluginManifest>(&format!(
-                r#"{{"description":"d","version":"1","repository":"r","hooks":[]{extra}}}"#
-            ))
-            .unwrap()
-            .stability
-        };
-        assert_eq!(manifest(""), PluginStability::Stable);
-        assert!(manifest(r#","stability":"experimental""#).is_experimental());
+        assert!(parse(r#","stability":"experimental""#).is_experimental());
     }
 }
