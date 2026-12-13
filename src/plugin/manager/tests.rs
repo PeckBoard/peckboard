@@ -155,6 +155,40 @@ async fn grant_beyond_the_request_is_refused() {
     assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Pending));
 }
 
+/// A refused grant (400 at the route) leaves an approved plugin running
+/// under its stored grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_grant_keeps_an_approved_plugin_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+    mgr.grant(ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wide = Grant::default();
+    wide.ssh_hosts = vec!["*".into()];
+    wide.exec_programs = vec!["rm".into()];
+    assert!(
+        mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(wide)))
+            .await
+            .is_err()
+    );
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
+    assert_eq!(
+        db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap().status,
+        GRANT_GRANTED
+    );
+    mgr.call_raw(
+        ECHO_ID,
+        MCP_TOOL_INVOKE_HOOK,
+        serde_json::json!({ "op": "echo" }),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
 /// The stored grant survives a restart for the same bytes; changed bytes
 /// load pending; a reinstall within the grant keeps running; a narrower
 /// grant than the request makes an upgrade `update_pending`.

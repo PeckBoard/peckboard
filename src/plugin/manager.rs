@@ -1471,9 +1471,24 @@ impl PluginManager {
         let Some(db) = self.db.clone() else {
             anyhow::bail!("this plugin manager cannot grant plugins");
         };
-        if let Some(old) = e.plugin.clone() {
-            old.unload().await;
-        }
+        // Validate the decision before touching the running plugin: a
+        // refused grant (400) must leave an approved plugin running.
+        let granted = match decision {
+            GrantDecision::Deny => None,
+            GrantDecision::All => Some(Grant::full(&e.manifest)),
+            GrantDecision::Grant(g) => Some(*g),
+        };
+        let bytes = match &granted {
+            Some(grant) => {
+                grant.check_within(&e.manifest)?;
+                let bytes = e.source.bytes()?;
+                if sha256_hex(&bytes) != e.sha256 {
+                    anyhow::bail!("the component of '{id}' changed on disk; reinstall it");
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
         let mut entry = Entry {
             id: e.id.clone(),
             manifest: e.manifest.clone(),
@@ -1488,22 +1503,16 @@ impl PluginManager {
             stats: e.stats.clone(),
             schedules: Vec::new(),
         };
-        let grant = match decision {
-            GrantDecision::Deny => {
-                db.set_plugin_grant(id, &e.sha256, GRANT_DENIED, "{}")
-                    .await?;
-                let info = entry.info();
-                self.put(entry);
-                return Ok(Some(info));
+        let (Some(grant), Some(bytes)) = (granted, bytes) else {
+            db.set_plugin_grant(id, &e.sha256, GRANT_DENIED, "{}")
+                .await?;
+            if let Some(old) = e.plugin.clone() {
+                old.unload().await;
             }
-            GrantDecision::All => Grant::full(&e.manifest),
-            GrantDecision::Grant(g) => *g,
+            let info = entry.info();
+            self.put(entry);
+            return Ok(Some(info));
         };
-        grant.check_within(&e.manifest)?;
-        let bytes = e.source.bytes()?;
-        if sha256_hex(&bytes) != e.sha256 {
-            anyhow::bail!("the component of '{id}' changed on disk; reinstall it");
-        }
         db.set_plugin_grant(
             id,
             &e.sha256,
@@ -1511,6 +1520,9 @@ impl PluginManager {
             &serde_json::to_string(&grant)?,
         )
         .await?;
+        if let Some(old) = e.plugin.clone() {
+            old.unload().await;
+        }
         match self.start(id, bytes, grant.clone()).await {
             Ok((plugin, error)) => {
                 entry.schedules = self.schedules_for(&plugin);
