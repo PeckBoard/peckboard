@@ -612,7 +612,7 @@ mod tests {
                     .await;
             }
         });
-        let client = reqwest::Client::new();
+        let client = crate::http_client::client();
         let v1 = format!("http://{addr}/registry.json");
         let fetched = fetch_index(&client, &v1).await;
         assert!(old_format_reason(&v1, &fetched).is_some());
