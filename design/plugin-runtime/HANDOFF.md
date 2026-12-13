@@ -339,3 +339,7 @@ Whole sequence: `.wt-plugin-runtime/.scratch/a2b/verify.sh` (not committed). No 
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 6.9G. `peck-plugins/notifier/node_modules` 459 MB (git-ignored). `df -h /`: 53 GB free.
+
+### Coordinator Note: SDK Tag rc.2 (2026-12-13)
+
+A2b changed the manifest crate (setting kind `string_list`, `placeholder`), so the current SDK tag is **`plugin-sdk-v1.0.0-rc.2`** (tag on `e758d0f4`; same TypeScript tarball as rc.1, URL `https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.2/peckboard-plugin-sdk.tgz`). New ports name rc.2 in `Cargo.toml` / `package.json` and in their `release.yml`. `notifier` was bumped to rc.2 and its `component-port` branch pushed by the coordinator.
