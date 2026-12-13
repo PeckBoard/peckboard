@@ -33,3 +33,24 @@ peck-plugins/ui-gauge/
 # and the graphify code graph it and the agents read. Rebuilt locally.
 .impact/
 graphify-out/
+# Plugin runtime rewrite: nested plugin clones, local SDK override, tooling and scratch.
+peck-plugins/api/
+peck-plugins/app-manager/
+peck-plugins/chicken-coop/
+peck-plugins/diff-viewer/
+peck-plugins/experts/
+peck-plugins/github-bridge/
+peck-plugins/homekit/
+peck-plugins/kaiad-manager/
+peck-plugins/nginx-manager/
+peck-plugins/notifier/
+peck-plugins/opensearch/
+peck-plugins/playwright-video/
+peck-plugins/pre-hatcher/
+peck-plugins/print-farm/
+peck-plugins/release-testing/
+peck-plugins/storyboarding/
+peck-plugins/.cargo/
+.tooling/
+.scratch/
+target-plugins/

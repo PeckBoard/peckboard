@@ -2,7 +2,7 @@ name: Build macOS x86_64
 
 on:
   push:
-    tags: ["*", "!provider-*"]
+    tags: ["*", "!provider-*", "!plugin-sdk-*"]
   workflow_dispatch:
 
 permissions:
