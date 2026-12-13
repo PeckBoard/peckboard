@@ -1075,3 +1075,63 @@ No server build. `du -sh .wt-plugin-runtime/target` 11G (other cards), `.wt-plug
 ### B1 Review
 
 Reviewer re-ran `.scratch/b1/verify.sh` for all four (fmt, clippy native + wasm32-wasip2 `-D warnings`, tests 23/24/29/10, pack, `peck-plugin check --repo` ok, `load` → `loaded`; packed hashes unchanged) and the four smoke scenarios against `.tooling/bin/peckboard-1ccd1d7b`: all ok. Lockfiles pin `plugin-sdk-v1.0.0-rc.2#e758d0f4` (the tag's commit). Fix: api `6b1f561` (garbled `authenticate` doc comment; no code change). No gaps.
+
+## A8: Consent, Update-Difference, Legacy-Update and Audit Screens (2026-12-13)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`: `32048231` (code, tests, screenshots; made **with** the pre-commit hook: whole server `cargo test --lib`) and this section (`HUSKY=0`, Markdown only).
+
+### What Changed
+
+- **Consent dialog** `web/src/components/PluginConsentDialog.tsx` (default export `PluginConsentHost`, mounted once in `App.tsx` in place of the deleted `PluginApprovalPrompt`; admins only). Which plugin it shows: the one asked for through `usePluginConsentStore.open(id)` (`web/src/store/pluginConsent.ts`), else the first `pending` / `update_pending` plugin not put off this page load ("Later", Escape or Cancel put it off; `open(id)` brings it back). Embedded plugins are never offered. Content, all from `GET /api/plugins`:
+  - every requested capability in plain words (`CAPABILITY_TEXT` in `web/src/utils/pluginCapabilities.ts`), each a checkbox; parameters as nested checkboxes: network hosts (`*` → "any host", `*.x` → "any host under x"), origin settings ("the address in its setting `base_url`"), loopback, LAN, programs, paths (with a `<select>` of the modes within the requested one: read and write / read only / write only), SSH hosts, secrets; `sessions-read` carries "In **all folders**". A refining capability (`exec-network` …, `ssh-keys`, `secrets`) is disabled while none of its parents is ticked (mirror of `Capability::requires`); a parent's parameters show unticked while it is off;
+  - "Its Programs on This System" (only with `enforcement`): sandbox / platform / ABI, "Not enforced on this system" (`not_enforced[].description`), "Always true" (`limits[].description`), and the "Allow unsandboxed: full access" tick box only when `sandbox` is false;
+  - "What It Adds": agent tools, public routes ("anyone who can reach this server, without signing in"), signed-in routes, pages (+ popups), `ui.connect` origins, schedules ("`tick` every 5 s"), hooks, "Calls at once" `<select>` 1..`concurrency` (sets `grant.concurrency`, `null` = as asked), memory / deadline;
+  - a note when the selection is narrower than the request; the server error inline when a grant is refused (dialog stays open).
+  - Allow / Accept update / Save posts `{decision: "grant", grant}` with `tidyGrant` (drops parameters of unticked capabilities, orphaned refinements, and `allow_unsandboxed` without a program capability). Deny / Revoke posts `{decision: "deny"}`.
+- **Update difference** (`update_pending`): "New in This Version" lists `request − previous_grant` in plain words (`grantDifference`); the same items carry a "New" tag in the full list. Title "Update to “x” asks for more access", button "Accept update".
+- **Legacy rows** (Settings → Plugins): `status: "legacy"` shows "Needs update" and an Update button (row and details). Update = `POST /api/plugins/registry/install {id}` (no repository: every configured registry is searched), then `open(id)` → consent. Remove still works.
+- **Registry**: an install of a component opens consent at once; "Approve in Settings → Plugins" became "Review access…" (opens consent). Registry `permissions` (v2 `capabilities`) render through `CapabilityList` (plain words, `data-capability`). Provider entries say "Trusted native code, not sandboxed". `PluginRegistryPanel` lost its unused `onManagePlugins` prop.
+- **Providers** (bundled rows with the `register_provider` permission): badge "Trusted native code, not sandboxed" on the row (`data-testid=plugin-native-<id>`) and a note in the details.
+- **Audit viewer** `web/src/components/PluginAuditModal.tsx` (details → "Audit log", admins): `GET /api/plugins/{id}/audit`, 50 per page, newest first, "Load older" via `next_before`, `<select>` Everything / Refused only / Allowed only, Refresh. Each row: Refused/Allowed badge, capability in plain words (or the import when none), time, detail, import + hook.
+- **Instance stats** replace the wasm stats. Server `WasmPluginStats` (`src/plugin/manager.rs`): `calls`, `errors`, `pool_size`, `instances_live`, `instances_busy` (live − idle), `instances_created`, `busy_ms`, `last_call_ms`, `last_call_at`, `component_bytes`; `rebuilds` and `wasm_bytes` are gone. Row chips: calls, "n/m running" while busy, errors. Details: "Instances and Calls" grid.
+- **Removed**: `PERMISSION_META`, `HOOK_META`, `permissionMeta`, `hookMeta`, `decidePluginApproval`, `HookList.tsx`, `PermissionList.tsx`, `PluginApprovalPrompt.tsx`, `e2e/tests/plugin-approval-prompt.spec.ts`. Hooks show as code chips (`HookIds` in `CapabilityList.tsx`).
+- `web/e2e/global-setup.ts` granted staged plugins through the dead `/approval` route; now `/grants` `{decision: "grant"}`.
+- `AGENTS.md` component list: `PluginConsentDialog` + `usePluginConsentStore`, `CapabilityList`.
+- CSS (`web/src/styles/settings.css`): status badges now use theme variables (readable in dark); the row usage-chip rules were nested inside `.plugin-row .plugin-approval-remove` and never applied — flattened; at ≤ 600 px a row's actions drop under the summary.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+# web (from .wt-plugin-runtime/web): npx tsc -b; npx eslint <touched files>; npx prettier --check <touched files>: clean
+flock /tmp/peckboard-verify.lock env -C .wt-plugin-runtime PECKBOARD_E2E_SKIP_TOOLS=1 scripts/build-local-release.sh   # target/verify/peckboard
+sh .scratch/a8/e2e.sh tests/plugin-consent.spec.ts tests/plugin-audit.spec.ts tests/plugin-registry.spec.ts tests/plugin-uninstall.spec.ts tests/settings-plugins.spec.ts tests/plugin-settings-wasm.spec.ts tests/plugin-settings-model-field.spec.ts tests/settings-mutation-errors.spec.ts tests/plugin-experimental-badge.spec.ts tests/plugin-ui-panel.spec.ts tests/crate-plugin-install.spec.ts tests/provider-registry-release.spec.ts   # 25 passed
+sh .scratch/a8/e2e.sh tests/plugin-api-keys-management.spec.ts tests/plugin-eval-init.spec.ts tests/plugin-folder-item.spec.ts tests/plugin-page-csp.spec.ts tests/plugin-page-handoff.spec.ts tests/plugin-page-live-refresh.spec.ts tests/plugin-settings-ollama.spec.ts tests/plugin-settings-openai-compat.spec.ts tests/provider-setup.spec.ts tests/new-session-presets.spec.ts   # with crate-plugin-install / provider-registry-release: 25 passed
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_grants --test plugins_endpoint   # 18 + 14 passed
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --tests --no-deps   # lib 98, lib test 117, custom_workflows_routes 9, settings_providers 1: unchanged; none in A8 files
+node .scratch/a8/shots.mjs <abs>/target/verify/peckboard <abs>/design/plugin-runtime/screens   # screenshots, see below
+```
+
+`.scratch/` is git-ignored: the helper scripts `e2e.sh`, `shots.mjs`, `commit.sh` stay on the build box. `.scratch/a8/e2e.sh` runs Playwright with a random port, a data dir under `.scratch/a8/`, `PECKBOARD_E2E_BIN=target/verify/peckboard`, `PECKBOARD_E2E_SKIP_BUILD=1`, `PECKBOARD_E2E_SKIP_TOOLS=1`, `PECKBOARD_NO_RESUME=1`.
+
+New tests: e2e `plugin-consent.spec.ts` (plain words + parameters + enforcement + declarations, narrowing → exact POSTed grant, refused grant keeps the dialog, deny, update difference + "New" tags, no-sandbox tick box → `allow_unsandboxed`, legacy one-click update → install without repository → consent), `plugin-audit.spec.ts` (row chips, instance grid, paging with `before`, outcome filter, empty state). Changed: `plugin-registry` (capabilities in plain words, install opens consent, "Review access…"), `settings-plugins` (provider label on providers only), `plugin-settings-wasm` / `-model-field` (new stats shape), `settings-mutation-errors` (refused grant inside consent; it routed the dead `/approval` before). Rust `tests/plugin_grants.rs::installed_plugin_is_pending_until_granted_through_the_route` asserts the new stats fields.
+
+### Screenshots
+
+`design/plugin-runtime/screens/a8-<screen>-<light|dark>-<380|1280>.png` (and `-full-` variants: the viewport stretched to the whole dialog). Taken by `.scratch/a8/shots.mjs` on a scratch server (random port, data dir `.scratch/a8/shots-data-<port>`, `PECKBOARD_NO_RESUME=1`, killed by PID) with a local registry serving the real `echo-fixture` (asks for every capability) and `notifier` components, and a dummy `plugins/notifier.wasm` that boot moves to `legacy/`. Screens: `consent-pending`, `consent-narrowed` (SSH unticked), `plugins-list` (pending + legacy rows, provider labels), `provider-details`, `legacy-update-consent` (light 380 is the first open after Update; the other three reopen it through "Review access" after the first was allowed, so they read "Change what …"), `consent-update` (real `update_pending` after a narrowed grant and a reinstall), `details-instances`, `audit-real` (real rows: operator writes to the origin and secret setting). Mocked responses on the real UI: `audit-mixed` (refused rows; producing real denials needs a plugin call) and `consent-unsandboxed` (this box has a sandbox). All looked at; fixed on the way: cramped legacy row at 380 px, native label wrapping inside the note, parameters shown ticked under an unticked capability, a section title in another style.
+
+### Facts the Next Cards Need
+
+- Ask for consent with `usePluginConsentStore.getState().open(id)`; do not add another prompt. New capability → add its words to `CAPABILITY_TEXT` (unknown ids still render as the raw id).
+- `WasmPluginStats` field names changed (`component_bytes`, `instances_*`, `pool_size`); anything reading `wasm_bytes` / `rebuilds` must move.
+- The consent host prompts admins for every `pending` / `update_pending` component at page load. An e2e spec that stages a component plugin must grant it in `global-setup.ts` (as it now does through `/grants`).
+- `web/e2e/impact-map.json` still names the deleted spec / components (the selector skips missing specs); regenerate it with `scripts/e2e-impact-map.sh` when convenient.
+
+### Not Done in A8
+
+- No per-host / per-path detail of the **grant in force** on the details screen (it lists granted capabilities; "Change access…" opens the dialog with the parameters).
+- `web/e2e/impact-map.json` not regenerated (needs a full instrumented run).
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 6.7G (`target/verify`, rebuilt by A8 from the working tree at `32048231`), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
