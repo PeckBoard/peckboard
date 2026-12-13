@@ -393,3 +393,9 @@ Whole sequence: `.wt-plugin-runtime/.scratch/a3/verify.sh` (not committed). Two 
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 7.4G. `df -h /`: 53 GB free.
+
+## A3 Review (2026-12-13)
+
+Reviewer re-ran `.scratch/a3/verify.sh`: fmt, clippy (native and wasm32-wasip2), 44 in-crate tests, pack, `peck-plugin check --repo` (`ok: session-control 1.0.0`), `load` (`loaded`) and the `call` hooks/tools/routes all green. The fresh pack has the same sha256 as the committed `peck-plugins-components/session-control.wasm` (`0d773b45…`); version file `1.0.0`; `peck-plugins-wasm/` untouched. Manifest: 9 capabilities, 6 hooks, 20 `mcp_tools` (names identical to `702bcd6`), 1 public + 9 authed routes, sidebar item, `concurrency` 4. SDK tag `plugin-sdk-v1.0.0-rc.1` resolves to `2a43efd6`, matching the lock pin; no SDK changes since the tag. No server code parses the approval token format, so the added random suffix is safe.
+
+No fixes. Note: the git-ignored `peck-plugins/.cargo/config.toml` patch makes any local cargo run rewrite the plugin's `Cargo.lock` (drops the git `source` line of `peckboard-plugin-sdk`); restore it with `git restore -- Cargo.lock` before committing in the plugin repo.
