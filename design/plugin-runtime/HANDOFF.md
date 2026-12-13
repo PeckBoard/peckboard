@@ -496,3 +496,40 @@ git -C .wt-plugin-runtime grep -n -i -e extism -e wasm32 -e cdylib -- peck-plugi
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 69 GB free.
+
+## A5b: Dead Hooks and the Plugin Todo Path (2026-12-13)
+
+Not pushed, no tag. Commit `ee139e7a` on `feat/plugin-runtime` (made with the pre-commit hook: server `cargo test --lib` 1715 passed). 17 files, +119 / −674.
+
+What changed:
+
+- **Hooks deleted with their dispatch sites**: `card.create.before` / `card.update.before` (`routes/projects/cards.rs`, the 403 "blocked by plugin" paths are gone), `card.priorities.list` (`routes/misc.rs`; `list_priorities` takes no state and returns `DEFAULT_PRIORITIES`), `session.reference.resolve` (`routes/sessions/mod.rs::resolve_references`; the `may_access_session` check is untouched and now runs for every reference), `mcp.tool.call.before/after/failed` (`service/mcp_server/mod.rs::dispatch_inner`; the voice-relay link on success stays), and the six `mcp.token.*` / `mcp.config.*` dispatches in `worker/orchestrator.rs` (spawn path plus both `handle_worker_done` cleanup paths; token issue, config write, config delete and token revoke themselves unchanged).
+- **`ALLOWED_HOOKS`** has 15 entries: the 13 above and `todo` removed. A manifest naming one of them now fails to load. `allowed_hooks_pinned` pins the count (15); the `canonical_hooks` / `resolve_approval` tests use `timer.tick` / `session.message.before` instead of `todo` / `mcp.token.issue.before`.
+- **Plugin todo path deleted**: `src/plugin/todo_hook.rs` (`TODO_HOOK`, `dispatch_todo`, `emit_plugin_todos`, `assistant_text_payload`, `snapshot_from_plugin_payload`); the `TurnSpec::plugins` field and its threading through `run_turn` / `emit_line_events` / `graceful_cancel` in `provider/turn.rs`; the assistant-text block in `PluginProviderRuntime::emit_json` (`provider/plugin_provider.rs`; `TurnState::plugins` stays, MCP invoke uses it); doc of `SpawnConfig::plugins` in `provider/agent.rs`. Provider-supplied todos are untouched: providers still emit `ProviderEvent::Todo` (claude `TodoWrite` / task tracker, mock `todo`, antigravity) and `emit_event` persists and mirrors it.
+- **`tests/plugin_todo_lifecycle.rs`** rewritten (name kept, `inventory.md` lists it): provider `TodoWrite` input → `ProviderEvent::Todo` → `todo` events walk pending/in_progress/done, mirrored into the `todos` table, and plain assistant text produces no todo. `provider::turn::tests::assistant_text_reaches_the_transcript_without_a_todo_event` replaces the todo-hook harness test.
+- **Also removed** (dead with the hooks): `builtin::Permission::{HookCardLifecycle, HookMcpTools, HookTodoTracking}` (never constructed); the matching entries in `web/src/utils/pluginApproval.ts` `HOOK_META` (unknown hooks fall back to the raw id); `web/e2e/tests/plugin-approval-prompt.spec.ts` mocks `session.message.before` instead of `mcp.token.issue.before` (no assertion on it).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib -- plugin:: provider:: routes::   # 551 passed
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_approvals --test plugins_endpoint --test plugin_todo_lifecycle --test mcp_worker_role_gate --test card_completion --test mock_provider   # 11 + 13 + 3 + 6 + 2 passed; card_completion passed (count cut off in the captured tail, later binaries ran)
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --all-targets --no-deps   # lib 104 warnings (A5a: 106); none new, touched files only pre-existing lints
+cargo fmt --manifest-path .wt-plugin-runtime/Cargo.toml --check
+git -C .wt-plugin-runtime grep -n -e 'mcp.tool.call' -e 'card.create.before' -e 'session.reference.resolve' -- src   # empty
+```
+
+### Facts the Next Cards Need
+
+- **A5c**: the hook set the new runtime must dispatch is exactly `ALLOWED_HOOKS` (15): `card.step.after`, `http.request.authed`, `http.request.before`, `mcp.tool.invoke`, `project.paused`, `question.pending`, `session.agent.ended`, `session.message.before`, `session.prehatch.answer`, `session.prehatch.cancel`, `session.user.answer`, `terminal.host.resolve`, `terminal.hosts.list`, `timer.tick`, `worker.blocked`.
+- `resolve_references` no longer touches `state.plugins`; `list_priorities` no longer takes `State`.
+- `emit_line_events` in `turn.rs` keeps an `#[allow(clippy::too_many_arguments)]` it no longer needs (7 arguments); harmless.
+
+### Not Done in A5b
+
+- Docs still describe the removed hooks (left for the docs pass, like A5a's provider docs): `docs/architecture/plugins.md` (hook tables around lines 136-139 and 202-210), `docs/session-hooks.md` (mermaid diagrams and table, lines 24-31, 69, 88-103, 115-116, 138-172). `rewrite-surface.md` §2 / §4 are historical evidence and were not edited.
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 60 GB free.
