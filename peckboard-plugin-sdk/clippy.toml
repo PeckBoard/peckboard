@@ -1,0 +1,5 @@
+# SDK crates do not link the server's APIs that the repository root's
+# clippy.toml restricts (reqwest, the agent sandbox).
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "SDK crates must not spawn processes" },
+]

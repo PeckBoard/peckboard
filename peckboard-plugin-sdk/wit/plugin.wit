@@ -1,0 +1,174 @@
+/// The contract between Peckboard and a WebAssembly plugin component.
+///
+/// Every host function takes one JSON string and returns a JSON string on
+/// success or an error message. The JSON shapes are the ones the Extism-era
+/// `peckboard_*` host functions used. Imports are grouped by the capability
+/// that grants them; a plugin may only import interfaces whose capability its
+/// manifest requests, and a call outside the operator's grant is refused and
+/// audited.
+package peckboard:plugin@1.0.0;
+
+/// Capability `store`.
+interface store {
+  store-put: func(input: string) -> result<string, string>;
+  store-get: func(input: string) -> result<string, string>;
+  store-list: func(input: string) -> result<string, string>;
+  store-delete: func(input: string) -> result<string, string>;
+  store-put-if-absent: func(input: string) -> result<string, string>;
+}
+
+/// Capability `settings` (and `secrets` for settings marked secret).
+interface settings {
+  get-plugin-setting: func(input: string) -> result<string, string>;
+  set-plugin-setting: func(input: string) -> result<string, string>;
+}
+
+/// Capability `http`: the only network access a plugin has.
+interface http {
+  http-request: func(input: string) -> result<string, string>;
+}
+
+/// Capabilities `exec` and `exec.any`.
+interface exec {
+  exec: func(input: string) -> result<string, string>;
+  exec-any: func(input: string) -> result<string, string>;
+}
+
+/// Capabilities `files-read` and `files-write` (the caller's folder).
+interface files {
+  list-project-files: func(input: string) -> result<string, string>;
+  read-file: func(input: string) -> result<string, string>;
+  read-file-base64: func(input: string) -> result<string, string>;
+  write-file: func(input: string) -> result<string, string>;
+}
+
+/// Capability `paths`: granted path prefixes with a mode.
+interface paths {
+  read-path: func(input: string) -> result<string, string>;
+  write-path: func(input: string) -> result<string, string>;
+  list-path: func(input: string) -> result<string, string>;
+}
+
+/// Capability `ssh` (host patterns; vault keys need `ssh-keys`).
+interface ssh {
+  ssh-probe: func(input: string) -> result<string, string>;
+  ssh-exec: func(input: string) -> result<string, string>;
+  ssh-read-file: func(input: string) -> result<string, string>;
+  ssh-write-file: func(input: string) -> result<string, string>;
+}
+
+/// Capability `ssh-keys`.
+interface ssh-keys {
+  ssh-key-list: func(input: string) -> result<string, string>;
+}
+
+/// Capability `sessions-read`.
+interface sessions-read {
+  get-session: func(input: string) -> result<string, string>;
+  list-sessions: func(input: string) -> result<string, string>;
+  list-sessions-brief: func(input: string) -> result<string, string>;
+  session-events: func(input: string) -> result<string, string>;
+  read-session-events: func(input: string) -> result<string, string>;
+  list-all-sessions: func(input: string) -> result<string, string>;
+}
+
+/// Capability `sessions-write`.
+interface sessions-write {
+  create-session: func(input: string) -> result<string, string>;
+  session-meta-set: func(input: string) -> result<string, string>;
+  set-session-system-prompt: func(input: string) -> result<string, string>;
+  dispatch-capture: func(input: string) -> result<string, string>;
+  resume-session: func(input: string) -> result<string, string>;
+  deliver-message: func(input: string) -> result<string, string>;
+}
+
+/// Capability `sessions-control`.
+interface sessions-control {
+  interrupt-session: func(input: string) -> result<string, string>;
+  terminate-agent: func(input: string) -> result<string, string>;
+  clear-session: func(input: string) -> result<string, string>;
+  set-session-model: func(input: string) -> result<string, string>;
+  send-message: func(input: string) -> result<string, string>;
+}
+
+/// Capability `sessions-orchestrate`.
+interface sessions-orchestrate {
+  orchestrate-send: func(input: string) -> result<string, string>;
+  orchestrate-terminate: func(input: string) -> result<string, string>;
+  orchestrate-create-session: func(input: string) -> result<string, string>;
+  orchestrate-session-state: func(input: string) -> result<string, string>;
+  orchestrate-set-prompt: func(input: string) -> result<string, string>;
+}
+
+/// Capability `questions`.
+interface questions {
+  ask-user: func(input: string) -> result<string, string>;
+  get-answer: func(input: string) -> result<string, string>;
+  session-questions: func(input: string) -> result<string, string>;
+  answer-question: func(input: string) -> result<string, string>;
+}
+
+/// Capability `cards`.
+interface cards {
+  list-cards: func(input: string) -> result<string, string>;
+  create-card: func(input: string) -> result<string, string>;
+  update-card: func(input: string) -> result<string, string>;
+}
+
+/// Capability `projects`.
+interface projects {
+  list-projects: func(input: string) -> result<string, string>;
+  list-folders: func(input: string) -> result<string, string>;
+}
+
+/// Capability `models`.
+interface models {
+  list-models: func(input: string) -> result<string, string>;
+}
+
+/// Capability `browser-runs`.
+interface browser-runs {
+  browser-runs: func(input: string) -> result<string, string>;
+  browser-run: func(input: string) -> result<string, string>;
+  browser-run-dom: func(input: string) -> result<string, string>;
+  browser-run-frame: func(input: string) -> result<string, string>;
+}
+
+/// Always allowed: who the current call acts for.
+interface scope {
+  caller-scope: func(input: string) -> result<string, string>;
+}
+
+/// Always allowed: write to the Peckboard log. Input `{"level", "message"}`.
+interface log {
+  log: func(input: string) -> result<string, string>;
+}
+
+world plugin {
+  import store;
+  import settings;
+  import http;
+  import exec;
+  import files;
+  import paths;
+  import ssh;
+  import ssh-keys;
+  import sessions-read;
+  import sessions-write;
+  import sessions-control;
+  import sessions-orchestrate;
+  import questions;
+  import cards;
+  import projects;
+  import models;
+  import browser-runs;
+  import scope;
+  import log;
+
+  /// Called once per instance, before its first `handle`.
+  export init: func() -> result<_, string>;
+  /// One hook delivery. `payload` and the success value are JSON.
+  export handle: func(hook: string, payload: string) -> result<string, string>;
+  /// Called before an idle instance is dropped at unload (best effort).
+  export shutdown: func();
+}

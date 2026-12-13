@@ -1,0 +1,540 @@
+{
+  "$defs": {
+    "Capability": {
+      "description": "One capability. Serialized with its manifest name (for example\n`\"sessions-read\"` or `\"exec.any\"`).",
+      "oneOf": [
+        {
+          "const": "store",
+          "description": "Plugin key/value store.",
+          "type": "string"
+        },
+        {
+          "const": "settings",
+          "description": "Read own settings; write settings marked `plugin_writable`.",
+          "type": "string"
+        },
+        {
+          "const": "secrets",
+          "description": "Read secret settings named under `secrets`.",
+          "type": "string"
+        },
+        {
+          "const": "http",
+          "description": "Brokered HTTP to granted hosts.",
+          "type": "string"
+        },
+        {
+          "const": "exec",
+          "description": "Run programs named in the grant.",
+          "type": "string"
+        },
+        {
+          "const": "exec.any",
+          "description": "Run any program.",
+          "type": "string"
+        },
+        {
+          "const": "exec-user-env",
+          "description": "Pass the user's custom environment variables to programs.",
+          "type": "string"
+        },
+        {
+          "const": "exec-home-read",
+          "description": "Programs may read the whole home directory.",
+          "type": "string"
+        },
+        {
+          "const": "exec-network",
+          "description": "Programs may open network connections.",
+          "type": "string"
+        },
+        {
+          "const": "files-read",
+          "description": "Read files of the caller's folder.",
+          "type": "string"
+        },
+        {
+          "const": "files-write",
+          "description": "Write files of the caller's folder.",
+          "type": "string"
+        },
+        {
+          "const": "paths",
+          "description": "Read, write or list granted path prefixes.",
+          "type": "string"
+        },
+        {
+          "const": "ssh",
+          "description": "SSH to granted host patterns.",
+          "type": "string"
+        },
+        {
+          "const": "ssh-keys",
+          "description": "Use SSH keys from the vault.",
+          "type": "string"
+        },
+        {
+          "const": "sessions-read",
+          "description": "Read sessions (all folders).",
+          "type": "string"
+        },
+        {
+          "const": "sessions-write",
+          "description": "Create sessions and change their metadata.",
+          "type": "string"
+        },
+        {
+          "const": "sessions-control",
+          "description": "Interrupt, terminate, clear, re-model and message sessions.",
+          "type": "string"
+        },
+        {
+          "const": "sessions-orchestrate",
+          "description": "Orchestrate worker sessions.",
+          "type": "string"
+        },
+        {
+          "const": "questions",
+          "description": "Ask and answer questions.",
+          "type": "string"
+        },
+        {
+          "const": "cards",
+          "description": "List, create and update cards.",
+          "type": "string"
+        },
+        {
+          "const": "projects",
+          "description": "List projects and folders.",
+          "type": "string"
+        },
+        {
+          "const": "models",
+          "description": "List models.",
+          "type": "string"
+        },
+        {
+          "const": "browser-runs",
+          "description": "Read browser runs.",
+          "type": "string"
+        },
+        {
+          "const": "user-authority",
+          "description": "Act as the logged-in user on authed routes.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExecRequest": {
+      "additionalProperties": false,
+      "description": "Program request.",
+      "properties": {
+        "env": {
+          "default": [],
+          "description": "Environment variable names passed to programs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "programs": {
+          "default": [],
+          "description": "Bare program names for capability `exec`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "McpTool": {
+      "additionalProperties": false,
+      "description": "An MCP tool declaration.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "Description shown to agents.",
+          "type": "string"
+        },
+        "input_schema": {
+          "default": null,
+          "description": "JSON schema of the tool input."
+        },
+        "name": {
+          "description": "Tool name.",
+          "type": "string"
+        }
+      },
+      "required": ["name"],
+      "type": "object"
+    },
+    "NetworkRequest": {
+      "additionalProperties": false,
+      "description": "Network access request.",
+      "properties": {
+        "hosts": {
+          "default": [],
+          "description": "Host patterns (`api.example.com`, `*.example.com`, `host:port`, `*`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "lan": {
+          "default": false,
+          "description": "Allow private, link-local and shared (CGNAT) addresses.",
+          "type": "boolean"
+        },
+        "loopback": {
+          "default": false,
+          "description": "Allow loopback addresses.",
+          "type": "boolean"
+        },
+        "origin_settings": {
+          "default": [],
+          "description": "Settings whose value (a URL) names an allowed origin.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PathMode": {
+      "description": "Access mode of a path grant.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "`read-path`, `list-path`.",
+          "type": "string"
+        },
+        {
+          "const": "write",
+          "description": "`write-path`.",
+          "type": "string"
+        },
+        {
+          "const": "read-write",
+          "description": "All three.",
+          "type": "string"
+        }
+      ]
+    },
+    "PathRequest": {
+      "additionalProperties": false,
+      "description": "A path prefix request.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/PathMode",
+          "description": "Access mode."
+        },
+        "prefix": {
+          "description": "Absolute path prefix (`~/` allowed for the home directory).",
+          "type": "string"
+        }
+      },
+      "required": ["prefix", "mode"],
+      "type": "object"
+    },
+    "RouteDecl": {
+      "additionalProperties": false,
+      "description": "A route declaration.",
+      "properties": {
+        "method": {
+          "description": "HTTP method, or `*`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path below the plugin's route prefix.",
+          "type": "string"
+        }
+      },
+      "required": ["method", "path"],
+      "type": "object"
+    },
+    "Routes": {
+      "additionalProperties": false,
+      "description": "Route declarations.",
+      "properties": {
+        "authed": {
+          "default": [],
+          "description": "Routes served to logged-in users (`http.request.authed`).",
+          "items": {
+            "$ref": "#/$defs/RouteDecl"
+          },
+          "type": "array"
+        },
+        "public": {
+          "default": [],
+          "description": "Routes served without login (`http.request.before`).",
+          "items": {
+            "$ref": "#/$defs/RouteDecl"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Schedule": {
+      "additionalProperties": false,
+      "description": "A background schedule.",
+      "properties": {
+        "every_secs": {
+          "description": "Period, seconds (at least 5).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "description": "Name passed in the `schedule.fire` payload.",
+          "type": "string"
+        }
+      },
+      "required": ["name", "every_secs"],
+      "type": "object"
+    },
+    "SettingDef": {
+      "additionalProperties": false,
+      "description": "One setting.",
+      "properties": {
+        "default": {
+          "default": null,
+          "description": "Default value."
+        },
+        "description": {
+          "default": "",
+          "description": "Help text.",
+          "type": "string"
+        },
+        "hidden": {
+          "default": false,
+          "description": "Not rendered in the Settings form (only with `plugin_writable`).",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Setting id.",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "description": "Label in the Settings form.",
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "description": "Choices for `select`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "plugin_writable": {
+          "default": false,
+          "description": "The plugin may write this setting itself.",
+          "type": "boolean"
+        },
+        "secret": {
+          "default": false,
+          "description": "A secret: written only through the admin settings API, readable by\nthe plugin only when listed under `secrets` and granted.",
+          "type": "boolean"
+        },
+        "type": {
+          "default": "string",
+          "description": "`string`, `text`, `number`, `boolean`, `url` or `select`.",
+          "type": "string"
+        }
+      },
+      "required": ["id"],
+      "type": "object"
+    },
+    "SshRequest": {
+      "additionalProperties": false,
+      "description": "SSH request.",
+      "properties": {
+        "hosts": {
+          "default": [],
+          "description": "Host patterns; `*` means any host.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Ui": {
+      "additionalProperties": false,
+      "description": "UI declarations.",
+      "properties": {
+        "connect": {
+          "default": [],
+          "description": "Origins plugin pages may connect to (`connect-src`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "items": {
+          "default": [],
+          "description": "Sidebar items, pages and panels (shapes owned by the server).",
+          "items": true,
+          "type": "array"
+        },
+        "popups": {
+          "default": false,
+          "description": "Plugin pages may open popups.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The static description of a plugin, stored as JSON in the component's\n`peckboard-manifest` custom section.",
+  "properties": {
+    "capabilities": {
+      "default": [],
+      "description": "Requested capabilities.",
+      "items": {
+        "$ref": "#/$defs/Capability"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "concurrency": {
+      "default": 1,
+      "description": "Instance pool size (1 to 16). Calls beyond it wait for a free instance.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "deadline_secs": {
+      "default": 15,
+      "description": "Default per-call deadline, seconds (1 to 610).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "description": {
+      "default": "",
+      "description": "One-line description.",
+      "type": "string"
+    },
+    "exec": {
+      "$ref": "#/$defs/ExecRequest",
+      "default": {
+        "env": [],
+        "programs": []
+      },
+      "description": "Programs requested with capability `exec`."
+    },
+    "hooks": {
+      "default": [],
+      "description": "Hook subscriptions.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "id": {
+      "description": "Plugin id: lowercase letters, digits and `-`, at most 64 characters.",
+      "type": "string"
+    },
+    "mcp_tools": {
+      "default": [],
+      "description": "MCP tools the plugin serves through `mcp.tool.invoke`.",
+      "items": {
+        "$ref": "#/$defs/McpTool"
+      },
+      "type": "array"
+    },
+    "memory_mib": {
+      "default": 128,
+      "description": "Memory budget per instance across all its memories, MiB (16 to 512).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "name": {
+      "description": "Display name.",
+      "type": "string"
+    },
+    "network": {
+      "$ref": "#/$defs/NetworkRequest",
+      "default": {
+        "hosts": [],
+        "lan": false,
+        "loopback": false,
+        "origin_settings": []
+      },
+      "description": "Network access requested with capability `http`."
+    },
+    "paths": {
+      "default": [],
+      "description": "Path prefixes requested with capability `paths`.",
+      "items": {
+        "$ref": "#/$defs/PathRequest"
+      },
+      "type": "array"
+    },
+    "routes": {
+      "$ref": "#/$defs/Routes",
+      "default": {
+        "authed": [],
+        "public": []
+      },
+      "description": "HTTP routes the plugin serves."
+    },
+    "schedules": {
+      "default": [],
+      "description": "Background schedules, delivered as hook `schedule.fire`.",
+      "items": {
+        "$ref": "#/$defs/Schedule"
+      },
+      "type": "array"
+    },
+    "secrets": {
+      "default": [],
+      "description": "Secret settings the plugin may read (needs capability `secrets`).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "settings": {
+      "default": [],
+      "description": "Settings shown in the Settings form.",
+      "items": {
+        "$ref": "#/$defs/SettingDef"
+      },
+      "type": "array"
+    },
+    "ssh": {
+      "$ref": "#/$defs/SshRequest",
+      "default": {
+        "hosts": []
+      },
+      "description": "SSH hosts requested with capability `ssh`."
+    },
+    "ui": {
+      "$ref": "#/$defs/Ui",
+      "default": {
+        "connect": [],
+        "items": [],
+        "popups": false
+      },
+      "description": "UI declarations."
+    },
+    "version": {
+      "description": "Semantic version (`1.2.3`, optional pre-release).",
+      "type": "string"
+    }
+  },
+  "required": ["id", "name", "version"],
+  "title": "Manifest",
+  "type": "object"
+}
