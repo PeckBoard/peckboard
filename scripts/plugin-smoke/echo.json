@@ -1,0 +1,98 @@
+{
+  "description": "Runtime echo fixture: everything granted except `store`. One allowed tool call, one call denied by the grant, and the denial in the audit log.",
+  "component": "peckboard-plugin-runtime/fixtures/echo.wasm",
+  "plugin": "echo-fixture",
+  "grant": {
+    "capabilities": [
+      "settings",
+      "secrets",
+      "http",
+      "exec",
+      "exec.any",
+      "exec-user-env",
+      "exec-home-read",
+      "exec-network",
+      "files-read",
+      "files-write",
+      "paths",
+      "ssh",
+      "ssh-keys",
+      "sessions-read",
+      "sessions-write",
+      "sessions-control",
+      "sessions-orchestrate",
+      "questions",
+      "cards",
+      "projects",
+      "models",
+      "browser-runs",
+      "user-authority"
+    ],
+    "network": {
+      "hosts": ["api.example.com", "*.example.org"],
+      "origin_settings": ["base_url"],
+      "loopback": true,
+      "lan": true
+    },
+    "exec_programs": ["git"],
+    "ssh_hosts": ["*"],
+    "secrets": ["api_key"]
+  },
+  "settings": { "base_url": "http://127.0.0.1:1" },
+  "steps": [
+    {
+      "name": "listed as approved",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": { "name": "echo-fixture", "status": "approved" }
+          }
+        }
+      }
+    },
+    {
+      "name": "echo tool advertised",
+      "mcp": { "method": "tools/list" },
+      "expect": { "tools": { "$contains": { "name": "echo" } } }
+    },
+    {
+      "name": "allowed echo",
+      "mcp": { "tool": "echo", "arguments": { "op": "echo", "msg": "hello" } },
+      "expect": {
+        "json": {
+          "hook": "mcp.tool.invoke",
+          "payload": { "op": "echo", "msg": "hello" }
+        }
+      }
+    },
+    {
+      "name": "store denied by the grant",
+      "mcp": {
+        "tool": "echo",
+        "arguments": {
+          "op": "call",
+          "iface": "store",
+          "func": "store-put",
+          "input": "{\"collection\":\"smoke\",\"key\":\"k\",\"value\":\"v\"}"
+        }
+      },
+      "expect_error": true,
+      "expect": { "message": { "$regex": "capability 'store' is not granted" } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "plugin_id": "echo-fixture",
+            "outcome": "denied",
+            "capability": "store",
+            "hook": "mcp.tool.invoke"
+          }
+        }
+      }
+    }
+  ]
+}

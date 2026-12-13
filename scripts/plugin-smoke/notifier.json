@@ -1,0 +1,95 @@
+{
+  "description": "Notifier: every capability, but no secret settings. Pausing a project fires `project.paused`; the generic webhook (the harness's sink, loopback) receives it, and the plugin's read of the ungranted `telegram_bot_token` secret is denied and audited.",
+  "component": "peck-plugins/notifier/dist/notifier.wasm",
+  "plugin": "notifier",
+  "grant": {
+    "capabilities": [
+      "settings",
+      "secrets",
+      "http",
+      "cards",
+      "sessions-read",
+      "questions",
+      "projects"
+    ],
+    "network": {
+      "hosts": ["api.telegram.org", "discord.com", "discordapp.com"],
+      "origin_settings": ["ntfy_url", "generic_webhook_url"],
+      "loopback": true,
+      "lan": false
+    },
+    "secrets": []
+  },
+  "settings": { "generic_webhook_url": "${SINK}/notifier" },
+  "steps": [
+    {
+      "name": "listed as approved",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": { "name": "notifier", "status": "approved" }
+          }
+        }
+      }
+    },
+    {
+      "name": "create a project",
+      "http": {
+        "method": "POST",
+        "path": "/api/projects",
+        "body": {
+          "name": "plugin smoke",
+          "folder_id": "${FOLDER_ID}",
+          "workflow": "task",
+          "worker_count": 0
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "PROJECT_ID": "body.id" }
+    },
+    {
+      "name": "pause the project",
+      "http": { "method": "POST", "path": "/api/projects/${PROJECT_ID}/pause" },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "webhook delivered (http allowed)",
+      "sink": {
+        "timeout_ms": 15000,
+        "expect": {
+          "$contains": {
+            "method": "POST",
+            "path": "/sink/notifier",
+            "body": { "hook": "project.paused" }
+          }
+        }
+      }
+    },
+    {
+      "name": "allowed webhook audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "http",
+            "hook": "project.paused"
+          }
+        }
+      }
+    },
+    {
+      "name": "ungranted secret read denied and audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "settings",
+            "detail": { "$regex": "telegram_bot_token" }
+          }
+        }
+      }
+    }
+  ]
+}

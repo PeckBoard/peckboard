@@ -1,0 +1,78 @@
+name: Plugin Smoke (Cross-Platform)
+
+# Push to ci/plugin-smoke to run the plugin smoke harness against a fresh
+# release build on macOS arm64 and Windows x86_64.
+on:
+  push:
+    branches: [ci/plugin-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Plugin smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            bin: target/release/peckboard
+          - os: windows-2022
+            bin: target/release/peckboard.exe
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      CARGO_HTTP_TIMEOUT: 60
+      PLUGIN_SMOKE_KEEP: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The server embeds web/dist at compile time.
+      - name: Build web bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: plugin-smoke-${{ matrix.os }}
+
+      - name: Fetch crates (retry)
+        shell: bash
+        run: |
+          for i in 1 2 3 4 5; do cargo fetch && exit 0; echo "fetch failed (attempt $i), retrying in 30s"; sleep 30; done; exit 1
+
+      - name: Build server
+        run: cargo build --release
+
+      - name: Plugin smoke (echo fixture)
+        run: node scripts/plugin-smoke.mjs ${{ matrix.bin }} peckboard-plugin-runtime/fixtures/echo.wasm scripts/plugin-smoke/echo.json
+
+      - name: Upload server logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plugin-smoke-logs-${{ matrix.os }}
+          path: .scratch/plugin-smoke/**/server.log
+          include-hidden-files: true
+          if-no-files-found: warn

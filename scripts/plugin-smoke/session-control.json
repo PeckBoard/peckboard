@@ -1,0 +1,43 @@
+{
+  "description": "Embedded session-control: activated through the install route (a fresh data dir starts with it off), no download or grant. A read tool over MCP, an agent-driving tool refused for an external OAuth client, and the public Orchestrators page with its CSP. The component argument is only read for its manifest id.",
+  "component": "peck-plugins-components/session-control.wasm",
+  "plugin": "session-control",
+  "embedded": true,
+  "steps": [
+    {
+      "name": "tools advertised",
+      "mcp": { "method": "tools/list" },
+      "expect": { "tools": { "$contains": { "name": "orchestrator_list" } } }
+    },
+    {
+      "name": "orchestrator_list",
+      "mcp": { "tool": "orchestrator_list", "arguments": {} },
+      "expect": { "content": { "$contains": { "type": "text" } } }
+    },
+    {
+      "name": "clear_session blocked for an external client",
+      "mcp": {
+        "tool": "clear_session",
+        "arguments": { "session_id": "${SESSION_ID}" }
+      },
+      "expect_error": true,
+      "expect": {
+        "message": { "$regex": "is blocked: an external OAuth client" }
+      }
+    },
+    {
+      "name": "orchestrators page",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/orchestrators",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-security-policy": { "$regex": "connect-src 'self'" }
+        }
+      }
+    }
+  ]
+}
