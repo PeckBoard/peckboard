@@ -283,3 +283,14 @@ Whole sequence: `.wt-plugin-runtime/.scratch/a2e/verify.sh`. The runtime crate's
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 6.9G. `.scratch/a2e` 434 MB (clean npm copy, logs). `df -h /`: 53 GB free.
+
+### Coordinator Note: First SDK Tag (2026-12-13)
+
+Cross-platform CI ("Plugin Runtime Tests") is green on Linux x86_64, macOS arm64 and Windows x86_64 for commit `2a43efd6` (after A2e).
+
+Published SDK tag: **`plugin-sdk-v1.0.0-rc.1`** (tag on `2a43efd6`, GitHub pre-release, never "latest").
+
+- Rust plugins: `peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.1" }`
+- TypeScript plugins: `"peckboard-plugin-sdk": "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.1/peckboard-plugin-sdk.tgz"` (SHA-256 `280ef02e2206123b3229449e3e2c64fba00eaf32ca44588b8f8b4db5838e7896`)
+- CI tool install: `cargo install --git https://github.com/PeckBoard/peckboard --tag plugin-sdk-v1.0.0-rc.1 peckboard-plugin-tool --locked`; reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.1` with `sdk-tag: plugin-sdk-v1.0.0-rc.1`.
+- A fix to the SDK made during a plugin card is committed on `feat/plugin-runtime`; the plugin keeps naming this tag and uses the local override until the coordinator publishes the next tag.
