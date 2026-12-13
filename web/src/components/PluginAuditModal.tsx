@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Modal from './Modal'
 import { capabilityText, fetchAudit, type AuditEntry } from '../utils/pluginCapabilities'
 
@@ -24,27 +24,34 @@ export default function PluginAuditModal({
   const [next, setNext] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // Generation of the newest request: an answer to an older one (a "Load
+  // older" still in flight when the filter changes) is dropped, so pages of
+  // two filters never mix.
+  const generation = useRef(0)
 
   /** Fetch one page and apply it; the caller sets `loading` first. */
   const load = useCallback(
-    (before: number | null, replace: boolean, signal?: { cancelled: boolean }) =>
-      fetchAudit(pluginId, {
+    (before: number | null, replace: boolean) => {
+      const gen = ++generation.current
+      const stale = () => gen !== generation.current
+      return fetchAudit(pluginId, {
         before,
         outcome: filter === 'all' ? null : filter,
         limit: PAGE,
       })
         .then((page) => {
-          if (signal?.cancelled) return
+          if (stale()) return
           setError(null)
           setEntries((prev) => (replace ? page.entries : [...prev, ...page.entries]))
           setNext(page.next_before)
         })
         .catch((e: unknown) => {
-          if (!signal?.cancelled) setError(e instanceof Error ? e.message : 'network error')
+          if (!stale()) setError(e instanceof Error ? e.message : 'network error')
         })
         .finally(() => {
-          if (!signal?.cancelled) setLoading(false)
-        }),
+          if (!stale()) setLoading(false)
+        })
+    },
     [pluginId, filter],
   )
   /** From an event handler: show loading, then fetch. */
@@ -54,13 +61,10 @@ export default function PluginAuditModal({
   }
 
   // First page, and again whenever the filter changes (the handler that
-  // changes it has already set `loading` and cleared the list).
+  // changes it has already set `loading` and cleared the list). The new
+  // request makes every one still in flight stale.
   useEffect(() => {
-    const signal = { cancelled: false }
-    void load(null, true, signal)
-    return () => {
-      signal.cancelled = true
-    }
+    void load(null, true)
   }, [load])
   return (
     <Modal
