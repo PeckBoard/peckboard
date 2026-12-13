@@ -46,3 +46,12 @@ Regression tests of A1 step 9, by file: `tests/capabilities.rs` (denied → erro
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build in A1). `du -sh .wt-plugin-runtime/target-plugins`: 2.3G. `df -h /`: 60 GB free at the end of the card.
+
+## A1 Review (2026-12-13)
+
+Reviewer re-ran every pass check (runtime 55 + 1 new assertion block, manifest 19, fmt, clippy `-D warnings`, `cargo tree -i aws-lc-sys` no match, `load` example prints `loaded`). Fixes in `b345c7e6`:
+
+- `Plugin::warm` and `Plugin::unload` ran guest `init` / `shutdown` on the caller's runtime. Both now spawn on the plugin runtime; `warm` is abort-on-drop like `call`. `unload` now takes `self: &Arc<Self>`.
+- The guard checked an SSH call with a non-numeric or out-of-range `port` as port 22. Such a port is now refused (test in `ssh_host_outside_the_pattern_is_denied`).
+
+Open notes for later cards: the process-global compiled-component map in `engine.rs` (`COMPILED`) never evicts, so every plugin version stays in memory until restart (A7 should evict on uninstall / upgrade). Host-call JSON is parsed by the guard with `serde_json` (last duplicate key wins); host operations must parse the same way or use the guard's rewritten input.
