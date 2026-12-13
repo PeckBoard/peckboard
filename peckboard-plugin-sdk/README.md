@@ -12,6 +12,8 @@ A Peckboard plugin is a WebAssembly component of the world `peckboard:plugin@1.0
 
 Every import is `func(input: string) -> result<string, string>` with the JSON shapes of the Extism-era `peckboard_*` host functions. A component may import only the functions whose capability its manifest requests; `peck-plugin check` refuses anything else, and so does Peckboard at install.
 
+Porting an Extism-era plugin: `PORTING-GUIDE.md`.
+
 ## The Tool
 
 ```sh

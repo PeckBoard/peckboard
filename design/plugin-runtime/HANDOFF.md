@@ -294,3 +294,48 @@ Published SDK tag: **`plugin-sdk-v1.0.0-rc.1`** (tag on `2a43efd6`, GitHub pre-r
 - TypeScript plugins: `"peckboard-plugin-sdk": "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.1/peckboard-plugin-sdk.tgz"` (SHA-256 `280ef02e2206123b3229449e3e2c64fba00eaf32ca44588b8f8b4db5838e7896`)
 - CI tool install: `cargo install --git https://github.com/PeckBoard/peckboard --tag plugin-sdk-v1.0.0-rc.1 peckboard-plugin-tool --locked`; reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.1` with `sdk-tag: plugin-sdk-v1.0.0-rc.1`.
 - A fix to the SDK made during a plugin card is committed on `feat/plugin-runtime`; the plugin keeps naming this tag and uses the local override until the coordinator publishes the next tag.
+
+## A2b: Pilot Port of `notifier`, Porting Guide (2026-12-13)
+
+Not pushed, no tag. Commits:
+
+- `feat/plugin-runtime` `48b00594`: SDK fix in `peckboard-plugin-sdk/manifest` — setting kind `string_list` and optional `placeholder` (`SETTING_KINDS`, `SettingDef`, `manifest.schema.json`, `settings_rules` test). Without it `pack` refused notifier's `events` setting and every `placeholder`.
+- `feat/plugin-runtime`, next commit: `peckboard-plugin-sdk/PORTING-GUIDE.md` (mechanical / not mechanical, commands, `release.yml` template, 13-step checklist), one line in `peckboard-plugin-sdk/README.md`, `design/plugin-runtime/port-notes/notifier.md`, this section.
+- `peck-plugins/notifier` (`component-port`) `0663366`: port. `manifest.json` (1.0.0; capabilities `settings`, `secrets`, `http`, `cards`, `sessions-read`, `questions`, `projects`; secrets `telegram_bot_token`, `discord_webhook_url`; hosts `api.telegram.org`, `discord.com`, `discordapp.com`; origin settings `ntfy_url`, `generic_webhook_url`; `lan` + `loopback`); `src/index.ts` exports `handle`; `src/lib.ts` / `src/dispatch.ts` on the SDK (`Verdict`, `getSetting`, `httpRequest`, `log`); Extism files deleted; `package.json` depends on the `plugin-sdk-v1.0.0-rc.1` tarball, `package-lock.json` regenerated; `.github/workflows/release.yml` (new; the repository had none) calls `build-plugin.yml@plugin-sdk-v1.0.0-rc.1` on `v*` tags, pushes to `component-port` and `workflow_dispatch`; `test/dispatch.test.ts` (13 new tests). Lines changed: +500 / −288 without the lockfile (details in the port notes).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+# fmt --check + clippy --all-targets -D warnings: manifest, tool, runtime: clean
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml   # 19
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml       # 10 unit + 6 CLI (builds target-plugins/debug/peck-plugin)
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml        # 76
+env -C .wt-plugin-runtime/peck-plugins/notifier npm ci
+env -C .wt-plugin-runtime/peck-plugins/notifier npm test                                          # 31 (format 18, dispatch 13)
+env -C .wt-plugin-runtime/peck-plugins/notifier PECK_PLUGIN=$CARGO_TARGET_DIR/debug/peck-plugin npm run build   # dist/notifier.wasm, 5,730,038 B (QuickJS)
+$CARGO_TARGET_DIR/debug/peck-plugin check --repo .wt-plugin-runtime/peck-plugins/notifier .wt-plugin-runtime/peck-plugins/notifier/dist/notifier.wasm   # ok: notifier 1.0.0
+cargo run --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load -- .wt-plugin-runtime/peck-plugins/notifier/dist/notifier.wasm   # loaded
+$CARGO_TARGET_DIR/debug/examples/call .wt-plugin-runtime/peck-plugins/notifier/dist/notifier.wasm <each of the 5 hooks> '{"card_title":"X"}'   # ok {"verdict":"skip"}
+# peck-plugin check on fixtures echo, sdk-rust, sdk-ts, sdk-ts-quickjs: ok
+```
+
+Whole sequence: `.wt-plugin-runtime/.scratch/a2b/verify.sh` (not committed). No local override was needed: the npm package did not change, only the tool (built from the branch).
+
+### Facts the Next Cards Need
+
+- **CI of notifier is red until the next SDK tag.** `peck-plugin` from `plugin-sdk-v1.0.0-rc.1` refuses `string_list` / `placeholder`. Coordinator: publish `plugin-sdk-v1.0.0-rc.2` (only the manifest crate changed, the npm tarball content did not — re-pack anyway so the tag has its asset), then bump the tag in notifier's `release.yml` (twice), `package.json`, regenerate `package-lock.json`, push `component-port` and record whether the artifact passes `peck-plugin check`.
+- **An origin setting cannot be secret**, so the plan's "three setting-defined origins" became two plus fixed Discord hosts (behaviour change: a Discord URL on another host is denied; release note). Same rule will hit any B plugin with a secret URL.
+- Setting vocabulary is now `string`, `text`, `number`, `boolean`, `url`, `select`, `string_list`. The server's current form also knows `integer`, `enum`, `key_value_list`, `model`; A5c / A7 must map manifest kinds to the server's `FieldKind` (`number` ↔ `integer`, `select` ↔ `enum`, `text`, `label` → `title`, `id` → `key`) and B ports that need `key_value_list` / `model` add them as an SDK fix.
+- TypeScript components import every function of each requested interface, so hook capabilities pull in e.g. `create-card`, `ask-user` (inspect output in the port notes). Consent should say "can" not "does".
+- The plugin repositories have no git identity configured; commit with `git -c user.name='Peckboard Worker' -c user.email=worker@peckboard.local …`. A pathspec naming a file already removed with `git rm` fails (`pathspec … did not match any files`); stage by path (`git add -- …`, `git rm -- …`), check `git status`, then a plain `git commit` (the plugin repository's index is not shared with other cards).
+- `examples/call` takes one hook and one or more payloads.
+
+### Not Done in A2b
+
+- `build-plugin.yml` is still unrun on GitHub (coordinator pushes notifier after the next tag).
+- End-to-end HTTP through the real host and `smoke.json` wait for A5c / A7 (notifier is one of A7's smoke scenarios; `tests/notifier_plugin.rs` is deleted in A5d).
+
+### Disk
+
+`du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 6.9G. `peck-plugins/notifier/node_modules` 459 MB (git-ignored). `df -h /`: 53 GB free.
