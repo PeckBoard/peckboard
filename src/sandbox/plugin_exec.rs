@@ -21,12 +21,17 @@
 //! - **Network** without `exec-network`: TCP (Landlock ABI 4), UDP
 //!   (ABI 10), path-named Unix sockets outside the writable locations
 //!   (ABI 9) and abstract Unix sockets created outside the domain (ABI 6)
-//!   are denied.
+//!   are denied. Where the ABI lacks UDP or path-named Unix sockets
+//!   (< 10), a seccomp socket filter ([`super::seccomp`], Linux) is added
+//!   as well: `socket(2)` fails with `EACCES` for every address family
+//!   (`socketpair(2)` still works), which covers all four parts. With
+//!   `exec-network` no socket filter is installed.
 //! - **Signals** to processes outside the domain refused (ABI 6).
 //!
-//! Each [`Part`] needs a Landlock ABI; [`enforcement`] says which parts the
-//! running kernel enforces (the grants API shows the others as "not
-//! enforced on this system"). Where no sandbox exists at all (not Linux,
+//! Each [`Part`] needs a Landlock ABI or the socket filter; [`enforcement`]
+//! says which parts the running system enforces and by which
+//! [`Mechanism`] (the grants API shows the others as "not enforced on this
+//! system"). Where no sandbox exists at all (not Linux,
 //! or Landlock unavailable) [`command`] refuses unless the operator allowed
 //! the plugin to run programs unsandboxed. The agent sandbox's mode setting
 //! does not apply here: plugin programs are confined whenever the kernel
@@ -142,6 +147,15 @@ impl Part {
         }
     }
 }
+/// What enforces a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mechanism {
+    /// The Landlock domain (the part's [`Part::min_abi`] is available).
+    Landlock,
+    /// The seccomp socket filter (network parts, Linux, Landlock ABI < 10).
+    Seccomp,
+}
 
 /// Whether one part is enforced on this system.
 #[derive(Clone, Debug, Serialize)]
@@ -149,6 +163,8 @@ pub struct PartStatus {
     pub part: Part,
     pub enforced: bool,
     pub min_abi: i32,
+    /// What enforces it (empty: not enforced).
+    pub mechanisms: Vec<Mechanism>,
     pub description: &'static str,
 }
 
@@ -161,6 +177,9 @@ pub struct Enforcement {
     pub platform: &'static str,
     /// Landlock ABI (0 = unavailable).
     pub abi: i32,
+    /// The seccomp socket filter is installed for programs without
+    /// `exec-network`.
+    pub socket_filter: bool,
     pub parts: Vec<PartStatus>,
 }
 
@@ -189,22 +208,56 @@ impl Enforcement {
 /// The grants API reports the parts it does not enforce as "not enforced
 /// on this system".
 pub fn enforcement() -> Enforcement {
-    enforcement_for_abi(super::abi())
+    enforcement_for(super::abi(), seccomp_available())
 }
 
-/// [`enforcement`] for a given Landlock ABI (tests, documentation).
-pub fn enforcement_for_abi(abi: i32) -> Enforcement {
+/// The seccomp socket filter can be installed on this system.
+pub fn seccomp_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        super::seccomp::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether a program without `exec-network` also needs the socket filter:
+/// Landlock at `abi` lacks a network part (UDP needs 10).
+pub fn socket_filter_needed(abi: i32) -> bool {
+    Part::ALL
+        .iter()
+        .any(|p| p.is_network() && abi < p.min_abi())
+}
+
+/// [`enforcement`] for a given Landlock ABI and seccomp availability
+/// (tests, documentation). The socket filter only counts under a Landlock
+/// sandbox (programs refused or run unsandboxed otherwise).
+pub fn enforcement_for(abi: i32, seccomp: bool) -> Enforcement {
+    let socket_filter = abi >= 1 && seccomp && socket_filter_needed(abi);
     Enforcement {
         sandbox: abi >= 1,
         platform: std::env::consts::OS,
         abi,
+        socket_filter,
         parts: Part::ALL
             .iter()
-            .map(|&part| PartStatus {
-                part,
-                enforced: abi >= part.min_abi(),
-                min_abi: part.min_abi(),
-                description: part.description(),
+            .map(|&part| {
+                let mut mechanisms = Vec::new();
+                if abi >= part.min_abi() {
+                    mechanisms.push(Mechanism::Landlock);
+                }
+                if socket_filter && part.is_network() {
+                    mechanisms.push(Mechanism::Seccomp);
+                }
+                PartStatus {
+                    part,
+                    enforced: !mechanisms.is_empty(),
+                    min_abi: part.min_abi(),
+                    mechanisms,
+                    description: part.description(),
+                }
             })
             .collect(),
     }
@@ -422,13 +475,27 @@ pub fn command(
         let fd = super::linux::build_ruleset_ext(&rules, extra)
             .map_err(|e| format!("the plugin program sandbox could not be built: {e}"))?;
         let fd = std::sync::Arc::new(fd);
+        // Without `exec-network`, where Landlock lacks a network part: the
+        // socket filter (none where seccomp is unavailable; `enforcement`
+        // then reports those parts as not enforced).
+        let socket_filter = if !profile.network && socket_filter_needed(super::abi()) {
+            super::seccomp::SocketFilter::get()
+        } else {
+            None
+        };
         // SAFETY: the closure only makes async-signal-safe syscalls (prctl,
-        // landlock_restrict_self); the fd stays open because the Arc lives
-        // in the closure, which the Command owns until spawn.
+        // landlock_restrict_self, seccomp); the fd stays open because the
+        // Arc lives in the closure, which the Command owns until spawn; the
+        // filter program is a static.
         unsafe {
             cmd.pre_exec(move || {
                 use std::os::fd::AsRawFd;
-                super::linux::restrict_self(fd.as_raw_fd())
+                // Sets `no_new_privs`, which the seccomp filter needs.
+                super::linux::restrict_self(fd.as_raw_fd())?;
+                if let Some(filter) = socket_filter {
+                    filter.install()?;
+                }
+                Ok(())
             });
         }
     }
@@ -441,19 +508,119 @@ mod tests {
 
     #[test]
     fn parts_follow_the_kernel_abi() {
-        let e = enforcement_for_abi(8);
+        let e = enforcement_for(8, false);
         assert!(e.sandbox);
+        assert!(!e.socket_filter);
         assert_eq!(
             e.not_enforced(),
             vec![Part::PathUnixSockets, Part::Udp],
             "ABI 8 lacks path-named Unix socket (9) and UDP (10) rules"
         );
         assert!(e.not_enforced_for(true).is_empty());
-        let none = enforcement_for_abi(0);
+        let none = enforcement_for(0, false);
         assert!(!none.sandbox);
         assert_eq!(none.not_enforced().len(), Part::ALL.len());
-        assert!(enforcement_for_abi(10).not_enforced().is_empty());
-        assert_eq!(enforcement_for_abi(4).not_enforced_for(false).len(), 4);
+        assert!(enforcement_for(10, false).not_enforced().is_empty());
+        assert_eq!(enforcement_for(4, false).not_enforced_for(false).len(), 4);
+    }
+
+    fn mechanisms(e: &Enforcement, part: Part) -> Vec<Mechanism> {
+        e.parts
+            .iter()
+            .find(|p| p.part == part)
+            .unwrap()
+            .mechanisms
+            .clone()
+    }
+
+    #[test]
+    fn the_socket_filter_covers_the_network_parts_landlock_lacks() {
+        use Mechanism::{Landlock, Seccomp};
+        let e = enforcement_for(8, true);
+        assert!(e.socket_filter);
+        assert!(e.not_enforced().is_empty(), "{:?}", e.not_enforced());
+        assert_eq!(mechanisms(&e, Part::Udp), vec![Seccomp]);
+        assert_eq!(mechanisms(&e, Part::PathUnixSockets), vec![Seccomp]);
+        assert_eq!(mechanisms(&e, Part::Tcp), vec![Landlock, Seccomp]);
+        assert_eq!(mechanisms(&e, Part::Files), vec![Landlock]);
+        // Old kernels: the filter covers every network part, not files.
+        let old = enforcement_for(1, true);
+        assert_eq!(
+            old.not_enforced(),
+            vec![Part::FileTruncate, Part::Signals],
+            "{:?}",
+            old.parts
+        );
+        // ABI 10 covers the network: no filter.
+        let new = enforcement_for(10, true);
+        assert!(!new.socket_filter);
+        assert_eq!(mechanisms(&new, Part::Udp), vec![Landlock]);
+        // No Landlock: no sandbox, the filter does not count.
+        let none = enforcement_for(0, true);
+        assert!(!none.socket_filter);
+        assert_eq!(none.not_enforced().len(), Part::ALL.len());
+        assert!(socket_filter_needed(9) && !socket_filter_needed(10));
+    }
+
+    /// Step 4 of A6b: on a Linux box with Landlock and seccomp (the build
+    /// box: ABI 8), nothing of the network is left unenforced for a plugin
+    /// without `exec-network`.
+    #[test]
+    fn this_system_enforces_every_network_part_without_exec_network() {
+        let e = enforcement();
+        if !(e.sandbox && seccomp_available()) {
+            eprintln!("skipping: no Landlock or no seccomp on this system");
+            return;
+        }
+        let open: Vec<Part> = e
+            .not_enforced_for(false)
+            .into_iter()
+            .filter(|p| p.is_network())
+            .collect();
+        assert!(open.is_empty(), "unenforced network parts: {open:?}");
+        assert_eq!(e.socket_filter, socket_filter_needed(e.abi));
+    }
+
+    /// `Seccomp_filters:` of a `/proc/<pid>/status` text.
+    #[cfg(target_os = "linux")]
+    fn seccomp_filters(status: &str) -> u32 {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The filter is installed for a program without `exec-network` (where
+    /// Landlock lacks a network part) and not with it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_socket_filter_is_installed_only_without_exec_network() {
+        let e = enforcement();
+        if !e.sandbox {
+            eprintln!("skipping: Landlock unavailable");
+            return;
+        }
+        let own = seccomp_filters(&std::fs::read_to_string("/proc/self/status").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let call = root.join("call");
+        std::fs::create_dir_all(&call).unwrap();
+        for network in [false, true] {
+            let profile = ExecProfile {
+                data_dir: root.join("data"),
+                tmp_dir: call.clone(),
+                network,
+                ..Default::default()
+            };
+            let (mut cmd, confinement) = command("cat", &profile, &[], false).unwrap();
+            assert_eq!(confinement, Confinement::Landlock);
+            let out = cmd.arg("/proc/self/status").output().await.unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let child = seccomp_filters(&String::from_utf8_lossy(&out.stdout));
+            let expected = own + u32::from(!network && e.socket_filter);
+            assert_eq!(child, expected, "network={network}");
+        }
     }
 
     #[test]

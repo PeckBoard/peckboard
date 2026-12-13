@@ -2,11 +2,12 @@
 //! paths, end to end through `PluginManager` with the runtime crate's
 //! `echo` fixture (grants made with `PluginManager::grant`).
 //!
-//! Linux only. A part the kernel does not enforce (see
-//! `design/plugin-runtime/experiments/landlock-net.md` and
+//! Linux only. A part the system does not enforce (see
+//! `design/plugin-runtime/experiments/landlock-net.md`,
+//! `design/plugin-runtime/experiments/seccomp-sockets.md` and
 //! `peckboard::sandbox::plugin_exec::enforcement`) is skipped with a
-//! printed notice; so is everything that needs `python3` when it is
-//! missing.
+//! printed notice; so is everything that needs `python3` (or `git`,
+//! `curl`) when it is missing.
 
 #![cfg(target_os = "linux")]
 
@@ -34,6 +35,8 @@ struct Env {
     outside: PathBuf,
     /// Granted with `paths` (read-write).
     granted: PathBuf,
+    /// Granted with `paths` (read only): a program may read it.
+    readable: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -50,7 +53,8 @@ async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)
     let folder = root.join("project");
     let outside = root.join("outside");
     let granted = root.join("granted");
-    for d in [&data, &folder, &outside, &granted] {
+    let readable = root.join("readable");
+    for d in [&data, &folder, &outside, &granted, &readable] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(outside.join("secret"), "OUTSIDE-SECRET").unwrap();
@@ -90,10 +94,16 @@ async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)
     });
     let id = echo_fixture::install(&plugins, &wasm).await.name;
     let mut grant = Grant::full(&read_manifest(&wasm).unwrap());
-    grant.paths = vec![PathRequest {
-        prefix: granted.to_string_lossy().into_owned(),
-        mode: PathMode::ReadWrite,
-    }];
+    grant.paths = vec![
+        PathRequest {
+            prefix: granted.to_string_lossy().into_owned(),
+            mode: PathMode::ReadWrite,
+        },
+        PathRequest {
+            prefix: readable.to_string_lossy().into_owned(),
+            mode: PathMode::Read,
+        },
+    ];
     narrow(&mut grant);
     let info = plugins
         .grant(&id, GrantDecision::Grant(Box::new(grant)))
@@ -107,6 +117,7 @@ async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)
         folder,
         outside,
         granted,
+        readable,
         _dir: dir,
     }
 }
@@ -151,11 +162,13 @@ fn sandbox_available() -> bool {
 }
 
 fn enforced(part: Part) -> bool {
-    if enforcement().not_enforced().contains(&part) {
+    let e = enforcement();
+    if e.not_enforced().contains(&part) {
         eprintln!(
-            "skipping {part:?}: not enforced on this system (Landlock ABI {} < {})",
-            enforcement().abi,
-            part.min_abi()
+            "skipping {part:?}: not enforced on this system (Landlock ABI {} < {}, socket filter {})",
+            e.abi,
+            part.min_abi(),
+            e.socket_filter
         );
         return false;
     }
@@ -177,6 +190,7 @@ fn have_python() -> bool {
 }
 
 /// Tries every network part; prints one `name=ok|denied:<errno>` line each.
+/// `socketpair` is the control: it must keep working.
 const NET_PROBE: &str = r#"
 import socket, sys
 tcp_port, udp_port, sock_path, abstract_name = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -194,7 +208,9 @@ def path_socket():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3); s.connect(sock_path); s.close()
 def abstract_socket():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3); s.connect("\0" + abstract_name); s.close()
-attempt("tcp", tcp); attempt("udp", udp); attempt("unix_path", path_socket); attempt("unix_abstract", abstract_socket)
+def pair():
+    a, b = socket.socketpair(); a.sendall(b"x"); assert b.recv(1) == b"x"; a.close(); b.close()
+attempt("tcp", tcp); attempt("udp", udp); attempt("unix_path", path_socket); attempt("unix_abstract", abstract_socket); attempt("socketpair", pair)
 "#;
 
 struct Listeners {
@@ -206,13 +222,14 @@ struct Listeners {
     _abstract: std::os::unix::net::UnixListener,
 }
 
-fn listeners(outside: &Path) -> Listeners {
+/// The test's listeners; the path-named Unix socket lives in `dir`.
+fn listeners(dir: &Path) -> Listeners {
     use std::os::linux::net::SocketAddrExt;
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
-    let unix_path = outside.join("a6.sock");
+    let unix_path = dir.join("a6.sock");
     let unix = std::os::unix::net::UnixListener::bind(&unix_path).unwrap();
     let abstract_name = format!("peck-a6-{}-{}", std::process::id(), rand_suffix());
     let addr =
@@ -256,7 +273,9 @@ async fn without_exec_network_a_program_cannot_reach_the_network() {
         return;
     }
     let env = setup(|_| {}, no_network).await;
-    let l = listeners(&env.outside);
+    // A directory the program may read (a read-only path grant): only a
+    // socket rule, not the file rules, can stop the connect.
+    let l = listeners(&env.readable);
     let (out, udp_arrived) = probe_network(&env, &l).await;
     eprintln!("network probe without exec-network:\n{out}");
     if enforced(Part::Tcp) {
@@ -270,6 +289,191 @@ async fn without_exec_network_a_program_cannot_reach_the_network() {
     }
     if enforced(Part::AbstractUnixSockets) {
         assert!(out.contains("unix_abstract=denied"), "{out}");
+    }
+    assert!(out.contains("socketpair=ok"), "{out}");
+}
+
+/// A6b: where Landlock and seccomp both exist (the build box: ABI 8), no
+/// network part is left unenforced for a plugin without `exec-network`,
+/// and each probe is refused by the socket filter (`EACCES` from
+/// `socket(2)`), while `socketpair(2)` still works.
+#[tokio::test]
+async fn the_socket_filter_closes_udp_and_unix_sockets_without_exec_network() {
+    if !sandbox_available() || !have_python() {
+        return;
+    }
+    let e = enforcement();
+    if !e.socket_filter {
+        eprintln!(
+            "skipping: no socket filter here (Landlock ABI {}, seccomp available: {})",
+            e.abi,
+            peckboard::sandbox::plugin_exec::seccomp_available()
+        );
+        return;
+    }
+    let open: Vec<Part> = e
+        .not_enforced_for(false)
+        .into_iter()
+        .filter(|p| p.is_network())
+        .collect();
+    assert!(open.is_empty(), "unenforced network parts: {open:?}");
+
+    let env = setup(|_| {}, no_network).await;
+    let l = listeners(&env.readable);
+    let (out, udp_arrived) = probe_network(&env, &l).await;
+    eprintln!("network probe under the socket filter:\n{out}");
+    for line in [
+        "tcp=denied:13",
+        "udp=denied:13",
+        "unix_path=denied:13",
+        "unix_abstract=denied:13",
+        "socketpair=ok",
+    ] {
+        assert!(out.lines().any(|l| l == line), "expected {line}:\n{out}");
+    }
+    assert!(!udp_arrived, "the datagram must not arrive");
+
+    // The known residual (recorded in experiments/seccomp-sockets.md, not
+    // asserted): a datagram `socketpair` end may still address a
+    // path-named *datagram* socket; a stream end cannot connect anywhere.
+    let dgram_path = env.readable.join("a6b-dgram.sock");
+    let dgram = std::os::unix::net::UnixDatagram::bind(&dgram_path).unwrap();
+    dgram
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let probe = r#"
+import socket, sys
+def attempt(name, fn):
+    try:
+        fn()
+        print(name + "=ok")
+    except OSError as e:
+        print(name + "=denied:" + str(e.errno))
+def dgram():
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); a.sendto(b"a6b", sys.argv[1])
+def stream():
+    a, b = socket.socketpair(); a.connect(sys.argv[2])
+attempt("pair_dgram_sendto_path", dgram); attempt("pair_stream_connect_path", stream)
+"#;
+    let r = exec(
+        &env,
+        "python3",
+        &[
+            "-c",
+            probe,
+            &dgram_path.to_string_lossy(),
+            &l.unix_path.to_string_lossy(),
+        ],
+    )
+    .await;
+    let mut buf = [0u8; 8];
+    let arrived = dgram.recv(&mut buf).is_ok();
+    eprintln!(
+        "socketpair residual probe:\n{}datagram arrived: {arrived}",
+        r["stdout"].as_str().unwrap_or("")
+    );
+    assert!(
+        !r["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pair_stream_connect_path=ok"),
+        "{r}"
+    );
+}
+
+fn have(program: &str) -> bool {
+    // The test's own probe, not a plugin program.
+    #[allow(clippy::disallowed_methods)]
+    let ok = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("note: {program} is not installed; not probed");
+    }
+    ok
+}
+
+/// A6b: the programs the owned plugins run still work under the socket
+/// filter (and the rest of the profile, without `exec-network`).
+#[tokio::test]
+async fn the_programs_plugins_run_still_work_without_exec_network() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let ok = |r: &Value| r["exit_code"] == 0;
+
+    let r = exec(&env, "sh", &["-c", "echo ok"]).await;
+    assert!(ok(&r) && r["stdout"] == "ok\n", "{r}");
+
+    // Name-service lookups try Unix sockets first (nscd, systemd-userdb,
+    // resolved); recorded for the experiment, not asserted (the answers
+    // depend on the box's NSS setup).
+    let r = exec(
+        &env,
+        "sh",
+        &[
+            "-c",
+            "echo \"id=$(id -un 2>&1)\"; echo \"passwd=$(getent passwd \"$(id -u)\" | cut -d: -f1)\"; \
+             echo \"hosts=$(getent hosts localhost)\"",
+        ],
+    )
+    .await;
+    eprintln!(
+        "name-service lookups without exec-network:\n{}",
+        r["stdout"]
+    );
+
+    if have("python3") {
+        let r = exec(&env, "python3", &["-c", "print(1)"]).await;
+        assert!(ok(&r) && r["stdout"] == "1\n", "{r}");
+    }
+    if have("curl") {
+        let r = exec(&env, "curl", &["--version"]).await;
+        assert!(
+            ok(&r) && r["stdout"].as_str().unwrap_or("").starts_with("curl "),
+            "{r}"
+        );
+    }
+    if have("git") {
+        // A repository with one commit in the caller's folder, made by the
+        // test itself.
+        let git = |args: &[&str]| {
+            #[allow(clippy::disallowed_methods)]
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=a6b",
+                    "-c",
+                    "user.email=a6b@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(&env.folder)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(env.folder.join("file.txt"), "one\n").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-q", "-m", "a6b first commit"]);
+        std::fs::write(env.folder.join("file.txt"), "two\n").unwrap();
+
+        let r = exec(&env, "git", &["status", "--porcelain"]).await;
+        assert!(ok(&r), "{r}");
+        assert!(
+            r["stdout"].as_str().unwrap_or("").contains(" M file.txt"),
+            "{r}"
+        );
+        let r = exec(&env, "git", &["log", "--format=%s"]).await;
+        assert!(ok(&r) && r["stdout"] == "a6b first commit\n", "{r}");
     }
 }
 

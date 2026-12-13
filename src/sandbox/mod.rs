@@ -33,6 +33,8 @@ pub mod settings;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod seccomp;
 
 /// Env var set on every sandboxed child naming the effective mode
 /// (`landlock`, `warn`, `off`, `unavailable`) — for diagnostics and tests.
@@ -685,6 +687,51 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "TOP-SECRET-JWT");
     }
 
+    /// A6b: the seccomp socket filter belongs to the plugin exec profile
+    /// only. An agent / provider spawn gets no extra seccomp filter and can
+    /// still create the sockets the plugin profile denies.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provider_spawns_get_no_socket_filter() {
+        if !supported() {
+            eprintln!("skipping: Landlock unavailable on this kernel");
+            return;
+        }
+        let filters = |status: &str| -> String {
+            status
+                .lines()
+                .find(|l| l.starts_with("Seccomp_filters:"))
+                .unwrap_or("Seccomp_filters:\t0")
+                .to_string()
+        };
+        let own = filters(&std::fs::read_to_string("/proc/self/status").unwrap());
+        let f = fixture();
+        let out = sh(&f, "cat /proc/self/status");
+        assert!(out.status.success());
+        assert_eq!(filters(&String::from_utf8_lossy(&out.stdout)), own);
+
+        let probe = "import socket\n\
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).close()\n\
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()\n\
+            print('sockets=ok')";
+        let out = sh(
+            &f,
+            &format!(
+                "command -v python3 >/dev/null || {{ echo no-python; exit 0; }}; python3 -c \"{probe}\""
+            ),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("no-python") {
+            eprintln!("note: python3 missing; socket creation not probed");
+        } else {
+            assert_eq!(
+                stdout.trim(),
+                "sockets=ok",
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
     #[test]
     fn account_dirs_outside_an_accounts_tree_are_ignored() {
         let f = fixture();
