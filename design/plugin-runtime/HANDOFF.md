@@ -1135,3 +1135,67 @@ New tests: e2e `plugin-consent.spec.ts` (plain words + parameters + enforcement 
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 6.7G (`target/verify`, rebuilt by A8 from the working tree at `32048231`), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
+
+## B4: Ports of release-testing, storyboarding, graphify, github-bridge (2026-12-13)
+
+Not pushed, no tag. All four are TypeScript on QuickJS, SDK tag `plugin-sdk-v1.0.0-rc.2` (`package.json`, committed `package-lock.json` resolving the rc.2 tarball, `release.yml` calling `build-plugin.yml@plugin-sdk-v1.0.0-rc.2`). **No SDK fix, no core edit, no server build.** graphify, release-testing and storyboarding were ported by subagents; the parent re-ran every check below.
+
+### Per Plugin
+
+| Plugin          | Commit (`component-port`) | Version       | Capabilities requested                                                                                                                                                        | Smoke (`.tooling/bin/peckboard-1ccd1d7b`)                                   | Component   | Tests | Lines (without lockfile) |
+| --------------- | ------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------- | ----- | ------------------------ |
+| github-bridge   | `d05e16d`                 | 0.2.0 → 1.0.0 | `store`, `settings`, `secrets` (`github_token`), `http` (host `api.github.com`, origin setting `github_api_base`, `lan`, `loopback`), `cards`, `user-authority`; 120 s        | ok, 17 steps (denial: secret dropped → `token_error`)                       | 5,879,345 B | 49    | 16 files, +485 / −322    |
+| graphify        | `c825599`                 | 0.5.0 → 1.0.0 | `exec` (`python3`, `python`), `files-read`, `paths` (`~/.local/lib` read), `sessions-read`, `sessions-write`, `settings`, `store`, `user-authority`; 610 s; no `exec-network` | ok, 21 steps (real `python3` + graphify; denial: program `python3` dropped) | 6,235,838 B | 136   | 20 files, +812 / −633    |
+| release-testing | `326b424`                 | 0.2.0 → 1.0.0 | `store`, `projects`, `models`, `exec` (`git`, `node`), `exec-home-read`, `sessions-orchestrate`, `sessions-read`, `cards`, `user-authority`                                   | ok, 26 steps (denials: `models` and program `node` dropped)                 | 6,789,473 B | 174   | 20 files, +1166 / −479   |
+| storyboarding   | `278bd9d`                 | 0.1.1 → 1.0.0 | `store`, `files-read`, `projects`, `models`, `sessions-orchestrate`, `sessions-read`, `user-authority`; `files-write` dropped (never called)                                  | ok, 20 steps (denial: `files-read` dropped)                                 | 7,687,992 B | 345   | 22 files, +1610 / −535   |
+
+All `concurrency` 1 (today's value). Plugin ids, setting ids and store collections unchanged. Details and release notes: `port-notes/<id>.md`.
+
+`feat/plugin-runtime` commits (`HUSKY=0`, no Rust): `86236eb0` github-bridge (scenario, fixture `scripts/plugin-smoke/fixtures/github.mjs`, notes), `1e6766b1` graphify (scenario, notes, screenshot), `3235e652` storyboarding (scenario, notes, screenshot), `066819d1` release-testing (scenario, fixture `fixtures/release-testing-repo.mjs`, notes, screenshot).
+
+### Decisions
+
+- **github-bridge:** `hosts: ["api.github.com"]` is needed beside the origin setting because core's `setting_value` reads only the stored setting, not the manifest default. `lan` / `loopback` serve GitHub Enterprise on a private or local address (and the loopback fixture); host patterns are checked first, so they open only granted origins. `user-authority` is required for authed page routes (`PluginManager::serve_http_authed`). An ungranted secret is reported as a tool error (`readToken`), not thrown. Unused `listProjects` removed, so no `projects`.
+- **graphify:** no `exec-network`: the consent dialog ticks every requested capability, so it would open network for every build to serve an install path that is off by default. The self-install probes a socket first and reports `network_denied` (no `.graphify-venv` litter) pointing at the App Manager. graphify installed with `pip install --user` is reached through `paths` `~/.local/lib` (read), not `exec-home-read`; the driver finds the real home from the password database because the sandbox `HOME` is a temp directory (respects `-s`, no-op unsandboxed).
+- **release-testing:** `exec-home-read` is kept deliberately. The page is global (sidebar), so its requests carry no folder scope and the repository picked in the form is never the caller's folder; `paths` cannot name folders the operator picks at run time. Without it `GET options` answers `repos: []` (Landlock refusal, not audited). `node` is a second exec program (nested-repo walk, falls back to `git` when denied). Core gap C1 below.
+- **storyboarding:** page script is hash-pinned (`script-src 'sha256-…'`); `scripts/bundle-page.mjs` writes bundle and hash together, checked by a unit test, `call`, smoke and the browser. `manifest.json` tools/routes are generated from code (`PECK_UPDATE_MANIFEST=1 npm test -- manifest`); `test/manifest.test.ts` fails on drift.
+- Denied calls in each scenario come from the operator narrowing the grant mid-scenario (`POST /api/plugins/<id>/grants`), each checked in the audit log.
+
+### Commands (All Green, Re-Run by the Parent)
+
+```sh
+T=/home/infra/peckboard/.wt-plugin-runtime/target-plugins/debug
+P=.wt-plugin-runtime/peck-plugins/<id>   # github-bridge | graphify | release-testing | storyboarding
+env -C $P npm ci
+env -C $P npm test                                   # 49 / 136 / 174 / 345
+env -C $P PECK_PLUGIN=$T/peck-plugin npm run build   # dist/<id>.wasm
+$T/peck-plugin check --repo $P $P/dist/<id>.wasm      # ok: <id> 1.0.0
+$T/examples/load $P/dist/<id>.wasm                    # loaded
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peck-plugins/<id>/dist/<id>.wasm scripts/plugin-smoke/<id>.json   # plugin smoke: ok
+env -C .wt-plugin-runtime node .scratch/b4/<id>/browser-check.mjs <id>   # page plugins; overwrites the committed screenshot
+```
+
+Browser (headless Chromium, scratch server from the smoke binary): graphify graph view (13 nodes, 14 edges), release-testing run view, storyboarding seeded run (12 panes, review round). Each: 0 console messages, **0 CSP violations**, outside `fetch` probe blocked. Screenshots `design/plugin-runtime/screens/{graphify,release-testing,storyboarding}.png`. The browser-check scripts live in `.scratch/b4/` (git-ignored).
+
+### Facts the Next Cards Need
+
+- `POST /api/projects` needs `workflow` (e.g. `"task"`) and `worker_count: 0`. `GET /api/projects/<id>/cards` returns an array; `PUT /api/projects/<pid>/cards/<cid>` `{"step":"done"}` fires `card.step.after`.
+- A denied secret read is audited with capability `settings`, detail `secret setting '<id>' is not granted`.
+- Inside the exec sandbox `HOME` is a private temp dir and the environment is cleared: no `~/.gitconfig`, no Python user site.
+- Core appends queued messages (`[Peckboard] New message(s) …`) to MCP tool results; scripts parsing a tool result as JSON must take only the result part.
+- Card host functions are folder-blind: `cards` needs no scope.
+
+### Core Gaps (for C1 / Owner)
+
+1. A global plugin page cannot run a program in a folder it names (release-testing): let `exec` take a Peckboard `folder_id` as cwd/read root for a plugin granted `projects`, so it can drop `exec-home-read`.
+2. Landlock refusals of plugin programs are not audited (only guard denials); an operator who drops `exec-home-read` sees an empty form, not a reason.
+3. An allowed `exec` audit row carries the full argv; graphify's `python3 -c <driver>` writes ~43 KB per row. Cap audit detail size.
+
+### Not Done in B4
+
+- `build-plugin.yml` has not run on GitHub: the coordinator pushes the four `component-port` branches.
+- storyboarding / release-testing keep their 0.x `scripts/mcp-smoke.mjs` for reference (not re-run); storyboarding `docs/PLAN.md` still lists the old permissions.
+
+### Disk
+
+No server build. `du -sh .wt-plugin-runtime/target` 6.7G, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
