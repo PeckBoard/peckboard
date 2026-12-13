@@ -129,3 +129,11 @@ Build the tool first: `cargo build --manifest-path .wt-plugin-runtime/peckboard-
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build in A2). `du -sh .wt-plugin-runtime/target-plugins`: 4.7G. `peckboard-plugin-sdk/ts/node_modules` about 430 MB (git-ignored). `df -h /`: 42 GB free at the end of the card.
+
+## A2 Review (2026-12-13)
+
+Reviewer re-ran: fmt `--check` and clippy `--all-targets -D warnings` (tool, Rust SDK, manifest, runtime); tests (tool 14, Rust SDK 4, manifest 19, runtime 66, TypeScript SDK 6); an end-to-end `peck-plugin-build` of `fixtures/sdk-ts` into `.scratch/`, `peck-plugin check` and the `load` example on all SDK fixtures (`ok`, `loaded`); `check --repo` refuses the in-tree fixture's `path` dependency as intended.
+
+Fix: the generated TypeScript entry turned a `Promise` returned by an `async handle` into `"{}"` and silently dropped one from an `async init`. Both now fail with `<export> returned a Promise; plugin exports must be synchronous` (porting note for A2b and B cards: drop `async` / `await`, host calls are synchronous). New test in `ts/test/sdk.test.mjs`; `fixtures/sdk-ts.wasm` and `SDK-SOURCE-HASH` rebuilt with `build-sdk-fixtures.sh` (`entry.mjs` is a hashed source).
+
+Notes, not changed: `build-plugin.yml` asks for `contents: write` at job level, so callers must grant it on branch pushes too, not only on tags (the header comment says tags only); manifest `id` and inputs are interpolated into `run:` scripts (caller-controlled, low risk).

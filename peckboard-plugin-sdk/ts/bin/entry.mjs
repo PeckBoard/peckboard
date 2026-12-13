@@ -37,13 +37,22 @@ function errorText(e: any): string {
 
 const p: any = plugin;
 
+// Host calls are synchronous and exports cannot await: a Promise returned by
+// init or handle would otherwise be dropped (or stringified as {}).
+function notAsync(name: string, r: unknown): void {
+  if (r && typeof (r as any).then === "function")
+    throw \`\${name} returned a Promise; plugin exports must be synchronous (host calls are synchronous, drop async/await)\`;
+}
+
 export function init(): void {
   if (typeof p.init !== "function") return;
+  let r: unknown;
   try {
-    p.init();
+    r = p.init();
   } catch (e) {
     throw errorText(e);
   }
+  notAsync("init", r);
 }
 
 export function handle(hook: string, payload: string): string {
@@ -53,9 +62,9 @@ export function handle(hook: string, payload: string): string {
   } catch (e) {
     throw errorText(e);
   }
+  notAsync("handle", r);
   return typeof r === "string" ? r : JSON.stringify(r ?? null);
 }
-
 export function shutdown(): void {
   try {
     if (typeof p.shutdown === "function") p.shutdown();

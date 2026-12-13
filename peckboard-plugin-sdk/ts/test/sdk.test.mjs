@@ -106,3 +106,30 @@ test("generated entry imports exactly the given functions", () => {
   for (const name of ["init", "handle", "shutdown"])
     assert.match(src, new RegExp(`export function ${name}\\(`));
 });
+
+test("generated entry refuses a Promise from handle or init", () => {
+  const src = entrySource([], "./plugin");
+  assert.match(src, /function notAsync\(/);
+  assert.match(src, /notAsync\("init", r\);/);
+  assert.match(src, /notAsync\("handle", r\);/);
+  // Run the generated checks without a TypeScript compiler: strip the
+  // imports and the few type annotations, then evaluate.
+  const js = src
+    .replace(/^import .*$/gm, "")
+    .replace(/^export /gm, "")
+    .replace(/\((\w+): any\)/g, "($1)")
+    .replace(/\(r as any\)/g, "r")
+    .replace(/: (string|unknown|void|any)\b/g, "");
+  const run = new Function("plugin", `${js}\nreturn { init, handle };`);
+  const sync = run({ handle: () => ({ ok: 1 }) });
+  assert.equal(sync.handle("h", "{}"), '{"ok":1}');
+  const asyncPlugin = run({
+    init: async () => {},
+    handle: async () => ({ ok: 1 }),
+  });
+  assert.throws(
+    () => asyncPlugin.handle("h", "{}"),
+    /handle returned a Promise/,
+  );
+  assert.throws(() => asyncPlugin.init(), /init returned a Promise/);
+});
