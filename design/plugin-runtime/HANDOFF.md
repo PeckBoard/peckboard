@@ -656,3 +656,63 @@ Batches (`cargo test --manifest-path .wt-plugin-runtime/Cargo.toml …`; 66 `--t
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 70 GB free.
+
+## A6: Exec Profile, Cancellable Operations, Paths (2026-12-13)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`: `8de19636` (code, tests, experiment; made **with** the pre-commit hook: `cargo test --lib` 1704 passed; the first attempt failed only the known load flake `accounts::gemini_login::tests::rejected_authorization_code_is_terminal_and_retryable`, green on the retry) and this section (`HUSKY=0`, Markdown only).
+
+### What Changed
+
+- **Experiment** `experiments/landlock-net.md`: kernel `7.0.0-44-generic`, Landlock **ABI 8**. Per-ABI table from the kernel documentation and UAPI header (TCP 4, abstract Unix scope 6, `RESOLVE_UNIX` 9, UDP 10).
+- **Landlock backend** (`src/sandbox/linux.rs`): `build_ruleset_ext(rules, Extra { deny_network })` adds, where the ABI has them, TCP bind/connect (4), UDP bind/send (10), abstract-Unix scope (6) and `FS_RESOLVE_UNIX` (9, granted only on `ReadWrite` rules). `build_ruleset` = `Extra::default()`, the exact attribute the agent sandbox always used (agent behaviour unchanged).
+- **Allow-list planner** `policy::plan_allow(roots, denied, children)`: only the roots are reachable; denied paths under a root are carved (ancestors list-only, symlinks no rule); a root inside a denied tree is an explicit exception.
+- **Plugin exec profile** `src/sandbox/plugin_exec.rs`: `ExecProfile`, `plan_rules`, `base_env`, `command(program, profile, extra_env, allow_unsandboxed) -> (tokio Command, Confinement)`. Reads: `SYSTEM_READ_DIRS` (`/usr /bin /sbin /lib* /etc /opt /nix /snap /proc /sys /run/systemd/resolve`), the resolved executable, caller's folder, granted paths, home only with `exec-home-read` (`~/.ssh` and `HOME_DENIED` carved even then unless a path grant names them). Writes: temp dir, caller's folder, granted write paths, `/dev` nodes. Nothing in the data dir except the call's temp dir. Env cleared to `PATH HOME TMPDIR TMP TEMP TERM=dumb` + `LANG LC_ALL LC_CTYPE TZ USER LOGNAME` + `PECKBOARD_PLUGIN_SANDBOX`; `HOME` = temp dir without `exec-home-read`. No Landlock → refused unless `Grant::allow_unsandboxed`; with Landlock the bit is ignored. The agent sandbox mode setting does not apply to plugin programs.
+- **Enforcement API for A7**: `peckboard::sandbox::plugin_exec::enforcement() -> Enforcement { sandbox, platform, abi, parts: [PartStatus { part, enforced, min_abi, description }] }`, `.not_enforced()`, `.not_enforced_for(network_granted)`. Parts: `files`(1), `file-truncate`(3), `tcp`(4), `signals`(6), `abstract-unix-sockets`(6), `path-unix-sockets`(9), `udp`(10).
+- **Host op** `src/plugin/api/plugin_exec.rs::run(ExecCall, input, CancelToken)`, used by `exec` and `exec-any` (`ServerHost::run_program`): temp dir `<data>/plugin-exec/tmp/<plugin>-<call-id>-<n>` (0700, removed after the run and on cancellation); env = declared `exec.env` names from the server env, then user custom vars only with `exec-user-env`, then the request's `env` object (only declared names; others refused); output masked as before; own process group, `kill_on_drop`; the group is `SIGKILL`ed on exit, timeout and cancellation (drop guard). Reply adds `sandbox` and `not_enforced`. A caller context is no longer required (no folder → cwd is the temp dir). Core `exec_impl` / `prepare_exec` (MCP tools, background tasks) untouched.
+- **HTTP**: `http::http_request_plugin(input, cx.http, cx.http_permit, cancel)` async; connects only to the guard's `Target` (`resolve_to_addrs`), uses the checked URL, redirects returned verbatim (a follow-up request goes through the guard again), every kept body chunk reserved on the `HttpPermit`, aborted on cancellation. `http_request_impl` (providers) unchanged.
+- **SSH**: async `probe_op` / `exec_op` / `read_file_op` / `write_file_op(db, data_dir, keys, input, Option<CancelToken>)` run on the SSH pool runtime; on cancellation exec closes its channel, SFTP drops its session (`ChannelStream` closes the channel on drop), the caller returns at once. The sync `*_impl` wrappers are `#[cfg(test)]` now. Large op futures are boxed (an unboxed version overflowed a 2 MiB test thread stack in debug).
+- **Paths** `src/plugin/api/paths.rs`: `read-path {path, encoding?}`, `write-path {path, content|content_base64, append?, create_dirs?}`, `list-path {path, recursive?}`; uses the guard-resolved path re-resolved inside its granted prefix with `fs_jail` (`resolve_read` / `resolve_write` / `check_relative` + canonical re-check), writes with `O_NOFOLLOW`. `ServerHost` resolves the grant's prefixes once (`paths::resolve_grants`).
+- `ServerHost::new` takes the manifest's `exec.env` (manager reads it with `read_manifest`).
+- **sshd fixture** (`ssh::test_support`): stdio null, own process group, `LoginGraceTime 10`, and on drop every process whose command line names the fixture's config is killed (sshd's per-connection children `setsid()` and outlived the listener, holding the test runner's pipe; the coordinator saw a batch hang on one).
+
+### Enforcement on This Box (ABI 8)
+
+| Part                         | Enforced | Needs ABI |
+| ---------------------------- | -------- | --------- |
+| files (reads/writes limited) | yes      | 1         |
+| file-truncate                | yes      | 3         |
+| tcp                          | yes      | 4         |
+| signals                      | yes      | 6         |
+| abstract-unix-sockets        | yes      | 6         |
+| path-unix-sockets            | **no**   | 9         |
+| udp                          | **no**   | 10        |
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib            # 1704 passed
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_exec_profile -- --nocapture   # 7 passed (UDP, path-Unix skipped with notice)
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_exec_profile --test plugin_grants --test plugin_http_routes --test plugins_endpoint --test mcp_worker_role_gate --test session_control_plugin --test terminal_resolver_plugin --test plugin_concurrency_and_schedules   # ok
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test admin_gated_routes --test mock_provider --test ollama_provider --test openai_compat_provider --test ollama_interrupt_respawn --test settings_providers --test remote_agent_echo --test folder_isolation   # ok
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --bins --tests --no-deps   # lib 98, lib test 116, custom_workflows_routes 9, settings_providers 1: same as A5d, none in A6 files
+pgrep -af 'sshd -D -f /tmp/.tmp'   # must print nothing after the SSH tests (it did not)
+```
+
+New tests: `tests/plugin_exec_profile.rs` (`without_exec_network_a_program_cannot_reach_the_network`, `with_exec_network_the_same_probe_connects`, `a_program_reads_and_writes_only_inside_its_scope` (incl. `~/.ssh`, data dir, `/tmp` elsewhere, temp dir removed, cwd = folder), `user_environment_needs_exec_user_env`, `a_program_is_gone_within_two_seconds_of_the_call_deadline` (shell and its background child), `an_http_request_to_a_slow_server_is_aborted_at_the_deadline`, `path_functions_deny_outside_the_prefix`); lib: `sandbox::plugin_exec::tests::*` (3), `sandbox::policy::tests::allow_list_grants_only_its_roots_and_carves_denied_paths`, `plugin::api::paths::tests::*` (2), `plugin::ssh::tests::a_cancelled_operation_returns_without_waiting_for_the_connection`. Grants in the integration tests via `PluginManager::grant`. The socket probes need `python3` (skipped with a notice without it).
+
+### Facts the Next Cards Need
+
+- **A7**: show `enforcement().not_enforced_for(grant.has(ExecNetwork))` as "not enforced on this system" when the plugin requests `exec` / `exec.any`; `enforcement().sandbox == false` means programs are refused unless the operator sets `allow_unsandboxed`. Invocation context keys are camelCase (`folderId`, `sessionId`, `projectId`).
+- Write-only path grants are given read access too inside the exec profile (Landlock writes need opens); the host `read-path` still refuses them.
+- `prepare_exec`'s `authority_root` is now only ever `None` (core callers); left as is.
+
+### Not Done in A6
+
+- No seccomp fallback for UDP / path-named Unix sockets on ABI < 10 / 9 (reported as not enforced instead, as the plan says).
+- The "refused without sandbox" branch is not exercised by a test on this box (Landlock present); it is a plain branch in `sandbox::plugin_exec::command`.
+- Toolchains living under `$HOME` (`~/.cargo/bin/cargo`, nvm `node`) need `exec-home-read` or a path grant: only the resolved executable file itself is readable.
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 63 GB free.
