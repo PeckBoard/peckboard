@@ -1,0 +1,12 @@
+{
+  "id": "sdk-ts-fixture",
+  "name": "SDK TypeScript Fixture",
+  "version": "0.1.0",
+  "description": "Runtime test guest built with the TypeScript plugin SDK",
+  "concurrency": 2,
+  "memory_mib": 128,
+  "capabilities": ["store", "http"],
+  "hooks": ["mcp.tool.invoke"],
+  "network": { "hosts": ["api.example.com"] },
+  "mcp_tools": [{ "name": "op", "description": "Run a test operation" }]
+}

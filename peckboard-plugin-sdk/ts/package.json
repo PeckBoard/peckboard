@@ -1,0 +1,35 @@
+{
+  "name": "peckboard-plugin-sdk",
+  "version": "1.0.0-rc.1",
+  "description": "Peckboard plugin SDK for TypeScript: host-call helpers, verdicts and a build script producing a WebAssembly component for peckboard:plugin@1.0.0",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "bin": {
+    "peck-plugin-build": "./bin/build.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "types/",
+    "wit/"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "prepack": "node scripts/prepack.mjs",
+    "test": "node --test test/*.test.mjs",
+    "types": "jco guest-types ../wit --world-name plugin -o types"
+  },
+  "dependencies": {
+    "@bytecodealliance/jco": "1.43.0"
+  }
+}

@@ -50,9 +50,10 @@ pub struct MockHost {
     /// Tokens of every parked host call.
     pub tokens: Mutex<Vec<CancelToken>>,
     pub settings: Mutex<HashMap<String, String>>,
+    /// `store-put` / `store-get` keep values here, keyed by `key`.
+    pub store: Mutex<HashMap<String, serde_json::Value>>,
     pub release: Notify,
 }
-
 impl MockHost {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -116,6 +117,29 @@ impl HostApi for MockHost {
                 Ok(format!("{{\"import\":\"{}\"}}", cx.import))
             }
         })
+    }
+    fn store_put<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
+        self.calls.lock().unwrap().push((cx.import, input.clone()));
+        let r = serde_json::from_str::<serde_json::Value>(&input)
+            .map_err(|e| e.to_string())
+            .map(|v| {
+                let key = v["key"].as_str().unwrap_or_default().to_string();
+                self.store.lock().unwrap().insert(key, v["value"].clone());
+                r#"{"ok":true}"#.to_string()
+            });
+        Box::pin(async move { r })
+    }
+
+    fn store_get<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
+        self.calls.lock().unwrap().push((cx.import, input.clone()));
+        let r = serde_json::from_str::<serde_json::Value>(&input)
+            .map_err(|e| e.to_string())
+            .map(|v| {
+                let key = v["key"].as_str().unwrap_or_default();
+                let value = self.store.lock().unwrap().get(key).cloned();
+                serde_json::json!({ "value": value }).to_string()
+            });
+        Box::pin(async move { r })
     }
 
     fn caller_scope<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {

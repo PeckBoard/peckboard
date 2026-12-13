@@ -1,0 +1,164 @@
+#!/usr/bin/env node
+// peck-plugin-build: build a TypeScript / JavaScript Peckboard plugin into a
+// packed WebAssembly component.
+//
+//   peck-plugin-build [--entry src/index.ts] [--manifest manifest.json]
+//                     [--out dist/<id>.wasm] [--peck-plugin <path>] [--keep]
+//
+// Steps (all inside `<project>/.peck-build/`, removed afterwards unless
+// `--keep`):
+//   1. `peck-plugin wit <manifest> -o .peck-build/wit`: the contract world
+//      narrowed to the manifest's capabilities, plus `imports.json`.
+//   2. Generate `.peck-build/entry.ts`: imports exactly those contract
+//      functions, registers them for `hostCall`, and exports `init`,
+//      `handle`, `shutdown` around the plugin's entry module.
+//   3. `jco componentize` (StarlingMonkey, the toolchain chosen in the
+//      `ts-toolchain` experiment) with WASI HTTP disabled.
+//   4. `peck-plugin pack` (embeds the manifest, runs every static check).
+//
+// `peck-plugin` is taken from `--peck-plugin`, then `$PECK_PLUGIN`, then
+// `PATH`. Install it with
+// `cargo install --git https://github.com/PeckBoard/peckboard --tag <sdk tag> peckboard-plugin-tool`.
+
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+import { entrySource } from "./entry.mjs";
+
+const require = createRequire(import.meta.url);
+
+function usage(msg) {
+  if (msg) console.error(`peck-plugin-build: ${msg}`);
+  console.error(
+    "usage: peck-plugin-build [--entry src/index.ts] [--manifest manifest.json] [--out dist/<id>.wasm] [--peck-plugin <path>] [--keep]",
+  );
+  process.exit(2);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    entry: "src/index.ts",
+    manifest: "manifest.json",
+    out: null,
+    peckPlugin: null,
+    keep: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => {
+      if (i + 1 >= argv.length) usage(`${a} needs a value`);
+      return argv[++i];
+    };
+    if (a === "--entry") opts.entry = next();
+    else if (a === "--manifest") opts.manifest = next();
+    else if (a === "--out" || a === "-o") opts.out = next();
+    else if (a === "--peck-plugin") opts.peckPlugin = next();
+    else if (a === "--keep") opts.keep = true;
+    else if (a === "--help" || a === "-h") usage();
+    else usage(`unknown argument '${a}'`);
+  }
+  return opts;
+}
+
+function run(cmd, args, what) {
+  const r = spawnSync(cmd, args, { stdio: "inherit" });
+  if (r.error) {
+    console.error(`peck-plugin-build: ${what}: ${r.error.message}`);
+    process.exit(1);
+  }
+  if (r.status !== 0) {
+    console.error(`peck-plugin-build: ${what} failed (exit ${r.status})`);
+    process.exit(1);
+  }
+}
+
+function jcoBin() {
+  // jco's `exports` hide `package.json`; find the package root from its main
+  // entry instead.
+  let dir = path.dirname(require.resolve("@bytecodealliance/jco"));
+  for (;;) {
+    const pkgPath = path.join(dir, "package.json");
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      if (pkg.name === "@bytecodealliance/jco") {
+        const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin.jco;
+        return path.join(dir, bin);
+      }
+    }
+    const up = path.dirname(dir);
+    if (up === dir) throw new Error("@bytecodealliance/jco not found");
+    dir = up;
+  }
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const root = process.cwd();
+  const manifestPath = path.resolve(root, opts.manifest);
+  const entryPath = path.resolve(root, opts.entry);
+  if (!existsSync(manifestPath)) usage(`${opts.manifest} not found`);
+  if (!existsSync(entryPath)) usage(`${opts.entry} not found`);
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const out = path.resolve(
+    root,
+    opts.out ?? path.join("dist", `${manifest.id}.wasm`),
+  );
+  const peckPlugin =
+    opts.peckPlugin ?? process.env.PECK_PLUGIN ?? "peck-plugin";
+
+  const work = path.join(root, ".peck-build");
+  rmSync(work, { recursive: true, force: true });
+  mkdirSync(work, { recursive: true });
+  mkdirSync(path.dirname(out), { recursive: true });
+
+  const witDir = path.join(work, "wit");
+  run(peckPlugin, ["wit", manifestPath, "-o", witDir], "peck-plugin wit");
+  const imports = JSON.parse(
+    readFileSync(path.join(witDir, "imports.json"), "utf8"),
+  );
+
+  let rel = path.relative(work, entryPath).split(path.sep).join("/");
+  if (!rel.startsWith(".")) rel = `./${rel}`;
+  const entry = path.join(work, "entry.ts");
+  writeFileSync(entry, entrySource(imports, rel));
+
+  const component = path.join(work, "component.wasm");
+  run(
+    process.execPath,
+    [
+      jcoBin(),
+      "componentize",
+      entry,
+      "--wit",
+      witDir,
+      "--world-name",
+      "plugin",
+      "-o",
+      component,
+      "--bundle-config",
+      fileURLToPath(new URL("./rolldown.config.mjs", import.meta.url)),
+      "--disable",
+      "http",
+      "fetch-event",
+    ],
+    "jco componentize",
+  );
+  run(
+    peckPlugin,
+    ["pack", component, manifestPath, "-o", out],
+    "peck-plugin pack",
+  );
+  if (!opts.keep) rmSync(work, { recursive: true, force: true });
+}
+
+main();

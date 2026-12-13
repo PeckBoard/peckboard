@@ -1,8 +1,8 @@
 name: Plugin Runtime Tests
 
-# The plugin runtime crate and the manifest crate on the three desktop
-# platforms. Needs nothing outside the repository: the test guest is the
-# committed fixtures/echo.wasm.
+# The plugin runtime crate, the manifest crate, the peck-plugin tool and the
+# SDKs on the three desktop platforms. Needs nothing outside the
+# repository: the test guests are the committed fixtures/*.wasm.
 on:
   push:
     branches: [feat/plugin-runtime]
@@ -35,12 +35,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97"
-
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           workspaces: |
             peckboard-plugin-runtime
             peckboard-plugin-sdk/manifest
+            peckboard-plugin-sdk/tool
+            peckboard-plugin-sdk/rust
 
       - name: Manifest crate tests
         run: cargo test --manifest-path peckboard-plugin-sdk/manifest/Cargo.toml
@@ -48,5 +49,18 @@ jobs:
       - name: Runtime crate tests
         run: cargo test --manifest-path peckboard-plugin-runtime/Cargo.toml
 
-      - name: Load example
-        run: cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- peckboard-plugin-runtime/fixtures/echo.wasm
+      - name: Tool tests
+        run: cargo test --manifest-path peckboard-plugin-sdk/tool/Cargo.toml
+
+      - name: Rust SDK tests
+        run: cargo test --manifest-path peckboard-plugin-sdk/rust/Cargo.toml
+
+      - name: TypeScript SDK tests
+        run: node --test peckboard-plugin-sdk/ts/test/sdk.test.mjs
+
+      - name: Load examples
+        shell: bash
+        run: |
+          for f in echo sdk-rust sdk-ts; do
+            cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- "peckboard-plugin-runtime/fixtures/$f.wasm"
+          done

@@ -34,6 +34,14 @@ wasmtime-wasi-io = { version = "=51.0.1", default-features = false }
 [dev-dependencies]
 tempfile = "3"
 wat = "1.263"
+# The SDK fixture tests compile a 12 MB JavaScript component; an unoptimised
+# Cranelift makes that take tens of seconds per engine in a debug test build.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+
 
 # Not part of the server workspace.
 [workspace]

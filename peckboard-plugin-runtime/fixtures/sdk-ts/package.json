@@ -1,0 +1,13 @@
+{
+  "name": "sdk-ts-fixture",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runtime test guest built with the TypeScript plugin SDK (committed as fixtures/sdk-ts.wasm)",
+  "type": "module",
+  "scripts": {
+    "build": "peck-plugin-build --out ../sdk-ts.wasm"
+  },
+  "dependencies": {
+    "peckboard-plugin-sdk": "file:../../../peckboard-plugin-sdk/ts"
+  }
+}

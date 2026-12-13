@@ -1,0 +1,24 @@
+[package]
+name = "sdk-rust-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Test guest built with the Rust plugin SDK (wasm32-wasip2, committed as fixtures/sdk-rust.wasm)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# A fixture inside the SDK's own repository; plugin repositories use the git tag.
+peckboard-plugin-sdk = { path = "../../../peckboard-plugin-sdk/rust" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+# Not part of any workspace.
+[workspace]

@@ -1,0 +1,3 @@
+# Copied from ../wit by `npm pack` (scripts/prepack.mjs).
+/wit/
+*.tgz

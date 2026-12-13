@@ -1,0 +1,12 @@
+{
+  "id": "sdk-rust-fixture",
+  "name": "SDK Rust Fixture",
+  "version": "0.1.0",
+  "description": "Runtime test guest built with the Rust plugin SDK",
+  "concurrency": 2,
+  "memory_mib": 32,
+  "capabilities": ["store", "http"],
+  "hooks": ["mcp.tool.invoke"],
+  "network": { "hosts": ["api.example.com"] },
+  "mcp_tools": [{ "name": "op", "description": "Run a test operation" }]
+}
