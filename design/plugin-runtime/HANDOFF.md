@@ -194,3 +194,46 @@ The whole sequence is `.wt-plugin-runtime/.scratch/a2c/verify.sh` (not committed
 ### Disk
 
 `du -sh .wt-plugin-runtime/target`: does not exist (no server build in A2c). `du -sh .wt-plugin-runtime/target-plugins`: 6.5G. `.scratch/a2c` 223 MB (probe copies, git-ignored). `df -h /`: 34 GB free at the end of the card.
+
+## A2d: Per-Instance Randomness and Real Globals for QuickJS (2026-12-13)
+
+Branch `feat/plugin-runtime`, not pushed, no tag. Commit `bc1f4ad8` (code, fixtures, README, `experiments/ts-toolchain.md` "A2d" section) and the next commit (this section). Fixes the "important" and the two "low" defects of `experiments/a2c-review.md`.
+
+- **No contract change.** Entropy comes from `wasi:random/random`, already in `LINKABLE_WASI`; WIT, manifest crate and runtime are unchanged. `peck-plugin wit` (tool `src/wit.rs`: `WASI_RANDOM_IMPORT`, `WASI_RANDOM_PACKAGE`) adds `import wasi:random/random@0.2.12;` to the narrowed world and writes `deps/wasi-random/package.wit`. Both JS engines already import `@0.2.12`, so each component keeps one such import. `peck-plugin-build` reads the import name from the generated world and stops if an older `peck-plugin` did not write it (tool and npm package must come from the same SDK tag).
+- **QuickJS prelude** (`PRELUDE_BACKENDS` in `ts/bin/backends.mjs`; `preludeSource` in `ts/bin/entry.mjs`; `ts/src/globals.js`): imported first by the generated entry, so the globals exist before plugin modules are evaluated. Real globals `console`, `URL`, `URLSearchParams`, `crypto.getRandomValues`, `crypto.randomUUID` (v4). The generated `setup` calls `live()` before the plugin's `setup`: `Math.random` becomes xoshiro128\*\* seeded from 16 host bytes. Before `live()` (build-time snapshot) `crypto.*` throws; `Math.random` is the engine's. The bundle-time inject stays (else jco imports `jco:node/console`).
+- **StarlingMonkey**: verified per-instance `Math.random` / `crypto` and native globals; no prelude.
+- **Rust**: `getrandom` 0.4 (imports `wasi:random/random@0.2.9`) and `std` `RandomState` differ per instance; fixture op `random`; README says to use `getrandom`. No Rust SDK change.
+- **Cost, owner decision offered**: always-global `URL` / `URLSearchParams` grow the QuickJS fixture 1,578,815 B → 5,663,979 B, new instance 0.76 → 3.09 ms median, idle instance 0.46 → 1.67 MiB (release, load average 10-17). Without those two globals (scratch variant) it is 1,632,944 B / 1.61 ms / 0.47 MiB; randomness alone costs about 50 KB. Still far inside 15 MB / 50 ms. Reverting to demand-driven `URL` / `URLSearchParams` means removing two `define` lines plus imports in `globals.js` and the fixture's `globalThis.URL` assertions. Table in `ts-toolchain.md`.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml    # 19
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/rust/Cargo.toml        # 4 (+1 doctest, 1 ignored)
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml        # 9 unit + 6 CLI
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml         # 76: lib 11, capabilities 13, fixture_hash 2, limits 10, load 10, schedules 4, sdk_fixtures 20, timing 6
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test                                # 16
+# fmt --check (tool, rust, manifest, runtime, echo and sdk-rust fixtures) and clippy --all-targets -D warnings (tool, rust, manifest, runtime); clippy --target wasm32-wasip2 (rust SDK, sdk-rust fixture): clean
+$CARGO_TARGET_DIR/debug/peck-plugin check .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/{echo,sdk-rust,sdk-ts,sdk-ts-quickjs}.wasm   # ok (all four)
+cargo run --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load -- <fixture>                                # loaded (all four)
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm pack --dry-run                      # 33 files incl. wit/plugin.wit, src/globals.js
+sh .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/build-sdk-fixtures.sh            # after changing hashed sources (now incl. ts/src/globals.js)
+```
+
+Whole sequence: `.wt-plugin-runtime/.scratch/a2d/verify.sh`; size variant: `.scratch/a2d/variant.sh` (both not committed). New tests: `{rust,ts,ts_quickjs}_fresh_instances_get_distinct_randomness`, `ts{,_quickjs}_globals_through_global_this`, `uuid_v4_format_check` (runtime); `world_imports_linkable_wasi_random` (tool unit), `wit_narrows_the_contract` extended (tool CLI); 6 Node tests for `globals.js` / prelude.
+
+### Facts the Next Cards Need
+
+- Porting (A2b, B): plugins may use `crypto.randomUUID()` / `crypto.getRandomValues` on both backends; experts and pre-hatcher need no backend switch any more; `Math.random` IDs (pr-review, release-testing, storyboarding) and print-farm's `cnonce` differ per instance now (`randomUUID` is still the better choice). No randomness at module top level (QuickJS throws for `crypto`, StarlingMonkey fails the build).
+- Every plugin commits its `package-lock.json` (jco depends on `componentize-qjs` / `componentize-js` with caret ranges); `build-plugin.yml` uses `npm ci`. In the SDK README; the PORTING-GUIDE (A2b) should repeat it.
+- Coordinator: re-run `npm pack` for the SDK tarball (new `src/globals.js`); the tool binary and the npm package of one tag go together.
+
+### Not Done in A2d
+
+- macOS / Windows results of `plugin-runtime-test.yml` with the rebuilt fixtures: coordinator pushes and records them.
+- The `URL` / `URLSearchParams` size trade-off above is left for the owner.
+
+### Disk
+
+`du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 6.5G. `.scratch/a2d` about 4 MB. `df -h /`: 57 GB free at the end of the card.
