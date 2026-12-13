@@ -42,6 +42,10 @@
 //   and optionally:
 //     expect  deep subset of the actual JSON (see Matchers)
 //     save    {NAME: "dotted.path"}: keep a value of the actual as ${NAME}
+//     until   on `mcp` / `http` steps: {timeout_ms = 10000} (or `true`):
+//             repeat the call every 250 ms until `expect` matches or the
+//             time is up, for state that settles asynchronously (an agent
+//             run the plugin started, for example)
 //
 // Matchers: objects match key by key (extra actual keys are fine), arrays
 // element by element by position, {"$contains": m} = some element matches m,
@@ -591,28 +595,39 @@ class Harness {
     let actual;
     let problems = [];
     try {
-      if (step.mcp) {
-        const { result, error } = await this.mcp(step.mcp);
-        if (step.expect_error) {
-          if (!error) {
-            problems.push("expected an MCP error, got a result");
-            actual = result;
-          } else actual = error;
-        } else if (error) {
-          problems.push("unexpected MCP error");
-          actual = error;
-        } else actual = result;
-        if (!problems.length && step.expect) {
-          problems = mismatches(step.expect, actual);
+      if (step.mcp || step.http) {
+        const until = step.until
+          ? { timeout_ms: 10000, ...(step.until === true ? {} : step.until) }
+          : null;
+        const deadline = until ? Date.now() + until.timeout_ms : 0;
+        for (;;) {
+          problems = [];
+          if (step.mcp) {
+            const { result, error } = await this.mcp(step.mcp);
+            if (step.expect_error) {
+              if (!error) {
+                problems.push("expected an MCP error, got a result");
+                actual = result;
+              } else actual = error;
+            } else if (error) {
+              problems.push("unexpected MCP error");
+              actual = error;
+            } else actual = result;
+            if (!problems.length && step.expect) {
+              problems = mismatches(step.expect, actual);
+            }
+          } else {
+            const h = step.http;
+            actual = await this.request(h.method ?? "GET", h.path, {
+              body: h.body,
+              auth: h.auth !== false,
+              headers: h.headers,
+            });
+            if (step.expect) problems = mismatches(step.expect, actual);
+          }
+          if (!until || !problems.length || Date.now() >= deadline) break;
+          await sleep(250);
         }
-      } else if (step.http) {
-        const h = step.http;
-        actual = await this.request(h.method ?? "GET", h.path, {
-          body: h.body,
-          auth: h.auth !== false,
-          headers: h.headers,
-        });
-        if (step.expect) problems = mismatches(step.expect, actual);
       } else if (step.audit || step.sink || step.fixture) {
         const spec = step.audit ?? step.sink ?? step.fixture;
         const timeout = spec.timeout_ms ?? (step.audit ? 5000 : 10000);

@@ -1,0 +1,220 @@
+{
+  "description": "project-planner (B3): the page and its bundled mermaid route with core CSP; the tools listed; a git repo (.git/HEAD written through core's write_file) found by the repo list (files-read, store, user-authority); the model picker (models); an interview started on mock:mcp (sessions-write: create_session + dispatch_capture), whose kickoff carries the user's topic with an mcp block, so the mock planner session calls project_planner_ask (mcp.tool.invoke from the plugin-created session) and the slide appears (sessions-read: the event tail); the agent tool refused to any other session; the answer carries an mcp block, so the record run calls project_planner_write_definition (files-write) and the next poll dispatches the ask turn with clear_first (sessions-control). Then the operator drops `models`: the model picker read is DENIED and audited.",
+  "component": "peck-plugins/project-planner/dist/project-planner.wasm",
+  "plugin": "project-planner",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/project-planner",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>Project Planner</title>" }
+      }
+    },
+    {
+      "name": "bundled mermaid served same-origin",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/project-planner/mermaid.js",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": { "content-type": { "$regex": "javascript" } },
+        "body": { "$regex": "mermaid" }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": { "method": "tools/list" },
+      "expect": { "tools": { "$contains": { "name": "project_planner_ask" } } }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "setup: make the folder a git repo (core write_file)",
+      "mcp": {
+        "tool": "write_file",
+        "arguments": {
+          "path": ".git/HEAD",
+          "content": "ref: refs/heads/main\n"
+        }
+      }
+    },
+    {
+      "name": "repos (files-read, store, user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/project-planner/repos",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "repos": [{ "path": ".", "branch": "main", "status": "idle" }]
+        }
+      }
+    },
+    {
+      "name": "state with the model picker (models)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/project-planner/state?repo=.",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "status": "idle", "models": { "$exists": true } }
+      }
+    },
+    {
+      "name": "start on mock:mcp (sessions-write: create_session, dispatch_capture)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/project-planner/start",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "body": {
+          "repo": ".",
+          "model": "mock:mcp",
+          "topic": "```mcp\n{\"tool\":\"project_planner_ask\",\"args\":{\"questions\":[{\"topic\":\"Purpose\",\"section\":\"overview\",\"kind\":\"fill\",\"question\":\"It is for ___\",\"why\":\"Scope.\"}]}}\n```"
+        }
+      },
+      "expect": { "status": 200, "body": { "ok": true } }
+    },
+    {
+      "name": "the plugin-created planner session called project_planner_ask: slide shown (sessions-read)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/project-planner/state?repo=.",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "until": { "timeout_ms": 20000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": "waiting",
+          "slide": { "question": "It is for ___", "topic": "Purpose" }
+        }
+      }
+    },
+    {
+      "name": "agent tool refused to a session that is not the interview's",
+      "mcp": { "tool": "project_planner_queue", "arguments": { "add": ["x"] } },
+      "expect": {
+        "json": {
+          "error": {
+            "$regex": "reserved for the Project Planner interview session"
+          }
+        }
+      }
+    },
+    {
+      "name": "answer: the record run calls project_planner_write_definition (files-write)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/project-planner/answer",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "body": {
+          "repo": ".",
+          "answer": "```mcp\n{\"tool\":\"project_planner_write_definition\",\"args\":{\"section\":\"overview\",\"markdown\":\"# Smoke\\n\\n## Purpose\\n\\nIt is for smoke tests.\",\"note\":\"purpose recorded\"}}\n```"
+        }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "definition written; the next ask turn went out with clear_first (sessions-control) and ran",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/project-planner/state?repo=.",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "answered": 1,
+          "last_note": "purpose recorded",
+          "definition_exists": true,
+          "definition_files": [
+            {
+              "path": "PROJECT_DEFINITION.md",
+              "exists": true,
+              "content": { "$regex": "It is for smoke tests" }
+            }
+          ],
+          "status": "failed",
+          "error": { "$regex": "without showing a slide" }
+        }
+      }
+    },
+    {
+      "name": "reset the interview",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/project-planner/reset",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "body": { "repo": "." }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "operator drops models",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/project-planner/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "files-read",
+              "files-write",
+              "sessions-read",
+              "sessions-write",
+              "sessions-control",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "model picker DENIED without models",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/project-planner/state?repo=.",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "models" }
+        }
+      }
+    }
+  ]
+}
