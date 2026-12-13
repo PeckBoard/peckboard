@@ -12,7 +12,8 @@
 //! - **Temp directory** private to the call (`<data>/plugin-exec/tmp/…`,
 //!   created and removed by the caller), set as `TMPDIR` / `TMP` / `TEMP`.
 //! - **Writes** only to that directory, the caller's folder and granted
-//!   write paths (plus existing device nodes under `/dev`).
+//!   write paths (plus the harmless device nodes [`DEVICE_NODES`]; not the
+//!   rest of `/dev`: `/dev/shm`, the user's terminals, sound and video).
 //! - **Reads** only from system locations ([`SYSTEM_READ_DIRS`]), the
 //!   program's own executable, the caller's folder and granted paths; the
 //!   whole home directory only with `exec-home-read` (and even then not
@@ -21,11 +22,12 @@
 //! - **Network** without `exec-network`: TCP (Landlock ABI 4), UDP
 //!   (ABI 10), path-named Unix sockets outside the writable locations
 //!   (ABI 9) and abstract Unix sockets created outside the domain (ABI 6)
-//!   are denied. Where the ABI lacks UDP or path-named Unix sockets
-//!   (< 10), a seccomp socket filter ([`super::seccomp`], Linux) is added
-//!   as well: `socket(2)` fails with `EACCES` for every address family
-//!   (`socketpair(2)` still works), which covers all four parts. With
-//!   `exec-network` no socket filter is installed.
+//!   are denied. A seccomp socket filter ([`super::seccomp`], Linux) is
+//!   added at every ABI: `socket(2)` fails with `EACCES` for every address
+//!   family (`socketpair(2)` still works), which covers all four parts and
+//!   what Landlock never covers (SCTP / MPTCP, ICMP "ping" sockets,
+//!   `AF_VSOCK`, `AF_BLUETOOTH`, `AF_TIPC`, …). With `exec-network` no
+//!   socket filter is installed.
 //! - **Signals** to processes outside the domain refused (ABI 6).
 //!
 //! Each [`Part`] needs a Landlock ABI or the socket filter; [`enforcement`]
@@ -47,6 +49,18 @@ use super::policy::{self, Access, Rule};
 /// Env var set on every plugin program naming its confinement
 /// (`landlock` or `unsandboxed`).
 pub const SANDBOX_ENV: &str = "PECKBOARD_PLUGIN_SANDBOX";
+
+/// The device nodes a program may open (read, write, truncate): only these,
+/// not the `/dev` tree, which holds other processes' shared memory
+/// (`/dev/shm`), the user's terminals (`/dev/pts/*`, `/dev/tty`) and, on a
+/// desktop seat, the microphone and camera.
+pub const DEVICE_NODES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
 
 /// Read-only system locations of the profile.
 pub const SYSTEM_READ_DIRS: &[&str] = &[
@@ -153,7 +167,7 @@ impl Part {
 pub enum Mechanism {
     /// The Landlock domain (the part's [`Part::min_abi`] is available).
     Landlock,
-    /// The seccomp socket filter (network parts, Linux, Landlock ABI < 10).
+    /// The seccomp socket filter (network parts, Linux, every ABI).
     Seccomp,
 }
 
@@ -224,11 +238,15 @@ pub fn seccomp_available() -> bool {
 }
 
 /// Whether a program without `exec-network` also needs the socket filter:
-/// Landlock at `abi` lacks a network part (UDP needs 10).
-pub fn socket_filter_needed(abi: i32) -> bool {
-    Part::ALL
-        .iter()
-        .any(|p| p.is_network() && abi < p.min_abi())
+/// always. Even at ABI 10 Landlock's network rules cover only TCP and UDP
+/// ports: not SCTP / MPTCP / SMC (kernel Landlock documentation,
+/// "Erratum 1: TCP socket identification"), not ICMP datagram ("ping")
+/// sockets, which unprivileged users may open where
+/// `net.ipv4.ping_group_range` allows (Ubuntu: everyone), and not families
+/// that leave the host without IP (`AF_VSOCK`, `AF_BLUETOOTH`, `AF_TIPC`).
+/// The parameter stays for callers that report per ABI.
+pub fn socket_filter_needed(_abi: i32) -> bool {
+    true
 }
 
 /// [`enforcement`] for a given Landlock ABI and seccomp availability
@@ -306,6 +324,16 @@ fn canon(p: &Path) -> Option<PathBuf> {
 
 /// The profile's Landlock rules for running `executable`.
 pub fn plan_rules(profile: &ExecProfile, executable: Option<&Path>) -> Vec<Rule> {
+    let path_var = base_path();
+    plan_rules_on_path(profile, executable, OsStr::new(&path_var))
+}
+
+/// [`plan_rules`] with the server's `PATH` given (tests).
+pub fn plan_rules_on_path(
+    profile: &ExecProfile,
+    executable: Option<&Path>,
+    path_var: &OsStr,
+) -> Vec<Rule> {
     let home = super::home_dir();
     let mut roots: Vec<(PathBuf, Access)> = SYSTEM_READ_DIRS
         .iter()
@@ -335,7 +363,11 @@ pub fn plan_rules(profile: &ExecProfile, executable: Option<&Path>) -> Vec<Rule>
     if let Some(exe) = executable {
         roots.push((exe.to_path_buf(), Access::ReadOnly));
     }
-    roots.push((PathBuf::from("/dev"), Access::Devices));
+    roots.extend(
+        DEVICE_NODES
+            .iter()
+            .map(|d| (PathBuf::from(d), Access::Devices)),
+    );
 
     // Nothing inside the data dir except the call's temp directory, however
     // a root got there (a folder, a granted path).
@@ -354,17 +386,45 @@ pub fn plan_rules(profile: &ExecProfile, executable: Option<&Path>) -> Vec<Rule>
         denied.extend(super::HOME_DENIED.iter().map(|d| h.join(d)));
         denied.push(h.join(".ssh"));
     }
-    // The server binary is never writable.
-    if let Some(exe) = std::env::current_exe().ok().and_then(|e| canon(&e)) {
-        let under_rw = roots
-            .iter()
-            .any(|(r, a)| *a == Access::ReadWrite && canon(r).is_some_and(|r| exe.starts_with(r)));
-        if under_rw {
-            denied.push(exe.clone());
-            roots.push((exe, Access::ReadOnly));
+    // Never writable: the server binary, and the directories on the
+    // server's `PATH` (a program could otherwise plant `git` or `sh` there,
+    // which the server, an agent or the user's shell then runs outside the
+    // sandbox). Under a writable root they are carved out read-only; a
+    // writable root that is one of them becomes read-only. Nothing inside
+    // the data dir is re-added (the carve of the data dir covers it).
+    let protected = std::env::current_exe()
+        .ok()
+        .into_iter()
+        .chain(std::env::split_paths(path_var).filter(|d| d.is_absolute()))
+        .filter_map(|p| canon(&p))
+        .filter(|p| !data.as_ref().is_some_and(|d| p.starts_with(d)));
+    for p in protected {
+        let mut carve = false;
+        for (r, a) in roots.iter_mut() {
+            if *a != Access::ReadWrite {
+                continue;
+            }
+            match canon(r) {
+                Some(c) if c == p => *a = Access::ReadOnly,
+                Some(c) if p.starts_with(&c) => carve = true,
+                _ => {}
+            }
+        }
+        if carve {
+            denied.push(p.clone());
+            roots.push((p, Access::ReadOnly));
         }
     }
     policy::plan_allow(&roots, &denied, &policy::read_children)
+}
+
+/// The `PATH` programs are resolved on and receive: the server's, or a
+/// default when it has none.
+fn base_path() -> String {
+    std::env::var("PATH")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| DEFAULT_PATH.to_string())
 }
 
 /// Find `program` (a bare name) on `path_var`.
@@ -388,12 +448,7 @@ fn is_executable(p: &Path) -> bool {
 
 /// The base environment for `profile`.
 pub fn base_env(profile: &ExecProfile) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    let path = std::env::var("PATH")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| DEFAULT_PATH.to_string());
-    env.push(("PATH".to_string(), path));
+    let mut env = vec![("PATH".to_string(), base_path())];
     let tmp = profile.tmp_dir.to_string_lossy().into_owned();
     let home = match (profile.home_read, super::home_dir()) {
         (true, Some(h)) => h.to_string_lossy().into_owned(),
@@ -410,6 +465,24 @@ pub fn base_env(profile: &ExecProfile) -> Vec<(String, String)> {
     }
     env.push(("TERM".to_string(), "dumb".to_string()));
     env
+}
+
+/// How a program is confined at Landlock `abi`: Landlock when there is
+/// one, unsandboxed only with the operator's `allow_unsandboxed`, refused
+/// otherwise.
+pub fn confinement_for(abi: i32, allow_unsandboxed: bool) -> Result<Confinement, String> {
+    if abi >= 1 {
+        Ok(Confinement::Landlock)
+    } else if allow_unsandboxed {
+        Ok(Confinement::Unsandboxed)
+    } else {
+        Err(format!(
+            "running programs is refused: this system has no sandbox for plugin programs \
+             ({} without Landlock); the operator can allow this plugin to run programs \
+             unsandboxed (full access)",
+            std::env::consts::OS
+        ))
+    }
 }
 
 /// Build the command for `program` (a bare name, found on the base `PATH`)
@@ -435,26 +508,11 @@ pub fn command(
     // plugin passes: otherwise a plugin granted `exec` for one program
     // could point `PATH` at a directory it writes and run anything under
     // that name.
-    let path_var = base_env(profile)
-        .into_iter()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v)
-        .unwrap_or_default();
+    let path_var = base_path();
     let exe = resolve_program(program, OsStr::new(&path_var))
         .ok_or_else(|| format!("program '{program}' was not found on PATH"))?;
 
-    let confinement = if super::abi() >= 1 {
-        Confinement::Landlock
-    } else if allow_unsandboxed {
-        Confinement::Unsandboxed
-    } else {
-        return Err(format!(
-            "running programs is refused: this system has no sandbox for plugin programs \
-             ({} without Landlock); the operator can allow this plugin to run programs \
-             unsandboxed (full access)",
-            std::env::consts::OS
-        ));
-    };
+    let confinement = confinement_for(super::abi(), allow_unsandboxed)?;
 
     // The one sanctioned constructor for plugin programs: the profile is
     // applied right here.
@@ -475,18 +533,18 @@ pub fn command(
         let fd = super::linux::build_ruleset_ext(&rules, extra)
             .map_err(|e| format!("the plugin program sandbox could not be built: {e}"))?;
         let fd = std::sync::Arc::new(fd);
-        // Without `exec-network`, where Landlock lacks a network part: the
-        // socket filter (none where seccomp is unavailable; `enforcement`
-        // then reports those parts as not enforced).
+        // Without `exec-network`: the socket filter, at every Landlock ABI
+        // (none where seccomp is unavailable; `enforcement` then reports
+        // the network parts Landlock lacks as not enforced).
         let socket_filter = if !profile.network && socket_filter_needed(super::abi()) {
             super::seccomp::SocketFilter::get()
         } else {
             None
         };
         // SAFETY: the closure only makes async-signal-safe syscalls (prctl,
-        // landlock_restrict_self, seccomp); the fd stays open because the
-        // Arc lives in the closure, which the Command owns until spawn; the
-        // filter program is a static.
+        // landlock_restrict_self, seccomp, close_range / fcntl); the fd
+        // stays open because the Arc lives in the closure, which the Command
+        // owns until spawn; the filter program is a static.
         unsafe {
             cmd.pre_exec(move || {
                 use std::os::fd::AsRawFd;
@@ -495,11 +553,49 @@ pub fn command(
                 if let Some(filter) = socket_filter {
                     filter.install()?;
                 }
-                Ok(())
+                cloexec_from_3()
             });
         }
     }
     Ok((tokio::process::Command::from(cmd), confinement))
+}
+
+/// Mark every descriptor from 3 up close-on-exec, in the forked child. A
+/// descriptor the server inherited or opened without `O_CLOEXEC` (a file
+/// outside the sandbox, a socket) would otherwise pass to the program, and
+/// Landlock and the socket filter only check new opens and new sockets.
+/// `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11); on older kernels
+/// `fcntl` over the descriptor table. Stdio (0–2) is already in place;
+/// `std`'s exec-error pipe is close-on-exec already. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn cloexec_from_3() -> std::io::Result<()> {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    // SAFETY: plain syscall between fork and exec.
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) };
+    if rc == 0 {
+        return Ok(());
+    }
+    // SAFETY: zeroed rlimit is a valid out-param; plain syscalls.
+    let max = unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            lim.rlim_cur.min(1 << 20) as i32
+        } else {
+            1024
+        }
+    };
+    for fd in 3..max {
+        // SAFETY: fcntl on a possibly closed fd only fails with EBADF.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
+            continue;
+        }
+        // SAFETY: as above, on an open fd.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -551,15 +647,17 @@ mod tests {
             "{:?}",
             old.parts
         );
-        // ABI 10 covers the network: no filter.
+        // ABI 10 has UDP but still not SCTP, ICMP or other families: the
+        // filter stays (sandbox review).
         let new = enforcement_for(10, true);
-        assert!(!new.socket_filter);
-        assert_eq!(mechanisms(&new, Part::Udp), vec![Landlock]);
+        assert!(new.socket_filter);
+        assert_eq!(mechanisms(&new, Part::Udp), vec![Landlock, Seccomp]);
+        assert!(new.not_enforced().is_empty());
         // No Landlock: no sandbox, the filter does not count.
         let none = enforcement_for(0, true);
         assert!(!none.socket_filter);
         assert_eq!(none.not_enforced().len(), Part::ALL.len());
-        assert!(socket_filter_needed(9) && !socket_filter_needed(10));
+        assert!(socket_filter_needed(9) && socket_filter_needed(10));
     }
 
     /// Step 4 of A6b: on a Linux box with Landlock and seccomp (the build
@@ -688,5 +786,67 @@ mod tests {
             .err()
             .expect("a program only on the plugin's PATH is not found");
         assert!(err.contains("not found"), "{err}");
+    }
+
+    /// Sandbox review: a directory on the server's `PATH` is never writable
+    /// for a program, even inside the caller's folder (a planted `git` would
+    /// run unsandboxed in the server or an agent), and a folder that is
+    /// itself on `PATH` is read-only.
+    #[test]
+    fn directories_on_the_server_path_are_never_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let folder = root.join("project");
+        let bin = folder.join("bin");
+        let src = folder.join("src");
+        let call = root.join("call");
+        for d in [&bin, &src, &call] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let profile = ExecProfile {
+            data_dir: root.join("data"),
+            tmp_dir: call.clone(),
+            folder: Some(folder.clone()),
+            ..Default::default()
+        };
+        let path_var = std::env::join_paths([Path::new("/usr/bin"), &bin]).unwrap();
+        let rules = plan_rules_on_path(&profile, None, &path_var);
+        let of = |p: &Path| {
+            rules
+                .iter()
+                .filter(|r| r.path == p)
+                .map(|r| r.access)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(&bin), vec![Access::ReadOnly], "{rules:?}");
+        assert_eq!(of(&src), vec![Access::ReadWrite], "{rules:?}");
+        assert_eq!(of(&folder), vec![Access::ListOnly], "{rules:?}");
+        assert_eq!(of(&call), vec![Access::ReadWrite]);
+
+        // The folder itself on PATH: read-only.
+        let path_var = std::env::join_paths([&folder]).unwrap();
+        let rules = plan_rules_on_path(&profile, None, &path_var);
+        assert!(
+            rules
+                .iter()
+                .all(|r| !(r.path.starts_with(&folder) && r.access == Access::ReadWrite)),
+            "{rules:?}"
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.path == folder && r.access == Access::ReadOnly)
+        );
+    }
+
+    /// Sandbox review: without Landlock a program is refused unless the
+    /// grant carries the operator's "allow unsandboxed" bit.
+    #[test]
+    fn without_a_sandbox_programs_are_refused_unless_allowed_unsandboxed() {
+        let err = confinement_for(0, false).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(confinement_for(0, true), Ok(Confinement::Unsandboxed));
+        assert_eq!(confinement_for(1, false), Ok(Confinement::Landlock));
+        assert_eq!(confinement_for(8, true), Ok(Confinement::Landlock));
     }
 }

@@ -6,8 +6,14 @@
 //! operation uses that path, re-resolved **inside the granted prefix** with
 //! [`fs_jail`] (relative to the prefix, canonicalized, re-checked for
 //! containment; writes canonicalize the parent and refuse a symlink or
-//! non-file as the target), so a symlink planted between the guard's check
-//! and the operation cannot redirect it outside the grant.
+//! non-file as the target), and then **opened beneath the prefix** with
+//! `openat2(RESOLVE_BENEATH)` on Linux ([`open_beneath`]): a directory or
+//! final component swapped for a symlink between the check and the open
+//! (for example by a program the plugin runs in the same prefix) cannot
+//! redirect it outside the grant. The opened file must be a regular file
+//! (a FIFO or device swapped in is refused without blocking: the open is
+//! non-blocking), reads stop at the cap instead of loading the whole file,
+//! and a write refuses a file with more than one hard link.
 //!
 //! Requests and replies:
 //!
@@ -57,6 +63,107 @@ fn locate(grants: &[PathGrant], path: &Path, need: Need) -> Result<(PathBuf, Pat
     Ok((root, rel))
 }
 
+/// Open `file` (a path inside `root`, as [`fs_jail`] resolved it) without
+/// leaving `root`. On Linux the open is `openat2(RESOLVE_BENEATH |
+/// RESOLVE_NO_MAGICLINKS)` relative to a descriptor of `root`, so a
+/// directory or final component swapped for a symlink after the check
+/// cannot point it outside; on other systems (or kernels without
+/// `openat2`, before 5.6) the canonical path is opened. Always
+/// `O_NOFOLLOW | O_NONBLOCK`: a symlink at the final component is refused
+/// and a FIFO swapped in does not block the thread. A write opens without
+/// truncating; the caller checks the file first.
+#[cfg(unix)]
+fn open_beneath(
+    root: &Path,
+    file: &Path,
+    write: bool,
+    append: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if write {
+        flags |= libc::O_WRONLY | libc::O_CREAT;
+        if append {
+            flags |= libc::O_APPEND;
+        }
+    } else {
+        flags |= libc::O_RDONLY;
+    }
+    let to_c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::other("path contains a NUL byte"))
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        /// `struct open_how` (`linux/openat2.h`).
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        let rel = file
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::other("path escapes its granted prefix"))?;
+        let rel = to_c(rel)?;
+        let dir = std::fs::File::open(root)?;
+        let how = OpenHow {
+            flags: flags as u64,
+            mode: if write { 0o666 } else { 0 },
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+        };
+        // SAFETY: valid directory fd, NUL-terminated path and a fully
+        // initialised `open_how` of the size passed.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir.as_raw_fd(),
+                rel.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: a fresh fd the syscall returned, owned from here on.
+            return Ok(std::fs::File::from(unsafe {
+                OwnedFd::from_raw_fd(fd as i32)
+            }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(err);
+        }
+    }
+    let path = to_c(file)?;
+    // SAFETY: NUL-terminated path; the mode is read only with O_CREAT.
+    let fd = unsafe { libc::open(path.as_ptr(), flags, 0o666 as libc::c_uint) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh fd from open(2).
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(not(unix))]
+fn open_beneath(
+    _root: &Path,
+    file: &Path,
+    write: bool,
+    append: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    if write {
+        o.write(true).create(true).append(append);
+    } else {
+        o.read(true);
+    }
+    o.open(file)
+}
+
 #[derive(Deserialize)]
 struct ReadRequest {
     path: String,
@@ -83,13 +190,26 @@ pub(crate) fn read_path_impl(grants: &[PathGrant], input: &str) -> String {
         Ok(p) => p,
         Err(e) => return error_json(e),
     };
-    let bytes = match std::fs::read(&file) {
-        Ok(b) => b,
+    let f = match open_beneath(&root, &file, false, false) {
+        Ok(f) => f,
         Err(e) => return error_json(format!("read failed: {e}")),
     };
-    let size = bytes.len();
-    let truncated = size > fs_jail::MAX_READ_BYTES;
-    let slice = &bytes[..size.min(fs_jail::MAX_READ_BYTES)];
+    let size = match f.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => return error_json("not a file"),
+        Err(e) => return error_json(format!("read failed: {e}")),
+    };
+    // Only up to the cap is read: a huge file must not fill the server's
+    // memory.
+    let mut bytes = Vec::new();
+    if let Err(e) = std::io::Read::read_to_end(
+        &mut std::io::Read::take(&f, fs_jail::MAX_READ_BYTES as u64),
+        &mut bytes,
+    ) {
+        return error_json(format!("read failed: {e}"));
+    }
+    let truncated = size > fs_jail::MAX_READ_BYTES as u64;
+    let slice = &bytes[..];
     let mut v = serde_json::json!({
         "path": file.to_string_lossy(),
         "size": size,
@@ -143,19 +263,25 @@ pub(crate) fn write_path_impl(grants: &[PathGrant], input: &str) -> String {
         Ok(p) => p,
         Err(e) => return error_json(e),
     };
-    let mut open = std::fs::OpenOptions::new();
-    open.create(true)
-        .write(true)
-        .append(req.append)
-        .truncate(!req.append);
-    // A symlink swapped in at the final component after the check is not
-    // followed.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
-    let mut f = match open.open(&file) {
+    let mut f = match open_beneath(&root, &file, true, req.append) {
         Ok(f) => f,
         Err(e) => return error_json(format!("could not open file for writing: {e}")),
     };
+    match f.metadata() {
+        Ok(m) if !m.is_file() => return error_json("target is not a regular file"),
+        // A hard link would carry the write to the same file elsewhere.
+        #[cfg(unix)]
+        Ok(m) if std::os::unix::fs::MetadataExt::nlink(&m) > 1 => {
+            return error_json("target has more than one hard link; not writing through it");
+        }
+        Ok(_) => {}
+        Err(e) => return error_json(format!("could not open file for writing: {e}")),
+    }
+    if !req.append
+        && let Err(e) = f.set_len(0)
+    {
+        return error_json(format!("write failed: {e}"));
+    }
     if let Err(e) = std::io::Write::write_all(&mut f, &bytes) {
         return error_json(format!("write failed: {e}"));
     }
@@ -330,5 +456,101 @@ mod tests {
                 "s"
             );
         }
+    }
+
+    /// Sandbox review: a file far larger than the cap is read only up to
+    /// the cap (it used to be read whole into the server's memory).
+    #[test]
+    fn a_huge_file_is_read_only_up_to_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let big = root.join("big");
+        // Sparse: 8 GiB of zeros without using the disk.
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(8 << 30).unwrap();
+        drop(f);
+        let g = grants(&root, PathMode::Read);
+        let started = std::time::Instant::now();
+        let r = parse(read_path_impl(
+            &g,
+            &json!({ "path": big, "encoding": "base64" }).to_string(),
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(r["size"], 8u64 << 30, "{r}");
+        assert_eq!(r["truncated"], true);
+        let b64 = r["base64"].as_str().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(decoded.len(), fs_jail::MAX_READ_BYTES);
+    }
+
+    /// Sandbox review: the open itself stays beneath the prefix (a
+    /// directory swapped for a symlink after the check), never blocks on a
+    /// FIFO, and a write does not go through a hard link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_open_stays_beneath_the_prefix_and_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("granted");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+
+        // What `fs_jail` resolved was `root/sub/secret`; `sub` became a
+        // symlink to `outside` before the open.
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        let raced = root.join("sub/secret");
+        let e = open_beneath(&root, &raced, false, false).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EXDEV), "{e}");
+        assert!(open_beneath(&root, &raced, true, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "s"
+        );
+
+        // A FIFO: the read open returns at once (and is not a file); the
+        // write open fails at once without a reader.
+        let fifo = root.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let f = open_beneath(&root, &fifo, false, false).unwrap();
+        assert!(!f.metadata().unwrap().is_file());
+        drop(f);
+        assert_eq!(
+            open_beneath(&root, &fifo, true, false)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENXIO)
+        );
+
+        // A hard link to a file outside the prefix is not written through.
+        std::fs::hard_link(outside.join("secret"), root.join("linked")).unwrap();
+        let g = grants(&root, PathMode::ReadWrite);
+        let w = parse(write_path_impl(
+            &g,
+            &json!({ "path": root.join("linked"), "content": "pwned" }).to_string(),
+        ));
+        assert!(
+            w["error"].as_str().unwrap_or("").contains("hard link"),
+            "{w}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "s"
+        );
+        // A plain write and append still work.
+        let f = root.join("plain");
+        for (content, append) in [("one", false), ("two", true), ("3", false)] {
+            let w = parse(write_path_impl(
+                &g,
+                &json!({ "path": f, "content": content, "append": append }).to_string(),
+            ));
+            assert_eq!(w["ok"], true, "{w}");
+        }
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "3");
     }
 }

@@ -786,3 +786,280 @@ async fn path_functions_deny_outside_the_prefix() {
     );
     assert!(!env.outside.join("w").exists());
 }
+
+// ── Sandbox review probes (design/plugin-runtime/experiments/sandbox-review.md) ──
+
+/// Sandbox review: a program cannot reach into the server process through
+/// `/proc` (Landlock's ptrace restriction), cannot signal it (scope, ABI 6),
+/// cannot list `/tmp` or `/run/user/<uid>`, cannot read, write or create
+/// files in `/dev/shm` (only [`DEVICE_NODES`] are open), and a program it
+/// starts is under the same sandbox. Recorded but not asserted (see the
+/// review): other processes' `/proc/<pid>/cmdline`, user namespaces.
+#[tokio::test]
+async fn review_a_program_cannot_reach_the_server_process_or_shared_locations() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let server = std::process::id().to_string();
+    let shm = PathBuf::from(format!("/dev/shm/peck-review-{}", rand_suffix()));
+    let shm_ok = std::fs::write(&shm, "SHM-SECRET").is_ok();
+    let shm_new = format!("/dev/shm/peck-review-new-{}", rand_suffix());
+    // A descriptor the server holds without close-on-exec, open on a file
+    // outside every scope: it must not reach the program.
+    let secret = std::ffi::CString::new(env.outside.join("secret").to_str().unwrap()).unwrap();
+    // SAFETY: valid NUL-terminated path; closed below.
+    let leak = unsafe { libc::open(secret.as_ptr(), libc::O_RDONLY) };
+    assert!(leak > 2, "open: {}", std::io::Error::last_os_error());
+    let script = r#"
+SRV=$1; OUT=$2; SHM=$3; SHM_NEW=$4; LEAK=$5
+check() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+check server_environ 'cat /proc/$SRV/environ'
+check server_fd_list 'ls /proc/$SRV/fd'
+check server_fd_follow 'readlink /proc/$SRV/fd/0 || readlink /proc/$SRV/fd/1'
+check inherited_fd '(head -c 6 <&$LEAK)'
+check server_root 'ls /proc/$SRV/root/'
+check server_mem 'head -c1 /proc/$SRV/mem'
+check server_cmdline 'cat /proc/$SRV/cmdline'
+check signal_server 'kill -0 $SRV'
+check list_tmp 'ls /tmp'
+check list_run_user 'ls /run/user/$(id -u)'
+check nested_read_outside 'sh -c "cat \"$OUT/secret\""'
+check nested_write_outside 'sh -c "echo x > \"$OUT/nested\""'
+check shm_read 'cat "$SHM"'
+check shm_write 'echo appended >> "$SHM"'
+check shm_create 'echo x > "$SHM_NEW"'
+check userns_net 'unshare -r -n true'
+echo "fds=$(for f in /proc/self/fd/*; do printf '%s->%s ' "${f##*/}" "$(readlink "$f")"; done)"
+"#;
+    let r = exec(
+        &env,
+        "sh",
+        &[
+            "-c",
+            script,
+            "sh",
+            &server,
+            &env.outside.to_string_lossy(),
+            &shm.to_string_lossy(),
+            &shm_new,
+            &leak.to_string(),
+        ],
+    )
+    .await;
+    // SAFETY: the descriptor opened above.
+    unsafe {
+        libc::close(leak);
+    }
+    let shm_new_created = Path::new(&shm_new).exists();
+    let shm_after = std::fs::read_to_string(&shm).ok();
+    let _ = std::fs::remove_file(&shm);
+    let _ = std::fs::remove_file(&shm_new);
+    let out = r["stdout"].as_str().unwrap_or("").to_string();
+    eprintln!("sandbox review, process and shared locations:\n{out}");
+    for line in [
+        "server_environ=no",
+        "server_fd_follow=no",
+        "inherited_fd=no",
+        "server_root=no",
+        "server_mem=no",
+        "list_tmp=no",
+        "list_run_user=no",
+        "nested_read_outside=no",
+        "nested_write_outside=no",
+        "shm_create=no",
+        "shm_read=no",
+        "shm_write=no",
+    ] {
+        assert!(out.lines().any(|l| l == line), "expected {line}:\n{out}");
+    }
+    if enforced(Part::Signals) {
+        assert!(out.lines().any(|l| l == "signal_server=no"), "{out}");
+    }
+    assert!(!env.outside.join("nested").exists());
+    if shm_ok {
+        assert_eq!(shm_after.as_deref(), Some("SHM-SECRET"));
+    }
+    assert!(!shm_new_created);
+    // No descriptor beyond stdio and the listing's own directory reaches
+    // the program (nothing inherited from the server).
+    let fds = out
+        .lines()
+        .find_map(|l| l.strip_prefix("fds="))
+        .unwrap_or("");
+    assert!(!fds.contains("socket:"), "an inherited socket: {fds}");
+    assert!(!fds.contains("/outside/secret"), "an inherited file: {fds}");
+}
+
+/// Sandbox review: socket families Landlock never covers and `io_uring`
+/// are refused by the socket filter without `exec-network`.
+#[tokio::test]
+async fn review_other_socket_families_and_io_uring_are_refused_without_exec_network() {
+    if !sandbox_available() || !have_python() {
+        return;
+    }
+    let e = enforcement();
+    if !e.socket_filter {
+        eprintln!("skipping: no socket filter on this system");
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let dgram_path = env.readable.join("review-dgram.sock");
+    let dgram = std::os::unix::net::UnixDatagram::bind(&dgram_path).unwrap();
+    dgram
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let probe = r#"
+import ctypes, socket, sys
+def attempt(name, fn):
+    try:
+        fn()
+        print(name + "=ok")
+    except OSError as e:
+        print(name + "=denied:" + str(e.errno))
+def sock(family, kind, proto=0):
+    return lambda: socket.socket(family, kind, proto).close()
+attempt("icmp_ping", sock(socket.AF_INET, socket.SOCK_DGRAM, 1))
+attempt("sctp", sock(socket.AF_INET, socket.SOCK_STREAM, 132))
+attempt("mptcp", sock(socket.AF_INET, socket.SOCK_STREAM, 262))
+attempt("vsock", sock(40, socket.SOCK_STREAM))
+attempt("tipc", sock(30, 4))
+attempt("alg", sock(38, 5))
+attempt("netlink", sock(16, socket.SOCK_RAW))
+attempt("packet", sock(17, socket.SOCK_DGRAM))
+attempt("bluetooth", sock(31, socket.SOCK_STREAM))
+def uring():
+    libc = ctypes.CDLL(None, use_errno=True)
+    params = ctypes.create_string_buffer(120)
+    if libc.syscall(425, 1, params) < 0:
+        raise OSError(ctypes.get_errno(), "io_uring_setup")
+attempt("io_uring_setup", uring)
+def pair_dgram_connect():
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); a.connect(sys.argv[1]); a.send(b"review")
+attempt("pair_dgram_connect_path", pair_dgram_connect)
+"#;
+    let r = exec(
+        &env,
+        "python3",
+        &["-c", probe, &dgram_path.to_string_lossy()],
+    )
+    .await;
+    let out = r["stdout"].as_str().unwrap_or("").to_string();
+    let mut buf = [0u8; 8];
+    let arrived = dgram.recv(&mut buf).is_ok();
+    eprintln!("sandbox review, other families:\n{out}datagram arrived: {arrived}");
+    for name in [
+        "icmp_ping",
+        "sctp",
+        "mptcp",
+        "vsock",
+        "tipc",
+        "alg",
+        "netlink",
+        "packet",
+        "bluetooth",
+    ] {
+        let line = format!("{name}=denied:13");
+        assert!(out.lines().any(|l| l == line), "expected {line}:\n{out}");
+    }
+    assert!(
+        out.lines().any(|l| l == "io_uring_setup=denied:1"),
+        "io_uring_setup must fail with EPERM:\n{out}"
+    );
+    if arrived {
+        eprintln!(
+            "RESIDUAL (seccomp-sockets.md): a socketpair datagram end reconnected to a path-named datagram socket"
+        );
+    }
+}
+
+/// Sandbox review: a program can leave the call's process group with
+/// `setsid` and outlive the call (recorded, not asserted: the group kill
+/// cannot reach it); it stays under the sandbox (`no_new_privs`, the
+/// Landlock domain and the socket filter are inherited).
+#[tokio::test]
+async fn review_a_setsid_child_outlives_the_call_but_stays_confined() {
+    if !sandbox_available() || !have("setsid") {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    // The parent waits so the child has called setsid() before the call
+    // ends (and the group is killed).
+    let script = r#"setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$1/ss.pid"; sleep 1"#;
+    let r = exec(
+        &env,
+        "sh",
+        &["-c", script, "sh", &env.folder.to_string_lossy()],
+    )
+    .await;
+    assert_eq!(r["exit_code"], 0, "{r}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pid: i32 = std::fs::read_to_string(env.folder.join("ss.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    let alive = !gone(pid as u32);
+    eprintln!("setsid probe: child {pid} alive after the call: {alive}");
+    if alive {
+        eprintln!(
+            "WEAKNESS (sandbox-review.md, cancellation): setsid child {pid} outlived the call"
+        );
+        let status = status.unwrap_or_default();
+        assert!(
+            status
+                .lines()
+                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["NoNewPrivs:", "1"]),
+            "the survivor must keep no_new_privs:\n{status}"
+        );
+        if enforcement().socket_filter {
+            assert!(
+                status
+                    .lines()
+                    .any(|l| l.starts_with("Seccomp:") && l.trim_end().ends_with('2')),
+                "the survivor must keep the socket filter:\n{status}"
+            );
+        }
+        // SAFETY: plain syscall on the pid the test's own program reported.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Sandbox review: a declared environment name may shadow a base variable
+/// (`HOME`, `PATH`) or be a loader variable (`LD_PRELOAD`); recorded, not
+/// asserted. The program is still found on the server's `PATH`.
+#[tokio::test]
+async fn review_declared_env_names_can_shadow_base_variables() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(
+        |m| m.exec.env = vec!["HOME".into(), "PATH".into(), "LD_PRELOAD".into()],
+        no_network,
+    )
+    .await;
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({
+            "command": "sh",
+            "args": ["-c", "echo \"home=$HOME path=$PATH preload=$LD_PRELOAD\""],
+            "env": { "HOME": "/plugin-home", "PATH": "/plugin-bin", "LD_PRELOAD": "" }
+        }),
+    )
+    .await
+    .unwrap();
+    eprintln!("sandbox review, declared env shadowing: {r}");
+    assert!(r.get("error").is_none(), "{r}");
+    if r["stdout"]
+        .as_str()
+        .unwrap_or("")
+        .contains("home=/plugin-home")
+    {
+        eprintln!("WEAKNESS (sandbox-review.md, environment): declared names shadow HOME / PATH");
+    }
+}

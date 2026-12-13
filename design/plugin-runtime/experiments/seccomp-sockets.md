@@ -67,3 +67,5 @@ Under the filter (and the rest of the profile, no `exec-network`), all exit 0 wi
 ## Branch Taken
 
 **Demonstrated.** The filter is part of the plugin exec profile for children without `exec-network` where the Landlock ABI is below 10 and seccomp is available. `peckboard::sandbox::plugin_exec::enforcement()` now names the mechanisms per part (`mechanisms: [landlock, seccomp]`) and has `socket_filter`; on this box `not_enforced_for(false)` is empty. Where seccomp cannot be applied (other architectures, a kernel without `SECCOMP_GET_ACTION_AVAIL`), reporting stays as in A6.
+
+**Changed by the sandbox review** (`sandbox-review.md`, finding 1): the filter is now installed at **every** Landlock ABI for children without `exec-network`, because Landlock's network rules (even at ABI 10) cover only TCP and UDP ports, not SCTP / MPTCP (Landlock Erratum 1), ICMP "ping" sockets or non-IP families such as `AF_VSOCK`.
