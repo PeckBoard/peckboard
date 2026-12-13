@@ -1,0 +1,251 @@
+{
+  "description": "storyboarding (B4): the public page with its own hash-pinned script CSP and core's CSP; the tools listed; the page state (models, store, projects); a manuscript and a pane image written into the smoke folder through core's write_file; the New run file picker lists the scoped folder live (files-read) and keeps the index (store); sbr_list (store, MCP); a run started from the page on mock:mcp (sessions-orchestrate: orchestrate_create_session + orchestrate_send), whose kickoff carries the run title with an mcp block, so the plugin-created orchestrator session calls sbr_set_panes, which reads the pane image from its folder (files-read: read_file_base64); its turn end reaches the session.agent.ended watchdog (sessions-read); the run cancelled from the page (orchestrate_terminate). Then the operator drops files-read: the file picker's listing is DENIED and audited, the state still answers.",
+  "component": "peck-plugins/storyboarding/dist/storyboarding.wasm",
+  "plugin": "storyboarding",
+  "steps": [
+    {
+      "name": "page with its own script-src hash and core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/storyboarding",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "script-src 'sha256-[A-Za-z0-9+/=]+'.*connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>Storyboards</title>" }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": { "method": "tools/list" },
+      "expect": { "tools": { "$contains": { "name": "sbr_set_panes" } } }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "state: folders (projects), models (models), runs (store), user-authority",
+      "http": { "method": "GET", "path": "/api/plugin-ui/storyboarding/state" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "runs": [],
+          "folders": { "$contains": { "id": "${FOLDER_ID}" } },
+          "models": { "$exists": true }
+        }
+      }
+    },
+    {
+      "name": "setup: manuscript in the smoke folder (core write_file)",
+      "mcp": {
+        "tool": "write_file",
+        "arguments": {
+          "path": "manuscript.md",
+          "content": "# Chapter 1\n\nMARA: Seal it.\n"
+        }
+      }
+    },
+    {
+      "name": "setup: pane image in the smoke folder (core write_file)",
+      "mcp": {
+        "tool": "write_file",
+        "arguments": {
+          "path": "boards/S1-01.png",
+          "content": "a stand-in for a drawn pane"
+        }
+      }
+    },
+    {
+      "name": "file picker lists the scoped folder live (files-read: list_project_files, store)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/storyboarding/files?folder=${FOLDER_ID}",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "available": true,
+          "live": true,
+          "files": {
+            "$contains": { "path": "manuscript.md", "kind": "text" }
+          },
+          "dirs": [{ "path": "boards", "images": 1 }]
+        }
+      }
+    },
+    {
+      "name": "sbr_list over MCP (store)",
+      "mcp": { "tool": "sbr_list", "arguments": {} },
+      "expect": { "json": { "runs": [], "total": 0 } }
+    },
+    {
+      "name": "start a run on mock:mcp (sessions-orchestrate: create + send)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/storyboarding/start",
+        "body": {
+          "folder_id": "${FOLDER_ID}",
+          "title": "Smoke ```mcp {\"tool\":\"sbr_set_panes\",\"args\":{\"panes\":[{\"label\":\"S1-01\",\"image\":\"boards/S1-01.png\"}]}} ```",
+          "manuscript": "manuscript.md",
+          "storyboard_source": "boards",
+          "model": "mock:mcp",
+          "settings": { "roles": ["dialogue"] }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "run": {
+            "status": "intake",
+            "error": null,
+            "session_id": { "$exists": true }
+          }
+        }
+      },
+      "save": { "RUN": "body.run.id", "ORC": "body.run.session_id" }
+    },
+    {
+      "name": "the plugin-created orchestrator called sbr_set_panes: pane image read from its folder (files-read: read_file_base64)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/storyboarding/run?id=${RUN}"
+      },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "run": { "pane_count": 1, "phase": "environment" }
+        }
+      }
+    },
+    {
+      "name": "a second run whose orchestrator never calls a tool",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/storyboarding/start",
+        "body": {
+          "folder_id": "${FOLDER_ID}",
+          "title": "Idle",
+          "manuscript": "manuscript.md",
+          "storyboard_source": "boards",
+          "model": "mock:mcp",
+          "settings": { "roles": ["dialogue"] }
+        }
+      },
+      "expect": { "status": 200, "body": { "run": { "status": "intake" } } },
+      "save": { "IDLE": "body.run.id" }
+    },
+    {
+      "name": "session.agent.ended watchdog (sessions-read): nudged once from the hook (orchestrate_send), then failed the run",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/storyboarding/run?id=${IDLE}"
+      },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "run": {
+            "status": "failed",
+            "error": {
+              "$regex": "ended 2 turns in a row without calling an sbr_\\* tool"
+            }
+          },
+          "activity": {
+            "$contains": {
+              "text": { "$regex": "^Watchdog: the orchestrator's turn ended" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cancel from the page (orchestrate_terminate)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/storyboarding/cancel",
+        "body": { "id": "${RUN}" }
+      },
+      "expect": { "status": 200, "body": { "ok": true } }
+    },
+    {
+      "name": "run cancelled",
+      "mcp": { "tool": "sbr_get", "arguments": { "id": "${RUN}" } },
+      "expect": { "json": { "run": { "status": "cancelled" } } }
+    },
+    {
+      "name": "orchestration calls audited as allowed",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "sessions-orchestrate",
+            "import": "sessions-orchestrate#orchestrate-terminate"
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops files-read",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/storyboarding/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "projects",
+              "models",
+              "sessions-orchestrate",
+              "sessions-read",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "file picker listing DENIED without files-read",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/storyboarding/files?folder=${FOLDER_ID}",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "files-read" }
+        }
+      }
+    },
+    {
+      "name": "state still answers without files-read",
+      "http": { "method": "GET", "path": "/api/plugin-ui/storyboarding/state" },
+      "expect": {
+        "status": 200,
+        "body": { "runs": { "$contains": { "status": "cancelled" } } }
+      }
+    }
+  ]
+}
