@@ -10,13 +10,21 @@
 //!   several programs and call ids repeat across plugins) is created, set
 //!   as `TMPDIR` / `TMP` / `TEMP` and removed afterwards, also when the call
 //!   is cancelled;
-//! - the environment is the profile's base set plus the plugin's declared
-//!   names (`exec.env`: taken from the server's environment, or from the
-//!   request's `env` object, which may name only declared variables) and,
+//! - the environment is the profile's base set plus the name=value pairs
+//!   of the request's `env` object (names must be declared in the
+//!   manifest's `exec.env`; names on the profile's deny-list
+//!   ([`profile::env_name_refused`]) are refused with an audit entry) and,
 //!   only with `exec-user-env`, the user's custom variables visible to the
-//!   caller's folder; output is masked for secrets either way;
-//! - the program runs in its own process group under the profile; the cwd
-//!   is the caller's folder, or the temp directory when the call has none;
+//!   caller's folder. Nothing is copied from the server's environment, so
+//!   a declared name never receives the server's value. Output is masked
+//!   for secrets either way;
+//! - a caller's folder or write grant that is `/`, the home directory or an
+//!   ancestor of it is refused with an audit entry unless the operator
+//!   allowed the plugin to run programs unsandboxed;
+//! - the program runs in its own process group under the profile (which
+//!   also keeps it from leaving the group: `setsid` / `setpgid` fail); the
+//!   cwd is the caller's folder, or the temp directory when the call has
+//!   none;
 //! - on the call's cancellation (deadline, caller gone, unload), on the
 //!   request's timeout and on normal exit the whole process group is
 //!   killed (`SIGKILL`), so nothing the program started outlives the call.
@@ -30,8 +38,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use peckboard_plugin_runtime::CancelToken;
 use peckboard_plugin_runtime::manifest::{Capability, Grant};
+use peckboard_plugin_runtime::{AuditEvent, AuditSink, CancelToken, Outcome};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
@@ -58,6 +66,30 @@ pub(crate) struct ExecCall {
     pub declared_env: Arc<Vec<String>>,
     /// The caller's scope, when the call has one.
     pub caller: Option<InvocationContext>,
+    /// Where refusals of this module are recorded.
+    pub audit: Arc<dyn AuditSink>,
+    /// The hook the plugin call delivers, and the import (`exec#exec` /
+    /// `exec#exec-any`) and capability being served, for audit entries.
+    pub hook: String,
+    pub import: String,
+    pub capability: Option<String>,
+}
+
+impl ExecCall {
+    /// Record a refusal (program not started) and return its error JSON.
+    fn refuse(&self, reason: String) -> String {
+        self.audit.record(AuditEvent {
+            plugin_id: self.plugin_id.clone(),
+            call_id: self.call_id,
+            hook: self.hook.clone(),
+            import: self.import.clone(),
+            capability: self.capability.clone(),
+            outcome: Outcome::Denied,
+            detail: reason.clone(),
+            at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        });
+        error_json(reason)
+    }
 }
 
 #[derive(Deserialize)]
@@ -254,12 +286,17 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
     if !valid_program_name(&command) {
         return error_json("command must be a bare executable name");
     }
+    // The plugin's own name=value pairs: names on the deny-list never,
+    // other names only when declared in `exec.env`.
+    if let Some(reason) = req.env.keys().find_map(|k| profile::env_name_refused(k)) {
+        return call.refuse(reason);
+    }
     if let Some(k) = req
         .env
         .keys()
         .find(|k| !call.declared_env.iter().any(|d| d == *k))
     {
-        return error_json(format!(
+        return call.refuse(format!(
             "environment variable '{k}' is not declared in the manifest's exec.env"
         ));
     }
@@ -287,14 +324,9 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
         Err(e) => return error_json(format!("could not create the temp directory: {e}")),
     };
 
-    // Declared names from the server's environment, then the user's custom
-    // variables (exec-user-env), then the request's own values.
-    let mut env: Vec<(String, String)> = call
-        .declared_env
-        .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
-        .collect();
-    env.extend(prepared.user_env.iter().cloned());
+    // The user's custom variables (exec-user-env), then the request's own
+    // values. Nothing from the server's environment.
+    let mut env: Vec<(String, String)> = prepared.user_env.clone();
     env.extend(req.env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
     let granted = peckboard_plugin_runtime::paths::resolve_grants(&grant.paths);
@@ -315,6 +347,10 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
         home_read: grant.has(Capability::ExecHomeRead),
         network: grant.has(Capability::ExecNetwork),
     };
+    if let Err(e) = profile::check_writable_roots(&exec_profile, grant.allow_unsandboxed) {
+        tmp.remove().await;
+        return call.refuse(e);
+    }
     let (mut cmd, confinement) =
         match profile::command(&command, &exec_profile, &env, grant.allow_unsandboxed) {
             Ok(c) => c,

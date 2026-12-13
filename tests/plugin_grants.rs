@@ -819,6 +819,29 @@ async fn the_catalog_lists_legacy_files_and_enforcement_gaps() {
         .map(|n| n["part"].clone())
         .collect();
     assert_eq!(got, expected);
+    // Accepted limits (sandbox review findings 11, 12) in plain words: the
+    // process list always, the whole home directory with exec-home-read.
+    let manifest =
+        peckboard_plugin_runtime::manifest::read_manifest(&echo_fixture::echo_bytes()).unwrap();
+    let home_read = manifest.requests(peckboard_plugin_runtime::manifest::Capability::ExecHomeRead);
+    let limits: Vec<Value> = enforcement["limits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["limit"].clone())
+        .collect();
+    let mut want = vec![json!("process-list")];
+    if home_read {
+        want.push(json!("home-read"));
+    }
+    assert_eq!(limits, want, "{enforcement}");
+    assert!(
+        enforcement["limits"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("command line"),
+        "{enforcement}"
+    );
     assert_eq!(echo["declarations"]["mcp_tools"], json!(["echo"]));
     assert_eq!(echo["declarations"]["ui_popups"], false);
 }

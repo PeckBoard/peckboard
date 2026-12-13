@@ -268,12 +268,22 @@ pub struct ExecEnforcement {
     /// Parts of the exec profile not enforced on this system for this
     /// plugin (network parts drop out when `exec-network` is requested).
     pub not_enforced: Vec<NotEnforced>,
+    /// Limits that stay open by design on every system (the process list;
+    /// with `exec-home-read`, the whole home directory), in plain words.
+    pub limits: Vec<KnownLimit>,
 }
 
 /// One part of the exec profile this system does not enforce.
 #[derive(Debug, Clone, Serialize)]
 pub struct NotEnforced {
     pub part: crate::sandbox::plugin_exec::Part,
+    pub description: &'static str,
+}
+
+/// One limit of the exec profile that stays open by design.
+#[derive(Debug, Clone, Serialize)]
+pub struct KnownLimit {
+    pub limit: crate::sandbox::plugin_exec::Limit,
     pub description: &'static str,
 }
 
@@ -294,6 +304,10 @@ fn exec_enforcement(m: &Manifest, grant: Option<&Grant>) -> Option<ExecEnforceme
         Some(g) => g.has(Capability::ExecNetwork),
         None => m.requests(Capability::ExecNetwork),
     };
+    let home_read = match grant {
+        Some(g) => g.has(Capability::ExecHomeRead),
+        None => m.requests(Capability::ExecHomeRead),
+    };
     let e = system_enforcement();
     Some(ExecEnforcement {
         sandbox: e.sandbox,
@@ -305,6 +319,13 @@ fn exec_enforcement(m: &Manifest, grant: Option<&Grant>) -> Option<ExecEnforceme
             .map(|part| NotEnforced {
                 part,
                 description: part.description(),
+            })
+            .collect(),
+        limits: crate::sandbox::plugin_exec::known_limits(home_read)
+            .into_iter()
+            .map(|limit| KnownLimit {
+                limit,
+                description: limit.description(),
             })
             .collect(),
     })
@@ -708,10 +729,12 @@ impl PluginManager {
         let Some(db) = self.db.clone() else {
             return Err("this plugin manager cannot run plugins".into());
         };
-        // `exec.env`: the names a plugin's programs may receive.
+        // `exec.env`: the names a plugin may set (with its own values) for
+        // its programs.
         let exec_env = read_manifest(&bytes)
             .map(|m| m.exec.env)
             .unwrap_or_default();
+        let audit = self.audit_sink();
         let api = Arc::new(ServerHost::new(
             db,
             id,
@@ -720,6 +743,7 @@ impl PluginManager {
             exec_env,
             self.live.clone(),
             self.provider_registry.clone(),
+            audit.clone(),
         ));
         let plugin = self
             .host()
@@ -728,7 +752,7 @@ impl PluginManager {
                 manifest: None,
                 grant,
                 api,
-                audit: self.audit_sink(),
+                audit,
             })
             .await
             .map_err(|e| e.to_string())?;

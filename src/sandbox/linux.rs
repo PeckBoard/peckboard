@@ -31,6 +31,9 @@ const FS_MAKE_BLOCK: u64 = 1 << 11;
 const FS_MAKE_SYM: u64 = 1 << 12;
 const FS_REFER: u64 = 1 << 13; // ABI 2
 const FS_TRUNCATE: u64 = 1 << 14; // ABI 3
+/// `ioctl(2)` on character and block devices opened after the restriction.
+/// ABI 5.
+const FS_IOCTL_DEV: u64 = 1 << 15;
 /// Look up (connect / send to) a path-named Unix socket. ABI 9.
 const FS_RESOLVE_UNIX: u64 = 1 << 16;
 
@@ -58,6 +61,10 @@ pub struct Extra {
     /// Parts the running kernel does not know are left out silently; the
     /// caller reports them (see `super::plugin_exec::Part`).
     pub deny_network: bool,
+    /// Handle `LANDLOCK_ACCESS_FS_IOCTL_DEV` (ABI 5) and grant it on no
+    /// rule: device `ioctl`s on devices opened inside the domain fail
+    /// (descriptors opened before, such as stdio, are not affected).
+    pub deny_device_ioctl: bool,
 }
 
 #[repr(C)]
@@ -117,7 +124,7 @@ fn handled_fs(abi: i32) -> u64 {
 fn rights(access: Access, handled: u64) -> u64 {
     let r = match access {
         Access::ReadOnly => FS_EXECUTE | FS_READ_FILE | FS_READ_DIR,
-        Access::ReadWrite => handled,
+        Access::ReadWrite => handled & !FS_IOCTL_DEV,
         Access::ListOnly => FS_READ_DIR,
         Access::Devices => FS_READ_FILE | FS_WRITE_FILE | FS_READ_DIR | FS_TRUNCATE,
     };
@@ -155,6 +162,9 @@ pub fn build_ruleset_ext(rules: &[Rule], extra: Extra) -> io::Result<OwnedFd> {
         if abi >= 9 {
             handled |= FS_RESOLVE_UNIX;
         }
+    }
+    if extra.deny_device_ioctl && abi >= 5 {
+        handled |= FS_IOCTL_DEV;
     }
     let attr = RulesetAttr {
         handled_access_fs: handled,
@@ -239,4 +249,29 @@ pub fn restrict_self(ruleset_fd: i32) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 13 of the sandbox review: `IOCTL_DEV`, once handled, is
+    /// granted on no rule (not even the read-write ones), and the agent
+    /// sandbox's rights are unchanged when it is not handled.
+    #[test]
+    fn device_ioctl_is_handled_but_granted_on_no_rule() {
+        let plain = handled_fs(8);
+        assert_eq!(plain & FS_IOCTL_DEV, 0);
+        let handled = plain | FS_IOCTL_DEV;
+        for a in [
+            Access::ReadOnly,
+            Access::ReadWrite,
+            Access::ListOnly,
+            Access::Devices,
+        ] {
+            assert_eq!(rights(a, handled) & FS_IOCTL_DEV, 0);
+        }
+        assert_eq!(rights(Access::ReadWrite, plain), plain);
+        assert_eq!(rights(Access::ReadWrite, handled), plain);
+    }
 }

@@ -5,15 +5,24 @@
 //! readable except the data dir": this profile is an allow-list.
 //!
 //! - **Environment** cleared to a base set (`PATH`, `HOME`, locale, `TZ`,
-//!   `USER` / `LOGNAME`, `TERM=dumb`) plus what the caller passes (the
-//!   plugin's declared names; the user's custom variables only with
-//!   capability `exec-user-env`). `HOME` is the call's temp directory
-//!   unless the home directory is readable (`exec-home-read`).
+//!   `USER` / `LOGNAME`, `TERM=dumb`) plus the name=value pairs the plugin
+//!   passes in the call (names on [`env_name_refused`]'s deny-list are
+//!   refused: loader, interpreter and tool start-up variables, the base
+//!   names, proxies) and, only with capability `exec-user-env`, the user's
+//!   custom variables. Nothing else is copied from the server's
+//!   environment. `HOME` is the call's temp directory unless the home
+//!   directory is readable (`exec-home-read`).
 //! - **Temp directory** private to the call (`<data>/plugin-exec/tmp/…`,
 //!   created and removed by the caller), set as `TMPDIR` / `TMP` / `TEMP`.
 //! - **Writes** only to that directory, the caller's folder and granted
 //!   write paths (plus the harmless device nodes [`DEVICE_NODES`]; not the
 //!   rest of `/dev`: `/dev/shm`, the user's terminals, sound and video).
+//!   A caller's folder or write path that is `/`, the home directory or an
+//!   ancestor of it is refused ([`check_writable_roots`]) unless the
+//!   operator allowed the plugin to run programs unsandboxed: shell
+//!   start-up files and autostart entries would be writable.
+//!   `ioctl(2)` on devices opened by the program is refused (Landlock
+//!   `IOCTL_DEV`, ABI 5).
 //! - **Reads** only from system locations ([`SYSTEM_READ_DIRS`]), the
 //!   program's own executable, the caller's folder and granted paths; the
 //!   whole home directory only with `exec-home-read` (and even then not
@@ -22,13 +31,21 @@
 //! - **Network** without `exec-network`: TCP (Landlock ABI 4), UDP
 //!   (ABI 10), path-named Unix sockets outside the writable locations
 //!   (ABI 9) and abstract Unix sockets created outside the domain (ABI 6)
-//!   are denied. A seccomp socket filter ([`super::seccomp`], Linux) is
-//!   added at every ABI: `socket(2)` fails with `EACCES` for every address
-//!   family (`socketpair(2)` still works), which covers all four parts and
-//!   what Landlock never covers (SCTP / MPTCP, ICMP "ping" sockets,
-//!   `AF_VSOCK`, `AF_BLUETOOTH`, `AF_TIPC`, …). With `exec-network` no
-//!   socket filter is installed.
+//!   are denied. A seccomp filter ([`super::seccomp`], Linux) is added at
+//!   every ABI: `socket(2)` fails with `EACCES` for every address family
+//!   (`socketpair(2)` still works for `AF_UNIX` stream / seqpacket pairs),
+//!   which covers all four parts and what Landlock never covers
+//!   ([`Part::OtherSockets`]: SCTP / MPTCP, ICMP "ping" sockets,
+//!   `AF_VSOCK`, `AF_BLUETOOTH`, `AF_TIPC`, …). With `exec-network` none of
+//!   the socket rules apply.
+//! - **Process group**: `setsid(2)` / `setpgid(2)` fail with `EPERM` (the
+//!   same seccomp filter, or a small one with `exec-network`), so the group
+//!   kill at the end of the call reaches everything the program started.
 //! - **Signals** to processes outside the domain refused (ABI 6).
+//!
+//! What stays open by design is listed by [`known_limits`] (the consent
+//! screen shows it): every process's command line under `/proc` is
+//! readable, and `exec-home-read` means the whole home directory.
 //!
 //! Each [`Part`] needs a Landlock ABI or the socket filter; [`enforcement`]
 //! says which parts the running system enforces and by which
@@ -89,7 +106,64 @@ const PASS_THROUGH_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", 
 /// Names only the profile sets; caller-supplied values are ignored.
 const RESERVED_ENV: &[&str] = &["TMPDIR", "TMP", "TEMP", SANDBOX_ENV];
 
-/// One enforcement part of the profile, each needing a Landlock ABI.
+/// Environment names a plugin may never pass to its programs (compared
+/// without regard to case): the base set, and variables that make a
+/// program, its loader or its interpreter run other code or connect
+/// elsewhere.
+const DENIED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "ENV",
+    "IFS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
+/// Prefixes of [`DENIED_ENV`] (compared without regard to case).
+const DENIED_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "GIT_",
+    "SSH_",
+    "PYTHON",
+    "NODE_",
+    "NPM_",
+    "BASH_",
+    "XDG_",
+    "PECKBOARD_",
+];
+
+/// Why a plugin may not pass `name` to its programs, or `None` when it may.
+pub fn env_name_refused(name: &str) -> Option<String> {
+    let upper = name.to_ascii_uppercase();
+    if DENIED_ENV.contains(&upper.as_str()) {
+        return Some(format!(
+            "environment variable '{name}' cannot be set by a plugin (the sandbox sets it, or it changes how programs start or connect)"
+        ));
+    }
+    DENIED_ENV_PREFIXES
+        .iter()
+        .find(|p| upper.starts_with(*p))
+        .map(|p| {
+            format!(
+                "environment variable '{name}' cannot be set by a plugin (names starting with '{p}' change how programs load or run code)"
+            )
+        })
+}
+
+/// One enforcement part of the profile, each needing a Landlock ABI or the
+/// seccomp filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Part {
@@ -107,11 +181,19 @@ pub enum Part {
     PathUnixSockets,
     /// UDP sends and binds.
     Udp,
+    /// Every other socket kind: SCTP / MPTCP, ICMP "ping" sockets, raw and
+    /// packet sockets, netlink, `AF_VSOCK`, `AF_BLUETOOTH`, `AF_TIPC`, …,
+    /// and datagram `socketpair`s. No Landlock ABI covers them; only the
+    /// seccomp filter.
+    OtherSockets,
+    /// Programs cannot leave the call's process group (`setsid` /
+    /// `setpgid`), so they end with the call. Only the seccomp filter.
+    ProcessGroup,
 }
 
 impl Part {
     /// Every part.
-    pub const ALL: [Part; 7] = [
+    pub const ALL: [Part; 9] = [
         Part::Files,
         Part::FileTruncate,
         Part::Signals,
@@ -119,10 +201,13 @@ impl Part {
         Part::AbstractUnixSockets,
         Part::PathUnixSockets,
         Part::Udp,
+        Part::OtherSockets,
+        Part::ProcessGroup,
     ];
 
     /// The Landlock ABI that enforces this part (kernel documentation,
-    /// `Documentation/userspace-api/landlock.rst`).
+    /// `Documentation/userspace-api/landlock.rst`); 0 = no Landlock ABI
+    /// does (seccomp only).
     pub fn min_abi(self) -> i32 {
         match self {
             Part::Files => 1,
@@ -131,14 +216,24 @@ impl Part {
             Part::Signals | Part::AbstractUnixSockets => 6,
             Part::PathUnixSockets => 9,
             Part::Udp => 10,
+            Part::OtherSockets | Part::ProcessGroup => 0,
         }
+    }
+
+    /// Whether Landlock at `abi` enforces this part.
+    fn landlock_at(self, abi: i32) -> bool {
+        self.min_abi() >= 1 && abi >= self.min_abi()
     }
 
     /// Whether the part is lifted by capability `exec-network`.
     pub fn is_network(self) -> bool {
         matches!(
             self,
-            Part::Tcp | Part::Udp | Part::AbstractUnixSockets | Part::PathUnixSockets
+            Part::Tcp
+                | Part::Udp
+                | Part::AbstractUnixSockets
+                | Part::PathUnixSockets
+                | Part::OtherSockets
         )
     }
 
@@ -158,16 +253,59 @@ impl Part {
                 "programs cannot connect to Unix sockets outside their writable locations"
             }
             Part::Udp => "programs cannot send UDP datagrams",
+            Part::OtherSockets => {
+                "programs cannot open other kinds of network connection (SCTP, ICMP ping, raw sockets, virtual machine and Bluetooth sockets, local datagram sockets such as the system log)"
+            }
+            Part::ProcessGroup => {
+                "programs cannot detach from the call: everything they start is stopped when the call ends"
+            }
         }
     }
 }
+
+/// A limit of the profile that stays open by design, in plain words for
+/// the consent screen (accepted findings 11 and 12 of the sandbox review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Limit {
+    /// `/proc/<pid>/cmdline` (and status) of every process is readable.
+    ProcessList,
+    /// `exec-home-read` exposes the whole home directory.
+    HomeRead,
+}
+
+impl Limit {
+    /// Plain words for consent.
+    pub fn description(self) -> &'static str {
+        match self {
+            Limit::ProcessList => {
+                "programs can see the list of running processes and the command line of every program you run, including any passwords or tokens written on a command line"
+            }
+            Limit::HomeRead => {
+                "with home-directory reading, programs can read your whole home directory, including saved credentials such as cloud, GitHub, Docker and Kubernetes logins, GPG keys and browser profiles (only ~/.ssh and the Peckboard and Tailscale settings stay hidden)"
+            }
+        }
+    }
+}
+
+/// The limits that apply to a plugin's programs: the process list always,
+/// the whole home directory with `exec-home-read`.
+pub fn known_limits(home_read: bool) -> Vec<Limit> {
+    let mut v = vec![Limit::ProcessList];
+    if home_read {
+        v.push(Limit::HomeRead);
+    }
+    v
+}
+
 /// What enforces a part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mechanism {
     /// The Landlock domain (the part's [`Part::min_abi`] is available).
     Landlock,
-    /// The seccomp socket filter (network parts, Linux, every ABI).
+    /// The seccomp filter (network parts and the process group, Linux,
+    /// every ABI).
     Seccomp,
 }
 
@@ -191,9 +329,12 @@ pub struct Enforcement {
     pub platform: &'static str,
     /// Landlock ABI (0 = unavailable).
     pub abi: i32,
-    /// The seccomp socket filter is installed for programs without
+    /// The seccomp socket rules are installed for programs without
     /// `exec-network`.
     pub socket_filter: bool,
+    /// The seccomp process rules (`setsid` / `setpgid`) are installed for
+    /// every program, with or without `exec-network`.
+    pub process_filter: bool,
     pub parts: Vec<PartStatus>,
 }
 
@@ -250,23 +391,27 @@ pub fn socket_filter_needed(_abi: i32) -> bool {
 }
 
 /// [`enforcement`] for a given Landlock ABI and seccomp availability
-/// (tests, documentation). The socket filter only counts under a Landlock
+/// (tests, documentation). The seccomp filter only counts under a Landlock
 /// sandbox (programs refused or run unsandboxed otherwise).
 pub fn enforcement_for(abi: i32, seccomp: bool) -> Enforcement {
     let socket_filter = abi >= 1 && seccomp && socket_filter_needed(abi);
+    let process_filter = abi >= 1 && seccomp;
     Enforcement {
         sandbox: abi >= 1,
         platform: std::env::consts::OS,
         abi,
         socket_filter,
+        process_filter,
         parts: Part::ALL
             .iter()
             .map(|&part| {
                 let mut mechanisms = Vec::new();
-                if abi >= part.min_abi() {
+                if part.landlock_at(abi) {
                     mechanisms.push(Mechanism::Landlock);
                 }
-                if socket_filter && part.is_network() {
+                if (socket_filter && part.is_network())
+                    || (process_filter && part == Part::ProcessGroup)
+                {
                     mechanisms.push(Mechanism::Seccomp);
                 }
                 PartStatus {
@@ -485,9 +630,64 @@ pub fn confinement_for(abi: i32, allow_unsandboxed: bool) -> Result<Confinement,
     }
 }
 
+/// Refuse a writable root (the caller's folder, a granted write path) that
+/// is `/`, the home directory or an ancestor of it, unless the operator
+/// allowed the plugin to run programs unsandboxed: a program could write
+/// shell start-up files (`~/.bashrc`, `~/.profile`) and autostart entries
+/// (`~/.config/autostart`, `~/.config/systemd/user`) that run outside any
+/// sandbox at the next login.
+pub fn check_writable_roots(profile: &ExecProfile, allow_unsandboxed: bool) -> Result<(), String> {
+    check_writable_roots_with_home(profile, super::home_dir().as_deref(), allow_unsandboxed)
+}
+
+/// [`check_writable_roots`] with the home directory given (tests).
+pub fn check_writable_roots_with_home(
+    profile: &ExecProfile,
+    home: Option<&Path>,
+    allow_unsandboxed: bool,
+) -> Result<(), String> {
+    if allow_unsandboxed {
+        return Ok(());
+    }
+    let home = home.and_then(canon);
+    let roots = profile
+        .folder
+        .iter()
+        .map(|f| ("the caller's folder", f))
+        .chain(
+            profile
+                .write_paths
+                .iter()
+                .map(|p| ("the granted write path", p)),
+        );
+    for (what, root) in roots {
+        // A root that does not exist gets no rule; compare it as given.
+        let c = canon(root).unwrap_or_else(|| root.clone());
+        let reason = if c == Path::new("/") {
+            Some("the root of the filesystem")
+        } else if home.as_ref().is_some_and(|h| *h == c) {
+            Some("your home directory")
+        } else if home.as_ref().is_some_and(|h| h.starts_with(&c)) {
+            Some("a folder that contains your home directory")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(format!(
+                "running programs is refused: {what} '{}' is {reason}, where a program could \
+                 change shell start-up files and autostart entries; use a project folder, \
+                 or the operator can allow this plugin to run programs unsandboxed",
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Build the command for `program` (a bare name, found on the base `PATH`)
 /// under `profile`, with `extra_env` layered over the base environment
-/// (reserved names ignored). Refused where no sandbox exists unless
+/// (reserved names ignored). Refused where no sandbox exists, and for a
+/// writable root [`check_writable_roots`] refuses, unless
 /// `allow_unsandboxed`. The caller adds arguments, cwd, stdio and the
 /// process group.
 pub fn command(
@@ -511,7 +711,7 @@ pub fn command(
     let path_var = base_path();
     let exe = resolve_program(program, OsStr::new(&path_var))
         .ok_or_else(|| format!("program '{program}' was not found on PATH"))?;
-
+    check_writable_roots(profile, allow_unsandboxed)?;
     let confinement = confinement_for(super::abi(), allow_unsandboxed)?;
 
     // The one sanctioned constructor for plugin programs: the profile is
@@ -529,18 +729,17 @@ pub fn command(
         let rules = plan_rules(profile, Some(&exe));
         let extra = super::linux::Extra {
             deny_network: !profile.network,
+            deny_device_ioctl: true,
         };
         let fd = super::linux::build_ruleset_ext(&rules, extra)
             .map_err(|e| format!("the plugin program sandbox could not be built: {e}"))?;
         let fd = std::sync::Arc::new(fd);
-        // Without `exec-network`: the socket filter, at every Landlock ABI
-        // (none where seccomp is unavailable; `enforcement` then reports
-        // the network parts Landlock lacks as not enforced).
-        let socket_filter = if !profile.network && socket_filter_needed(super::abi()) {
-            super::seccomp::SocketFilter::get()
-        } else {
-            None
-        };
+        // The seccomp filter at every Landlock ABI: process rules always,
+        // socket rules without `exec-network` (none where seccomp is
+        // unavailable; `enforcement` then reports the parts Landlock lacks
+        // as not enforced).
+        let sockets = !profile.network && socket_filter_needed(super::abi());
+        let filter = super::seccomp::ExecFilter::get(!sockets);
         // SAFETY: the closure only makes async-signal-safe syscalls (prctl,
         // landlock_restrict_self, seccomp, close_range / fcntl); the fd
         // stays open because the Arc lives in the closure, which the Command
@@ -550,7 +749,7 @@ pub fn command(
                 use std::os::fd::AsRawFd;
                 // Sets `no_new_privs`, which the seccomp filter needs.
                 super::linux::restrict_self(fd.as_raw_fd())?;
-                if let Some(filter) = socket_filter {
+                if let Some(filter) = filter {
                     filter.install()?;
                 }
                 cloexec_from_3()
@@ -607,17 +806,26 @@ mod tests {
         let e = enforcement_for(8, false);
         assert!(e.sandbox);
         assert!(!e.socket_filter);
+        assert!(!e.process_filter);
         assert_eq!(
             e.not_enforced(),
-            vec![Part::PathUnixSockets, Part::Udp],
-            "ABI 8 lacks path-named Unix socket (9) and UDP (10) rules"
+            vec![
+                Part::PathUnixSockets,
+                Part::Udp,
+                Part::OtherSockets,
+                Part::ProcessGroup
+            ],
+            "ABI 8 lacks path-named Unix socket (9) and UDP (10) rules; no ABI covers the rest"
         );
-        assert!(e.not_enforced_for(true).is_empty());
+        assert_eq!(e.not_enforced_for(true), vec![Part::ProcessGroup]);
         let none = enforcement_for(0, false);
         assert!(!none.sandbox);
         assert_eq!(none.not_enforced().len(), Part::ALL.len());
-        assert!(enforcement_for(10, false).not_enforced().is_empty());
-        assert_eq!(enforcement_for(4, false).not_enforced_for(false).len(), 4);
+        assert_eq!(
+            enforcement_for(10, false).not_enforced(),
+            vec![Part::OtherSockets, Part::ProcessGroup]
+        );
+        assert_eq!(enforcement_for(4, false).not_enforced_for(false).len(), 6);
     }
 
     fn mechanisms(e: &Enforcement, part: Part) -> Vec<Mechanism> {
@@ -656,13 +864,156 @@ mod tests {
         // No Landlock: no sandbox, the filter does not count.
         let none = enforcement_for(0, true);
         assert!(!none.socket_filter);
+        assert!(!none.process_filter);
         assert_eq!(none.not_enforced().len(), Part::ALL.len());
         assert!(socket_filter_needed(9) && socket_filter_needed(10));
+        // The process group is the filter's too, with or without network.
+        assert_eq!(mechanisms(&e, Part::ProcessGroup), vec![Seccomp]);
+        assert!(e.process_filter);
+        assert!(e.not_enforced_for(true).is_empty());
+    }
+
+    /// Finding 14: a new Landlock without seccomp (other architectures)
+    /// does not report the network as closed: other socket families and
+    /// the process group stay "not enforced".
+    #[test]
+    fn without_seccomp_other_sockets_and_the_process_group_are_reported_open() {
+        let e = enforcement_for(10, false);
+        let open = e.not_enforced_for(false);
+        assert!(open.contains(&Part::OtherSockets), "{open:?}");
+        assert!(open.contains(&Part::ProcessGroup), "{open:?}");
+        assert!(Part::OtherSockets.is_network());
+        assert!(!Part::ProcessGroup.is_network());
+        assert_eq!(Part::OtherSockets.min_abi(), 0);
+        assert!(
+            e.parts
+                .iter()
+                .find(|p| p.part == Part::OtherSockets)
+                .is_some_and(|p| p.mechanisms.is_empty())
+        );
+        // With exec-network the other families are granted, not a gap.
+        assert_eq!(e.not_enforced_for(true), vec![Part::ProcessGroup]);
+    }
+
+    /// Findings 11 and 12: the accepted limits are spelled out for consent.
+    #[test]
+    fn accepted_limits_are_described_in_plain_words() {
+        assert_eq!(known_limits(false), vec![Limit::ProcessList]);
+        assert_eq!(
+            known_limits(true),
+            vec![Limit::ProcessList, Limit::HomeRead]
+        );
+        assert!(Limit::ProcessList.description().contains("command line"));
+        let home = Limit::HomeRead.description();
+        assert!(home.contains("whole home directory"), "{home}");
+        assert!(home.contains("credentials"), "{home}");
+    }
+
+    /// Finding 7: names a plugin may not pass, case-insensitively.
+    #[test]
+    fn plugin_environment_names_on_the_deny_list_are_refused() {
+        for name in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
+            "SSH_AUTH_SOCK",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+            "NPM_CONFIG_PREFIX",
+            "BASH_ENV",
+            "XDG_CONFIG_HOME",
+            "PECKBOARD_PLUGIN_SANDBOX",
+            "ENV",
+            "IFS",
+            "PERL5OPT",
+            "RUBYOPT",
+            "JAVA_TOOL_OPTIONS",
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+            "ld_preload",
+            "Path",
+        ] {
+            assert!(env_name_refused(name).is_some(), "{name} must be refused");
+        }
+        for name in [
+            "PECK_DECLARED",
+            "GITHUB_REPO",
+            "API_BASE",
+            "LANG_HINT",
+            "MY_PATH",
+        ] {
+            assert_eq!(env_name_refused(name), None, "{name} is allowed");
+        }
+    }
+
+    /// Finding 8: `/`, the home directory and its ancestors are refused as
+    /// the caller's folder or a write path, unless allowed unsandboxed;
+    /// folders below the home directory are fine.
+    #[test]
+    fn a_writable_root_at_or_above_home_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home/user");
+        let project = home.join("src/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let with = |folder: Option<&Path>, write: &[&Path]| ExecProfile {
+            folder: folder.map(Path::to_path_buf),
+            write_paths: write.iter().map(|p| p.to_path_buf()).collect(),
+            ..Default::default()
+        };
+        let check = |p: &ExecProfile, allow: bool| {
+            check_writable_roots_with_home(p, Some(home.as_path()), allow)
+        };
+        let home_parent = root.join("home");
+        for bad in [
+            Path::new("/"),
+            home.as_path(),
+            home_parent.as_path(),
+            root.as_path(),
+        ] {
+            let err = check(&with(Some(bad), &[]), false).unwrap_err();
+            assert!(err.contains("refused"), "{err}");
+            assert!(err.contains(&bad.display().to_string()), "{err}");
+            let err = check(&with(Some(project.as_path()), &[bad]), false).unwrap_err();
+            assert!(err.contains("write path"), "{err}");
+            assert!(check(&with(Some(bad), &[bad]), true).is_ok());
+        }
+        // A symlink to the home directory is the home directory.
+        #[cfg(unix)]
+        {
+            let link = root.join("link-home");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(check(&with(Some(link.as_path()), &[]), false).is_err());
+        }
+        let src = home.join("src");
+        assert!(check(&with(Some(project.as_path()), &[src.as_path()]), false).is_ok());
+        assert!(check(&with(None, &[]), false).is_ok());
+        // `/` is refused even when the home directory is unknown.
+        assert!(
+            check_writable_roots_with_home(&with(Some(Path::new("/")), &[]), None, false).is_err()
+        );
     }
 
     /// Step 4 of A6b: on a Linux box with Landlock and seccomp (the build
-    /// box: ABI 8), nothing of the network is left unenforced for a plugin
-    /// without `exec-network`.
+    /// box: ABI 8), nothing of the network and the process group is left
+    /// unenforced for a plugin without `exec-network`.
     #[test]
     fn this_system_enforces_every_network_part_without_exec_network() {
         let e = enforcement();
@@ -673,10 +1024,11 @@ mod tests {
         let open: Vec<Part> = e
             .not_enforced_for(false)
             .into_iter()
-            .filter(|p| p.is_network())
+            .filter(|p| p.is_network() || *p == Part::ProcessGroup)
             .collect();
-        assert!(open.is_empty(), "unenforced network parts: {open:?}");
+        assert!(open.is_empty(), "unenforced parts: {open:?}");
         assert_eq!(e.socket_filter, socket_filter_needed(e.abi));
+        assert!(e.process_filter);
     }
 
     /// `Seccomp_filters:` of a `/proc/<pid>/status` text.
@@ -689,11 +1041,12 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// The filter is installed for a program without `exec-network` (where
-    /// Landlock lacks a network part) and not with it.
+    /// One filter is installed for every program: with the socket rules
+    /// without `exec-network`, the process rules alone with it.
+    /// without `exec-network`, the process rules alone with it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn the_socket_filter_is_installed_only_without_exec_network() {
+    async fn one_seccomp_filter_is_installed_with_and_without_exec_network() {
         let e = enforcement();
         if !e.sandbox {
             eprintln!("skipping: Landlock unavailable");
@@ -716,7 +1069,7 @@ mod tests {
             let out = cmd.arg("/proc/self/status").output().await.unwrap();
             assert!(out.status.success(), "{out:?}");
             let child = seccomp_filters(&String::from_utf8_lossy(&out.stdout));
-            let expected = own + u32::from(!network && e.socket_filter);
+            let expected = own + u32::from(e.process_filter);
             assert_eq!(child, expected, "network={network}");
         }
     }

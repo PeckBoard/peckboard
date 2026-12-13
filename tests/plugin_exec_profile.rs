@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 
 struct Env {
     plugins: Arc<PluginManager>,
+    /// The installed fixture's plugin id.
+    id: String,
     data: PathBuf,
     folder: PathBuf,
     /// Outside every scope.
@@ -113,6 +115,7 @@ async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)
     assert_eq!(info.status, "approved", "{info:?}");
     Env {
         plugins,
+        id,
         data,
         folder,
         outside,
@@ -892,7 +895,10 @@ echo "fds=$(for f in /proc/self/fd/*; do printf '%s->%s ' "${f##*/}" "$(readlink
 }
 
 /// Sandbox review: socket families Landlock never covers and `io_uring`
-/// are refused by the socket filter without `exec-network`.
+/// are refused by the socket filter without `exec-network`; so are
+/// `socketpair`s other than `AF_UNIX` stream / seqpacket (finding 10,
+/// A6c): a datagram end could reach `/dev/log` or any path-named datagram
+/// socket the program can name.
 #[tokio::test]
 async fn review_other_socket_families_and_io_uring_are_refused_without_exec_network() {
     if !sandbox_available() || !have_python() {
@@ -934,9 +940,24 @@ def uring():
     if libc.syscall(425, 1, params) < 0:
         raise OSError(ctypes.get_errno(), "io_uring_setup")
 attempt("io_uring_setup", uring)
+def pair(kind):
+    def f():
+        a, b = socket.socketpair(socket.AF_UNIX, kind); a.close(); b.close()
+    return f
+attempt("pair_stream", pair(socket.SOCK_STREAM))
+attempt("pair_seqpacket", pair(socket.SOCK_SEQPACKET))
+attempt("pair_dgram", pair(socket.SOCK_DGRAM))
+attempt("pair_raw", pair(socket.SOCK_RAW))
 def pair_dgram_connect():
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); a.connect(sys.argv[1]); a.send(b"review")
 attempt("pair_dgram_connect_path", pair_dgram_connect)
+import os
+if os.path.exists("/dev/log"):
+    def devlog():
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); a.connect("/dev/log"); a.send(b"<13>peck-a6c probe")
+    attempt("devlog", devlog)
+else:
+    print("devlog=absent")
 "#;
     let r = exec(
         &env,
@@ -958,108 +979,329 @@ attempt("pair_dgram_connect_path", pair_dgram_connect)
         "netlink",
         "packet",
         "bluetooth",
+        "pair_dgram",
+        "pair_raw",
+        "pair_dgram_connect_path",
     ] {
         let line = format!("{name}=denied:13");
         assert!(out.lines().any(|l| l == line), "expected {line}:\n{out}");
     }
+    for line in [
+        "pair_stream=ok",
+        "pair_seqpacket=ok",
+        "io_uring_setup=denied:1",
+    ] {
+        assert!(out.lines().any(|l| l == line), "expected {line}:\n{out}");
+    }
     assert!(
-        out.lines().any(|l| l == "io_uring_setup=denied:1"),
-        "io_uring_setup must fail with EPERM:\n{out}"
+        out.lines()
+            .any(|l| l == "devlog=denied:13" || l == "devlog=absent"),
+        "/dev/log must not be reachable:\n{out}"
     );
-    if arrived {
-        eprintln!(
-            "RESIDUAL (seccomp-sockets.md): a socketpair datagram end reconnected to a path-named datagram socket"
+    assert!(!arrived, "no datagram may reach a path-named socket");
+}
+
+/// Finding 6 (A6c): a program cannot leave the call's process group:
+/// `setsid` and `setpgid` fail with `EPERM`, with and without
+/// `exec-network` (the process rules are their own small filter then), and
+/// a child that tried and sleeps on is gone within 2 s of the deadline.
+#[tokio::test]
+async fn a_setsid_child_is_refused_and_gone_within_two_seconds_of_the_deadline() {
+    if !sandbox_available() || !have_python() {
+        return;
+    }
+    if !enforcement().process_filter {
+        eprintln!("skipping: no seccomp filter on this system");
+        return;
+    }
+    let probe = r#"
+import os, sys, time
+if os.fork() == 0:
+    res = []
+    for name, fn in (("setsid", os.setsid), ("setpgid", lambda: os.setpgid(0, 0))):
+        try:
+            fn()
+            res.append(name + "=ok")
+        except OSError as e:
+            res.append(name + "=denied:" + str(e.errno))
+    with open(sys.argv[1] + "/child.txt", "w") as f:
+        f.write(" ".join(res) + " pid=" + str(os.getpid()))
+    time.sleep(30)
+    os._exit(0)
+time.sleep(30)
+"#;
+    for network in [false, true] {
+        let env = setup(
+            |m| m.deadline_secs = 1,
+            |g| {
+                no_network(g);
+                if network {
+                    g.capabilities.insert(Capability::ExecNetwork);
+                }
+            },
+        )
+        .await;
+        let r = call(
+            &env,
+            "exec",
+            "exec-any",
+            json!({ "command": "python3", "args": ["-c", probe, env.folder] }),
+        )
+        .await;
+        assert!(r.is_err(), "the call must end with its deadline: {r:?}");
+        let text = std::fs::read_to_string(env.folder.join("child.txt"))
+            .unwrap_or_else(|e| panic!("network={network}: the child wrote nothing: {e}"));
+        eprintln!("setsid probe (network={network}): {text}");
+        assert!(
+            text.starts_with("setsid=denied:1 setpgid=denied:1 "),
+            "network={network}: {text}"
         );
+        let pid: u32 = text.rsplit_once("pid=").unwrap().1.trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gone(pid) {
+            if Instant::now() >= deadline {
+                // SAFETY: plain syscall on the pid the test's own program reported.
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+                panic!("network={network}: child {pid} still running 2 s after the deadline");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
-/// Sandbox review: a program can leave the call's process group with
-/// `setsid` and outlive the call (recorded, not asserted: the group kill
-/// cannot reach it); it stays under the sandbox (`no_new_privs`, the
-/// Landlock domain and the socket filter are inherited).
+/// The audit entries of `env`'s plugin refused so far.
+async fn denials(env: &Env) -> Vec<peckboard::db::models::PluginAuditRow> {
+    env.plugins
+        .audit_log(&env.id, None, Some("denied"), 200)
+        .await
+        .unwrap()
+}
+
+/// Finding 7 (A6c): a program gets only the base set, the plugin's own
+/// name=value pairs and (with `exec-user-env`) the user's variables: a
+/// declared name never receives the server's value, and names on the
+/// deny-list are refused (error, audit entry, program not started) even
+/// when declared.
 #[tokio::test]
-async fn review_a_setsid_child_outlives_the_call_but_stays_confined() {
-    if !sandbox_available() || !have("setsid") {
+async fn plugin_env_names_never_get_server_values_and_denied_names_are_refused() {
+    if !sandbox_available() {
         return;
     }
+    // SAFETY: a name only this test uses, set before its programs start.
+    unsafe {
+        std::env::set_var("PECK_A6C_SERVER_ONLY", "server-secret");
+    }
+    let env = setup(
+        |m| {
+            m.exec.env = vec![
+                "PECK_DECLARED".into(),
+                "PECK_A6C_SERVER_ONLY".into(),
+                "HOME".into(),
+                "LD_PRELOAD".into(),
+            ]
+        },
+        no_network,
+    )
+    .await;
+    let script = r#"echo "server=${PECK_A6C_SERVER_ONLY:-unset} home_is_tmp=$([ "$HOME" = "$TMPDIR" ] && echo yes)""#;
+    let r = exec(&env, "sh", &["-c", script]).await;
+    assert_eq!(r["stdout"], "server=unset home_is_tmp=yes\n", "{r}");
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({
+            "command": "sh", "args": ["-c", script],
+            "env": { "PECK_A6C_SERVER_ONLY": "plugin-value" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["stdout"], "server=plugin-value home_is_tmp=yes\n", "{r}");
+
+    // Declared or not, deny-listed names are refused before anything runs.
+    let refused = [
+        "HOME",
+        "LD_PRELOAD",
+        "http_proxy",
+        "GIT_SSH_COMMAND",
+        "PYTHONPATH",
+        "PECKBOARD_PLUGIN_SANDBOX",
+    ];
+    for (i, name) in refused.iter().enumerate() {
+        let marker = env.folder.join(format!("started-{i}"));
+        let mut vars = serde_json::Map::new();
+        vars.insert(name.to_string(), json!("x"));
+        let r = call(
+            &env,
+            "exec",
+            "exec-any",
+            json!({
+                "command": "sh", "args": ["-c", "touch \"$1\"", "sh", marker],
+                "env": vars
+            }),
+        )
+        .await
+        .unwrap();
+        let err = r["error"].as_str().unwrap_or("");
+        assert!(err.contains("cannot be set by a plugin"), "{name}: {r}");
+        assert!(err.contains(name), "{name}: {r}");
+        assert!(!marker.exists(), "{name}: the program must not start");
+    }
+    let rows = denials(&env).await;
+    for name in refused {
+        assert!(
+            rows.iter().any(|row| row.import == "exec#exec-any"
+                && row.detail.contains(name)
+                && row.detail.contains("cannot be set")),
+            "no audit entry for {name}: {rows:?}"
+        );
+    }
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var("PECK_A6C_SERVER_ONLY");
+    }
+}
+
+/// Restores the server's `HOME` when dropped.
+struct HomeGuard(Option<std::ffi::OsString>);
+
+impl HomeGuard {
+    fn set(to: &Path) -> HomeGuard {
+        let old = std::env::var_os("HOME");
+        // SAFETY: this test file runs with --test-threads=1 (see the
+        // handoff); restored on drop.
+        unsafe {
+            std::env::set_var("HOME", to);
+        }
+        HomeGuard(old)
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`.
+        unsafe {
+            match &self.0 {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+}
+
+/// Finding 8 (A6c): a caller's folder or write grant that is `/`, the home
+/// directory or an ancestor of it is refused (error naming it, audit
+/// entry, program not started) unless the grant allows unsandboxed
+/// programs.
+#[tokio::test]
+async fn a_folder_or_write_grant_at_or_above_home_is_refused_and_audited() {
+    if !sandbox_available() {
+        return;
+    }
+    let script = r#"touch "$1/ran"; echo ran"#;
+
+    // A write grant on `/`.
+    let env = setup(
+        |_| {},
+        |g| {
+            no_network(g);
+            g.paths.push(PathRequest {
+                prefix: "/".into(),
+                mode: PathMode::ReadWrite,
+            });
+        },
+    )
+    .await;
+    let input = json!({ "command": "sh", "args": ["-c", script, "sh", env.folder] });
+    let r = call(&env, "exec", "exec-any", input.clone()).await.unwrap();
+    let err = r["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("refused") && err.contains("write path '/'"),
+        "{r}"
+    );
+    assert!(!env.folder.join("ran").exists());
+    assert!(
+        denials(&env)
+            .await
+            .iter()
+            .any(|row| row.detail.contains("root of the filesystem")),
+        "no audit entry for '/'"
+    );
+
+    // The caller's folder is the home directory, then an ancestor of it.
     let env = setup(|_| {}, no_network).await;
-    // The parent waits so the child has called setsid() before the call
-    // ends (and the group is killed).
-    let script = r#"setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$1/ss.pid"; sleep 1"#;
+    let input = json!({ "command": "sh", "args": ["-c", script, "sh", env.folder] });
+    let below = env.folder.join("user");
+    std::fs::create_dir_all(&below).unwrap();
+    for (home, reason) in [
+        (env.folder.clone(), "your home directory"),
+        (below, "contains your home directory"),
+    ] {
+        let _home = HomeGuard::set(&home);
+        let r = call(&env, "exec", "exec-any", input.clone()).await.unwrap();
+        let err = r["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("refused")
+                && err.contains(reason)
+                && err.contains(&env.folder.display().to_string()),
+            "{r}"
+        );
+        assert!(!env.folder.join("ran").exists());
+        assert!(
+            denials(&env)
+                .await
+                .iter()
+                .any(|row| row.detail.contains(reason)),
+            "no audit entry for {reason}"
+        );
+    }
+
+    // The operator's "allow unsandboxed" bit lifts the refusal.
+    let env = setup(
+        |_| {},
+        |g| {
+            no_network(g);
+            g.allow_unsandboxed = true;
+        },
+    )
+    .await;
+    let _home = HomeGuard::set(&env.folder);
     let r = exec(
         &env,
         "sh",
         &["-c", script, "sh", &env.folder.to_string_lossy()],
     )
     .await;
-    assert_eq!(r["exit_code"], 0, "{r}");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let pid: i32 = std::fs::read_to_string(env.folder.join("ss.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
-    let alive = !gone(pid as u32);
-    eprintln!("setsid probe: child {pid} alive after the call: {alive}");
-    if alive {
-        eprintln!(
-            "WEAKNESS (sandbox-review.md, cancellation): setsid child {pid} outlived the call"
-        );
-        let status = status.unwrap_or_default();
-        assert!(
-            status
-                .lines()
-                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["NoNewPrivs:", "1"]),
-            "the survivor must keep no_new_privs:\n{status}"
-        );
-        if enforcement().socket_filter {
-            assert!(
-                status
-                    .lines()
-                    .any(|l| l.starts_with("Seccomp:") && l.trim_end().ends_with('2')),
-                "the survivor must keep the socket filter:\n{status}"
-            );
-        }
-        // SAFETY: plain syscall on the pid the test's own program reported.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
+    assert_eq!(r["stdout"], "ran\n", "{r}");
 }
 
-/// Sandbox review: a declared environment name may shadow a base variable
-/// (`HOME`, `PATH`) or be a loader variable (`LD_PRELOAD`); recorded, not
-/// asserted. The program is still found on the server's `PATH`.
+/// Finding 13 (A6c): where Landlock has `IOCTL_DEV` (ABI 5), `ioctl` on a
+/// device the program opens is refused; reading it still works.
 #[tokio::test]
-async fn review_declared_env_names_can_shadow_base_variables() {
-    if !sandbox_available() {
+async fn device_ioctls_are_refused_where_landlock_handles_them() {
+    if !sandbox_available() || !have_python() {
         return;
     }
-    let env = setup(
-        |m| m.exec.env = vec!["HOME".into(), "PATH".into(), "LD_PRELOAD".into()],
-        no_network,
-    )
-    .await;
-    let r = call(
-        &env,
-        "exec",
-        "exec-any",
-        json!({
-            "command": "sh",
-            "args": ["-c", "echo \"home=$HOME path=$PATH preload=$LD_PRELOAD\""],
-            "env": { "HOME": "/plugin-home", "PATH": "/plugin-bin", "LD_PRELOAD": "" }
-        }),
-    )
-    .await
-    .unwrap();
-    eprintln!("sandbox review, declared env shadowing: {r}");
-    assert!(r.get("error").is_none(), "{r}");
-    if r["stdout"]
-        .as_str()
-        .unwrap_or("")
-        .contains("home=/plugin-home")
-    {
-        eprintln!("WEAKNESS (sandbox-review.md, environment): declared names shadow HOME / PATH");
+    let e = enforcement();
+    if e.abi < 5 {
+        eprintln!("skipping: Landlock ABI {} has no IOCTL_DEV", e.abi);
+        return;
     }
+    let env = setup(|_| {}, no_network).await;
+    let probe = r#"
+import fcntl, termios
+try:
+    with open("/dev/null", "rb") as f:
+        fcntl.ioctl(f, termios.TCGETS, bytes(64))
+    print("ioctl=ok")
+except OSError as e:
+    print("ioctl=denied:" + str(e.errno))
+with open("/dev/null", "rb") as f:
+    print("read=" + str(len(f.read())))
+"#;
+    let r = exec(&env, "python3", &["-c", probe]).await;
+    assert_eq!(r["stdout"], "ioctl=denied:13\nread=0\n", "{r}");
 }

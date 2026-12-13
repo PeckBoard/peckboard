@@ -30,7 +30,7 @@ use std::sync::{Arc, RwLock, Weak};
 
 use peckboard_plugin_runtime::manifest::{Capability, Grant};
 use peckboard_plugin_runtime::paths::PathGrant;
-use peckboard_plugin_runtime::{CancelToken, HostApi, HostCx, HostFuture, HostResult};
+use peckboard_plugin_runtime::{AuditSink, CancelToken, HostApi, HostCx, HostFuture, HostResult};
 use serde::{Deserialize, Serialize};
 
 use super::cards::{create_card_impl, list_cards_impl, update_card_impl};
@@ -206,9 +206,13 @@ pub(crate) struct ServerHost {
     paths: Arc<Vec<PathGrant>>,
     live: LiveSlot,
     registry: ProviderRegistrySlot,
+    /// The plugin's audit sink, for refusals the host operations make
+    /// themselves (a program not started).
+    audit: Arc<dyn AuditSink>,
 }
 
 impl ServerHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         db: Db,
         plugin_id: &str,
@@ -217,6 +221,7 @@ impl ServerHost {
         exec_env: Vec<String>,
         live: LiveSlot,
         registry: ProviderRegistrySlot,
+        audit: Arc<dyn AuditSink>,
     ) -> ServerHost {
         let paths = peckboard_plugin_runtime::paths::resolve_grants(&grant.paths);
         ServerHost {
@@ -228,6 +233,7 @@ impl ServerHost {
             paths: Arc::new(paths),
             live,
             registry,
+            audit,
         }
     }
 
@@ -241,6 +247,10 @@ impl ServerHost {
             grant: self.grant.clone(),
             declared_env: self.exec_env.clone(),
             caller: Caller::from_cx(cx).effective(&self.grant),
+            audit: self.audit.clone(),
+            hook: cx.call.hook.clone(),
+            import: cx.import.to_string(),
+            capability: cx.import.capability().map(|c| c.as_str().to_string()),
         };
         let cancel = cx.cancel.clone();
         Box::pin(async move { Ok(super::plugin_exec::run(call, input, cancel).await) })
