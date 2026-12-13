@@ -593,4 +593,4 @@ Compile but are expected to fail at run time (not run here): `tests/plugin_appro
 
 ### Disk
 
-After `rm -rf .wt-plugin-runtime/target/debug`: see the line appended below by the final step.
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G, `.scratch/a5c` 112 MB (the 0.1.193 binary and the dev data dir, git-ignored). `df -h /`: 62 GB free. Final commit `2e0b93f1` ran the hook: `cargo test --lib` 1696 passed (the first attempt failed only `accounts::gemini_login::tests::rejected_authorization_code_is_terminal_and_retryable` under load; it passes alone and on the retry). Clippy after it: 98 lib warnings, none in files this card wrote.
