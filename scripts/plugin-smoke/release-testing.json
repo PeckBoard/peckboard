@@ -1,0 +1,389 @@
+{
+  "description": "release-testing (B4): the global page with core CSP; the 25 tools listed; a real git repository (fixture: main + feature branch) registered as a second folder; GET state (store, projects: list_folders, models); GET options runs node (repository walk) and git -C <absolute path> for real in the sandbox (exec, exec-home-read: the page is global, so the repository is not the caller's folder), the git run audited; GET projects (projects: list_projects); POST start on mock:mcp (sessions-orchestrate: create_session + send); the owner's POST message carries mcp blocks, so the plugin-created planner session calls the planner tools (mcp.tool.invoke) and records a route with a failing test and an issue; POST issue-card creates a card (cards); the any-session tools from the OAuth client; the planner's silent turns end, so session.agent.ended (sessions-read) runs the watchdog, which nudges (orchestrate_send inside the hook) and then fails the run; a second run cancelled at once (orchestrate_terminate). Then the operator narrows the grant (drops models, exec program node): the node walk is DENIED (tolerated: git fallback) and the model list is DENIED; both denials audited.",
+  "component": "peck-plugins/release-testing/dist/release-testing.wasm",
+  "plugin": "release-testing",
+  "fixture": "scripts/plugin-smoke/fixtures/release-testing-repo.mjs",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/release-testing",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>Release Testing</title>" }
+      }
+    },
+    {
+      "name": "tools listed (planner and any-session tools)",
+      "mcp": { "method": "tools/list" },
+      "expect": {
+        "tools": {
+          "$contains": { "name": "release_testing_test_result" }
+        }
+      }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "setup: register the fixture repository as a folder",
+      "http": {
+        "method": "POST",
+        "path": "/api/folders",
+        "body": { "name": "rt-shop", "path": "${FIXTURE}" }
+      },
+      "expect": { "status": 201 },
+      "save": { "REPO_FOLDER": "body.id" }
+    },
+    {
+      "name": "setup: a project for the issue card",
+      "http": {
+        "method": "POST",
+        "path": "/api/projects",
+        "body": {
+          "name": "rt smoke",
+          "folder_id": "${REPO_FOLDER}",
+          "workflow": "task",
+          "worker_count": 0
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "PROJECT_ID": "body.id" }
+    },
+    {
+      "name": "state: store, list_folders (projects), list_models (models)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/state"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "runs": [],
+          "folders": {
+            "$contains": { "id": "${REPO_FOLDER}", "path": "${FIXTURE}" }
+          },
+          "models": { "$contains": { "id": "mock:mcp" } }
+        }
+      }
+    },
+    {
+      "name": "options: node walk + git -C <abs path> in the sandbox (exec, exec-home-read)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/options?folder_id=${REPO_FOLDER}&ref=feature"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "repos": [{ "path": "${FIXTURE}", "name": "." }],
+          "repo": "${FIXTURE}",
+          "default_branch": "main",
+          "branches": { "$contains": { "name": "feature" } },
+          "ref": "feature",
+          "commits": [{ "subject": "feature: refund twice is refused" }],
+          "base_commits": [{ "subject": "main: tidy" }]
+        }
+      }
+    },
+    {
+      "name": "git run audited as allowed",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "exec",
+            "detail": { "$regex": "git" }
+          }
+        }
+      }
+    },
+    {
+      "name": "projects (projects: list_projects)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/projects"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "projects": { "$contains": { "id": "${PROJECT_ID}" } }
+        }
+      }
+    },
+    {
+      "name": "start on mock:mcp (sessions-orchestrate: create_session, send)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/release-testing/start",
+        "body": {
+          "folder_id": "${REPO_FOLDER}",
+          "mode": "branch",
+          "base": "main",
+          "target": "feature",
+          "model": "mock:mcp"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "run": {
+            "status": "mapping",
+            "session_id": { "$regex": "^[0-9a-f-]{36}$" },
+            "now": "Planner session started"
+          }
+        }
+      },
+      "save": {
+        "RUN_ID": "body.run.id",
+        "PLANNER": "body.run.session_id",
+        "BASE_SHA": "body.run.base_sha",
+        "TARGET_SHA": "body.run.target_sha"
+      }
+    },
+    {
+      "name": "message: the planner session runs the planner tools (mcp.tool.invoke from the plugin-created session)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/release-testing/message",
+        "body": {
+          "id": "${RUN_ID}",
+          "text": "```mcp\n{\"tool\":\"release_testing_set_symbols\",\"args\":{\"base_sha\":\"${BASE_SHA}\",\"target_sha\":\"${TARGET_SHA}\",\"symbols\":[{\"name\":\"refund\",\"file\":\"src/orders.js\",\"line\":1,\"side\":\"both\"}]}}\n```\n```mcp\n{\"tool\":\"release_testing_trace\",\"args\":{\"symbol_id\":\"S1\",\"state\":\"tracing\"}}\n```\n```mcp\n{\"tool\":\"release_testing_trace\",\"args\":{\"symbol_id\":\"S1\",\"state\":\"done\",\"routes\":[{\"key\":\"POST /orders/:id/refund\",\"entry_kind\":\"http\",\"title\":\"Refund an order\",\"hops\":[{\"name\":\"refund\",\"file\":\"src/orders.js\",\"line\":1,\"changed\":true}]}]}}\n```\n```mcp\n{\"tool\":\"release_testing_plan_test\",\"args\":{\"route_id\":\"R1\",\"kind\":\"api\",\"name\":\"refund_twice_is_refused\",\"proofs\":[\"http\"]}}\n```\n```mcp\n{\"tool\":\"release_testing_test_result\",\"args\":{\"test_id\":\"R1.T1\",\"state\":\"failed\",\"commit\":\"${TARGET_SHA}\",\"evidence\":\"second refund returned 200\",\"issue\":{\"summary\":\"Refund twice is not refused\",\"file\":\"src/orders.js\",\"line\":2}}}\n```"
+        }
+      },
+      "expect": { "status": 200, "body": { "ok": true } }
+    },
+    {
+      "name": "the route and its issue are recorded by the planner's tool calls",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/run?id=${RUN_ID}"
+      },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "routes": [
+            {
+              "id": "R1",
+              "status": "issue",
+              "issue": { "summary": "Refund twice is not refused" }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "issue-card creates a card (cards: list_projects + create_card)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/release-testing/issue-card",
+        "body": {
+          "id": "${RUN_ID}",
+          "route_id": "R1",
+          "project_id": "${PROJECT_ID}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "card": {
+            "route_id": "R1",
+            "project_id": "${PROJECT_ID}",
+            "title": "Refund twice is not refused",
+            "card_id": { "$regex": "^[0-9a-f-]{36}$" }
+          }
+        }
+      },
+      "save": { "CARD_ID": "body.card.card_id" }
+    },
+    {
+      "name": "the card is on the project's board",
+      "http": {
+        "method": "GET",
+        "path": "/api/projects/${PROJECT_ID}/cards"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "$contains": {
+            "id": "${CARD_ID}",
+            "title": "Refund twice is not refused"
+          }
+        }
+      }
+    },
+    {
+      "name": "any-session tool: release_testing_list from the OAuth client",
+      "mcp": { "tool": "release_testing_list", "arguments": {} },
+      "expect": {
+        "json": { "runs": { "$contains": { "id": "${RUN_ID}" } } }
+      }
+    },
+    {
+      "name": "any-session tool: release_testing_options from the OAuth client (git in another folder)",
+      "mcp": {
+        "tool": "release_testing_options",
+        "arguments": { "folder_id": "${REPO_FOLDER}" }
+      },
+      "expect": { "json": { "default_branch": "main" } }
+    },
+    {
+      "name": "planner tool refused to a session that is not the run's planner",
+      "mcp": {
+        "tool": "release_testing_phase",
+        "arguments": { "phase": "trace" }
+      },
+      "expect": {
+        "json": {
+          "error": { "$regex": "is not the planner of any release-testing run" }
+        }
+      }
+    },
+    {
+      "name": "watchdog (session.agent.ended, sessions-read): silent turns nudged, then the run fails",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/run?id=${RUN_ID}"
+      },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "run": {
+            "status": "failed",
+            "error": {
+              "$regex": "ended 2 turns in a row without calling a release_testing tool"
+            }
+          },
+          "activity": {
+            "$contains": {
+              "text": { "$regex": "^Watchdog: planner turn ended" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "second run on mock:mcp",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/release-testing/start",
+        "body": {
+          "folder_id": "${REPO_FOLDER}",
+          "base": "main",
+          "target": "feature",
+          "model": "mock:mcp"
+        }
+      },
+      "expect": { "status": 200, "body": { "run": { "status": "mapping" } } },
+      "save": { "RUN2": "body.run.id" }
+    },
+    {
+      "name": "cancel it (orchestrate_terminate)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/release-testing/cancel",
+        "body": { "id": "${RUN2}" }
+      },
+      "expect": { "status": 200, "body": { "ok": true } }
+    },
+    {
+      "name": "cancelled run listed (orchestrate_session_state on GET state)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/state"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "runs": {
+            "$contains": { "id": "${RUN2}", "status": "cancelled" }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops models and the exec program node",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/release-testing/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "projects",
+              "exec",
+              "exec-home-read",
+              "sessions-orchestrate",
+              "sessions-read",
+              "cards",
+              "user-authority"
+            ],
+            "exec_programs": ["git"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "options still answer: the node walk is DENIED, the git fallback finds the repository",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/options?folder_id=${REPO_FOLDER}"
+      },
+      "expect": {
+        "status": 200,
+        "body": { "repos": [{ "path": "${FIXTURE}", "name": "." }] }
+      }
+    },
+    {
+      "name": "node denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "exec",
+            "detail": { "$regex": "node" }
+          }
+        }
+      }
+    },
+    {
+      "name": "state DENIED without models",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/state"
+      },
+      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "models denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "models" }
+        }
+      }
+    }
+  ]
+}
