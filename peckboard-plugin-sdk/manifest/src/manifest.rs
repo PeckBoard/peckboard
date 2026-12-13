@@ -123,9 +123,13 @@ pub struct SettingDef {
     /// Help text.
     #[serde(default)]
     pub description: String,
-    /// `string`, `text`, `number`, `boolean`, `url` or `select`.
+    /// `string`, `text`, `number`, `boolean`, `url`, `select` or
+    /// `string_list` (a list of strings).
     #[serde(rename = "type", default = "default_setting_kind")]
     pub kind: String,
+    /// Placeholder shown in an empty input.
+    #[serde(default)]
+    pub placeholder: String,
     /// Choices for `select`.
     #[serde(default)]
     pub options: Vec<String>,
@@ -289,7 +293,15 @@ pub enum ManifestError {
     Invalid(Vec<String>),
 }
 
-const SETTING_KINDS: &[&str] = &["string", "text", "number", "boolean", "url", "select"];
+const SETTING_KINDS: &[&str] = &[
+    "string",
+    "text",
+    "number",
+    "boolean",
+    "url",
+    "select",
+    "string_list",
+];
 
 fn valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -728,6 +740,19 @@ mod tests {
             "secrets": ["token", "plain"]
         });
         assert!(errors(secrets).contains("secret 'plain'"));
+        let kinds = json!({
+            "capabilities": ["settings"],
+            "settings": [
+                { "id": "events", "type": "string_list", "default": [] },
+                { "id": "topic", "placeholder": "alerts" }
+            ]
+        });
+        assert!(with(kinds).is_ok());
+        let unknown = json!({
+            "capabilities": ["settings"],
+            "settings": [{ "id": "events", "type": "list" }]
+        });
+        assert!(errors(unknown).contains("unknown type 'list'"));
     }
 
     #[test]

@@ -330,6 +330,11 @@
           },
           "type": "array"
         },
+        "placeholder": {
+          "default": "",
+          "description": "Placeholder shown in an empty input.",
+          "type": "string"
+        },
         "plugin_writable": {
           "default": false,
           "description": "The plugin may write this setting itself.",
@@ -342,7 +347,7 @@
         },
         "type": {
           "default": "string",
-          "description": "`string`, `text`, `number`, `boolean`, `url` or `select`.",
+          "description": "`string`, `text`, `number`, `boolean`, `url`, `select` or\n`string_list` (a list of strings).",
           "type": "string"
         }
       },
