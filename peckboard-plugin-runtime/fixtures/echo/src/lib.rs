@@ -1,7 +1,10 @@
-//! Test guest for the plugin runtime. Hook `schedule.fire` passes its
-//! payload to `models.list-models` (so the test host decides how long a
-//! firing runs). Every other call arrives as hook `mcp.tool.invoke` with a
-//! JSON payload whose `op` selects the behaviour:
+//! Test guest for the plugin runtime and the server. Hook `schedule.fire`
+//! passes its payload to `models.list-models` (so the test host decides how
+//! long a firing runs).
+//!
+//! **Raw mode** (the runtime's tests): hook `mcp.tool.invoke` with a JSON
+//! payload whose `op` selects the behaviour and whose answer is a plain
+//! string:
 //!
 //! - `echo`: return the payload.
 //! - `spin` `{ms}`: busy-loop for `ms` milliseconds (reads the clock).
@@ -19,6 +22,21 @@
 //! - `env`: number of environment variables.
 //! - `fs`: try to list `/`.
 //! - `print`: write a line to stdout and stderr.
+//!
+//! **Verdict mode** (the server's tests): every other hook, and
+//! `mcp.tool.invoke` with the server's payload `{tool, arguments, context}`,
+//! answer with a server verdict (`{"verdict": "allow" | "cancel", …}`):
+//!
+//! - `mcp.tool.invoke`: `arguments` is run as a raw-mode op; its answer
+//!   (parsed as JSON when it is JSON) is the allowed payload; an error is a
+//!   cancel with the error as reason.
+//! - `http.request.before` / `http.request.authed`: a 200 response whose
+//!   JSON body is `{hook, request}`.
+//! - `terminal.host.resolve`: `{label, conn}` for the requested `host_id`
+//!   (`conn.auth.key_id` set, so a resolver must check `ssh-keys`).
+//! - `terminal.hosts.list`: one host.
+//! - any other hook: when the payload has an `op`, it is run first; the
+//!   allowed payload is `{fixture: hook, received, result?}`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -94,6 +112,104 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a Value {
 }
 
 struct Echo;
+/// One raw-mode operation; `v` holds `op` and its arguments.
+fn run_op(hook: &str, v: &Value) -> Result<String, String> {
+    let op = field(v, "op").as_str().unwrap_or("echo");
+    match op {
+        "echo" => Ok(json!({ "hook": hook, "payload": v }).to_string()),
+        "spin" => {
+            spin(field(v, "ms").as_u64().unwrap_or(0));
+            Ok("spun".into())
+        }
+        "loop" => {
+            let mut x = 0u64;
+            loop {
+                x = std::hint::black_box(x.wrapping_add(1));
+            }
+        }
+        "call" => call_import(
+            field(v, "iface").as_str().unwrap_or(""),
+            field(v, "func").as_str().unwrap_or(""),
+            field(v, "input").as_str().unwrap_or(""),
+        ),
+        "alloc" => {
+            let n = field(v, "bytes").as_u64().unwrap_or(0) as usize;
+            let mut buf: Vec<u8> = Vec::new();
+            buf.try_reserve_exact(n)
+                .map_err(|_| format!("allocation of {n} bytes failed"))?;
+            buf.resize(n, 1);
+            Ok(std::hint::black_box(buf).len().to_string())
+        }
+        "thread" => peckboard::plugin::scope::caller_scope("thread"),
+        "spin-thread" => {
+            spin(field(v, "ms").as_u64().unwrap_or(0));
+            peckboard::plugin::scope::caller_scope("thread")
+        }
+        "trap" => panic!("trap requested"),
+        "counter" => Ok((COUNTER.fetch_add(1, Ordering::SeqCst) + 1).to_string()),
+        "setups" => Ok(SETUPS.load(Ordering::SeqCst).to_string()),
+        "exit" => std::process::exit(3),
+        "env" => Ok(std::env::vars().count().to_string()),
+        "fs" => match std::fs::read_dir("/") {
+            Ok(d) => Ok(format!("listed {} entries", d.count())),
+            Err(e) => Err(format!("fs: {e}")),
+        },
+        "print" => {
+            println!("fixture stdout line");
+            eprintln!("fixture stderr line");
+            Ok("printed".into())
+        }
+        other => Err(format!("unknown op '{other}'")),
+    }
+}
+
+fn allow(payload: Value) -> Result<String, String> {
+    Ok(json!({ "verdict": "allow", "payload": payload }).to_string())
+}
+
+fn as_json(out: String) -> Value {
+    serde_json::from_str(&out).unwrap_or(Value::String(out))
+}
+
+/// Verdict-mode answer to `hook`.
+fn verdict(hook: &str, v: &Value) -> Result<String, String> {
+    match hook {
+        "mcp.tool.invoke" => match run_op(hook, field(v, "arguments")) {
+            Ok(out) => allow(as_json(out)),
+            Err(e) => Ok(json!({ "verdict": "cancel", "reason": e }).to_string()),
+        },
+        "http.request.before" | "http.request.authed" => allow(json!({
+            "status": 200,
+            "headers": { "content-type": "application/json" },
+            "body": { "hook": hook, "request": v },
+        })),
+        "terminal.host.resolve" => allow(json!({
+            "label": "Fixture host",
+            "conn": {
+                "host": "127.0.0.1",
+                "port": 22,
+                "username": "fixture",
+                "auth": { "key_id": field(v, "host_id") },
+            },
+        })),
+        "terminal.hosts.list" => allow(json!({
+            "hosts": [{
+                "id": "fixture-host",
+                "label": "Fixture host",
+                "hostname": "127.0.0.1",
+                "username": "fixture",
+                "port": 22,
+            }],
+        })),
+        _ => {
+            let mut answer = json!({ "fixture": hook, "received": v });
+            if v.get("op").is_some() {
+                answer["result"] = as_json(run_op(hook, v)?);
+            }
+            allow(answer)
+        }
+    }
+}
 
 impl Guest for Echo {
     fn setup() -> Result<(), String> {
@@ -106,53 +222,10 @@ impl Guest for Echo {
             return peckboard::plugin::models::list_models(&payload);
         }
         let v: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-        let op = field(&v, "op").as_str().unwrap_or("echo");
-        match op {
-            "echo" => Ok(json!({ "hook": hook, "payload": v }).to_string()),
-            "spin" => {
-                spin(field(&v, "ms").as_u64().unwrap_or(0));
-                Ok("spun".into())
-            }
-            "loop" => {
-                let mut x = 0u64;
-                loop {
-                    x = std::hint::black_box(x.wrapping_add(1));
-                }
-            }
-            "call" => call_import(
-                field(&v, "iface").as_str().unwrap_or(""),
-                field(&v, "func").as_str().unwrap_or(""),
-                field(&v, "input").as_str().unwrap_or(""),
-            ),
-            "alloc" => {
-                let n = field(&v, "bytes").as_u64().unwrap_or(0) as usize;
-                let mut buf: Vec<u8> = Vec::new();
-                buf.try_reserve_exact(n)
-                    .map_err(|_| format!("allocation of {n} bytes failed"))?;
-                buf.resize(n, 1);
-                Ok(std::hint::black_box(buf).len().to_string())
-            }
-            "thread" => peckboard::plugin::scope::caller_scope("thread"),
-            "spin-thread" => {
-                spin(field(&v, "ms").as_u64().unwrap_or(0));
-                peckboard::plugin::scope::caller_scope("thread")
-            }
-            "trap" => panic!("trap requested"),
-            "counter" => Ok((COUNTER.fetch_add(1, Ordering::SeqCst) + 1).to_string()),
-            "setups" => Ok(SETUPS.load(Ordering::SeqCst).to_string()),
-            "exit" => std::process::exit(3),
-            "env" => Ok(std::env::vars().count().to_string()),
-            "fs" => match std::fs::read_dir("/") {
-                Ok(d) => Ok(format!("listed {} entries", d.count())),
-                Err(e) => Err(format!("fs: {e}")),
-            },
-            "print" => {
-                println!("fixture stdout line");
-                eprintln!("fixture stderr line");
-                Ok("printed".into())
-            }
-            other => Err(format!("unknown op '{other}'")),
+        if hook != "mcp.tool.invoke" || v.get("tool").is_some() {
+            return verdict(&hook, &v);
         }
+        run_op(&hook, &v)
     }
 
     fn shutdown() {}
