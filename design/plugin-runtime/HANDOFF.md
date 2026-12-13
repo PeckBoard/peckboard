@@ -1246,3 +1246,7 @@ Whole sequence: `.scratch/b5/verify.sh`, `.scratch/b5/call.sh`, `.scratch/b5/bro
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 6.7G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
+
+### B4 Review (2026-12-13)
+
+Re-ran for all four: `npm ci`, `npm test` (49 / 136 / 174 / 345), build, `peck-plugin check --repo`, `examples/load`, smoke against `peckboard-1ccd1d7b` (all ok), graphify browser check (0 CSP violations). Fix: graphify `component-port` `333113b` drops a duplicated docstring line in `src/driver.ts` (no behaviour change; graphify head is now `333113b`). storyboarding scenario has 19 steps, not 20. No gaps.
