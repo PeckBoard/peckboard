@@ -1699,7 +1699,6 @@ impl PluginManager {
         if let Some(old) = self.find(id).and_then(|e| e.plugin.clone()) {
             old.unload().await;
         }
-        let sha = sha256_hex(wasm);
         let previous: Option<Grant> = db
             .get_plugin_grant(id)
             .await?
