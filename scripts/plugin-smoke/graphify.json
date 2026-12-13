@@ -1,0 +1,304 @@
+{
+  "description": "graphify (B4): the public page with core CSP; a tiny Python file written into the smoke folder through core's write_file; the status route runs the real python3 driver inside the plugin exec sandbox (exec python3, settings, user-authority) and finds graphify in the user site through the ~/.local/lib path grant (HOME is the private temp dir there); the query tools refuse while the folder is off (store); graphify_build switches the folder on and builds the real graph (exec python3, store), audited as allowed; graphify_explain and graphify_path answer from it (path with its diagram as an MCP image); the page's graph route draws it; a chat message on mock:happy-path fires session.message.before and the plugin sets the session's graphify system prompt (sessions-read payload, files-read graphify-out/graph.json, sessions-write). Then the operator drops `paths`: graphify is no longer importable and the page's install button reports that pip has no network (no exec-network) without creating a venv. Then the operator drops program python3: the status probe is DENIED and the denial audited.",
+  "component": "peck-plugins/graphify/dist/graphify.wasm",
+  "plugin": "graphify",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/graphify",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>Graphify</title>" }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": { "method": "tools/list" },
+      "expect": {
+        "tools": { "$contains": { "name": "graphify_build" } }
+      }
+    },
+    {
+      "name": "setup: a tiny Python repo in the smoke folder (core write_file)",
+      "mcp": {
+        "tool": "write_file",
+        "arguments": {
+          "path": "hello.py",
+          "content": "def greet(name):\n    return format_name(name)\n\n\ndef format_name(name):\n    return name.title()\n"
+        }
+      }
+    },
+    {
+      "name": "status: real python3 probe in the sandbox finds graphify via the ~/.local/lib path grant (exec, paths, settings, user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/graphify/status",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "graphify_installed": true,
+          "python_bin": "python3",
+          "version": { "$regex": "^[0-9]" },
+          "folder_known": true,
+          "folder_enabled": false
+        }
+      }
+    },
+    {
+      "name": "python3 run audited as allowed",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "exec",
+            "detail": { "$regex": "python3" }
+          }
+        }
+      }
+    },
+    {
+      "name": "graphify_explain refused while the folder is off (store)",
+      "mcp": {
+        "tool": "graphify_explain",
+        "arguments": { "label": "greet" }
+      },
+      "expect": {
+        "json": {
+          "enabled": false,
+          "error": { "$regex": "switched off for this folder" }
+        }
+      }
+    },
+    {
+      "name": "graphify_build switches the folder on and builds the real graph (exec python3, store)",
+      "mcp": { "tool": "graphify_build", "arguments": {} },
+      "expect": {
+        "json": {
+          "repo": ".",
+          "switched_on": true,
+          "nodes": 3,
+          "files_parsed": 1,
+          "graph": "graphify-out/graph.json"
+        }
+      }
+    },
+    {
+      "name": "graphify_explain answers from the graph",
+      "mcp": {
+        "tool": "graphify_explain",
+        "arguments": { "label": "greet" }
+      },
+      "expect": {
+        "json": {
+          "found": true,
+          "label": "greet()",
+          "source_file": "hello.py",
+          "neighbors": {
+            "$contains": { "label": "format_name()", "relation": "calls" }
+          }
+        }
+      }
+    },
+    {
+      "name": "graphify_path finds the call and returns its diagram as an image",
+      "mcp": {
+        "tool": "graphify_path",
+        "arguments": { "source": "greet", "target": "format_name" }
+      },
+      "expect": {
+        "content": { "$contains": { "type": "image", "mimeType": "image/png" } }
+      }
+    },
+    {
+      "name": "page graph route draws the repo (user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/graphify/graph?repo=.",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "repo": ".",
+          "stats": { "nodes": 3 },
+          "nodes": { "$contains": { "label": "greet()" } }
+        }
+      }
+    },
+    {
+      "name": "repos route shows the folder and repo switched on",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/graphify/repos",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "graphify_installed": true,
+          "folder_enabled": true,
+          "repos": {
+            "$contains": { "path": ".", "enabled": true, "has_graph": true }
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "setup: chat session on mock:happy-path in the smoke folder",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "body": {
+          "name": "Graphify smoke chat",
+          "folder_id": "${FOLDER_ID}",
+          "model": "mock:happy-path"
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "CHAT": "body.id" }
+    },
+    {
+      "name": "chat message passes unchanged (session.message.before: sessions-read)",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/message",
+        "body": { "text": "Smoke: where is greet defined?" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "the session carries the graphify system prompt (files-read graph.json, sessions-write)",
+      "http": { "method": "GET", "path": "/api/sessions/${CHAT}" },
+      "until": { "timeout_ms": 10000 },
+      "expect": {
+        "status": 200,
+        "body": { "system_prompt": { "$regex": "graphify_explain" } }
+      }
+    },
+    {
+      "name": "operator drops paths",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/graphify/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "exec",
+              "files-read",
+              "sessions-read",
+              "sessions-write",
+              "settings",
+              "store",
+              "user-authority"
+            ],
+            "exec_programs": ["python3", "python"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "without the path grant the sandboxed python3 cannot see the user site",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/graphify/status",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "graphify_installed": false, "python_bin": "python3" }
+      }
+    },
+    {
+      "name": "install button: pip has no network (no exec-network), nothing created",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/graphify/install",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "installed": false,
+          "network_denied": true,
+          "error": { "$regex": "exec-network" },
+          "output": { "$regex": "no network access" }
+        }
+      }
+    },
+    {
+      "name": "operator drops program python3",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/graphify/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "exec",
+              "files-read",
+              "paths",
+              "sessions-read",
+              "sessions-write",
+              "settings",
+              "store",
+              "user-authority"
+            ],
+            "exec_programs": ["python"],
+            "paths": [{ "prefix": "~/.local/lib", "mode": "read" }]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "status probe DENIED: python3 is not granted",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/graphify/status",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "exec",
+            "detail": { "$regex": "python3" }
+          }
+        }
+      }
+    }
+  ]
+}
