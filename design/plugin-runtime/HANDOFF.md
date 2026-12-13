@@ -1308,3 +1308,7 @@ env -C .wt-plugin-runtime node .scratch/b3/browser-check.mjs <id>   # project-pl
 ### Disk
 
 No server build in B3. `du -sh .wt-plugin-runtime/target`: 9.3G (other cards), `.wt-plugin-runtime/target-plugins`: 7.5G. `df -h /`: 53 GB free.
+
+## B3 Review (2026-12-13)
+
+Verdict: pass, no gap cards. Re-ran `.scratch/b3/verify.sh` (SDK rc.2): tests 82 / 65 / 33 / 47 green, `peck-plugin check --repo` ok, `examples/load` prints `loaded`, smoke green for all four against `.tooling/bin/peckboard-1ccd1d7b`. Re-ran `.scratch/b3/browser-check.mjs` for project-planner, pr-review, experts: render, script runs (project-planner mermaid SVG drawn), 0 console messages, 0 CSP violations, outside `fetch` blocked by `connect-src 'self'`. Manifests checked against the plan's Hook → capability table and inventory §3. Notes: `.scratch/b3/verify.sh` pipes the smoke through `awk`, so a smoke failure does not set its exit code (read the `FAIL` / `plugin smoke:` lines); `a95b1cd`'s message says 12.3 MB, measured 10.8 MB (port notes correct). Coordinator still needs to publish the SDK tag carrying `e83b6a50`.
