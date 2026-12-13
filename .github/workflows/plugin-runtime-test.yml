@@ -1,0 +1,52 @@
+name: Plugin Runtime Tests
+
+# The plugin runtime crate and the manifest crate on the three desktop
+# platforms. Needs nothing outside the repository: the test guest is the
+# committed fixtures/echo.wasm.
+on:
+  push:
+    branches: [feat/plugin-runtime]
+    paths:
+      - "peckboard-plugin-runtime/**"
+      - "peckboard-plugin-sdk/**"
+      - ".github/workflows/plugin-runtime-test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+          - name: macOS arm64
+            os: macos-15
+          - name: Windows x86_64
+            os: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: |
+            peckboard-plugin-runtime
+            peckboard-plugin-sdk/manifest
+
+      - name: Manifest crate tests
+        run: cargo test --manifest-path peckboard-plugin-sdk/manifest/Cargo.toml
+
+      - name: Runtime crate tests
+        run: cargo test --manifest-path peckboard-plugin-runtime/Cargo.toml
+
+      - name: Load example
+        run: cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- peckboard-plugin-runtime/fixtures/echo.wasm
