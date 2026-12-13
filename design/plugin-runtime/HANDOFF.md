@@ -137,3 +137,60 @@ Reviewer re-ran: fmt `--check` and clippy `--all-targets -D warnings` (tool, Rus
 Fix: the generated TypeScript entry turned a `Promise` returned by an `async handle` into `"{}"` and silently dropped one from an `async init`. Both now fail with `<export> returned a Promise; plugin exports must be synchronous` (porting note for A2b and B cards: drop `async` / `await`, host calls are synchronous). New test in `ts/test/sdk.test.mjs`; `fixtures/sdk-ts.wasm` and `SDK-SOURCE-HASH` rebuilt with `build-sdk-fixtures.sh` (`entry.mjs` is a hashed source).
 
 Notes, not changed: `build-plugin.yml` asks for `contents: write` at job level, so callers must grant it on branch pushes too, not only on tags (the header comment says tags only); manifest `id` and inputs are interpolated into `run:` scripts (caller-controlled, low risk).
+
+## A2c: Export `setup`, QuickJS Re-Evaluated (2026-12-13)
+
+Branch `feat/plugin-runtime`, not pushed, no tag. Commits: `7a306f7e` rename and QuickJS backend (code, fixtures, plan, README, workflows) and the next commit (this section, `experiments/ts-toolchain.md`, `foundation-report.md`).
+
+- **Contract**: world export `setup: func() -> result<_, string>` (was `init`: a world export named `init` collides with a symbol of the QuickJS runtime). Renamed everywhere: WIT, tool `REQUIRED_EXPORTS` and `peck-plugin wit`, Rust SDK `Plugin::setup` (the author method is `setup` too, one name everywhere), runtime `CallError::Setup` (`plugin setup failed: …`) and call info hook `setup`, TS SDK generated entry (`export function setup`, plugin module exports `setup?()`), `types/`, all fixtures (fixture op `inits` → `setups`), `REWRITE-PLAN.md` (Guest contract row, A1 steps 2-3, B checklist), SDK README. A `git grep` for the old export declaration prints nothing.
+- **Default TypeScript backend: QuickJS.** It qualifies by every A2.3 point and both real-plugin probes (github-bridge, print-farm, unported) load and run; evidence in `experiments/ts-toolchain.md`.
+- **Selecting StarlingMonkey**: `peck-plugin-build --backend starlingmonkey`; or `"peckPlugin": { "backend": "starlingmonkey" }` in the plugin's `package.json` (the flag wins); in CI the `build-plugin.yml` input `backend: starlingmonkey` (TypeScript only; empty = package.json, else SDK default). Backends and their jco arguments: `peckboard-plugin-sdk/ts/bin/backends.mjs`.
+- **QuickJS gaps the SDK fills** (`bin/rolldown.quickjs.config.mjs`, demand-driven inject): `console` → `src/console.js` (Peckboard log via the `log` import; without it jco imports `jco:node/console`, which `pack` refuses); `URLSearchParams` → `src/url-search-params.js`, `URL` → `src/url.js` (`whatwg-url` 14.2.0, now a pinned SDK dependency; `URL` adds about 3.6 MB). Still missing under QuickJS: `structuredClone`, `crypto`, `fetch` / `Headers` / `Blob`, `setTimeout`; `Intl` is missing in both engines. A plugin needing those switches backend or imports a polyfill.
+
+### Measured (Release, 5 Runs, Median / Worst)
+
+| Build                                    | Size         | Cached load    | New instance   | Idle instance RSS |
+| ---------------------------------------- | ------------ | -------------- | -------------- | ----------------- |
+| `fixtures/sdk-ts-quickjs.wasm` (QuickJS) | 1,578,815 B  | 5.32 / 6.21 ms | 0.76 / 0.82 ms | 0.46 MiB          |
+| `fixtures/sdk-ts.wasm` (StarlingMonkey)  | 12,132,878 B | 64.2 / 69.2 ms | 4.33 / 5.63 ms | 2.28 MiB          |
+| print-farm probe, QuickJS                | 7,163,773 B  | 17.3 / 18.4 ms | 3.19 / 4.97 ms | 1.58 MiB          |
+| print-farm probe, StarlingMonkey         | 20,126,760 B | 56.1 / 79.9 ms | 6.45 / 9.67 ms | 3.03 MiB          |
+
+print-farm on StarlingMonkey exceeds 15 MB and runs out of memory serving its 735 KB page at `memory_mib` 128 (ok at 512); on QuickJS it serves it at 128.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml    # 19
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/rust/Cargo.toml        # 4 (+1 ignored doctest)
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml        # 8 unit + 6 CLI
+cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml         # 70 (sdk_fixtures 14 incl. 4 ts_quickjs_*, fixture_hash 2)
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test                                # 10
+# fmt --check and clippy --all-targets -D warnings: tool, rust, manifest, runtime; clippy --target wasm32-wasip2: rust SDK, sdk-rust fixture; fmt --check echo and sdk-rust fixtures
+$CARGO_TARGET_DIR/debug/peck-plugin check .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/{echo,sdk-rust,sdk-ts,sdk-ts-quickjs}.wasm   # ok (all four)
+cargo run --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load -- <fixture>                                # loaded (all four)
+sh .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/build-echo.sh           # echo.wasm + SOURCE-HASH
+sh .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/build-sdk-fixtures.sh   # sdk-rust, sdk-ts (StarlingMonkey), sdk-ts-quickjs + SDK-SOURCE-HASH
+```
+
+The whole sequence is `.wt-plugin-runtime/.scratch/a2c/verify.sh` (not committed); probes: `.scratch/a2c/build-probes.sh`, `.scratch/a2c/run-probes.sh`.
+
+### Facts the Next Cards Need
+
+- Plugins export `setup` (not `init`). Rust: `impl Plugin for X { fn setup() … }`. TypeScript: `export function setup(): void`.
+- New `cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example call -- <component> <hook> '<payload-json>'…`: like `load`, then delivers each payload and prints `ok <result>` / `err <error>`. Useful for port smoke checks.
+- Each fixture script now runs only its own hash test (`build-echo.sh` → `committed_component_matches_sources`, `build-sdk-fixtures.sh` → `committed_sdk_components_match_sources`), so one stale set no longer blocks rebuilding the other.
+- The SDK fixture's `package.json` names the backend explicitly (`build` = StarlingMonkey → `sdk-ts.wasm`, `build:quickjs` → `sdk-ts-quickjs.wasm`); both stay covered regardless of the default. CI (`plugin-runtime-test.yml`) loads all four fixtures.
+- QuickJS components also import `wasi:random/insecure-seed` and `wasi:cli/environment` (both linkable).
+- The coordinator should re-run `npm pack` for the SDK tarball: `package.json` gained `whatwg-url` 14.2.0 (already part of jco's dependency tree, no new download).
+
+### Not Done in A2c
+
+- `build-plugin.yml`'s `backend` input is untested on GitHub (as the whole workflow, until A2b).
+- macOS / Windows results of the runtime CI job with the new fixture: the coordinator pushes and records them.
+- PORTING-GUIDE (A2b) should carry the QuickJS gap list above and "record a backend switch in `port-notes/<id>.md`".
+
+### Disk
+
+`du -sh .wt-plugin-runtime/target`: does not exist (no server build in A2c). `du -sh .wt-plugin-runtime/target-plugins`: 6.5G. `.scratch/a2c` 223 MB (probe copies, git-ignored). `df -h /`: 34 GB free at the end of the card.
