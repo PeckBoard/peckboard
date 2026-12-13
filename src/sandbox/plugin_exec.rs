@@ -1043,7 +1043,6 @@ mod tests {
 
     /// One filter is installed for every program: with the socket rules
     /// without `exec-network`, the process rules alone with it.
-    /// without `exec-network`, the process rules alone with it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn one_seccomp_filter_is_installed_with_and_without_exec_network() {
