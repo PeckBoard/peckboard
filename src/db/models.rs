@@ -862,6 +862,38 @@ pub struct PluginGrantRow {
     pub decided_at: String,
 }
 
+/// One plugin audit record (table `plugin_audit`): a denial, or an allowed
+/// network, program, SSH, path or session-control call, or an operator
+/// change the audit log must show (an origin setting written through the
+/// admin API). `outcome` is `"allowed"` or `"denied"`.
+#[derive(Queryable, Selectable, Serialize, Debug, Clone, PartialEq, Eq)]
+#[diesel(table_name = plugin_audit)]
+pub struct PluginAuditRow {
+    pub id: i32,
+    pub plugin_id: String,
+    pub call_id: i64,
+    pub hook: String,
+    pub import: String,
+    pub capability: Option<String>,
+    pub outcome: String,
+    pub detail: String,
+    pub at_ms: i64,
+}
+
+/// A new `plugin_audit` row (the id is assigned by SQLite).
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = plugin_audit)]
+pub struct NewPluginAudit {
+    pub plugin_id: String,
+    pub call_id: i64,
+    pub hook: String,
+    pub import: String,
+    pub capability: Option<String>,
+    pub outcome: String,
+    pub detail: String,
+    pub at_ms: i64,
+}
+
 /// One plugin registry source. `url` is the resolved registry.json URL;
 /// `label` is what the operator entered (an `owner/repo` slug or a URL).
 #[derive(Queryable, Selectable, Insertable, Serialize, Debug, Clone)]

@@ -1135,7 +1135,7 @@ function RepositoriesTab({ data, onChanged }: { data: RegistryData; onChanged: (
             type="text"
             className="registry-search"
             data-testid="registry-repo-input"
-            placeholder="owner/repo or https://…/registry.json"
+            placeholder="owner/repo or https://…/registry-v2.json"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -1168,7 +1168,7 @@ function RepositoriesTab({ data, onChanged }: { data: RegistryData; onChanged: (
                 <span className="plugin-badge plugin-badge--approved">OK</span>
               ) : (
                 <span className="plugin-badge plugin-badge--init_failed" title={r.error ?? ''}>
-                  Unreachable
+                  {r.old_format ? 'Old format' : 'Unreachable'}
                 </span>
               )}
               <span

@@ -33,26 +33,82 @@ static CSP: std::sync::LazyLock<HeaderValue> = std::sync::LazyLock::new(|| {
     );
     HeaderValue::from_str(&csp).expect("CSP is a valid header value")
 });
+/// Core's own policy for plugin pages: every response under `/plugin-api/*`
+/// and `/api/plugin-ui/*` carries it **in addition to** any policy the plugin
+/// sends (a browser enforces every `Content-Security-Policy` header, so the
+/// effective policy is the intersection). It restricts only where a page can
+/// send or load data from; `script-src` / `style-src` stay with the plugin's
+/// own policy (existing pages use inline scripts and styles). `connect` is
+/// the serving plugin's `ui.connect` origins from its manifest (validated
+/// `http(s)` origins; anything else is dropped here as well).
+pub fn plugin_page_csp(connect: &[String]) -> HeaderValue {
+    let mut connect_src = String::from("'self'");
+    for origin in connect.iter().filter(|o| is_csp_origin(o)) {
+        connect_src.push(' ');
+        connect_src.push_str(origin);
+    }
+    let csp = format!(
+        "connect-src {connect_src}; \
+         img-src 'self' data: blob:; \
+         media-src 'self' data: blob:; \
+         font-src 'self' data:; \
+         frame-src 'self'; \
+         form-action 'self'; \
+         object-src 'none'; \
+         base-uri 'none'"
+    );
+    HeaderValue::from_str(&csp).unwrap_or_else(|_| plugin_page_csp(&[]))
+}
+
+/// An `http(s)://host[:port]` origin safe to put in a CSP source list.
+fn is_csp_origin(o: &str) -> bool {
+    let Some(rest) = o
+        .strip_prefix("https://")
+        .or_else(|| o.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
+/// Response extension a plugin route sets: the serving plugin's
+/// `ui.connect` origins, read by [`security_headers`] to build
+/// [`plugin_page_csp`]. Absent (no plugin served the request) = none.
+#[derive(Clone, Debug, Default)]
+pub struct PluginConnect(pub Vec<String>);
 
 /// Security headers middleware — adds CSP, X-Content-Type-Options, X-Frame-Options.
 ///
-/// On `/plugin-api/*` core defers to **plugin-defined security headers**: a
-/// plugin returns the headers for its response in its `http.request.before`
-/// verdict, and the dispatch handler
-/// ([`serve`](crate::routes::plugin_api)) applies them verbatim — that is the
-/// generic hook by which a plugin owns its own CSP and framing (e.g. an
-/// embedded panel page declares `frame-ancestors 'self'` so Peckboard can
-/// frame it same-origin). Core therefore stamps NONE of its global headers
-/// here — `default-src 'self'` would clobber the plugin page's policy and the
-/// global `frame-ancestors 'none'` would forbid embedding it at all. `/api/*`
-/// is untouched and keeps core's global policy.
+/// Plugin pages (`/plugin-api/*`, `/api/plugin-ui/*`) are the exception: a
+/// plugin returns the headers for its response in its verdict, and the
+/// route ([`serve`](crate::routes::plugin_api)) applies them verbatim — that
+/// is how a plugin owns its script and style policy and its framing (an
+/// embedded page declares `frame-ancestors 'self'` so Peckboard can frame
+/// it). Core's global headers would clobber that (`script-src 'self'` stops
+/// inline scripts, `frame-ancestors 'none'` / `X-Frame-Options` forbid
+/// embedding), so there core adds only [`plugin_page_csp`], which limits
+/// where the page may connect, load media from, frame and post forms.
 pub async fn security_headers(request: Request, next: Next) -> Response {
     // The mockup frame sets its own sandboxing CSP; the global one would stop
     // its scripts from running and `X-Frame-Options: DENY` would stop the app
     // from framing it. See `routes::mockup_frame`.
     let path = request.uri().path();
-    let exempt = is_plugin_api(path) || path == crate::routes::mockup_frame::MOCKUP_FRAME_PATH;
+    let plugin_page = is_plugin_page(path);
+    let exempt = path == crate::routes::mockup_frame::MOCKUP_FRAME_PATH;
     let mut response = next.run(request).await;
+    if plugin_page {
+        let connect = response
+            .extensions_mut()
+            .remove::<PluginConnect>()
+            .unwrap_or_default();
+        response
+            .headers_mut()
+            .append("Content-Security-Policy", plugin_page_csp(&connect.0));
+        return response;
+    }
     if exempt {
         return response;
     }
@@ -75,16 +131,21 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
+/// True for the plugin page surfaces: the public `/plugin-api/*` and the
+/// authenticated `/api/plugin-ui/*`.
+fn is_plugin_page(path: &str) -> bool {
+    is_plugin_api(path) || path == "/api/plugin-ui" || path.starts_with("/api/plugin-ui/")
+}
+
 /// True for paths under the plugin-owned public surface `/plugin-api/`.
 ///
-/// This prefix is exempt from both [`security_headers`] and [`origin_check`]:
-/// it authenticates with an explicit bearer API key and carries no ambient
-/// cookie credentials, so Origin-based CSRF defense is both ineffective and
-/// actively wrong there (it would block legitimate cross-origin API clients
-/// and the opaque-origin panel iframe), and the embedded plugin page owns its
-/// own CSP/framing. `/api/*` is deliberately NOT covered.
+/// This prefix is exempt from [`origin_check`]: it authenticates with an
+/// explicit bearer API key and carries no ambient cookie credentials, so
+/// Origin-based CSRF defense is both ineffective and actively wrong there
+/// (it would block legitimate cross-origin API clients and the opaque-origin
+/// panel iframe). `/api/*` is deliberately NOT covered.
 fn is_plugin_api(path: &str) -> bool {
-    path.starts_with("/plugin-api/")
+    path == "/plugin-api" || path.starts_with("/plugin-api/")
 }
 
 /// Origin/CSRF protection middleware.
@@ -292,15 +353,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn security_headers_exempt_plugin_api() {
-        // /plugin-api/* is a plugin-owned surface: core imposes no CSP/framing
-        // so the plugin's own headers (and same-origin iframe embedding) stand.
+    async fn plugin_pages_get_core_connect_policy_and_keep_their_own() {
+        // Plugin pages: core adds only its outbound policy, next to the
+        // plugin's own CSP, and no framing headers.
+        async fn page() -> Response {
+            let mut r = (
+                [(
+                    "Content-Security-Policy",
+                    "script-src 'unsafe-inline'; frame-ancestors 'self'",
+                )],
+                "<html></html>",
+            )
+                .into_response();
+            r.extensions_mut().insert(PluginConnect(vec![
+                "https://api.example.com".into(),
+                "https://evil.example; script-src *".into(),
+            ]));
+            r
+        }
         let app = Router::new()
-            .route("/plugin-api/v1/admin", get(|| async { "ok" }))
+            .route("/plugin-api/v1/admin", get(page))
+            .route("/api/plugin-ui/x/y", get(|| async { "{}" }))
             .layer(middleware::from_fn(security_headers));
 
         let response = send(
-            app,
+            app.clone(),
             Request::builder()
                 .uri("/plugin-api/v1/admin")
                 .body(Body::empty())
@@ -308,14 +385,46 @@ mod tests {
         )
         .await;
         let headers = response.headers();
-        assert!(
-            headers.get("Content-Security-Policy").is_none(),
-            "core must not set CSP on /plugin-api"
+        let csps: Vec<&str> = headers
+            .get_all("Content-Security-Policy")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(csps.len(), 2, "{csps:?}");
+        assert_eq!(
+            csps[0],
+            "script-src 'unsafe-inline'; frame-ancestors 'self'"
         );
+        assert_eq!(
+            csps[1],
+            "connect-src 'self' https://api.example.com; img-src 'self' data: blob:; \
+             media-src 'self' data: blob:; font-src 'self' data:; frame-src 'self'; \
+             form-action 'self'; object-src 'none'; base-uri 'none'"
+        );
+        assert!(!csps[1].contains("script-src") && !csps[1].contains("style-src"));
         assert!(
             headers.get("X-Frame-Options").is_none(),
-            "core must not set X-Frame-Options on /plugin-api"
+            "core must not set X-Frame-Options on plugin pages"
         );
+
+        // The authenticated surface too; no plugin connect origins there.
+        let response = send(
+            app,
+            Request::builder()
+                .uri("/api/plugin-ui/x/y")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let csps: Vec<&str> = response
+            .headers()
+            .get_all("Content-Security-Policy")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(csps.len(), 1, "{csps:?}");
+        assert!(csps[0].starts_with("connect-src 'self'; "), "{}", csps[0]);
+        assert!(response.headers().get("X-Frame-Options").is_none());
     }
 
     fn origin_app() -> Router {

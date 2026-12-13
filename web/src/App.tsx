@@ -105,6 +105,8 @@ interface UiPanel {
   id: string
   title: string
   path: string
+  /** The plugin's manifest asks for `ui.popups`. */
+  popups?: boolean
 }
 
 /** A left-rail entry a plugin contributes (from the `/api/plugins` catalog).
@@ -122,6 +124,8 @@ interface SidebarItem {
   /** folder_items only: the page acts on one git repo — folder-level
    *  surfaces skip it; the repo browser offers it per repo row. */
   repo_scoped?: boolean
+  /** The plugin's manifest asks for `ui.popups`. */
+  popups?: boolean
 }
 
 /** Sub-view for an active session or project — 'chat' (the default
@@ -2102,6 +2106,7 @@ function App() {
                         path={item.path}
                         scope={{ sessionId: activeSessionId }}
                         onBack={() => navigate('sessions', activeSessionId, 'chat')}
+                        popups={item.popups}
                       />
                     )
                   })()
@@ -2261,6 +2266,7 @@ function App() {
                         path={item.path}
                         scope={{ projectId: activeProjectId }}
                         onBack={() => navigate('projects', activeProjectId, 'chat')}
+                        popups={item.popups}
                       />
                     )
                   })()
@@ -2364,6 +2370,7 @@ function App() {
                     scope={{}}
                     search={pluginPageQuery}
                     onBack={() => navigate('sessions', null)}
+                    popups={item.popups}
                   />
                 ) : pluginsLoaded ? (
                   // The plugin was uninstalled (or its page id changed) while
@@ -2436,6 +2443,7 @@ function App() {
                       plugin={item.plugin}
                       path={item.path}
                       scope={{ folderId: activeFolderId }}
+                      popups={item.popups}
                       onBack={() => {
                         setActiveFolderId(null)
                         navigate('folders', null)
@@ -2683,6 +2691,7 @@ function App() {
           plugin={openPanel.plugin}
           path={openPanel.path}
           onClose={() => setOpenPanel(null)}
+          popups={openPanel.popups}
         />
       )}
       {confirmDeleteId && (

@@ -3,6 +3,7 @@ import { authedFetch } from '../store/auth'
 import { withPluginTheme } from '../util/appearance'
 import usePluginDataForward from '../hooks/usePluginDataForward'
 import { resolvePluginUiPath } from '../utils/pluginUiPath'
+import { pluginFrameSandbox } from '../utils/pluginFrameSandbox'
 import type { PluginStability, WasmPlugin } from '../utils/pluginApproval'
 import ExperimentalBadge from './ExperimentalBadge'
 
@@ -25,6 +26,8 @@ interface Props {
   search?: string
   /** Return to the chat/board view. */
   onBack: () => void
+  /** The plugin's manifest asks for `ui.popups` (keeps `allow-popups`). */
+  popups?: boolean
 }
 
 /** Methods a plugin page's data bridge may use. */
@@ -40,7 +43,15 @@ const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
  * project/session/folder id as a request header so core can resolve the plugin's
  * `/api/plugin-ui/*` requests, which the parent performs on its behalf.
  */
-export default function PluginFullPage({ title, plugin, path, scope, search, onBack }: Props) {
+export default function PluginFullPage({
+  title,
+  plugin,
+  path,
+  scope,
+  search,
+  onBack,
+  popups,
+}: Props) {
   const frameRef = useRef<HTMLIFrameElement | null>(null)
   // Forward the app URL's query string into the iframe so deep links (e.g.
   // the chat's replay links: /plugin-page/…?run=<id>) reach the plugin page,
@@ -237,7 +248,7 @@ export default function PluginFullPage({ title, plugin, path, scope, search, onB
         data-plugin={plugin}
         title={title}
         src={src}
-        sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+        sandbox={pluginFrameSandbox(popups)}
       />
     </div>
   )

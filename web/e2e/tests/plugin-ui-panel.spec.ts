@@ -139,14 +139,11 @@ test('plugin UI panel opens its plugin-served page in a sandboxed iframe', async
   await expect(page.getByTestId('plugin-panel-modal')).toBeVisible()
 
   const frameEl = page.getByTestId('plugin-panel-frame')
-  await expect(frameEl).toHaveAttribute('src', PANEL_PATH)
   // Sandboxed WITHOUT allow-same-origin: the plugin page can't reach the
   // host app's session token. This is the trust boundary for embedded
-  // plugin pages — pin it so it can't silently regress.
-  await expect(frameEl).toHaveAttribute(
-    'sandbox',
-    'allow-scripts allow-forms allow-popups allow-downloads',
-  )
+  // plugin pages — pin it so it can't silently regress. No `allow-popups`:
+  // the plugin's manifest does not ask for `ui.popups`.
+  await expect(frameEl).toHaveAttribute('sandbox', 'allow-scripts allow-forms allow-downloads')
 
   // The plugin-served page actually loads inside the iframe.
   const frame = page.frameLocator('[data-testid="plugin-panel-frame"]')

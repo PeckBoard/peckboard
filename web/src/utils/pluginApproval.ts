@@ -235,8 +235,10 @@ export interface RegistryRepo {
   label: string
   /** Whether this repository can be removed (the env override can't). */
   removable: boolean
-  /** Whether its registry.json fetched successfully. */
+  /** Whether its registry-v2.json fetched successfully. */
   ok: boolean
+  /** It serves only an old-format index (or its old URL is gone). */
+  old_format?: boolean
   error?: string
 }
 

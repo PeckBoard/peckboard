@@ -798,8 +798,10 @@ pub async fn ensure_setup_state(db: &Db, fresh_install: bool) {
 /// was added, so upgrading never starts deleting existing data until an
 /// admin opts in. A new install starts with the file limits of
 /// [`RetentionSettings::with_recommended_file_limits`] instead
-/// ([`ensure_retention_defaults`]).
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// ([`ensure_retention_defaults`]). The one exception is the plugin audit
+/// log, new with the component plugin runtime: it is kept 30 days unless
+/// the admin changes that.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetentionSettings {
     /// Delete a repeating-task run session once it's older than this many
     /// days (by `last_activity`). 0 = no age bound.
@@ -847,6 +849,38 @@ pub struct RetentionSettings {
     /// do) older than this many days. 0 = keep forever.
     #[serde(default)]
     pub device_activity_max_age_days: u32,
+    /// Delete plugin audit log rows (`plugin_audit`: denials and allowed
+    /// network, program, SSH, path and session-control calls) older than
+    /// this many days. Default 30; 0 = keep forever.
+    #[serde(default = "default_plugin_audit_max_age_days")]
+    pub plugin_audit_max_age_days: u32,
+}
+
+/// The plugin audit log is kept this many days unless the admin changes it.
+pub const DEFAULT_PLUGIN_AUDIT_MAX_AGE_DAYS: u32 = 30;
+
+fn default_plugin_audit_max_age_days() -> u32 {
+    DEFAULT_PLUGIN_AUDIT_MAX_AGE_DAYS
+}
+
+impl Default for RetentionSettings {
+    /// Everything 0 (keep forever) except the plugin audit log (30 days).
+    fn default() -> Self {
+        RetentionSettings {
+            repeating_session_max_age_days: 0,
+            repeating_session_max_per_task: 0,
+            event_max_age_days: 0,
+            event_max_count_per_session: 0,
+            report_max_age_days: 0,
+            report_max_count: 0,
+            browser_run_max_age_days: 0,
+            tool_image_max_age_days: 0,
+            transcript_max_age_days: 0,
+            shared_file_max_age_days: 0,
+            device_activity_max_age_days: 0,
+            plugin_audit_max_age_days: DEFAULT_PLUGIN_AUDIT_MAX_AGE_DAYS,
+        }
+    }
 }
 
 impl RetentionSettings {
@@ -875,6 +909,7 @@ impl RetentionSettings {
             self.transcript_max_age_days,
             self.device_activity_max_age_days,
             self.shared_file_max_age_days,
+            self.plugin_audit_max_age_days,
         ];
         if fields.iter().any(|&v| v > Self::MAX_BOUND) {
             return Err("retention values must be 36500 or less");

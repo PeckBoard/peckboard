@@ -65,6 +65,11 @@ pub async fn run_sweep(state: &AppState) {
         Ok(n) => tracing::info!("Retention sweep: deleted {n} old device activity rows"),
         Err(e) => tracing::warn!("Retention sweep: device activity prune failed: {e:#}"),
     }
+    match sweep_plugin_audit(state, settings.plugin_audit_max_age_days).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("Retention sweep: deleted {n} old plugin audit rows"),
+        Err(e) => tracing::warn!("Retention sweep: plugin audit prune failed: {e:#}"),
+    }
     // Files on disk that only ever grow: browser runs, tool images, shared
     // files, and provider CLI transcripts.
     let report = sweep_files(state, &settings, false).await;
@@ -78,6 +83,15 @@ pub async fn run_sweep(state: &AppState) {
             "Retention sweep: pruned old files"
         );
     }
+}
+
+/// Delete plugin audit rows older than `days` (0 = keep forever).
+async fn sweep_plugin_audit(state: &AppState, days: u32) -> anyhow::Result<usize> {
+    if days == 0 {
+        return Ok(0);
+    }
+    let cutoff_ms = (Utc::now() - chrono::Duration::days(days as i64)).timestamp_millis();
+    state.db.prune_plugin_audit(cutoff_ms).await
 }
 
 /// Delete repeating-task run sessions past the configured age and/or
@@ -958,5 +972,42 @@ mod tests {
             !d.join("shared-files/s1").exists(),
             "the emptied folder goes"
         );
+    }
+
+    /// The plugin audit log is kept 30 days by default; older rows go, and
+    /// 0 keeps everything.
+    #[tokio::test]
+    async fn plugin_audit_rows_are_pruned_by_age() {
+        use crate::db::models::NewPluginAudit;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::auth::middleware::tests::test_state(tmp.path());
+        assert_eq!(RetentionSettings::default().plugin_audit_max_age_days, 30);
+        let stored: RetentionSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(stored.plugin_audit_max_age_days, 30);
+        let day_ms = 86_400_000i64;
+        let now = Utc::now().timestamp_millis();
+        let rows: Vec<NewPluginAudit> = [40, 31, 1]
+            .iter()
+            .map(|days| NewPluginAudit {
+                plugin_id: "echo".into(),
+                call_id: 1,
+                hook: "mcp.tool.invoke".into(),
+                import: "http#http-request".into(),
+                capability: Some("http".into()),
+                outcome: "denied".into(),
+                detail: format!("{days} days old"),
+                at_ms: now - days * day_ms,
+            })
+            .collect();
+        state.db.insert_plugin_audit_blocking(&rows).unwrap();
+        assert_eq!(sweep_plugin_audit(&state, 0).await.unwrap(), 0);
+        assert_eq!(sweep_plugin_audit(&state, 30).await.unwrap(), 2);
+        let left = state
+            .db
+            .list_plugin_audit("echo", None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].detail, "1 days old");
     }
 }

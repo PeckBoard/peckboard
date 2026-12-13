@@ -4,6 +4,7 @@ import { authedFetch } from '../store/auth'
 import { withPluginTheme } from '../util/appearance'
 import usePluginDataForward from '../hooks/usePluginDataForward'
 import { resolvePluginUiPath } from '../utils/pluginUiPath'
+import { pluginFrameSandbox } from '../utils/pluginFrameSandbox'
 
 interface Props {
   /** Human label for the panel (the iframe/page title). */
@@ -14,6 +15,8 @@ interface Props {
   /** Server-absolute `/plugin-api/*` path the host embeds in the iframe. */
   path: string
   onClose: () => void
+  /** The plugin's manifest asks for `ui.popups` (keeps `allow-popups`). */
+  popups?: boolean
 }
 
 /** Methods a panel iframe may use through the data bridge. */
@@ -41,7 +44,7 @@ const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
  *   page → parent: `{ type: 'plugin-ui-fetch', requestId, method, path, body? }`
  *   parent → page: `{ type: 'plugin-ui-fetch-result', requestId, status, body }`
  */
-export default function PluginPanelModal({ title, plugin, path, onClose }: Props) {
+export default function PluginPanelModal({ title, plugin, path, onClose, popups }: Props) {
   const frameRef = useRef<HTMLIFrameElement | null>(null)
 
   // Push "your data changed" notifications into the sandboxed page so it
@@ -130,7 +133,7 @@ export default function PluginPanelModal({ title, plugin, path, onClose }: Props
         data-plugin={plugin}
         title={title}
         src={withPluginTheme(path)}
-        sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+        sandbox={pluginFrameSandbox(popups)}
       />
       <div className="form-actions">
         <button type="button" className="btn-secondary" onClick={onClose}>

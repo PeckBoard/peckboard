@@ -40,13 +40,14 @@ use peckboard_plugin_runtime::manifest::hooks::HOOKS;
 use peckboard_plugin_runtime::manifest::manifest::SettingDef;
 use peckboard_plugin_runtime::manifest::{Capability, Grant, Manifest, read_manifest};
 use peckboard_plugin_runtime::{
-    CallOptions, LoadSpec, LogAudit, Plugin, PluginHost, ScheduleHandle,
+    AuditSink, CallOptions, LoadSpec, LogAudit, Plugin, PluginHost, ScheduleHandle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tracing::{info, warn};
 
 use super::api::server_host::{CallScope, LiveSlot, ProviderRegistrySlot, ServerHost};
+use super::audit::AuditWriter;
 use super::hooks::{
     HTTP_AUTHED_HOOK, HTTP_REQUEST_HOOK, HookResult, MCP_TOOL_INVOKE_HOOK, PluginHttpOutcome,
     PluginHttpResponse, PluginMcpToolEntry, PluginStability, SidebarItemEntry, UiPanelEntry,
@@ -185,6 +186,21 @@ pub struct WasmPluginInfo {
     pub permissions: Vec<String>,
     /// Capabilities granted (empty unless approved).
     pub granted: Vec<String>,
+    /// Everything the manifest requests, with parameters (hosts, programs,
+    /// paths, SSH hosts, secrets): the grant that would give it all.
+    pub request: Option<Grant>,
+    /// The grant in force, with parameters (`approved` only).
+    pub grant: Option<Grant>,
+    /// `update_pending`: the stored grant of the previous version, so the
+    /// operator sees the difference to accept.
+    pub previous_grant: Option<Grant>,
+    /// What the manifest declares beyond capabilities (shown at consent).
+    pub declarations: Declarations,
+    /// For a plugin that requests `exec` / `exec.any`: what this system
+    /// does not enforce for its programs.
+    pub enforcement: Option<ExecEnforcement>,
+    /// Ships inside the binary with a built-in grant.
+    pub embedded: bool,
     pub settings_schema: SettingsSchema,
     /// One of the [`PluginStatus`] strings.
     pub status: &'static str,
@@ -193,6 +209,105 @@ pub struct WasmPluginInfo {
     pub error: Option<String>,
     pub stability: PluginStability,
     pub stats: WasmPluginStats,
+}
+
+/// Manifest declarations shown at consent next to the capabilities.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Declarations {
+    pub mcp_tools: Vec<String>,
+    /// `"<METHOD> <path>"`.
+    pub public_routes: Vec<String>,
+    pub authed_routes: Vec<String>,
+    /// Number of UI items (pages, panels).
+    pub ui_items: usize,
+    /// Origins plugin pages may connect to (`ui.connect`).
+    pub ui_connect: Vec<String>,
+    /// Plugin pages may open popups (`ui.popups`).
+    pub ui_popups: bool,
+    /// `(name, every_secs)` of each manifest schedule.
+    pub schedules: Vec<(String, u32)>,
+    pub concurrency: u8,
+    pub memory_mib: u32,
+    pub deadline_secs: u32,
+}
+
+impl Declarations {
+    fn of(m: &Manifest) -> Declarations {
+        let route = |r: &peckboard_plugin_runtime::manifest::manifest::RouteDecl| {
+            format!("{} {}", r.method, r.path)
+        };
+        Declarations {
+            mcp_tools: m.mcp_tools.iter().map(|t| t.name.clone()).collect(),
+            public_routes: m.routes.public.iter().map(route).collect(),
+            authed_routes: m.routes.authed.iter().map(route).collect(),
+            ui_items: m.ui.items.len(),
+            ui_connect: m.ui.connect.clone(),
+            ui_popups: m.ui.popups,
+            schedules: m
+                .schedules
+                .iter()
+                .map(|s| (s.name.clone(), s.every_secs))
+                .collect(),
+            concurrency: m.concurrency,
+            memory_mib: m.memory_mib,
+            deadline_secs: m.deadline_secs,
+        }
+    }
+}
+
+/// What this system enforces for the programs of a plugin that requests
+/// `exec` or `exec.any` (`sandbox::plugin_exec::enforcement`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecEnforcement {
+    /// An OS sandbox exists. `false`: programs are refused unless the
+    /// operator allows this plugin to run them unsandboxed (full access).
+    pub sandbox: bool,
+    pub platform: &'static str,
+    /// Landlock ABI (0 = none).
+    pub abi: i32,
+    /// Parts of the exec profile not enforced on this system for this
+    /// plugin (network parts drop out when `exec-network` is requested).
+    pub not_enforced: Vec<NotEnforced>,
+}
+
+/// One part of the exec profile this system does not enforce.
+#[derive(Debug, Clone, Serialize)]
+pub struct NotEnforced {
+    pub part: crate::sandbox::plugin_exec::Part,
+    pub description: &'static str,
+}
+
+/// The system's enforcement, probed once.
+fn system_enforcement() -> &'static crate::sandbox::plugin_exec::Enforcement {
+    static E: OnceLock<crate::sandbox::plugin_exec::Enforcement> = OnceLock::new();
+    E.get_or_init(crate::sandbox::plugin_exec::enforcement)
+}
+
+/// The enforcement gaps of a manifest's programs, `None` when it requests
+/// no program capability. Network parts drop out when `exec-network` is
+/// granted (or, before a grant, requested).
+fn exec_enforcement(m: &Manifest, grant: Option<&Grant>) -> Option<ExecEnforcement> {
+    if !(m.requests(Capability::Exec) || m.requests(Capability::ExecAny)) {
+        return None;
+    }
+    let network = match grant {
+        Some(g) => g.has(Capability::ExecNetwork),
+        None => m.requests(Capability::ExecNetwork),
+    };
+    let e = system_enforcement();
+    Some(ExecEnforcement {
+        sandbox: e.sandbox,
+        platform: e.platform,
+        abi: e.abi,
+        not_enforced: e
+            .not_enforced_for(network)
+            .into_iter()
+            .map(|part| NotEnforced {
+                part,
+                description: part.description(),
+            })
+            .collect(),
+    })
 }
 
 /// One plugin known to the manager.
@@ -207,6 +322,8 @@ struct Entry {
     embedded: bool,
     /// The grant in force (`Approved` only).
     grant: Option<Grant>,
+    /// `UpdatePending`: the grant stored for the previous version.
+    previous_grant: Option<Grant>,
     plugin: Option<Arc<Plugin>>,
     error: Option<String>,
     stats: Arc<CallStats>,
@@ -251,6 +368,12 @@ impl Entry {
                 .iter()
                 .flat_map(|g| g.capabilities.iter().map(|c| c.as_str().to_string()))
                 .collect(),
+            request: Some(Grant::full(&self.manifest)),
+            grant: self.grant.clone(),
+            previous_grant: self.previous_grant.clone(),
+            declarations: Declarations::of(&self.manifest),
+            enforcement: exec_enforcement(&self.manifest, self.grant.as_ref()),
+            embedded: self.embedded,
             settings_schema: settings_schema(&self.manifest),
             status: self.status.as_str(),
             error: self.error.clone(),
@@ -333,7 +456,10 @@ pub struct PluginManager {
     /// Embedded plugins the crate catalog switched off.
     embedded_off: RwLock<Vec<String>>,
     /// Test override of every schedule's period.
+    /// Test override of every schedule's period.
     schedule_period: RwLock<Option<Duration>>,
+    /// Batched `plugin_audit` writer (none for an `empty()` manager).
+    audit: Option<Arc<AuditWriter>>,
 }
 
 impl PluginManager {
@@ -341,6 +467,7 @@ impl PluginManager {
     pub fn new(data_dir: &Path, db: Db) -> Self {
         let mut m = PluginManager::empty();
         m.plugins_dir = data_dir.join("plugins");
+        m.audit = Some(AuditWriter::start(db.clone()));
         m.db = Some(db);
         m
     }
@@ -364,6 +491,7 @@ impl PluginManager {
             schedules_enabled: AtomicBool::new(false),
             embedded_off: RwLock::new(Vec::new()),
             schedule_period: RwLock::new(None),
+            audit: None,
         }
     }
 
@@ -425,6 +553,91 @@ impl PluginManager {
                 .cache_dir(self.plugins_dir.join("cache"))
                 .build()
         })
+    }
+
+    fn audit_sink(&self) -> Arc<dyn AuditSink> {
+        match &self.audit {
+            Some(w) => w.clone(),
+            None => Arc::new(LogAudit),
+        }
+    }
+
+    /// Wait until every audit event recorded so far is in `plugin_audit`.
+    pub async fn flush_audit(&self) {
+        if let Some(w) = &self.audit {
+            w.flush().await;
+        }
+    }
+
+    /// One page of plugin `id`'s audit log, newest first
+    /// (`GET /api/plugins/{id}/audit`). Events recorded before the call are
+    /// written first, so the page shows what already happened.
+    pub async fn audit_log(
+        &self,
+        id: &str,
+        before: Option<i32>,
+        outcome: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<crate::db::models::PluginAuditRow>> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        self.flush_audit().await;
+        db.list_plugin_audit(id, before, outcome, limit).await
+    }
+
+    /// Whether `id` is a plugin this manager knows (installed, embedded or
+    /// a legacy file).
+    pub fn knows(&self, id: &str) -> bool {
+        self.find(id).is_some()
+            || self
+                .legacy
+                .read()
+                .map(|g| g.iter().any(|x| x == id))
+                .unwrap_or(false)
+    }
+
+    /// Audit the operator's writes to plugin `id`'s settings through the
+    /// admin settings API. An origin setting (one a network grant names)
+    /// takes effect for the plugin's next `http.request` at once (the guard
+    /// reads it on every request) and is recorded with its new value; a
+    /// secret setting is recorded without its value. Other settings are not
+    /// audited.
+    pub fn audit_settings_update(
+        &self,
+        id: &str,
+        user: &str,
+        updates: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        let (Some(w), Some(e)) = (&self.audit, self.find(id)) else {
+            return;
+        };
+        for (key, value) in updates {
+            let shown = match value {
+                serde_json::Value::Null => "cleared".to_string(),
+                serde_json::Value::String(s) if s.trim().is_empty() => "cleared".to_string(),
+                serde_json::Value::String(s) => format!("set to {s}"),
+                other => format!("set to {other}"),
+            };
+            if e.manifest.is_origin_setting(key) {
+                w.record_operator(
+                    id,
+                    "settings#admin-write",
+                    format!("origin setting '{key}' {shown} by operator {user}"),
+                );
+            } else if e.manifest.setting(key).is_some_and(|d| d.secret) {
+                let what = if shown == "cleared" {
+                    "cleared"
+                } else {
+                    "changed"
+                };
+                w.record_operator(
+                    id,
+                    "settings#admin-write",
+                    format!("secret setting '{key}' {what} by operator {user}"),
+                );
+            }
+        }
     }
 
     fn snapshot(&self) -> Arc<Vec<Arc<Entry>>> {
@@ -515,7 +728,7 @@ impl PluginManager {
                 manifest: None,
                 grant,
                 api,
-                audit: Arc::new(LogAudit),
+                audit: self.audit_sink(),
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -665,6 +878,7 @@ impl PluginManager {
             status: PluginStatus::Denied,
             embedded: true,
             grant: None,
+            previous_grant: None,
             plugin: None,
             error: None,
             stats: Arc::default(),
@@ -701,6 +915,7 @@ impl PluginManager {
             status: PluginStatus::Pending,
             embedded: false,
             grant: None,
+            previous_grant: None,
             plugin: None,
             error: None,
             stats: Arc::default(),
@@ -710,14 +925,33 @@ impl PluginManager {
             return Ok(entry);
         };
         let stored: Option<Grant> = serde_json::from_str(&row.grant_json).ok();
+        let same_bytes = row.sha256 == sha;
+        let operator_installed = match (&self.db, same_bytes) {
+            (Some(db), false) => operator_install_sha(db, id).await.as_deref() == Some(&sha),
+            _ => false,
+        };
         entry.status = boot_status(
             &row.status,
-            row.sha256 == sha,
+            same_bytes,
+            operator_installed,
             stored.as_ref(),
             &entry.manifest,
         );
+        if entry.status == PluginStatus::UpdatePending {
+            entry.previous_grant = stored.clone();
+        }
         if entry.status == PluginStatus::Approved {
             let grant = stored.unwrap_or_default();
+            if !same_bytes
+                && let Some(db) = &self.db
+                && let Ok(json) = serde_json::to_string(&grant)
+            {
+                // An operator install within the old grant whose row was
+                // not moved yet (the server stopped in between).
+                db.set_plugin_grant(id, &sha, GRANT_GRANTED, &json)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             match self.start(id, bytes, grant.clone()).await {
                 Ok((plugin, error)) => {
                     entry.schedules = self.schedules_for(&plugin);
@@ -1077,14 +1311,20 @@ impl PluginManager {
             match self.call(&t, hook, &req, scope.clone()).await {
                 Ok(out) => match serde_json::from_str::<Verdict>(&out) {
                     Ok(Verdict::Allow { payload }) => {
-                        return verdict_to_outcome(payload.unwrap_or_default(), &t.id);
+                        return with_connect(
+                            verdict_to_outcome(payload.unwrap_or_default(), &t.id),
+                            &t.plugin.manifest().ui.connect,
+                        );
                     }
                     Ok(Verdict::Cancel { reason, .. }) => {
                         info!(
                             "Plugin '{}' cancelled route '{method} {path}': {reason}",
                             t.id
                         );
-                        return error_outcome(500, &reason);
+                        return with_connect(
+                            error_outcome(500, &reason),
+                            &t.plugin.manifest().ui.connect,
+                        );
                     }
                     Ok(Verdict::Skip) => {}
                     Err(e) => warn!(
@@ -1172,6 +1412,12 @@ impl PluginManager {
                 hooks: Vec::new(),
                 permissions: Vec::new(),
                 granted: Vec::new(),
+                request: None,
+                grant: None,
+                previous_grant: None,
+                declarations: Declarations::default(),
+                enforcement: None,
+                embedded: false,
                 settings_schema: SettingsSchema::default(),
                 status: PluginStatus::Legacy.as_str(),
                 error: None,
@@ -1204,12 +1450,13 @@ impl PluginManager {
         map
     }
 
-    fn items(&self) -> Vec<(String, UiItem)> {
+    /// The UI items of the active plugins: `(plugin, ui.popups, item)`.
+    fn items(&self) -> Vec<(String, bool, UiItem)> {
         let mut out = Vec::new();
         for e in self.snapshot().iter().filter(|e| e.active().is_some()) {
             for raw in &e.manifest.ui.items {
                 match serde_json::from_value::<UiItem>(raw.clone()) {
-                    Ok(item) => out.push((e.id.clone(), item)),
+                    Ok(item) => out.push((e.id.clone(), e.manifest.ui.popups, item)),
                     Err(err) => warn!("Plugin '{}' declares an unreadable ui item: {err}", e.id),
                 }
             }
@@ -1222,8 +1469,8 @@ impl PluginManager {
     pub async fn ui_panels(&self) -> Vec<UiPanelEntry> {
         self.items()
             .into_iter()
-            .filter(|(_, i)| i.kind == "panel")
-            .filter_map(|(plugin, i)| {
+            .filter(|(_, _, i)| i.kind == "panel")
+            .filter_map(|(plugin, popups, i)| {
                 let title = i.title.clone().or(i.label.clone()).unwrap_or_default();
                 if i.id.trim().is_empty() || title.trim().is_empty() {
                     warn!("Plugin '{plugin}' declares a panel with an empty id/title; skipping");
@@ -1241,6 +1488,7 @@ impl PluginManager {
                     id: i.id,
                     title,
                     path: i.path,
+                    popups,
                 })
             })
             .collect()
@@ -1249,8 +1497,8 @@ impl PluginManager {
     fn page_items(&self, kind: &str) -> Vec<SidebarItemEntry> {
         self.items()
             .into_iter()
-            .filter(|(_, i)| i.kind == kind)
-            .filter_map(|(plugin, i)| {
+            .filter(|(_, _, i)| i.kind == kind)
+            .filter_map(|(plugin, popups, i)| {
                 let label = i.label.clone().or(i.title.clone()).unwrap_or_default();
                 if i.id.trim().is_empty() || label.trim().is_empty() {
                     warn!(
@@ -1279,6 +1527,7 @@ impl PluginManager {
                     icon,
                     path: i.path,
                     repo_scoped: i.repo_scoped,
+                    popups,
                 })
             })
             .collect()
@@ -1441,6 +1690,11 @@ impl PluginManager {
         let tmp = dir.join(format!(".{id}.wasm.tmp"));
         std::fs::write(&tmp, wasm)?;
         std::fs::rename(&tmp, &dest)?;
+        let sha = sha256_hex(wasm);
+        // These bytes came from an operator install: at boot, a component
+        // whose bytes differ from its grant follows the update rules only
+        // when they match this record; otherwise it loads pending.
+        record_operator_install(&db, id, &sha).await?;
 
         if let Some(old) = self.find(id).and_then(|e| e.plugin.clone()) {
             old.unload().await;
@@ -1460,6 +1714,7 @@ impl PluginManager {
             status: PluginStatus::Pending,
             embedded: false,
             grant: None,
+            previous_grant: None,
             plugin: None,
             error: None,
             stats: Arc::default(),
@@ -1483,6 +1738,7 @@ impl PluginManager {
                 }
             } else {
                 entry.status = PluginStatus::UpdatePending;
+                entry.previous_grant = Some(grant);
             }
         }
         let info = entry.info();
@@ -1538,6 +1794,7 @@ impl PluginManager {
             status: PluginStatus::Denied,
             embedded: false,
             grant: None,
+            previous_grant: None,
             plugin: None,
             error: None,
             stats: e.stats.clone(),
@@ -1618,7 +1875,7 @@ impl PluginManager {
         let mut found: Option<registry::RegistryEntry> = None;
         for url in &repos {
             if let Ok(index) = registry::fetch_index(&client, url).await
-                && let Some(entry) = index.plugins.into_iter().find(|e| e.id == id)
+                && let Some(entry) = index.into_v2_listings().0.into_iter().find(|e| e.id == id)
             {
                 found = Some(entry);
                 break;
@@ -1676,6 +1933,7 @@ impl PluginManager {
         if let Some(db) = &self.db {
             db.delete_plugin_grant(id).await?;
             db.delete_plugin_settings(id).await?;
+            forget_operator_install(db, id).await?;
         }
         info!("Uninstalled plugin '{id}'");
         Ok(true)
@@ -1720,13 +1978,16 @@ impl PluginManager {
     }
 }
 
-/// The status an installed component loads in, from its stored decision.
-/// A grant counts only for the exact bytes it was made for; bytes changed
-/// outside an operator install load pending, or `update_pending` when they
-/// ask for more than the old grant.
+/// The status an installed component loads in, from its stored decision
+/// (the update rules). A grant counts for the exact bytes it was made for.
+/// Other bytes that an operator install put there (`operator_installed`)
+/// keep running when the old grant covers every capability they request,
+/// and are `update_pending` when they request a new one. Bytes changed
+/// outside an operator install load `pending`: the operator decides anew.
 fn boot_status(
     row_status: &str,
     same_bytes: bool,
+    operator_installed: bool,
     stored: Option<&Grant>,
     manifest: &Manifest,
 ) -> PluginStatus {
@@ -1735,11 +1996,50 @@ fn boot_status(
         (s, true, Some(g)) if s == GRANT_GRANTED && g.check_within(manifest).is_ok() => {
             PluginStatus::Approved
         }
-        (s, false, Some(g)) if s == GRANT_GRANTED && !grant_covers(g, manifest) => {
-            PluginStatus::UpdatePending
+        (s, false, Some(g)) if s == GRANT_GRANTED && operator_installed => {
+            if grant_covers(g, manifest) {
+                PluginStatus::Approved
+            } else {
+                PluginStatus::UpdatePending
+            }
         }
         _ => PluginStatus::Pending,
     }
+}
+
+/// Store namespace of the operator-install records.
+const INSTALLS_NS: &str = "core.plugin-installs";
+const INSTALLS_COLLECTION: &str = "operator";
+
+/// Remember that the operator installed component bytes `sha` for `id`.
+async fn record_operator_install(db: &Db, id: &str, sha: &str) -> anyhow::Result<()> {
+    let (db, id, data) = (db.clone(), id.to_string(), serde_json::to_string(sha)?);
+    tokio::task::spawn_blocking(move || {
+        db.plugin_store_put_blocking(INSTALLS_NS, INSTALLS_COLLECTION, &id, &data)
+    })
+    .await?
+}
+
+/// The SHA-256 of the last operator install of `id`, if recorded.
+async fn operator_install_sha(db: &Db, id: &str) -> Option<String> {
+    let (db, id) = (db.clone(), id.to_string());
+    let raw = tokio::task::spawn_blocking(move || {
+        db.plugin_store_get_blocking(INSTALLS_NS, INSTALLS_COLLECTION, &id)
+    })
+    .await
+    .ok()?
+    .ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Forget the operator-install record of `id` (uninstall).
+async fn forget_operator_install(db: &Db, id: &str) -> anyhow::Result<()> {
+    let (db, id) = (db.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        db.plugin_store_delete_blocking(INSTALLS_NS, INSTALLS_COLLECTION, &id)
+    })
+    .await??;
+    Ok(())
 }
 
 /// Whether `grant` still fits `manifest` and covers every capability it
@@ -2025,6 +2325,7 @@ fn verdict_to_outcome(payload: serde_json::Value, plugin: &str) -> PluginHttpOut
         status: resp.status,
         headers,
         body,
+        connect: Vec::new(),
     }
 }
 
@@ -2036,6 +2337,25 @@ fn error_outcome(status: u16, message: &str) -> PluginHttpOutcome {
         body: serde_json::json!({ "error": message })
             .to_string()
             .into_bytes(),
+        connect: Vec::new(),
+    }
+}
+
+/// `outcome` carrying the serving plugin's `ui.connect` origins.
+fn with_connect(outcome: PluginHttpOutcome, origins: &[String]) -> PluginHttpOutcome {
+    match outcome {
+        PluginHttpOutcome::Served {
+            status,
+            headers,
+            body,
+            ..
+        } => PluginHttpOutcome::Served {
+            status,
+            headers,
+            body,
+            connect: origins.to_vec(),
+        },
+        other => other,
     }
 }
 

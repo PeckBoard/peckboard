@@ -532,8 +532,12 @@ async fn put_settings_requires_auth() {
 // ── Plugin upgrade / compatibility ────────────────────────────────────
 
 /// A stub registry server: replies to any request with `body` and loops so a
-/// fresh connection per fetch is fine. Returns its base `registry.json` URL.
+/// fresh connection per fetch is fine. Returns its `registry-v2.json` URL.
 async fn spawn_stub_registry(body: &'static str) -> String {
+    spawn_stub_registry_at(body, "registry-v2.json").await
+}
+
+async fn spawn_stub_registry_at(body: &'static str, file: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -556,13 +560,13 @@ async fn spawn_stub_registry(body: &'static str) -> String {
             let _ = sock.shutdown().await;
         }
     });
-    format!("http://{addr}/registry.json")
+    format!("http://{addr}/{file}")
 }
 
 /// Registry index with one entry that needs a far-future Peckboard
 /// (`min_peckboard: 99.0.0` → incompatible) and one with no floor (compatible).
 const STUB_INDEX: &str = r#"{
-  "schema_version": 1,
+  "schema_version": 2,
   "plugins": [
     {"id":"futuristic","name":"Futuristic","description":"needs a newer host",
      "author":"a","version":"9.9.9","hooks":["mcp.tool.invoke"],
@@ -620,7 +624,7 @@ async fn registry_endpoint_reports_compatibility_and_version() {
 /// Registry index with one MCP server template carrying `oauth` and
 /// `url_options` — the fields the settings editor needs verbatim.
 const STUB_MCP_INDEX: &str = r#"{
-  "schema_version": 1,
+  "schema_version": 2,
   "mcp_servers": [
     {"id":"datadog","name":"Datadog","description":"d","transport":"http",
      "url":"https://mcp.datadoghq.com/v1/mcp",
@@ -715,4 +719,86 @@ async fn install_refuses_incompatible_but_passes_compatible_gate() {
         StatusCode::BAD_GATEWAY,
         "compatible plugin passes the gate and fails only at download"
     );
+}
+
+/// A repository still serving the old `schema_version` 1 index (plugins for
+/// the retired runtime, MCP server rows).
+const STUB_V1_INDEX: &str = r#"{
+  "schema_version": 1,
+  "plugins": [
+    {"id":"compatible","name":"Compatible","description":"old runtime build",
+     "author":"a","version":"1.0.0","hooks":["mcp.tool.invoke"],
+     "url":"https://example.invalid/compatible.wasm","sha256":"00"}
+  ],
+  "mcp_servers": [
+    {"id":"datadog","name":"Datadog","description":"d","transport":"http",
+     "url":"https://mcp.datadoghq.com/v1/mcp","tags":[]}
+  ]
+}"#;
+
+/// A stored repository that serves only a v1 index is reported "old
+/// format": its plugins are not offered or installable and its MCP server
+/// rows are not read (they come from v2 files only).
+#[tokio::test]
+async fn an_old_format_repository_is_reported_and_offers_nothing() {
+    let (state, token) = build_state().await;
+    let url = spawn_stub_registry_at(STUB_V1_INDEX, "registry.json").await;
+    state.db.add_plugin_repository(&url, "old").await.unwrap();
+
+    let app = router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .uri("/api/plugins/registry")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    let repo = json["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["url"] == url.as_str())
+        .cloned()
+        .expect("the old repository is listed");
+    assert_eq!(repo["ok"], false, "{repo}");
+    assert_eq!(repo["old_format"], true, "{repo}");
+    assert!(
+        repo["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("old registry format")),
+        "{repo}"
+    );
+    assert!(
+        json["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != "compatible"),
+        "no plugin from an old index: {json}"
+    );
+    assert!(
+        json["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != "datadog"),
+        "no MCP row from an old index: {json}"
+    );
+
+    let app = router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .uri("/api/plugins/registry/install")
+        .method("POST")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"id":"compatible","repository":"{url}"}}"#
+        )))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

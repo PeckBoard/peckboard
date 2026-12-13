@@ -80,8 +80,14 @@ async fn serve(
             status,
             headers,
             body,
+            connect,
         } => {
             let mut response = Response::new(axum::body::Body::from(body));
+            // Core's plugin-page CSP (`security::security_headers`) adds
+            // the plugin's `ui.connect` origins to `connect-src`.
+            response
+                .extensions_mut()
+                .insert(crate::security::PluginConnect(connect));
             *response.status_mut() =
                 StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let out_headers = response.headers_mut();

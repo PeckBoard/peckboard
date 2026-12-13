@@ -52,6 +52,8 @@ interface UiPanel {
   id: string
   title: string
   path: string
+  /** The plugin's manifest asks for `ui.popups`. */
+  popups?: boolean
 }
 
 /**
@@ -466,6 +468,7 @@ function PluginPanelList({ panels }: { panels: UiPanel[] }) {
           plugin={open.plugin}
           path={open.path}
           onClose={() => setOpen(null)}
+          popups={open.popups}
         />
       )}
     </div>

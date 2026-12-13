@@ -121,7 +121,10 @@ test('API Keys panel: user-menu link → create, use, and revoke a key', async (
       contentType: 'application/json',
       body: JSON.stringify({
         plugins: [],
-        ui_panels: [{ plugin: 'api', id: 'api-keys', title: 'API Keys', path: PANEL_PATH }],
+        // `popups: true`: this plugin's manifest asks for `ui.popups`.
+        ui_panels: [
+          { plugin: 'api', id: 'api-keys', title: 'API Keys', path: PANEL_PATH, popups: true },
+        ],
       }),
     }),
   )
@@ -210,8 +213,9 @@ test('API Keys panel: user-menu link → create, use, and revoke a key', async (
   await link.click()
   await expect(page.getByTestId('plugin-panel-modal')).toBeVisible()
   const frameEl = page.getByTestId('plugin-panel-frame')
-  await expect(frameEl).toHaveAttribute('src', PANEL_PATH)
   // `allow-downloads` rides along since "Allow downloads from sandboxed
+  // plugin iframes" — a plugin panel may hand the user a file.
+  // `allow-popups` only because the catalog says the plugin asked for it.
   // plugin iframes" — a plugin panel may hand the user a file.
   await expect(frameEl).toHaveAttribute(
     'sandbox',

@@ -101,6 +101,9 @@ pub struct SidebarItemEntry {
     pub icon: Option<String>,
     pub path: String,
     pub repo_scoped: bool,
+    /// The plugin's manifest asks for `ui.popups`: its page iframe keeps
+    /// `allow-popups` in its sandbox.
+    pub popups: bool,
 }
 
 /// A validated UI panel as surfaced in the `/api/plugins` catalog: the
@@ -113,6 +116,9 @@ pub struct UiPanelEntry {
     pub id: String,
     pub title: String,
     pub path: String,
+    /// The plugin's manifest asks for `ui.popups` (see
+    /// [`SidebarItemEntry::popups`]).
+    pub popups: bool,
 }
 
 /// A plugin-provided MCP tool merged into the worker `tools/list`, tagged
@@ -334,6 +340,9 @@ pub enum PluginHttpOutcome {
         /// Response headers as `(name, value)` pairs.
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        /// The serving plugin's `ui.connect` origins: the route layer adds
+        /// them to core's `connect-src` (`security::plugin_page_csp`).
+        connect: Vec<String>,
     },
     /// No loaded plugin claims a route matching this request.
     NoRoute,

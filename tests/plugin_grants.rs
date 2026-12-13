@@ -474,7 +474,7 @@ async fn repositories_add_list_remove() {
     let url = json["repository"]["url"].as_str().unwrap().to_string();
     assert_eq!(
         url,
-        "https://raw.githubusercontent.com/octo/cat/main/registry.json"
+        "https://raw.githubusercontent.com/octo/cat/main/registry-v2.json"
     );
 
     // Invalid input → 400.
@@ -624,4 +624,412 @@ async fn grants_require_auth() {
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+// ── A7: update rules, catalog, audit, origin settings ────────────────────
+
+async fn api(
+    state: &Arc<AppState>,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let app = router(state.clone()).with_state(state.clone());
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let body = match body {
+        Some(b) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn entry_of(catalog: &Value, id: &str) -> Value {
+    catalog["wasm_plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} in the catalog: {catalog}"))
+}
+
+/// Run one import through the fixture's `echo` tool.
+async fn call_import(
+    plugins: &PluginManager,
+    iface: &str,
+    func: &str,
+    input: Value,
+) -> anyhow::Result<Value> {
+    plugins
+        .invoke_mcp_tool(
+            "echo",
+            json!({ "op": "call", "iface": iface, "func": func, "input": input.to_string() }),
+            json!({}),
+        )
+        .await
+        .expect("fixture serves tool 'echo'")
+}
+
+/// The update rules. A new version asking for a capability the grant lacks
+/// is `update_pending` (disabled, previous grant shown) until the operator
+/// accepts it, also across a restart; one within the grant keeps running;
+/// bytes changed outside an operator install load `pending`.
+#[tokio::test]
+async fn an_update_that_adds_a_capability_is_disabled_until_accepted() {
+    let (state, token) = build_state().await;
+    let data_dir = state.config.data_dir.clone();
+    // v1 does not request `user-authority` (no import needs it).
+    let v1 = echo_fixture::echo_with(|m| {
+        m.capabilities.remove(&Capability::UserAuthority);
+    });
+    echo_fixture::install_granted(&state.plugins, &v1).await;
+    let ok = state
+        .plugins
+        .invoke_mcp_tool("echo", json!({ "op": "echo", "v": 1 }), json!({}))
+        .await;
+    assert!(matches!(ok, Some(Ok(_))), "{ok:?}");
+
+    // v2 adds `user-authority`: disabled until accepted.
+    let v2 = echo_fixture::echo_with(|m| m.version = "0.2.0".into());
+    let info = state
+        .plugins
+        .install(echo_fixture::ECHO_ID, &v2)
+        .await
+        .unwrap();
+    assert_eq!(info.status, "update_pending");
+    let (_, catalog) = api(&state, &token, "GET", "/api/plugins", None).await;
+    let e = entry_of(&catalog, echo_fixture::ECHO_ID);
+    assert_eq!(e["status"], "update_pending");
+    assert_eq!(e["granted"], json!([]));
+    assert!(
+        e["request"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("user-authority"))
+    );
+    let previous = e["previous_grant"]["capabilities"].as_array().unwrap();
+    assert!(!previous.contains(&json!("user-authority")), "{e}");
+    assert!(previous.contains(&json!("store")), "{e}");
+    assert!(
+        state
+            .plugins
+            .invoke_mcp_tool("echo", json!({ "op": "echo" }), json!({}))
+            .await
+            .is_none(),
+        "an update_pending plugin serves no tool"
+    );
+
+    // Still update_pending after a restart (an operator install).
+    state.plugins.shutdown().await;
+    let restarted = PluginManager::new(&data_dir, state.db.clone());
+    restarted.load_all().await.unwrap();
+    let info = restarted
+        .wasm_plugins()
+        .await
+        .into_iter()
+        .find(|p| p.name == echo_fixture::ECHO_ID)
+        .unwrap();
+    assert_eq!(info.status, "update_pending");
+    assert!(info.previous_grant.is_some());
+
+    // The operator accepts the difference: running again, with it.
+    let info = restarted
+        .grant(echo_fixture::ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "approved");
+    assert!(info.granted.contains(&"user-authority".to_string()));
+    assert!(info.previous_grant.is_none());
+
+    // A later version within the grant keeps running.
+    let v3 = echo_fixture::echo_with(|m| m.version = "0.3.0".into());
+    let info = restarted.install(echo_fixture::ECHO_ID, &v3).await.unwrap();
+    assert_eq!(info.status, "approved");
+    restarted.shutdown().await;
+
+    // Bytes changed outside an operator install: pending, whatever the grant.
+    let mut tampered = v3.clone();
+    tampered.extend_from_slice(&[0, 4, 3, b'p', b'a', b'd']);
+    std::fs::write(
+        data_dir.join("plugins/components/echo-fixture.wasm"),
+        &tampered,
+    )
+    .unwrap();
+    let rebooted = PluginManager::new(&data_dir, state.db.clone());
+    rebooted.load_all().await.unwrap();
+    let info = rebooted
+        .wasm_plugins()
+        .await
+        .into_iter()
+        .find(|p| p.name == echo_fixture::ECHO_ID)
+        .unwrap();
+    assert_eq!(info.status, "pending");
+    rebooted.shutdown().await;
+}
+
+/// The catalog lists old-runtime files moved aside at boot as `legacy`, and
+/// for a plugin that runs programs, what this system does not enforce.
+#[tokio::test]
+async fn the_catalog_lists_legacy_files_and_enforcement_gaps() {
+    let (state, token) = build_state().await;
+    let plugins_dir = state.config.data_dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(plugins_dir.join("old-notes.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    state.plugins.load_all().await.unwrap();
+    echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+
+    let (status, catalog) = api(&state, &token, "GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let legacy = entry_of(&catalog, "old-notes");
+    assert_eq!(legacy["status"], "legacy");
+    assert!(plugins_dir.join("legacy/old-notes.wasm").is_file());
+
+    let echo = entry_of(&catalog, echo_fixture::ECHO_ID);
+    assert_eq!(echo["status"], "pending");
+    assert_eq!(echo["embedded"], false);
+    let enforcement = &echo["enforcement"];
+    let e = peckboard::sandbox::plugin_exec::enforcement();
+    assert_eq!(enforcement["sandbox"], e.sandbox, "{enforcement}");
+    // The fixture requests `exec-network`: network parts do not count.
+    let expected: Vec<Value> = e
+        .not_enforced_for(true)
+        .into_iter()
+        .map(|p| serde_json::to_value(p).unwrap())
+        .collect();
+    let got: Vec<Value> = enforcement["not_enforced"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["part"].clone())
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(echo["declarations"]["mcp_tools"], json!(["echo"]));
+    assert_eq!(echo["declarations"]["ui_popups"], false);
+}
+
+/// A denied call is written to `plugin_audit` (off the call path) and read
+/// back through `GET /api/plugins/{id}/audit`, newest first, paged.
+#[tokio::test]
+async fn a_denied_call_is_audited_and_paged_by_the_audit_api() {
+    let (state, token) = build_state().await;
+    let wasm = echo_fixture::echo_bytes();
+    echo_fixture::install(&state.plugins, &wasm).await;
+    let mut grant = Grant::full(&echo_fixture::echo_manifest());
+    grant.capabilities.remove(&Capability::Store);
+    state
+        .plugins
+        .grant(echo_fixture::ECHO_ID, GrantDecision::Grant(Box::new(grant)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    for n in 0..3 {
+        let r = call_import(
+            &state.plugins,
+            "store",
+            "store-put",
+            json!({ "collection": "c", "key": format!("k{n}"), "value": {} }),
+        )
+        .await;
+        assert!(r.is_err(), "store is not granted: {r:?}");
+    }
+
+    let uri = format!("/api/plugins/{}/audit", echo_fixture::ECHO_ID);
+    let (status, page) = api(&state, &token, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let entries = page["entries"].as_array().unwrap();
+    let denials: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["outcome"] == "denied" && e["import"] == "store#store-put")
+        .collect();
+    assert_eq!(denials.len(), 3, "{page}");
+    assert_eq!(denials[0]["capability"], "store");
+    assert_eq!(denials[0]["hook"], "mcp.tool.invoke");
+    assert!(
+        denials[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not granted")
+    );
+    assert!(
+        entries
+            .windows(2)
+            .all(|w| w[0]["id"].as_i64() > w[1]["id"].as_i64())
+    );
+
+    // Paging and the outcome filter.
+    let (_, first) = api(
+        &state,
+        &token,
+        "GET",
+        &format!("{uri}?limit=2&outcome=denied"),
+        None,
+    )
+    .await;
+    assert_eq!(first["entries"].as_array().unwrap().len(), 2);
+    let before = first["next_before"].as_i64().expect("a next page");
+    let (_, second) = api(
+        &state,
+        &token,
+        "GET",
+        &format!("{uri}?limit=2&outcome=denied&before={before}"),
+        None,
+    )
+    .await;
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+    assert!(second["next_before"].is_null());
+
+    let (status, _) = api(&state, &token, "GET", &format!("{uri}?outcome=maybe"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api(&state, &token, "GET", "/api/plugins/nope/audit", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A local HTTP server answering every request with 200 `{"ok":true}`.
+async fn ok_server() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
+                    )
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+/// A plugin cannot move its network origin: its write to `base_url` (named
+/// by its network grant) is refused and audited, and the next request to
+/// the host it wanted is denied. The operator's change through the admin
+/// settings API takes effect at once and is audited.
+#[tokio::test]
+async fn a_plugin_write_to_its_origin_setting_is_refused_and_the_new_host_stays_denied() {
+    let (state, token) = build_state().await;
+    let port_a = ok_server().await;
+    let port_b = ok_server().await;
+    // Network only through the origin in `base_url` (loopback allowed).
+    let wasm = echo_fixture::echo_with(|m| {
+        m.network.hosts.clear();
+        m.network.lan = false;
+    });
+    echo_fixture::install_granted(&state.plugins, &wasm).await;
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+    // Another origin: same host, another port (origins match on scheme,
+    // host and port).
+    let origin_b = format!("http://127.0.0.1:{port_b}");
+    let settings_uri = format!("/api/plugins/{}/settings", echo_fixture::ECHO_ID);
+    let (status, body) = api(
+        &state,
+        &token,
+        "PUT",
+        &settings_uri,
+        Some(json!({ "updates": { "base_url": origin_a } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let get = |url: String| {
+        let plugins = state.plugins.clone();
+        async move {
+            call_import(
+                &plugins,
+                "http",
+                "http-request",
+                json!({ "url": url, "method": "GET" }),
+            )
+            .await
+        }
+    };
+    let r = get(format!("{origin_a}/x"))
+        .await
+        .expect("origin A allowed");
+    assert_eq!(r["status"], 200, "{r}");
+
+    // The plugin tries to point `base_url` at another host: refused.
+    let w = call_import(
+        &state.plugins,
+        "settings",
+        "set-plugin-setting",
+        json!({ "key": "base_url", "value": origin_b }),
+    )
+    .await;
+    assert!(w.is_err(), "origin write refused: {w:?}");
+    let (_, stored) = api(&state, &token, "GET", &settings_uri, None).await;
+    assert!(stored.to_string().contains(&origin_a), "{stored}");
+    // …and the next request to that host is denied.
+    assert!(get(format!("{origin_b}/x")).await.is_err());
+
+    // The operator changes it: in force for the very next request.
+    let (status, body) = api(
+        &state,
+        &token,
+        "PUT",
+        &settings_uri,
+        Some(json!({ "updates": { "base_url": origin_b } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let r = get(format!("{origin_b}/y"))
+        .await
+        .expect("origin B allowed");
+    assert_eq!(r["status"], 200, "{r}");
+    assert!(get(format!("{origin_a}/x")).await.is_err());
+
+    let (_, page) = api(
+        &state,
+        &token,
+        "GET",
+        &format!("/api/plugins/{}/audit", echo_fixture::ECHO_ID),
+        None,
+    )
+    .await;
+    let entries = page["entries"].as_array().unwrap();
+    let has = |pred: &dyn Fn(&Value) -> bool| entries.iter().any(pred);
+    assert!(
+        has(&|e| e["outcome"] == "denied"
+            && e["import"] == "settings#set-plugin-setting"
+            && e["detail"].as_str().unwrap().contains("admin settings API")),
+        "{page}"
+    );
+    assert!(
+        has(&|e| e["outcome"] == "denied" && e["import"] == "http#http-request"),
+        "{page}"
+    );
+    assert!(
+        has(&|e| e["outcome"] == "allowed" && e["import"] == "http#http-request"),
+        "{page}"
+    );
+    assert!(
+        has(&|e| e["hook"] == "operator"
+            && e["import"] == "settings#admin-write"
+            && e["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("origin setting 'base_url' set to {origin_b}"))),
+        "{page}"
+    );
 }

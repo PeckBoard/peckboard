@@ -1,13 +1,23 @@
 //! The plugin registry client: fetch the static index of installable
-//! WASM plugins and download a chosen one with SHA-256 verification.
+//! plugin components and download a chosen one with SHA-256 verification.
 //!
-//! The registry is a single static `registry.json` (repo
-//! `PeckBoard/plugins`) — core never talks to a service. It fetches the
-//! index, and on install downloads the plugin's `url` and checks the bytes
-//! against the index's `sha256` before the [`super::manager::PluginManager`]
-//! persists and loads them. The downloaded plugin still loads **inert** and
-//! goes through the per-plugin hook-approval gate, so the checksum only
-//! guards integrity-against-the-index; capability is guarded by approval.
+//! The registry is a static `registry-v2.json` (`schema_version` 2) in the
+//! repository `PeckBoard/plugins`; core never talks to a service. The old
+//! `registry.json` (`schema_version` 1, plugins for the retired runtime)
+//! stays frozen for older releases and is not installed from: a repository
+//! that serves only a v1 index, or a stored v1 URL that 404s, is reported
+//! as "old format". `PECKBOARD_PLUGIN_REGISTRY_URL` must point at a v2
+//! index too. Core fetches the index, and on install downloads the
+//! plugin's `url` and checks the bytes against the index's `sha256` before
+//! the [`super::manager::PluginManager`] installs them **pending**: the
+//! checksum only guards integrity against the index; what the plugin may do
+//! is decided by the operator's grant.
+//!
+//! A v2 plugin entry: `id`, `name`, `description`, `author`, `homepage`?,
+//! `version`, `url`, `sha256`, `min_peckboard`?, `capabilities` (advisory:
+//! the manifest in the component is authoritative), `hooks`?, `tags`?,
+//! `category`?, `stability`?. Top-level `mcp_servers` rows (MCP server
+//! templates) are read from the v2 index only.
 
 pub use super::hooks::PluginStability;
 use serde::{Deserialize, Serialize};
@@ -27,7 +37,8 @@ pub(crate) fn provider_release_source(url: &str) -> bool {
 /// An extra registry source injected via `PECKBOARD_PLUGIN_REGISTRY_URL`.
 /// Always included in the aggregate alongside the operator's configured
 /// repositories, and not removable through the UI — it's a dev/ops
-/// override (e.g. pointing at a local registry server). `None` when unset.
+/// override (e.g. pointing at a local registry server). It must serve the
+/// v2 format ([`REGISTRY_SCHEMA_VERSION`]). `None` when unset.
 pub fn env_repository() -> Option<(String, String)> {
     std::env::var("PECKBOARD_PLUGIN_REGISTRY_URL")
         .ok()
@@ -35,10 +46,16 @@ pub fn env_repository() -> Option<(String, String)> {
         .map(|url| ("(environment)".to_string(), url))
 }
 
+/// The `schema_version` of a registry this release installs from.
+pub const REGISTRY_SCHEMA_VERSION: u32 = 2;
+
+/// File name of the v2 index in a registry repository.
+pub const REGISTRY_FILE: &str = "registry-v2.json";
+
 /// Resolve operator input on the Repositories tab to a `(label, url)`:
-/// a bare `owner/repo` slug becomes the GitHub raw `registry.json` on the
-/// default branch; an `http(s)://` value is used verbatim. Anything else
-/// is rejected. `label` preserves what the operator typed.
+/// a bare `owner/repo` slug becomes the GitHub raw `registry-v2.json` on
+/// the default branch; an `http(s)://` value is used verbatim. Anything
+/// else is rejected. `label` preserves what the operator typed.
 pub fn resolve_repo_input(input: &str) -> anyhow::Result<(String, String)> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -56,7 +73,7 @@ pub fn resolve_repo_input(input: &str) -> anyhow::Result<(String, String)> {
     };
     if parts.len() == 2 && is_slug(parts[0]) && is_slug(parts[1]) {
         let url = format!(
-            "https://raw.githubusercontent.com/{}/{}/main/registry.json",
+            "https://raw.githubusercontent.com/{}/{}/main/{REGISTRY_FILE}",
             parts[0], parts[1]
         );
         return Ok((trimmed.to_string(), url));
@@ -64,7 +81,30 @@ pub fn resolve_repo_input(input: &str) -> anyhow::Result<(String, String)> {
     anyhow::bail!("expected an `owner/repo` slug or an https:// URL")
 }
 
-/// The parsed `registry.json` index.
+/// Why a repository is listed as "old format": it serves a pre-v2 plugin
+/// index, or its stored URL is not a v2 file and answers 404. `None` when
+/// the repository is fine (or failed for another reason). A provider-release
+/// index (no `schema_version`, `provider_releases` only) is not a plugin
+/// index and is never "old format".
+pub fn old_format_reason(url: &str, fetched: &anyhow::Result<RegistryIndex>) -> Option<String> {
+    match fetched {
+        Ok(index) if !index.is_v2() && index.provider_releases.is_empty() => Some(format!(
+            "old registry format (schema_version {}): this Peckboard installs from {REGISTRY_FILE}",
+            index.schema_version
+        )),
+        Ok(_) => None,
+        Err(e) => {
+            let not_found = e
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|r| r.status())
+                .is_some_and(|s| s == reqwest::StatusCode::NOT_FOUND);
+            (not_found && !url.ends_with(REGISTRY_FILE))
+                .then(|| format!("old registry format: no {REGISTRY_FILE} at this address (404)"))
+        }
+    }
+}
+/// A parsed registry index (`registry-v2.json`; older indexes parse too and
+/// are recognised by [`RegistryIndex::is_v2`]).
 #[derive(Debug, Clone, Deserialize)]
 pub struct RegistryIndex {
     #[serde(default)]
@@ -77,6 +117,23 @@ pub struct RegistryIndex {
     pub mcp_servers: Vec<McpRegistryEntry>,
     #[serde(default)]
     pub(crate) provider_releases: Vec<ProviderReleaseEntry>,
+}
+
+impl RegistryIndex {
+    /// A v2 index: its plugins are components this release installs.
+    pub fn is_v2(&self) -> bool {
+        self.schema_version >= REGISTRY_SCHEMA_VERSION
+    }
+
+    /// The installable plugins and MCP server templates: those of a v2
+    /// index; none of an old one.
+    pub fn into_v2_listings(self) -> (Vec<RegistryEntry>, Vec<McpRegistryEntry>) {
+        if self.is_v2() {
+            (self.plugins, self.mcp_servers)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,8 +156,10 @@ pub struct RegistryEntry {
     pub author: String,
     #[serde(default)]
     pub homepage: Option<String>,
-    pub version: String,
+    /// Hooks the component subscribes to (advisory; optional in v2).
+    #[serde(default)]
     pub hooks: Vec<String>,
+    pub version: String,
     pub url: String,
     pub sha256: String,
     /// Optional minimum Peckboard version this plugin supports (semver). The
@@ -108,12 +167,12 @@ pub struct RegistryEntry {
     /// running Peckboard is older. Absent ⇒ no floor declared ⇒ compatible.
     #[serde(default)]
     pub min_peckboard: Option<String>,
-    /// Host permissions the plugin's manifest requests, declared up-front by
-    /// the publisher so the registry UI can show the capability ask *before*
-    /// the download. Advisory: the authoritative list is the manifest read
-    /// from the verified `.wasm`, which is what the approval prompt gates on.
-    /// Absent ⇒ nothing declared (older indexes).
-    #[serde(default)]
+    /// Capabilities the plugin's manifest requests, declared up-front by
+    /// the publisher so the registry UI can show the ask *before* the
+    /// download (`capabilities` in v2, `permissions` in v1). Advisory: the
+    /// authoritative list is the manifest read from the verified component,
+    /// which is what the operator grants. Absent ⇒ nothing declared.
+    #[serde(default, alias = "capabilities")]
     pub permissions: Vec<String>,
     /// Freeform discovery tags (kebab-case) for registry search.
     #[serde(default)]
@@ -370,12 +429,12 @@ mod tests {
 
     #[test]
     fn resolve_repo_input_handles_slug_and_url() {
-        // owner/repo slug → GitHub raw registry.json on default branch.
+        // owner/repo slug → GitHub raw registry-v2.json on default branch.
         let (label, url) = resolve_repo_input("PeckBoard/plugins").unwrap();
         assert_eq!(label, "PeckBoard/plugins");
         assert_eq!(
             url,
-            "https://raw.githubusercontent.com/PeckBoard/plugins/main/registry.json"
+            "https://raw.githubusercontent.com/PeckBoard/plugins/main/registry-v2.json"
         );
 
         // Full URL used verbatim (http allowed for local dev servers).
@@ -485,6 +544,82 @@ mod tests {
         assert_eq!(index.crate_plugins.len(), 1);
         assert_eq!(index.crate_plugins[0].id, "claude");
         assert!(index.plugins.is_empty());
+    }
+
+    #[test]
+    fn v2_entries_take_capabilities_and_optional_hooks() {
+        let index: RegistryIndex = serde_json::from_str(
+            r#"{
+            "schema_version": 2,
+            "plugins": [{
+                "id": "notifier", "name": "Notifier", "description": "d", "author": "PeckBoard",
+                "version": "1.0.0", "url": "https://e/notifier.wasm", "sha256": "00",
+                "min_peckboard": "0.2.0", "capabilities": ["http", "cards"]
+            }],
+            "mcp_servers": [{
+                "id": "playwright", "name": "Playwright", "description": "d",
+                "transport": "stdio", "command": "npx", "tags": []
+            }]
+        }"#,
+        )
+        .unwrap();
+        assert!(index.is_v2());
+        let (plugins, mcp) = index.into_v2_listings();
+        assert_eq!(plugins[0].permissions, vec!["http", "cards"]);
+        assert!(plugins[0].hooks.is_empty());
+        assert_eq!(mcp.len(), 1);
+    }
+
+    #[test]
+    fn an_old_index_lists_nothing_and_is_old_format() {
+        let json = r#"{
+            "schema_version": 1,
+            "plugins": [{
+                "id": "api", "name": "API", "description": "d", "author": "PeckBoard",
+                "version": "0.2.0", "hooks": [], "url": "https://e/a.wasm", "sha256": "00"
+            }],
+            "mcp_servers": [{
+                "id": "playwright", "name": "Playwright", "description": "d",
+                "transport": "stdio", "command": "npx", "tags": []
+            }]
+        }"#;
+        let index: RegistryIndex = serde_json::from_str(json).unwrap();
+        assert!(!index.is_v2());
+        let url = "https://raw.githubusercontent.com/acme/plugins/main/registry.json";
+        let reason = old_format_reason(url, &Ok(index.clone())).unwrap();
+        assert!(reason.contains("old registry format"), "{reason}");
+        let (plugins, mcp) = index.into_v2_listings();
+        assert!(plugins.is_empty() && mcp.is_empty());
+        // Another failure (not a 404) is not "old format".
+        assert!(old_format_reason(url, &Err(anyhow::anyhow!("connection refused"))).is_none());
+    }
+
+    /// A stored v1 URL that 404s is "old format"; a v2 URL that 404s is
+    /// just unreachable.
+    #[tokio::test]
+    async fn a_v1_url_that_404s_is_old_format() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let v1 = format!("http://{addr}/registry.json");
+        let fetched = fetch_index(&client, &v1).await;
+        assert!(old_format_reason(&v1, &fetched).is_some());
+        let v2 = format!("http://{addr}/{REGISTRY_FILE}");
+        let fetched = fetch_index(&client, &v2).await;
+        assert!(fetched.is_err());
+        assert!(old_format_reason(&v2, &fetched).is_none());
     }
 
     #[test]

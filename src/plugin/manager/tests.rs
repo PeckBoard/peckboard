@@ -256,32 +256,45 @@ fn boot_status_rules() {
     let full = Grant::full(&m);
     let mut narrow = Grant::default();
     narrow.capabilities.insert(Capability::Store);
+    for op in [false, true] {
+        // The exact bytes of the decision: the decision holds.
+        assert_eq!(
+            boot_status(GRANT_GRANTED, true, op, Some(&full), &m),
+            PluginStatus::Approved
+        );
+        assert_eq!(
+            boot_status(GRANT_GRANTED, true, op, Some(&narrow), &m),
+            PluginStatus::Approved
+        );
+        assert_eq!(
+            boot_status(GRANT_DENIED, true, op, None, &m),
+            PluginStatus::Denied
+        );
+        assert_eq!(
+            boot_status(GRANT_GRANTED, true, op, None, &m),
+            PluginStatus::Pending
+        );
+        assert_eq!(
+            boot_status(GRANT_DENIED, false, op, None, &m),
+            PluginStatus::Pending
+        );
+    }
+    // Other bytes from an operator install: the update rules.
     assert_eq!(
-        boot_status(GRANT_GRANTED, true, Some(&full), &m),
+        boot_status(GRANT_GRANTED, false, true, Some(&full), &m),
         PluginStatus::Approved
     );
     assert_eq!(
-        boot_status(GRANT_GRANTED, true, Some(&narrow), &m),
-        PluginStatus::Approved
-    );
-    assert_eq!(
-        boot_status(GRANT_DENIED, true, None, &m),
-        PluginStatus::Denied
-    );
-    assert_eq!(
-        boot_status(GRANT_GRANTED, false, Some(&full), &m),
-        PluginStatus::Pending
-    );
-    assert_eq!(
-        boot_status(GRANT_DENIED, false, None, &m),
-        PluginStatus::Pending
-    );
-    assert_eq!(
-        boot_status(GRANT_GRANTED, false, Some(&narrow), &m),
+        boot_status(GRANT_GRANTED, false, true, Some(&narrow), &m),
         PluginStatus::UpdatePending
     );
+    // Bytes changed outside an operator install: pending, whatever the grant.
     assert_eq!(
-        boot_status(GRANT_GRANTED, true, None, &m),
+        boot_status(GRANT_GRANTED, false, false, Some(&full), &m),
+        PluginStatus::Pending
+    );
+    assert_eq!(
+        boot_status(GRANT_GRANTED, false, false, Some(&narrow), &m),
         PluginStatus::Pending
     );
 }
@@ -864,6 +877,7 @@ fn allow_string_body_is_verbatim() {
             status,
             headers,
             body,
+            ..
         } => {
             assert_eq!(status, 201);
             assert_eq!(body, b"hello");
@@ -880,6 +894,7 @@ fn allow_json_body_sets_content_type_and_defaults_status() {
             status,
             headers,
             body,
+            ..
         } => {
             assert_eq!(status, 200);
             assert!(

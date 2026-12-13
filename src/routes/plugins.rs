@@ -52,6 +52,7 @@ fn admin_router() -> Router<Arc<AppState>> {
         .route("/api/plugins/{plugin_id}", delete(uninstall_plugin))
         .route("/api/plugins/{plugin_id}/rollback", post(rollback_provider))
         .route("/api/plugins/{plugin_id}/grants", post(record_grants))
+        .route("/api/plugins/{plugin_id}/audit", get(plugin_audit))
         .route(
             "/api/plugins/repositories",
             post(add_repository).delete(remove_repository),
@@ -213,6 +214,66 @@ async fn record_grants(
             Json(serde_json::json!({ "error": e.to_string() })),
         )),
     }
+}
+
+/// Query of `GET /api/plugins/{id}/audit`.
+#[derive(serde::Deserialize)]
+struct AuditQuery {
+    /// Rows with an id below this (the previous page's `next_before`).
+    before: Option<i32>,
+    /// Page size, 1 to 500 (default 100).
+    limit: Option<i64>,
+    /// `allowed` or `denied`.
+    outcome: Option<String>,
+}
+
+/// GET /api/plugins/{id}/audit (admin) — one page of a plugin's audit log,
+/// newest first: every denial, every allowed network, program, SSH, path
+/// and session-control call, and operator writes to its origin and secret
+/// settings. `next_before` is the cursor of the next page (`null` at the
+/// end).
+async fn plugin_audit(
+    State(state): State<Arc<AppState>>,
+    Path(plugin_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<AuditQuery>,
+) -> impl IntoResponse {
+    if let Some(o) = q.outcome.as_deref()
+        && o != "allowed"
+        && o != "denied"
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "outcome must be \"allowed\" or \"denied\"" })),
+        ));
+    }
+    let limit = q
+        .limit
+        .unwrap_or(100)
+        .clamp(1, crate::db::crud::PLUGIN_AUDIT_MAX_PAGE);
+    let entries = state
+        .plugins
+        .audit_log(&plugin_id, q.before, q.outcome.as_deref(), limit)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    if entries.is_empty() && !state.plugins.knows(&plugin_id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown plugin" })),
+        ));
+    }
+    let next_before = (entries.len() as i64 == limit)
+        .then(|| entries.last().map(|r| r.id))
+        .flatten();
+    Ok(Json(serde_json::json!({
+        "plugin_id": plugin_id,
+        "entries": entries,
+        "next_before": next_before,
+    })))
 }
 /// DELETE /api/plugins/:plugin_id — uninstall an installed component plugin
 /// (or remove a legacy file): stops it, deletes its component, its grant and
@@ -379,6 +440,11 @@ async fn update_settings(
             ));
         }
     };
+    // An origin setting takes effect for the plugin's next request at once;
+    // the change (and any secret write) goes to the plugin's audit log.
+    state
+        .plugins
+        .audit_settings_update(&plugin_id, &auth_user.user_id, &updates);
 
     let wire = redact_for_wire(&schema, &stored);
     Ok(Json(serde_json::json!({
@@ -408,8 +474,9 @@ async fn list_repositories(State(state): State<Arc<AppState>>) -> impl IntoRespo
 }
 
 /// POST /api/plugins/repositories — add a registry repository. Body:
-/// `{"repository": "owner/repo" | "https://…/registry.json"}`. The input
-/// is resolved to a registry.json URL (a slug → GitHub raw) before storage.
+/// `{"repository": "owner/repo" | "https://…/registry-v2.json"}`. The input
+/// is resolved to an index URL (a slug → GitHub raw `registry-v2.json`)
+/// before storage.
 async fn add_repository(
     State(state): State<Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
@@ -513,13 +580,19 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let mut releases = std::collections::HashMap::new();
     let mut mcp_servers = Vec::new();
     for (label, url, removable) in repos {
-        match registry::fetch_index(&client, &url).await {
+        let fetched = registry::fetch_index(&client, &url).await;
+        // A stored repository that serves no v2 index is "old format".
+        let old_format = registry::old_format_reason(&url, &fetched);
+        match fetched {
             Ok(index) => {
                 repo_statuses.push(serde_json::json!({
-                    "label": label, "url": url, "removable": removable, "ok": true,
+                    "label": label, "url": url, "removable": removable,
+                    "ok": old_format.is_none(),
+                    "old_format": old_format.is_some(),
+                    "error": old_format,
                 }));
                 if registry::provider_release_source(&url) {
-                    for entry in index.provider_releases {
+                    for entry in index.provider_releases.clone() {
                         if crates::is_crate_provider_id(&entry.id) {
                             releases
                                 .entry(entry.id.clone())
@@ -527,7 +600,9 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
                         }
                     }
                 }
-                for e in index.plugins {
+                // Plugins and MCP server templates come from v2 indexes only.
+                let (index_plugins, index_mcp_servers) = index.into_v2_listings();
+                for e in index_plugins {
                     if crate::plugin::crates::is_crate_plugin_id(&e.id) {
                         continue;
                     }
@@ -576,7 +651,7 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
                         "upgrade_available": upgrade_available,
                     }));
                 }
-                for m in index.mcp_servers {
+                for m in index_mcp_servers {
                     let compatible = registry::is_compatible(running, m.min_peckboard.as_deref());
                     mcp_servers.push(serde_json::json!({
                         "id": m.id,
@@ -604,9 +679,10 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
                 }
             }
             Err(e) => {
+                let error = old_format.clone().unwrap_or_else(|| e.to_string());
                 repo_statuses.push(serde_json::json!({
                     "label": label, "url": url, "removable": removable,
-                    "ok": false, "error": e.to_string(),
+                    "ok": false, "old_format": old_format.is_some(), "error": error,
                 }));
             }
         }
@@ -892,7 +968,7 @@ async fn install_registry(
     let mut found: Option<registry::RegistryEntry> = None;
     for (_, url, _) in &candidates {
         if let Ok(index) = registry::fetch_index(&client, url).await
-            && let Some(entry) = index.plugins.into_iter().find(|e| e.id == id)
+            && let Some(entry) = index.into_v2_listings().0.into_iter().find(|e| e.id == id)
         {
             found = Some(entry);
             break;
