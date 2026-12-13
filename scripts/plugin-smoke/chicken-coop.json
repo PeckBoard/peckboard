@@ -1,0 +1,141 @@
+{
+  "description": "chicken-coop (B2): the public 3D page with core CSP and no outside script; the roster state (cards, projects, sessions-read; user-authority serves it); an answer to an unknown question reaches answer_question (questions) and fails as a host error, not a denial. Then the operator narrows the grant to drop questions: the answer is DENIED by the guard and the denial audited, while the roster still builds.",
+  "component": "peck-plugins/chicken-coop/dist/chicken-coop.wasm",
+  "plugin": "chicken-coop",
+  "steps": [
+    {
+      "name": "page with core CSP, inline script only (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/chicken-coop",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": {
+            "$regex": "text/html"
+          },
+          "content-security-policy": {
+            "$regex": "frame-ancestors 'self'.*connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": {
+          "$regex": "^(?![\\s\\S]*<script[^>]*\\ssrc=)[\\s\\S]*<script>"
+        }
+      }
+    },
+    {
+      "name": "state: list_cards, list_projects, list_sessions_brief, session_events (cards, projects, sessions-read)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/chicken-coop/state"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "birds": {
+            "$exists": true
+          },
+          "stats": {
+            "tool_calls": {
+              "$exists": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "answer: answer_question of an unknown question is a host error (questions)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/chicken-coop/answer",
+        "body": {
+          "session_id": "${SESSION_ID}",
+          "question_id": "no-such-question",
+          "rejected": true
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "^(?!.*denied)"
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops questions",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/chicken-coop/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "cards",
+              "projects",
+              "sessions-read",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "answer DENIED without questions",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/chicken-coop/answer",
+        "body": {
+          "session_id": "${SESSION_ID}",
+          "question_id": "no-such-question",
+          "rejected": true
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "denied"
+          }
+        }
+      }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "questions"
+          }
+        }
+      }
+    },
+    {
+      "name": "state still builds without questions",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/chicken-coop/state"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "birds": {
+            "$exists": true
+          }
+        }
+      }
+    }
+  ]
+}

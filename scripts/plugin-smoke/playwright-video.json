@@ -1,0 +1,134 @@
+{
+  "description": "playwright-video (B2): the public player page with core CSP; the authed endpoints (browser-runs: the run list of a fresh data dir is empty, an unknown run id is a host error, not a denial; user-authority serves them). Then the operator narrows the grant to drop browser-runs: the run list is DENIED by the guard and the denial audited.",
+  "component": "peck-plugins/playwright-video/dist/playwright-video.wasm",
+  "plugin": "playwright-video",
+  "steps": [
+    {
+      "name": "player page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/playwright-video",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": {
+            "$regex": "text/html"
+          },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": {
+          "$regex": "<title>Playwright Tests</title>"
+        }
+      }
+    },
+    {
+      "name": "runs: browser_runs (browser-runs, user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/playwright-video/runs"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "runs": []
+        }
+      }
+    },
+    {
+      "name": "run: browser_run of an unknown id is a host error",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/playwright-video/run?id=nope"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "^(?!.*denied)"
+          }
+        }
+      }
+    },
+    {
+      "name": "frame: browser_run_frame of an unknown run",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/playwright-video/frame?id=nope&frame=0001.png"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "^(?!.*denied)"
+          }
+        }
+      }
+    },
+    {
+      "name": "dom: browser_run_dom of an unknown run is a host error",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/playwright-video/dom?id=nope&offset=0"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "^(?!.*denied)"
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops browser-runs",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/playwright-video/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["user-authority"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "runs DENIED without browser-runs",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/playwright-video/runs"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "denied"
+          }
+        }
+      }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "browser-runs"
+          }
+        }
+      }
+    }
+  ]
+}

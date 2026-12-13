@@ -1,0 +1,123 @@
+{
+  "description": "diff-viewer (B2): the public page with core CSP; the authed endpoints in the smoke folder (files-read: repo discovery; exec: git runs, the folder is no repository so origin/main is missing; files-write + files-read: save then read a file back); the allowed git run audited. Then the operator narrows the grant to drop files-write: the save is DENIED by the guard and the denial audited.",
+  "component": "peck-plugins/diff-viewer/dist/diff-viewer.wasm",
+  "plugin": "diff-viewer",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/diff-viewer",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>Diff Viewer</title>" }
+      }
+    },
+    {
+      "name": "repos: list_project_files + read_file (files-read, user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/diff-viewer/repos",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": { "status": 200, "body": { "repos": [] } }
+    },
+    {
+      "name": "files: git rev-parse runs in the folder (exec git)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/diff-viewer/files?repo=",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "base": "origin/main", "base_available": false, "files": [] }
+      }
+    },
+    {
+      "name": "git run audited as allowed",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "exec",
+            "detail": { "$regex": "git" }
+          }
+        }
+      }
+    },
+    {
+      "name": "save: write_file (files-write)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/diff-viewer/save",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "body": {
+          "repo": "",
+          "path": "smoke/hello.txt",
+          "content": "hello from smoke\n"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "ok": true, "path": "smoke/hello.txt" }
+      }
+    },
+    {
+      "name": "file: read the saved file back (files-read, exec git cat-file)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/diff-viewer/file?repo=&path=smoke%2Fhello.txt",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "status": "added", "new": { "text": "hello from smoke\n" } }
+      }
+    },
+    {
+      "name": "operator drops files-write",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/diff-viewer/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["exec", "files-read", "user-authority"],
+            "exec_programs": ["git"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "save DENIED without files-write",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/diff-viewer/save",
+        "headers": { "x-peckboard-folder-id": "${FOLDER_ID}" },
+        "body": { "repo": "", "path": "smoke/denied.txt", "content": "x" }
+      },
+      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "files-write" }
+        }
+      }
+    }
+  ]
+}

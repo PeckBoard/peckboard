@@ -962,3 +962,51 @@ After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/targe
 - **Smoke binary: `.wt-plugin-runtime/.tooling/bin/peckboard-1ccd1d7b`** (built from commit `1ccd1d7b`, which includes A6c; SHA-256 `dcbb9cf40eb8b02b89696d2ac04fb5e657d29e45b0c106e94a96799777ae8025`). The `echo` and `session-control` scenarios pass against it. Use it for every port: `node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b <component> scripts/plugin-smoke/<id>.json` from inside the worktree. Do not rebuild the server in a port card.
 - Cross-platform CI: "Plugin Smoke (Cross-Platform)" is green on macOS 15 and Windows 2025 for `771fa8d1`; "Plugin Runtime Tests" is green on all three systems.
 - Up to three cards run at once from here. You share the worktree: commit by path only, never touch files outside your card, and expect other sessions to be changing `web/`, `src/` and other plugin folders while you work. `session-control` and `ssh-fleet` style ports still name rc.1 or rc.2 in their own repositories; the coordinator aligns tags at release.
+
+## B2: Ports of `chicken-coop`, `playwright-video`, `diff-viewer` (2026-12-13)
+
+Not pushed, no tag. No SDK fix, no core edit, no server build. SDK tag in all three: `plugin-sdk-v1.0.0-rc.2` (`package.json` tarball URL, `package-lock.json` `resolved`, `release.yml` twice).
+
+| Plugin             | Commit (`component-port`) | Version       | Backend | Capabilities                                                                             | Smoke         | Component   |
+| ------------------ | ------------------------- | ------------- | ------- | ---------------------------------------------------------------------------------------- | ------------- | ----------- |
+| `diff-viewer`      | `a31bf7f`                 | 0.3.2 → 1.0.0 | QuickJS | `exec` (program `git`, no `exec-network`), `files-read`, `files-write`, `user-authority` | 9 steps green | 5,885,425 B |
+| `playwright-video` | `e0c0e32`                 | 0.5.0 → 1.0.0 | QuickJS | `browser-runs`, `user-authority`                                                         | 8 steps green | 7,395,371 B |
+| `chicken-coop`     | `e083e13`                 | 0.4.2 → 1.0.0 | QuickJS | `cards`, `projects`, `sessions-read`, `questions`, `user-authority`                      | 7 steps green | 7,660,634 B |
+
+All three: `concurrency` 1 (today's value), no settings, no `ui.connect`, no `ui.popups`; every script, style, icon and three.js are inside the page string. `feat/plugin-runtime` (this commit): `scripts/plugin-smoke/{diff-viewer,playwright-video,chicken-coop}.json`, `design/plugin-runtime/port-notes/{…}.md`, `design/plugin-runtime/screens/{…}.png`, this section.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+cargo build --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml          # peck-plugin (up to date)
+cargo build --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load --example call
+# per <id> in diff-viewer playwright-video chicken-coop (whole loop: .scratch/b2/verify.sh, not committed):
+env -C .wt-plugin-runtime/peck-plugins/<id> npm ci            # runs `prepare` (playwright-video: vendor module, chicken-coop: page bundle)
+env -C .wt-plugin-runtime/peck-plugins/<id> npm test          # diff-viewer 28, playwright-video 19, chicken-coop 52
+env -C .wt-plugin-runtime/peck-plugins/<id> PECK_PLUGIN=$CARGO_TARGET_DIR/debug/peck-plugin npm run build
+$CARGO_TARGET_DIR/debug/peck-plugin check --repo .wt-plugin-runtime/peck-plugins/<id> .wt-plugin-runtime/peck-plugins/<id>/dist/<id>.wasm   # ok
+$CARGO_TARGET_DIR/debug/examples/load .wt-plugin-runtime/peck-plugins/<id>/dist/<id>.wasm             # loaded
+$CARGO_TARGET_DIR/debug/examples/call .wt-plugin-runtime/peck-plugins/<id>/dist/<id>.wasm http.request.before|http.request.authed '<payload>'   # ok
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peck-plugins/<id>/dist/<id>.wasm scripts/plugin-smoke/<id>.json   # plugin smoke: ok
+env -C .wt-plugin-runtime/peck-plugins/playwright-video npm run test:dom    # plugin's own Chromium DOM-replay harness: PASS
+```
+
+**Browser check** (`.scratch/b2/browser-check.mjs <id>`, not committed): boots the smoke binary on `.scratch/b2/run/<id>-<ts>/data` (random port, `PECKBOARD_NO_RESUME=1`, killed by PID), installs and grants from its own registry, seeds data (diff-viewer: a real git repository with `refs/remotes/origin/main` and three changes, opened from the project page item; chicken-coop: a `mock:echo` chat session; playwright-video: a screenshot run with real PNG frames), opens the page in headless Chromium 1248 (Playwright from `web/node_modules`, token in `localStorage`), records console, page errors and `securitypolicyviolation` events, saves the screenshot, then probes that a page `fetch` to `https://example.com` is blocked by `connect-src 'self'`. Result for all three: page renders and its script runs (diff-viewer shows the side-by-side diff, playwright-video the player with frames / waterfall / console, chicken-coop the WebGL run with the rooster), core CSP header present, **0 CSP violations**, probe blocked. The Peckboard `browser_*` tools cannot read the console or write files, hence Playwright; the screenshots were then viewed with `browser_open`.
+
+### Facts the Next Cards Need
+
+- **TypeScript plugins whose page needs a pre-bundle step** (text assets, a browser bundle): `peck-plugin-build`'s rolldown config has no text loader and no hook. Pattern used here: a `scripts/*.mjs` that writes a git-ignored `src/generated/*.ts` of `JSON.stringify` string constants, run from `prepare` (the reusable workflow's `npm ci` runs it before `peck-plugin-build`; verified locally from a clean `node_modules`), `pretest` and `build`. An SDK option (`moduleTypes: {".txt": "text"}` or a pre-build hook) could replace it later.
+- **The web fetch bridge only forwards `/api/plugin-ui/<plugin id>/…`** (`web/src/utils/pluginUiPath.ts`, since 0.1.54). diff-viewer 0.3.2 used `/api/plugin-ui/diff/…` and never worked inside the app; 1.0.0 serves `/api/plugin-ui/diff-viewer/…`. Ports with pages: check the prefix (`pack` does not).
+- **An `iframe srcdoc` inside a plugin page inherits core's CSP.** playwright-video's rrweb replay frame now cannot load images (`img-src 'self' data: blob:`) or web fonts from the recorded app's origin (demonstrated with a real recording; port notes). Owner / C1 decision; options in `port-notes/playwright-video.md`.
+- Core tests for C1 (not edited here): `tests/diff_viewer_plugin.rs` uses the old `/api/plugin-ui/diff/*` paths; `web/e2e/tests/chicken-coop.spec.ts` stages `plugin.wasm` and approves through `/approval`.
+- Smoke scenarios narrow the grant in a step (`POST /api/plugins/<id>/grants` with a smaller `grant`) to produce the DENIED call after the allowed ones; the new grant applies to the next call. Host errors that must not be denials are matched with `{"$regex": "^(?!.*denied)"}`.
+
+### Not Done in B2
+
+- `build-plugin.yml` has not run on GitHub for the three repositories (coordinator pushes `component-port`); nothing in them needs a newer SDK tag.
+- chicken-coop's question modal was not driven in a browser (no live worker under `PECKBOARD_NO_RESUME=1`); playwright-video's MP4 export e2e (`npm run test:e2e`, needs `ffprobe`) was not run.
+
+### Disk
+
+No server build. `du -sh .wt-plugin-runtime/target` 9.3G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `node_modules` of the three plugins are git-ignored. `df -h /`: 57 GB free.
