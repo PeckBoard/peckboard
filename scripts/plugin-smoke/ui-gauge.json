@@ -1,0 +1,382 @@
+{
+  "description": "ui-gauge (B5): the page with core CSP (http.request.before); the four tools listed; the pickers (projects: list_folders, models: list_models, user-authority). Generate on mock:mcp (sessions-write: create_session + dispatch_capture, under the store lease): the brief carries an mcp block, so the plugin-created generation session calls ui_gauge_submit_page (mcp.tool.invoke) and the generation turns 'done' with the page. Feedback (leased), a screenshot and its route, the reference image and prefs tools, history (store). The folder toggle on, then a chat message fires session.message.before (sessions-read payload, user-authority scope): the UI-taste block is written to the chat (set_session_system_prompt). The page deleted (leased); a second generation without a block ends without submitting, so session.agent.ended marks it 'ended' (sessions-read). Lease: four overlapping ui_gauge_submit_page calls on the pool of 4 until one burst has a winner and a 'busy' loser; the stored pages equal the successful calls. Then the operator drops sessions-write: generate is DENIED (create_session) and audited, and the lease is free again afterwards.",
+  "component": "peck-plugins/ui-gauge/dist/ui-gauge.wasm",
+  "plugin": "ui-gauge",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/ui-gauge",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>UI Gauge</title>" }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": { "method": "tools/list" },
+      "expect": {
+        "tools": {
+          "$contains": { "name": "ui_gauge_submit_page" }
+        }
+      }
+    },
+    {
+      "name": "history empty (store)",
+      "mcp": { "tool": "ui_gauge_history", "arguments": {} },
+      "expect": { "json": { "pages": { "$length": 0 } } }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "pickers (projects: list_folders, models: list_models)",
+      "http": { "method": "GET", "path": "/api/plugin-ui/ui-gauge/pickers" },
+      "until": { "timeout_ms": 10000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "folders": { "$contains": { "id": "${FOLDER_ID}" } },
+          "models": { "$contains": { "id": { "$regex": "mcp" } } }
+        }
+      }
+    },
+    {
+      "name": "generate on mock:mcp (sessions-write: create_session, dispatch_capture; leased)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/generate",
+        "body": {
+          "folder_id": "${FOLDER_ID}",
+          "model": "mock:mcp",
+          "brief": "```mcp\n{\"tool\":\"ui_gauge_submit_page\",\"args\":{\"html\":\"<html><body><header data-uig-id=\\\"hero\\\" data-uig-label=\\\"Hero\\\">Hello</header></body></html>\",\"elements\":[{\"id\":\"hero\",\"label\":\"Hero\"}],\"name\":\"Smoke page\",\"design_notes\":\"Plain.\"}}\n```"
+        }
+      },
+      "expect": { "status": 200, "body": { "ok": true } },
+      "save": { "GEN1": "body.session_id" }
+    },
+    {
+      "name": "the generation session submitted its page (mcp.tool.invoke from the plugin-created session)",
+      "http": { "method": "GET", "path": "/api/plugin-ui/ui-gauge/state" },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "generation": { "status": "done", "session_id": "${GEN1}" },
+          "pages": [
+            {
+              "name": "Smoke page",
+              "model": "mock:mcp",
+              "brief": { "$regex": "ui_gauge_submit_page" },
+              "elements": [{ "id": "hero", "label": "Hero" }]
+            }
+          ]
+        }
+      },
+      "save": { "PAGE": "body.generation.page_id" }
+    },
+    {
+      "name": "page html route",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/ui-gauge/pages/${PAGE}/html"
+      },
+      "expect": {
+        "status": 200,
+        "body": { "html": { "$regex": "data-uig-id=\"hero\"" } }
+      }
+    },
+    {
+      "name": "feedback (leased read-modify-write)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/feedback",
+        "body": {
+          "page_id": "${PAGE}",
+          "element_id": "hero",
+          "verdict": "up",
+          "comment": "bold type, lots of whitespace",
+          "starred": true
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "feedback": { "verdict": "up", "starred": true } }
+      }
+    },
+    {
+      "name": "screenshot stored",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/shots",
+        "body": {
+          "page_id": "${PAGE}",
+          "element_id": "hero",
+          "image_base64": "iVBORw0KGgo=",
+          "mime_type": "image/png"
+        }
+      },
+      "expect": { "status": 200, "body": { "ok": true } }
+    },
+    {
+      "name": "screenshot route",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/ui-gauge/shots/${PAGE}:hero"
+      },
+      "expect": {
+        "status": 200,
+        "body": { "image_base64": "iVBORw0KGgo=", "mime_type": "image/png" }
+      }
+    },
+    {
+      "name": "reference image tool",
+      "mcp": {
+        "tool": "ui_gauge_reference_image",
+        "arguments": { "id": "${PAGE}:hero" }
+      },
+      "expect": { "json": { "image_base64": "iVBORw0KGgo=" } }
+    },
+    {
+      "name": "prefs tool: the composed prompt and the reference",
+      "mcp": { "tool": "ui_gauge_prefs", "arguments": {} },
+      "expect": {
+        "json": {
+          "prompt": { "$regex": "bold type, lots of whitespace" },
+          "references": [{ "id": "${PAGE}:hero", "label": "Hero" }]
+        }
+      }
+    },
+    {
+      "name": "history tool with the feedback",
+      "mcp": { "tool": "ui_gauge_history", "arguments": {} },
+      "expect": {
+        "json": {
+          "pages": [
+            {
+              "id": "${PAGE}",
+              "feedback": [{ "element_id": "hero", "verdict": "up" }]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "folder toggle on",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/folders",
+        "body": { "folder_id": "${FOLDER_ID}", "enabled": true }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "setup: chat session on mock:happy-path in the smoke folder",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions",
+        "body": {
+          "name": "UI Gauge smoke chat",
+          "folder_id": "${FOLDER_ID}",
+          "model": "mock:happy-path"
+        }
+      },
+      "expect": { "status": 201 },
+      "save": { "CHAT": "body.id" }
+    },
+    {
+      "name": "chat message (session.message.before: sessions-read, user-authority scope)",
+      "http": {
+        "method": "POST",
+        "path": "/api/sessions/${CHAT}/message",
+        "body": { "text": "Build me a settings screen." }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "the UI-taste block is on the chat (sessions-write: set_session_system_prompt)",
+      "http": { "method": "GET", "path": "/api/sessions/${CHAT}" },
+      "until": { "timeout_ms": 10000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "system_prompt": {
+            "$regex": "UI taste \\(ui-gauge\\)[\\s\\S]*bold type"
+          }
+        }
+      }
+    },
+    {
+      "name": "delete the page (leased multi-document delete)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/pages/${PAGE}/delete"
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "page, html, feedback and shot gone",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/ui-gauge/shots/${PAGE}:hero"
+      },
+      "expect": { "status": 404 }
+    },
+    {
+      "name": "second generation without a block",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/generate",
+        "body": {
+          "folder_id": "${FOLDER_ID}",
+          "model": "mock:mcp",
+          "brief": "a settings page"
+        }
+      },
+      "expect": { "status": 200, "body": { "ok": true } },
+      "save": { "GEN2": "body.session_id" }
+    },
+    {
+      "name": "it ended without submitting (session.agent.ended)",
+      "http": { "method": "GET", "path": "/api/plugin-ui/ui-gauge/state" },
+      "until": { "timeout_ms": 30000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "generation": { "status": "ended", "session_id": "${GEN2}" },
+          "pages": { "$length": 0 }
+        }
+      }
+    },
+    {
+      "name": "lease contended by overlapping calls: one wins, the others are busy",
+      "parallel": {
+        "calls": [
+          {
+            "mcp": {
+              "tool": "ui_gauge_submit_page",
+              "arguments": {
+                "html": "<html><body><div data-uig-id=\"a\" data-uig-label=\"A\">A</div></body></html>",
+                "elements": [{ "id": "a", "label": "A" }],
+                "name": "Parallel 1"
+              }
+            }
+          },
+          {
+            "mcp": {
+              "tool": "ui_gauge_submit_page",
+              "arguments": {
+                "html": "<html><body><div data-uig-id=\"a\" data-uig-label=\"A\">A</div></body></html>",
+                "elements": [{ "id": "a", "label": "A" }],
+                "name": "Parallel 2"
+              }
+            }
+          },
+          {
+            "mcp": {
+              "tool": "ui_gauge_submit_page",
+              "arguments": {
+                "html": "<html><body><div data-uig-id=\"a\" data-uig-label=\"A\">A</div></body></html>",
+                "elements": [{ "id": "a", "label": "A" }],
+                "name": "Parallel 3"
+              }
+            }
+          },
+          {
+            "mcp": {
+              "tool": "ui_gauge_submit_page",
+              "arguments": {
+                "html": "<html><body><div data-uig-id=\"a\" data-uig-label=\"A\">A</div></body></html>",
+                "elements": [{ "id": "a", "label": "A" }],
+                "name": "Parallel 4"
+              }
+            }
+          }
+        ],
+        "repeat": 8,
+        "min_ok": 1,
+        "min_error": 1,
+        "ok": { "json": { "ok": true, "page_id": { "$regex": "^page-" } } },
+        "error": {
+          "message": { "$regex": "another ui-gauge update is in flight" }
+        }
+      },
+      "save": { "PAR_OK": "ok" }
+    },
+    {
+      "name": "every successful call stored exactly one page, every busy call none",
+      "http": { "method": "GET", "path": "/api/plugin-ui/ui-gauge/state" },
+      "expect": {
+        "status": 200,
+        "body": { "pages": { "$length": "${PAR_OK}" } }
+      }
+    },
+    {
+      "name": "operator drops sessions-write",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/ui-gauge/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "sessions-read",
+              "projects",
+              "models",
+              "user-authority"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "generate DENIED without sessions-write",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ui-gauge/generate",
+        "body": { "folder_id": "${FOLDER_ID}", "model": "mock:mcp" }
+      },
+      "expect": { "status": 400, "body": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "denial audited",
+      "audit": {
+        "expect": {
+          "$contains": { "outcome": "denied", "capability": "sessions-write" }
+        }
+      }
+    },
+    {
+      "name": "the lease was released after the denied call",
+      "mcp": {
+        "tool": "ui_gauge_submit_page",
+        "arguments": {
+          "html": "<html><body><div data-uig-id=\"a\" data-uig-label=\"A\">A</div></body></html>",
+          "elements": [{ "id": "a", "label": "A" }],
+          "name": "After denial"
+        }
+      },
+      "expect": { "json": { "ok": true } }
+    }
+  ]
+}

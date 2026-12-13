@@ -39,6 +39,17 @@
 //            [{method, path, headers, body}].
 //     fixture {expect, timeout_ms = 10000}: polls the fixture's `requests`
 //            the same way.
+//     parallel {calls: [{mcp} | {http}, ...], repeat = 1, ok?, error?,
+//            min_ok = 0, min_error = 0}: start every call at once (overlapping
+//            calls on the plugin's instance pool) and wait for all. A call
+//            is ok when it has no MCP error / its HTTP status is 2xx; each
+//            ok result must match `ok` and each failed one `error` (the MCP
+//            error object or the HTTP response); a failed call with no
+//            `error` matcher fails the step. The burst is repeated up to
+//            `repeat` times until at least `min_ok` calls succeeded and
+//            `min_error` failed in one burst (e.g. a lease that only
+//            contends when the calls really overlap). Actual =
+//            {bursts, ok, error (totals over all bursts), last: [results]}.
 //   and optionally:
 //     expect  deep subset of the actual JSON (see Matchers)
 //     save    {NAME: "dotted.path"}: keep a value of the actual as ${NAME}
@@ -49,7 +60,8 @@
 //
 // Matchers: objects match key by key (extra actual keys are fine), arrays
 // element by element by position, {"$contains": m} = some element matches m,
-// {"$regex": "re"} = string matches, {"$exists": true|false}.
+// {"$regex": "re"} = string matches, {"$exists": true|false},
+// {"$length": n} = array or string of length n (n may be a "${VAR}").
 //
 // Strings in steps, `grant` and `settings` may use ${BASE} (server URL),
 // ${REGISTRY} (the harness's HTTP server), ${SINK} (${REGISTRY}/sink),
@@ -130,6 +142,15 @@ export function mismatches(expect, actual, at = "$") {
       : [`${at}: expected ${expect.$exists ? "present" : "absent"}`];
   }
   if (actual === undefined) return [`${at}: missing`];
+  if (isObj(expect) && "$length" in expect) {
+    const n = Number(expect.$length);
+    if (!Array.isArray(actual) && typeof actual !== "string") {
+      return [`${at}: expected an array or a string`];
+    }
+    return actual.length === n
+      ? []
+      : [`${at}: length ${actual.length} !== ${n}`];
+  }
   if (isObj(expect) && "$regex" in expect) {
     if (typeof actual !== "string") return [`${at}: expected a string`];
     return new RegExp(expect.$regex).test(actual)
@@ -589,6 +610,71 @@ class Harness {
     return { result };
   }
 
+  /** One `mcp` or `http` call of a `parallel` step: {ok, actual}. */
+  async oneCall(spec) {
+    if (spec.mcp) {
+      const { result, error } = await this.mcp(spec.mcp);
+      return error
+        ? { ok: false, actual: error }
+        : { ok: true, actual: result };
+    }
+    if (spec.http) {
+      const h = spec.http;
+      const actual = await this.request(h.method ?? "GET", h.path, {
+        body: h.body,
+        auth: h.auth !== false,
+        headers: h.headers,
+      });
+      return { ok: actual.status >= 200 && actual.status < 300, actual };
+    }
+    throw new Error("a parallel call needs mcp or http");
+  }
+
+  async runParallel(spec) {
+    const calls = spec.calls ?? [];
+    if (!calls.length) throw new Error("parallel step without calls");
+    const repeat = spec.repeat ?? 1;
+    const minOk = spec.min_ok ?? 0;
+    const minError = spec.min_error ?? 0;
+    const totals = { bursts: 0, ok: 0, error: 0, last: [] };
+    for (let burst = 0; burst < repeat; burst++) {
+      const results = await Promise.all(calls.map((c) => this.oneCall(c)));
+      totals.bursts++;
+      totals.last = results;
+      const problems = [];
+      let ok = 0;
+      let error = 0;
+      results.forEach((r, i) => {
+        if (r.ok) {
+          ok++;
+          if (spec.ok) {
+            for (const p of mismatches(spec.ok, r.actual, `$.last[${i}]`)) {
+              problems.push(p);
+            }
+          }
+        } else {
+          error++;
+          if (!spec.error) problems.push(`$.last[${i}]: unexpected error`);
+          else {
+            for (const p of mismatches(spec.error, r.actual, `$.last[${i}]`)) {
+              problems.push(p);
+            }
+          }
+        }
+      });
+      totals.ok += ok;
+      totals.error += error;
+      if (problems.length) return { actual: totals, problems };
+      if (ok >= minOk && error >= minError) return { actual: totals, problems };
+    }
+    return {
+      actual: totals,
+      problems: [
+        `no burst of ${totals.bursts} had >= ${minOk} ok and >= ${minError} failed calls`,
+      ],
+    };
+  }
+
   async runStep(raw) {
     const step = substitute(raw, this.vars);
     const name = step.name ?? JSON.stringify(step).slice(0, 60);
@@ -653,8 +739,15 @@ class Harness {
         if (step.audit && !Array.isArray(actual)) {
           problems.unshift("audit route did not answer 200 with `entries`");
         }
+      } else if (step.parallel) {
+        ({ actual, problems } = await this.runParallel(step.parallel));
+        if (!problems.length && step.expect) {
+          problems = mismatches(step.expect, actual);
+        }
       } else {
-        problems.push("step has none of mcp / http / audit / sink / fixture");
+        problems.push(
+          "step has none of mcp / http / audit / sink / fixture / parallel",
+        );
       }
     } catch (e) {
       problems.push(String(e?.stack ?? e));
