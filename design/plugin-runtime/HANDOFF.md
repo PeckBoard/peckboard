@@ -1010,3 +1010,64 @@ env -C .wt-plugin-runtime/peck-plugins/playwright-video npm run test:dom    # pl
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 9.3G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `node_modules` of the three plugins are git-ignored. `df -h /`: 57 GB free.
+
+## B1: Ports of nginx-manager, kaiad-manager, opensearch, api (2026-12-13)
+
+Not pushed, no tag. SDK tag `plugin-sdk-v1.0.0-rc.2`; **no SDK fix**, so the published tool accepts all four (CI of `component-port` should be green once pushed). No server build, no core edit.
+
+### Per Plugin
+
+| Plugin        | Commit (`component-port`) | Version       | Capabilities requested                                                                                   | Smoke (`.tooling/bin/peckboard-1ccd1d7b`) | Lines (without `Cargo.lock`) | Open port notes                         |
+| ------------- | ------------------------- | ------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ---------------------------- | --------------------------------------- |
+| nginx-manager | `3f85766`                 | 0.2.0 → 1.0.0 | `settings`, `secrets` (`api_key`), `http` (origin setting `base_url`, `lan`, `loopback`); deadline 120 s | ok, 19 steps (denial: ungranted secret)   | 12 files, +444 / −459        | core docs (C2)                          |
+| kaiad-manager | `4904ca4`                 | 0.1.0 → 1.0.0 | same as nginx-manager                                                                                    | ok, 17 steps (denial: loopback narrowed)  | 12 files, +453 / −454        | core docs (C2)                          |
+| opensearch    | `488ac9e`                 | 0.1.0 → 1.0.0 | `settings`, `secrets` (`password`), `http` (origin `base_url`, `lan`, `loopback`); deadline 90 s         | ok, 24 steps (both denials)               | 12 files, +626 / −599        | core docs (C2)                          |
+| api           | `03c2f2d`                 | 0.2.3 → 1.0.0 | `settings`, `secrets` (`bootstrap_admin_key`), `cards`, `projects`; no network                           | ok, 24 steps (denial: `cards` narrowed)   | 9 files, +708 / −592         | core docs (C2); `secrets` is new, below |
+
+All `concurrency` 1 (today's value). Plugin ids, setting ids and stored data unchanged (`managed_keys` read as 0.x wrote it). Details: `port-notes/<id>.md`.
+
+`feat/plugin-runtime` commit `0fcf5ffb` (`HUSKY=0`, no Rust): `scripts/plugin-smoke/{nginx-manager,kaiad-manager,opensearch,api}.json`, fixtures `scripts/plugin-smoke/fixtures/{http-fixture,nginx-manager-mcp,kaiad-mcp,opensearch}.mjs`, the four port notes, and **a harness change**: `scripts/plugin-smoke.mjs` takes a scenario `fixture` (ES module path exporting `start()` → `{url, requests, close()}`), started before the server; its url is `${FIXTURE}`, and a step `fixture {expect, timeout_ms}` polls its `requests` like `sink`. `echo.json` and `notifier.json` still pass. Later ports (B7 LAN printers, homekit bridge) can reuse `startFixture` / `startMcp` from `fixtures/http-fixture.mjs`.
+
+### Decisions
+
+- `*_configure` tools keep their names, take no arguments and cancel with "… changes nothing: configure this in Settings. …" without any host call; `set-plugin-setting` is no longer imported by the three bridges. `config.json` seeding is gone (release note).
+- The denied call in each scenario comes from the operator narrowing the grant mid-scenario (`POST /api/plugins/<id>/grants`), since the ported plugins never call outside their grant: ungranted secret (nginx-manager, opensearch), loopback dropped (kaiad-manager, opensearch), `cards` dropped (api). Each is audited and checked.
+- opensearch: an ungranted optional `password` is logged and treated as unset (guide: optional reads tolerate a narrower grant); `api_key` stays required in the bridges.
+- api: the break-glass key moved from `config.json` to the secret setting `bootstrap_admin_key` (same id); otherwise a fresh install could never mint its first key. This adds `secrets`, which the inventory did not predict. Config `keys` seeding dropped; an unset `managed_keys` is an empty set.
+- One pre-existing clippy lint (`manual_range_contains`) fixed in both MCP clients so `-D warnings` passes; `required` and tool `title` fields dropped (no manifest field).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+env -C .wt-plugin-runtime cargo generate-lockfile --manifest-path peck-plugins/<id>/Cargo.toml   # committed lock names the rc.2 tag (e758d0f4)
+P=.wt-plugin-runtime/peck-plugins/<id>      # <id> = nginx-manager | kaiad-manager | opensearch | api
+env -C $P cargo fmt --check
+env -C $P cargo clippy --all-targets -- -D warnings
+env -C $P cargo clippy --release --target wasm32-wasip2 -- -D warnings
+env -C $P cargo test                         # nginx-manager 23, kaiad-manager 24, opensearch 29, api 10
+env -C $P cargo build --release --target wasm32-wasip2
+$CARGO_TARGET_DIR/debug/peck-plugin pack $CARGO_TARGET_DIR/wasm32-wasip2/release/<crate>.wasm $P/manifest.json -o $P/dist/<id>.wasm
+$CARGO_TARGET_DIR/debug/peck-plugin check --repo $P $P/dist/<id>.wasm           # ok: <id> 1.0.0
+cargo run --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --example load -- $P/dist/<id>.wasm   # loaded
+$CARGO_TARGET_DIR/debug/examples/call $P/dist/<id>.wasm mcp.tool.invoke '{"tool":"…"}'   # every tool / route once: ok
+# restore the tag lockfile after building inside peck-plugins/ (the override rewrites it)
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peck-plugins/<id>/dist/<id>.wasm scripts/plugin-smoke/<id>.json   # plugin smoke: ok
+```
+
+Packed SHA-256: nginx-manager `8f148569…`, kaiad-manager `5d702792…`, opensearch `59053b80…`, api `e9b511fb…` (`dist/` is git-ignored). Whole sequence: `.scratch/b1/verify.sh <id> <crate>` and `.scratch/b1/smoke-all.sh` (not committed).
+
+### Facts the Next Cards Need
+
+- A cancelled MCP tool reaches an external client as a JSON-RPC error `{code: -32000, message: "plugin '<id>' cancelled tool call: <reason>"}`, not an `isError` result: scenarios match `expect.message`.
+- A re-grant replaces the running instance and calls its `shutdown` (nginx-manager's `DELETE` reached the fixture), so per-instance caches reset on every grant change.
+- `GET /api/plugins` lists plugin panels in `ui_panels` (`{plugin, id, title, path, popups}`).
+- Core docs `docs/plugins/{nginx-proxy-manager,kaiad,opensearch,api}.md` still describe the configure tools / config.json: C2.
+
+### Not Done in B1
+
+- Nothing of the card is open. CI of the four `component-port` branches runs when the coordinator pushes them.
+
+### Disk
+
+No server build. `du -sh .wt-plugin-runtime/target` 11G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 56 GB free.
