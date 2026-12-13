@@ -594,3 +594,65 @@ Compile but are expected to fail at run time (not run here): `tests/plugin_appro
 ### Disk
 
 After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G, `.scratch/a5c` 112 MB (the 0.1.193 binary and the dev data dir, git-ignored). `df -h /`: 62 GB free. Final commit `2e0b93f1` ran the hook: `cargo test --lib` 1696 passed (the first attempt failed only `accounts::gemini_login::tests::rejected_authorization_code_is_terminal_and_retryable` under load; it passes alone and on the retry). Clippy after it: 98 lib warnings, none in files this card wrote.
+
+## A5d: Test Harness on the Component Runtime (2026-12-13)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`: `a8a087f7` (echo fixture, `HUSKY=0`; runtime suite run before), `652298f6` (server + tests, made **with** the pre-commit hook: `cargo test --lib` 1697 passed), and this section.
+
+### What Changed
+
+- **Echo fixture verdict mode** (`peckboard-plugin-runtime/fixtures/echo/src/lib.rs`, rebuilt `echo.wasm` + `SOURCE-HASH` with `fixtures/build-echo.sh`): raw mode (hook `mcp.tool.invoke` with a payload that has no `tool` key) is unchanged, so every runtime test keeps its meaning. Every other hook, and `mcp.tool.invoke` with the server's payload `{tool, arguments, context}`, answers a server verdict: MCP tools run `arguments` as an op (`echo`, `spin {ms}`, `call {iface, func, input}`, …) and allow its answer (JSON-parsed when it is JSON), an op error is a cancel; `http.request.before` / `.authed` answer 200 with JSON body `{hook, request}`; `terminal.host.resolve` answers `{label, conn}` with `conn.auth.key_id` = the requested `host_id`; `terminal.hosts.list` one host `fixture-host`; any other hook allows `{fixture: hook, received, result?}` (runs `op` first when the payload has one). The manifest is unchanged (tests repack it).
+- **Server**: `PluginManager::set_schedule_period_for_tests(Duration)` (`#[doc(hidden)]`; schedules started afterwards use that period through the runtime's `start_schedules_with`) and `PluginManager::schedules_of(id) -> Vec<Arc<ScheduleHandle>>`. `server::start_plugin_schedules(&PluginManager, no_resume) -> bool` is the boot step that enables schedules (called in `run_server` next to the `timer.tick` loop; off under `PECKBOARD_NO_RESUME`). Three clippy lints in `src/plugin/manager/tests.rs` fixed (`field_reassign_with_default` ×2, `type_complexity`).
+- **Test helper** `tests/common/echo_fixture.rs` (included with `#[path]` by the tests that need it, so other binaries do not compile it): `ECHO_ID`, `echo_bytes`, `echo_manifest`, `echo_with(|m| …)` (rewrites the manifest custom section with `peckboard_plugin_runtime::manifest::write_manifest`, validated), `install`, `install_granted` (`PluginManager::grant(id, GrantDecision::All)`). `tests/common/mod.rs` doc: `load_all` runs the embedded session-control.
+- **Deleted**: `tests/{ssh_fleet,app_manager,github_bridge,diff_viewer,experts,kaiad_manager,nginx_manager,notifier,common_tools}_plugin.rs`.
+- **Repaired**:
+  - `plugin_approvals.rs` → `plugin_grants.rs`: grants route (400 bad decision, 404 unknown, auth); install → pending (catalog `granted: []`, no tool) → `POST /grants` → approved and serving → grant beyond the request 400 with the plugin still running → deny; uninstall removes component, grant row and settings; `POST /api/plugin-ws/ticket` 200 for `approved`, 404 for `pending`, `update_pending` (reinstall v0.1.1 over a grant without `ssh-keys`) and `denied`. Repository / registry tests kept.
+  - `plugin_http_routes.rs`: plus public route served only while granted (params, query, method / depth mismatch 404) and authed route (401 without login, 200 with the user id, 404 without `user-authority`).
+  - `plugins_endpoint.rs`: `component_plugin_settings_round_trip_via_routes` (echo fixture, pending) replaces the nginx-manager test.
+  - `mcp_worker_role_gate.rs`: `worker_cannot_use_a_tool_of_a_sessions_control_plugin` (echo requests `sessions-control`: tool `worker_allowed: false`, worker call blocked and not listed, chat call works and is listed).
+  - `session_control_plugin.rs`: runs the embedded component (the old tests always skipped: they looked for an out-of-tree Extism build); `embedded_session_control_loads_and_answers_a_tool_call` checks the `.version` sidecar and that no file is written to the data dir.
+  - `admin_gated_routes.rs`: `/approval` case → `/grants`.
+- **New**: `tests/terminal_resolver_plugin.rs` (full grant → `key_ref_allowed`; without `ssh-keys` → resolves but no vault key; without `ssh` → resolve error, no hosts). `tests/plugin_concurrency_and_schedules.rs`: two 1 s tool calls overlap (< 1.8 s); a `session.agent.ended` dispatch completes in < 1 s while a 2 s call runs (concurrency 2); concurrency 1: two 500 ms calls both succeed, ≥ 950 ms; schedule (period 150 ms) fires after `start_plugin_schedules(_, resume_disabled(None))`, stops after uninstall; with `resume_disabled(Some("1"))` nothing starts, not even after a later grant.
+- Web e2e comments point at `tests/plugin_grants.rs`.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins sh .wt-plugin-runtime/peckboard-plugin-runtime/fixtures/build-echo.sh
+CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml   # all green
+cargo fmt --manifest-path .wt-plugin-runtime/Cargo.toml --check
+flock /tmp/peckboard-verify.lock sh .wt-plugin-runtime/.scratch/a5d/batches.sh   # not committed: --lib, batches b2-b9, clippy
+```
+
+Batches (`cargo test --manifest-path .wt-plugin-runtime/Cargo.toml …`; 66 `--test` files):
+
+| Batch | `--test` names                                                                                                                                                                    | Result  |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| lib   | `--lib`                                                                                                                                                                           | 1697 ok |
+| b1    | plugin_grants, plugin_http_routes, plugins_endpoint, mcp_worker_role_gate, session_control_plugin, terminal_resolver_plugin, plugin_concurrency_and_schedules, admin_gated_routes | 61 ok   |
+| b2    | account_delete_guard, ask_user_blocks_card, askpass_flow, assistant_mirror, auth_recovery, backup_roundtrip, card_completion, card_project_scope                                  | 29 ok   |
+| b3    | card_session_history, clear_session_guards, cursor_provider_live, custom_workflows_routes, delete_session_cleanup, delete_worker_session, demo_project, dispatch_clear_first      | 26 ok   |
+| b4    | doc_review_ai_loop, env_unlock_window, folder_isolation, frugal_mode, keepalive, mcp_card_transitions, mcp_http_transport, mcp_oauth                                              | 76 ok   |
+| b5    | mcp_session_ownership, message_during_handover, mock_provider, oauth_clients, ollama_interrupt_respawn, ollama_provider, openai_compat_provider, orchestrator_dispatch_failure    | 17 ok   |
+| b6    | pagination_endpoints, plugin_todo_lifecycle, project_worker_count, remote_agent_echo, repeating_tasks, review_step, session_handover, session_lifecycle                           | 85 ok   |
+| b7    | session_memory_dispatch, session_recovery, settings_providers, skills, state_transitions, subagent_dispatch_failure, subagent_flow, subagent_model_validation                     | 46 ok   |
+| b8    | teams_hub, temp_sessions, terminate_route, usage_operations, usage_rollups, usage_trends, validation_messages, website_live_hub                                                   | 31 ok   |
+| b9    | worker_no_progress, worktree_dispatch                                                                                                                                             | 6 ok    |
+
+`cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --all-targets --no-deps`: exit 0, no errors. Warnings, all in code this card did not write: lib 98 (same as A5c), lib test 116 (was 119 before the three `manager/tests.rs` fixes), `custom_workflows_routes` 9, `settings_providers` 1. The lib also warns `setup_completed` unused (`src/routes/settings.rs:702`, rustc dead_code, pre-existing).
+
+### Facts the Next Cards Need
+
+- **Server tests with a plugin**: `#[path = "common/echo_fixture.rs"] mod echo_fixture;`, then `echo_with(|m| …)` to set concurrency, hooks, routes, schedules, and `install` / `install_granted`; narrower grants via `GrantDecision::Grant(Box::new(Grant))` built from `Grant::full(&echo_manifest())`. The echo component imports every interface, so its manifest must keep requesting every capability (load refuses imports beyond the request); narrow the **grant**, not the request.
+- `plugin_has_permission` / `call_plugin_hook` / `collect_hook` are covered end to end by the terminal test; `invoke_mcp_tool` by the grants, worker-gate and concurrency tests.
+- A6: grants in tests are made with `PluginManager::grant` (helper above).
+- A7 smoke harness can reuse the fixture's verdict mode for its "one allowed call, one denied call" scenario (`{"op": "call", "iface": …, "func": …, "input": …}` as tool arguments).
+
+### Not Done in A5d
+
+- Nothing in scope. The pre-existing clippy warnings above were left alone (not plugin code).
+
+### Disk
+
+After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 16K, `.wt-plugin-runtime/target-plugins` 7.5G. `df -h /`: 70 GB free.
