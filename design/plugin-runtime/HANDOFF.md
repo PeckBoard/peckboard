@@ -244,3 +244,42 @@ Re-ran `.scratch/a2d/verify.sh`: all green (manifest 19; Rust SDK 4 + 1 doctest;
 
 - `tests/fixture_hash.rs`: `ts/package-lock.json` had been dropped from `TS_SOURCES` (and `console.js` listed twice), so an engine bump through the lockfile would not have flagged the TypeScript fixtures as stale. Restored; `SDK-SOURCE-HASH` source lines updated with `PECK_UPDATE_SDK_FIXTURE_HASH=1` (lockfile unchanged since the fixtures were built; component hashes unchanged).
 - `peckboard-plugin-sdk/README.md`: the `peck-plugin inspect` line had been replaced by a duplicate `wit` line; the "Switch with" paragraph was duplicated; the `package-lock.json` rule the card asked for was missing. Fixed; the rule is under "TypeScript Plugins".
+
+## A2e: Cross-Platform CI Fixes (2026-12-13)
+
+Branch `feat/plugin-runtime`, not pushed. Commit `775be333` (code, workflow, `.gitattributes`) and the next commit (this section). No server-crate change.
+
+CI picture before the card: run for `c98b23a0` red on all three (macOS timing, Linux TS, Windows tool); run for `0b57b5cd` (A2d): macOS timing passed, macOS **and** Linux failed on the TS step (`whatwg-url` not found), Windows still running when checked. Each job stopped at its first failing step, so later steps were never exercised on that platform.
+
+- **macOS, `tests/timing.rs`**: the failing line was the `warm` helper (`live_instances() == 2`), not the yield assertion. It got two instances only if two 50 ms spins overlapped, i.e. on one worker thread only if an epoch tick (10 ms `std::thread::sleep` on the epoch thread) arrived within 50 ms. A loaded macOS runner missed that once; the same test passed in A1 and in the A2d run. Verdict: test timing assumption, not a runtime defect (yield path is platform-independent Tokio / Wasmtime code; deadline tests that also depend on epoch ticks passed on macOS). Fix: `warm` now parks `n` calls in a host operation (`list-models` `park`), waits until all are parked, releases them: `n` instances regardless of worker count or tick timing. The one-worker test now asserts on every attempt that the 10 ms call finished **before** the 2 s spinner (hard, no retry) and, with one retry for a single stall, that it took < 100 ms; diagnostics printed; runtime shut down before asserting. Mutation check: `UpdateDeadline::Yield(1)` → `Continue(1)` makes it fail (`only finished after the spinning guest: [1.81s]`).
+- **Linux / macOS, TypeScript SDK**: workflow never installed the package's dependencies. Now `actions/setup-node` (same pinned SHA as the other workflows, Node 22, npm cache keyed on `peckboard-plugin-sdk/ts/package-lock.json`), `npm ci --ignore-scripts --no-audit --no-fund` and `npm test` in `peckboard-plugin-sdk/ts`. `whatwg-url` 14.2.0 was already declared and locked (lockfile v3, all platform optional packages present, no install scripts). Clean-copy check: `git archive HEAD peckboard-plugin-sdk/ts` into `.scratch/a2e/clean`, no `node_modules`, `npm ci` + `npm test`: 16 / 16, `npm ls whatwg-url` 14.2.0.
+- **Windows, tool `repo.rs`**: `check --repo` messages use `/` on every platform (`slash_path`: components joined with `/`). Tests: `walks_the_repository` (now also a nested `plugin/ui/package.json` built with `Path::join`), new `relative_paths_print_with_forward_slashes` (host-independent expectations; extra `\` case under `cfg(windows)`). Same class: npm specs `\…` and `C:\…` / `C:/…` are now recognised as local paths (`is_drive_path`, test extended).
+- **Line endings**: `peckboard-plugin-runtime/.gitattributes` and `peckboard-plugin-sdk/.gitattributes`: `* text=auto eol=lf`, `*.wasm binary` (`*.cwasm`, `*.tgz` binary). Index content unchanged (every blob re-hashed equal). `tests/fixture_hash.rs` already normalised CRLF.
+- **Workflow review**: every test step has `if: ${{ !cancelled() }}` (one run shows all failures of a platform); `cargo test` / `cargo run` with `--locked`. No step needs `wasm32-wasip2` (fixtures are committed) or `peck-plugin` on `PATH` (CLI tests use `CARGO_BIN_EXE`); Windows steps use pwsh with forward-slash paths, the loop uses `shell: bash`. `npm test`'s `test/*.test.mjs` glob is expanded by Node ≥ 21 itself (cmd.exe does not), so CI pins Node 22; on Windows with Node 20 `npm test` would not find the file (engines still say `>=20`, left as is: Node 20 is end-of-life).
+- Other path code reviewed, no change needed: runtime `paths.rs` / `capabilities.rs` tests (passed on Windows CI), tool `main.rs` (`display()` of user paths only), `wit` output paths, TS `build.mjs` (already converts `path.sep`), `backends.mjs` (`fileURLToPath`).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml    # 19
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/rust/Cargo.toml        # 4 (+1 doctest, 1 ignored)
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml        # 10 unit + 6 CLI
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml         # 76: lib 11, capabilities 13, fixture_hash 2, limits 10, load 10, schedules 4, sdk_fixtures 20, timing 6
+cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml --test timing -- --nocapture   # one-worker 10 ms call: 22-28 ms
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test                                         # 16
+# fmt --check + clippy --all-targets -D warnings (manifest, rust, tool, runtime), fmt echo / sdk-rust fixtures, clippy wasm32-wasip2 rust SDK: clean
+# peck-plugin check (all four fixtures): ok; load example (all four): loaded
+# cross: cargo check --locked --all-targets --target {x86_64-pc-windows-gnu,aarch64-apple-darwin} for manifest, tool, rust SDK, runtime: ok, no warnings
+```
+
+Whole sequence: `.wt-plugin-runtime/.scratch/a2e/verify.sh`. The runtime crate's cross `check` needs a C compiler for build scripts of `wasmtime` / `wasmtime-internal-fiber` (no mingw or Apple toolchain on the box): `CC_x86_64_pc_windows_gnu=.scratch/a2e/stub-cc.sh AR_x86_64_pc_windows_gnu=ar` (same for `aarch64_apple_darwin`); the stub answers cc-rs's family probe and writes empty objects, valid for `check` only, never for a build.
+
+### Not Done in A2e
+
+- CI result: the coordinator pushes and records it; a red run reopens this card. Windows had never reached the Rust SDK, TS and load steps before; they are cross-checked here but not run.
+- Rust tests on real macOS / Windows hosts were not run locally (no such hosts).
+
+### Disk
+
+`du -sh .wt-plugin-runtime/target`: does not exist (no server build). `du -sh .wt-plugin-runtime/target-plugins`: 6.9G. `.scratch/a2e` 434 MB (clean npm copy, logs). `df -h /`: 53 GB free.
