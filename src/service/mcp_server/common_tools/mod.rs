@@ -5,7 +5,7 @@
 //! run_command — used to live in a WASM plugin that called back into core over
 //! the Extism FFI. They now live natively in core: the pure logic is unchanged
 //! (ported verbatim), and the FFI calls are replaced by [`host_bridge::HostCtx`],
-//! a synchronous shim over the same `crate::plugin::host::*_impl` host functions.
+//! a synchronous shim over the same `crate::plugin::api` `*_impl` host functions.
 //!
 //! The 14 non-interactive tools go through [`dispatch_sync`] (run inside
 //! `spawn_blocking` by the handler); `run_command` is handled separately
@@ -24,7 +24,7 @@ pub mod web;
 use serde_json::Value;
 
 use super::context::ToolCallContext;
-use crate::plugin::host::InvocationContext;
+use crate::plugin::api::InvocationContext;
 use host_bridge::HostCtx;
 
 /// The canonical names of every tool this module provides, in the same order

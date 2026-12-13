@@ -1,3 +1,4 @@
+pub mod api;
 pub mod builtin;
 pub mod crates;
 pub mod hooks;

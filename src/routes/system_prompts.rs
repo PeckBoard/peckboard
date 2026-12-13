@@ -6,7 +6,7 @@
 //! the Settings → System Prompts page manages the library.
 //!
 //! Import downloads a prompt body **server-side** through the same hardened
-//! fetch the plugin host uses (`plugin::host::http_fetch_impl`: HTTPS,
+//! fetch the plugin host uses (`plugin::api::http::http_fetch_impl`: HTTPS,
 //! IP-pinned, no redirects, size-capped) — the browser never fetches, so a
 //! malicious URL can't reach the loopback control plane.
 use axum::{
@@ -196,10 +196,11 @@ async fn import_prompt(
     // Reuse the plugin host's hardened fetch (IP-pinned, no redirects,
     // size-capped) on a blocking thread — it spawns its own runtime.
     let fetch_input = serde_json::json!({ "url": url, "method": "GET" }).to_string();
-    let raw =
-        tokio::task::spawn_blocking(move || crate::plugin::host::http_fetch_impl(&fetch_input))
-            .await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let raw = tokio::task::spawn_blocking(move || {
+        crate::plugin::api::http::http_fetch_impl(&fetch_input)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let parsed: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;

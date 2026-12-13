@@ -126,7 +126,7 @@ impl McpToolRegistry {
                     let key = cli::pending_key(&session_id, &cmd, &av);
                     let approval = cli::decide_approval(&db, &inv, &key, &cmd, &av, auto_approve)?;
                     let prepared = match approval {
-                        cli::Approval::Approved(_) => Some(crate::plugin::host::prepare_exec(
+                        cli::Approval::Approved(_) => Some(crate::plugin::api::exec::prepare_exec(
                             &db, &cmd, &inv, false, None,
                         )?),
                         _ => None,

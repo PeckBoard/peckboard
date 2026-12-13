@@ -109,7 +109,7 @@ pub(crate) async fn register_folder(
     let db = ctx.db.clone();
     let (path, name) = (path.to_string(), name.map(str::to_string));
     tokio::task::spawn_blocking(move || {
-        crate::plugin::host::folder_id_for_path(&db, &path, name.as_deref(), create_dir)
+        crate::plugin::api::projects::folder_id_for_path(&db, &path, name.as_deref(), create_dir)
     })
     .await?
     .map_err(|e| anyhow::anyhow!(e))

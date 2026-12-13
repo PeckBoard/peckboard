@@ -69,7 +69,7 @@ impl McpToolRegistry {
         // Validate the program + resolve cwd/env BEFORE asking: the user is
         // never prompted to approve a command that could not run anyway.
         let (prepared, approval) = tokio::task::spawn_blocking(move || {
-            let prepared = crate::plugin::host::prepare_exec(&db, &cmd, &inv, false, None)?;
+            let prepared = crate::plugin::api::exec::prepare_exec(&db, &cmd, &inv, false, None)?;
             let approval = cli::decide_approval(&db, &inv, &key, &cmd, &av, auto_approve)?;
             Ok::<_, String>((prepared, approval))
         })

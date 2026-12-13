@@ -35,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::db::Db;
-use crate::plugin::host::PreparedExec;
+use crate::plugin::api::exec::PreparedExec;
 use crate::service::mcp_server::ExpertDispatcher;
 use crate::service::secret_mask::SecretMasker;
 use crate::ws::broadcaster::{Broadcaster, WsEvent};

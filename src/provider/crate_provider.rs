@@ -10,7 +10,11 @@ use std::sync::atomic::AtomicBool;
 use async_trait::async_trait;
 
 use crate::db::Db;
-use crate::plugin::host;
+use crate::plugin::api::http::http_request_impl;
+use crate::plugin::api::settings::get_plugin_setting_impl;
+use crate::plugin::api::store::{
+    store_delete_impl, store_get_impl, store_list_impl, store_put_impl,
+};
 use crate::plugin::manager::PluginManager;
 use crate::plugin::provider_packages::StagedProvider;
 use crate::plugin::settings::SettingsSchema;
@@ -644,18 +648,18 @@ fn dispatch_crate_host(
         "peckboard_provider_probe" => probe_cli_json(input),
         "peckboard_provider_list_accounts" => list_accounts_json(db, plugin_id),
         "peckboard_provider_invoke_mcp" => runtime.invoke_mcp_json(plugin_id, input),
-        "peckboard_get_plugin_setting" => host::get_plugin_setting_impl(db, plugin_id, input),
+        "peckboard_get_plugin_setting" => get_plugin_setting_impl(db, plugin_id, input),
         // Trusted first-party crates get the full ollama-on-CPU window
         // (an in-flight chat completion can legitimately run for an hour);
         // untrusted WASM plugins keep the tighter 300 s cap in `host.rs`.
-        "peckboard_http_request" => host::http_request_impl(input, 3600),
+        "peckboard_http_request" => http_request_impl(input, 3600),
         "peckboard_store_put" => {
-            host::store_put_impl(db, plugin_id, input, plugins.live_host().as_deref())
+            store_put_impl(db, plugin_id, input, plugins.live_host().as_deref())
         }
-        "peckboard_store_get" => host::store_get_impl(db, plugin_id, input),
-        "peckboard_store_list" => host::store_list_impl(db, plugin_id, input),
+        "peckboard_store_get" => store_get_impl(db, plugin_id, input),
+        "peckboard_store_list" => store_list_impl(db, plugin_id, input),
         "peckboard_store_delete" => {
-            host::store_delete_impl(db, plugin_id, input, plugins.live_host().as_deref())
+            store_delete_impl(db, plugin_id, input, plugins.live_host().as_deref())
         }
         other => {
             serde_json::json!({ "error": format!("unknown host function {other}") }).to_string()

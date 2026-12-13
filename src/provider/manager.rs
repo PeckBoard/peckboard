@@ -898,7 +898,7 @@ impl SessionManager {
         // Custom environment variables (Settings → Environment Variables) are
         // deliberately NOT injected into the agent process: an agent must not
         // be able to pull secret values out of its own environment. Commands
-        // the agent runs receive them instead (see `plugin::host::exec_impl`,
+        // the agent runs receive them instead (see `plugin::api::exec::exec_impl`,
         // which also masks secret values out of console output). Dispatch
         // still warms the encrypted-var unlock cache — the one moment an
         // interactive user is present to type the password.
@@ -1063,7 +1063,7 @@ impl SessionManager {
     /// Custom env vars (Settings → Environment Variables) are NOT merged into
     /// the agent's environment — agents must not be able to read secret
     /// values; commands they run receive the vars instead (see
-    /// `plugin::host::exec_impl`). Dispatch only ensures encrypted values are
+    /// `plugin::api::exec::exec_impl`). Dispatch only ensures encrypted values are
     /// unlockable by the time a command needs them: a cache hit needs
     /// nothing, a miss on an interactive session prompts the owner over WS
     /// (the unlock route decrypts and fills the cache), and a miss on a

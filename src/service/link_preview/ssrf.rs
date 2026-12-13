@@ -231,7 +231,7 @@ impl VettedTarget {
         // rather than "pick the public one", so nothing about the vetted set
         // depends on which record a resolver happens to list first.
         for ip in &addrs {
-            if crate::plugin::host::is_blocked_fetch_ip(ip)
+            if crate::plugin::api::http::is_blocked_fetch_ip(ip)
                 && !name_trusted
                 && !policy.trusts_ip(ip)
             {

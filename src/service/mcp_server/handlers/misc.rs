@@ -379,9 +379,10 @@ impl McpToolRegistry {
         // 5 MiB body cap. A bare `reqwest::Client::get(url)` here would be an
         // unrestricted SSRF primitive reachable from worker/chat/pre-hatcher.
         let fetch_input = serde_json::json!({ "url": url, "method": "GET" }).to_string();
-        let raw =
-            tokio::task::spawn_blocking(move || crate::plugin::host::http_fetch_impl(&fetch_input))
-                .await?;
+        let raw = tokio::task::spawn_blocking(move || {
+            crate::plugin::api::http::http_fetch_impl(&fetch_input)
+        })
+        .await?;
         let parsed: Value = serde_json::from_str(&raw)?;
 
         if let Some(fetch_err) = parsed.get("error").and_then(|v| v.as_str()) {

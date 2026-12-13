@@ -419,8 +419,8 @@ async fn app_manager_session_install_flow() {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
+    use peckboard::plugin::api::LiveHost;
     use peckboard::plugin::hooks::PluginHttpOutcome;
-    use peckboard::plugin::host::LiveHost;
     use peckboard::provider::registry::ProviderRegistry;
     use peckboard::provider::test_double::register_mock_provider;
 

@@ -14,7 +14,7 @@
 
 use crate::db::Db;
 use crate::db::models::Session;
-use crate::plugin::host::InvocationContext;
+use crate::plugin::api::InvocationContext;
 
 pub(crate) const ALWAYS_COLLECTION: &str = "cross_folder_always";
 pub(crate) const ONCE_COLLECTION: &str = "cross_folder_once";
@@ -124,7 +124,7 @@ fn grant_flag(raw: &str) -> bool {
 mod tests {
     use super::*;
     use crate::db::models::NewFolder;
-    use crate::plugin::host::InvocationContext;
+    use crate::plugin::api::InvocationContext;
 
     fn seed() -> (Db, Session, Session) {
         let db = Db::in_memory().unwrap();

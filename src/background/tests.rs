@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use super::*;
 use crate::db::models::{NewFolder, NewSession};
-use crate::plugin::host::{InvocationContext, prepare_exec};
+use crate::plugin::api::InvocationContext;
+use crate::plugin::api::exec::prepare_exec;
 use crate::provider::manager::SendOutcome;
 
 /// Records every resume so a test can assert the session was woken.

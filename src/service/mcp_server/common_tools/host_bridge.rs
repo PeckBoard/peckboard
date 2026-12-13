@@ -2,15 +2,18 @@
 //! `common-tools` plugin). The plugin called Peckboard core over the FFI
 //! boundary; now that these tools live natively in core, the same JSON-in /
 //! JSON-out host functions are the `*_impl` free functions in
-//! [`crate::plugin::host`] — this bridge calls them directly.
+//! [`crate::plugin::api`] — this bridge calls them directly.
 //!
 //! Every `*_impl` returns a JSON *string* and, on failure, an `{"error": ...}`
 //! envelope instead of trapping; [`HostCtx::call_host`] turns that envelope
 //! into an `Err(String)` so tool code can keep using `?`.
 
-use crate::plugin::host::{
-    InvocationContext, exec_impl, http_fetch_impl, list_project_files_impl, read_file_impl,
-    store_delete_impl, store_get_impl, store_list_impl, store_put_impl, write_file_impl,
+use crate::plugin::api::InvocationContext;
+use crate::plugin::api::exec::exec_impl;
+use crate::plugin::api::files::{list_project_files_impl, read_file_impl, write_file_impl};
+use crate::plugin::api::http::http_fetch_impl;
+use crate::plugin::api::store::{
+    store_delete_impl, store_get_impl, store_list_impl, store_put_impl,
 };
 
 /// Data-store namespace (the "plugin id" the store impls key on) for this

@@ -28,7 +28,7 @@
 //! command finds its in-flight approval rather than prompting again.
 //!
 //! This module is host-native: all store / exec / answer operations call the
-//! `crate::plugin::host::*_impl` functions directly under the
+//! `crate::plugin::api` `*_impl` functions directly under the
 //! [`super::host_bridge::NS`] namespace. It is intentionally synchronous so it
 //! can run inside `spawn_blocking`; the async parts (emitting the question via
 //! the broadcaster) live in the handler.
@@ -37,10 +37,10 @@ use serde_json::Value;
 
 use super::host_bridge::{HostCtx, NS};
 use crate::db::Db;
-use crate::plugin::host::{
-    InvocationContext, exec_impl, get_answer_impl, store_delete_impl, store_get_impl,
-    store_put_impl,
-};
+use crate::plugin::api::InvocationContext;
+use crate::plugin::api::exec::exec_impl;
+use crate::plugin::api::questions::get_answer_impl;
+use crate::plugin::api::store::{store_delete_impl, store_get_impl, store_put_impl};
 
 /// Document-store collections backing approvals (keyed under `NS`).
 const ALWAYS_COLLECTION: &str = "cli_always"; // key = program name

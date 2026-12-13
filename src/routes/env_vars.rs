@@ -1,6 +1,6 @@
 //! `/api/env-vars/*` — user-defined environment variables injected into the
 //! commands agents run (never into the agent process itself; console output
-//! is masked — see `plugin::host::exec_impl`). A var is global (`folder_id`
+//! is masked — see `plugin::api::exec::exec_impl`). A var is global (`folder_id`
 //! NULL) or folder-scoped; a folder var shadows a global one with the same
 //! name for sessions in that folder. All routes are JWT-authenticated
 //! (`require_auth`).

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use peckboard::db::Db;
 use peckboard::db::models::{NewFolder, NewSession};
-use peckboard::plugin::host::{LiveAttachment, LiveHost};
+use peckboard::plugin::api::{LiveAttachment, LiveHost};
 use peckboard::plugin::manager::PluginManager;
 use serde_json::{Value, json};
 

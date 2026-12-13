@@ -7,7 +7,7 @@
 //!
 //! ## Threading
 //!
-//! Like [`super::host::perform_outbound_http`], the blocking entry points hop
+//! Like `super::api::http::perform_outbound_http`, the blocking entry points hop
 //! onto a dedicated `std::thread` before touching a runtime — a host function
 //! may itself be invoked from a Tokio worker, and calling `block_on` there
 //! would panic. Unlike the HTTP path (a throwaway current-thread runtime per

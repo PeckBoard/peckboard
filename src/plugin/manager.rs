@@ -102,8 +102,8 @@ type PendingProviderSlot =
 /// slots are per-instance so pooled instances never share context state.
 type InstanceBuilder = dyn Fn(
         Duration,
-        Arc<std::sync::RwLock<Option<crate::plugin::host::InvocationContext>>>,
-        Arc<std::sync::RwLock<Option<crate::plugin::host::UserContext>>>,
+        Arc<std::sync::RwLock<Option<crate::plugin::api::InvocationContext>>>,
+        Arc<std::sync::RwLock<Option<crate::plugin::api::UserContext>>>,
     ) -> anyhow::Result<Plugin>
     + Send
     + Sync;
@@ -688,11 +688,11 @@ impl PluginCell {
 /// ever sees the context of the dispatch that checked its instance out.
 struct PluginInstance {
     cell: Mutex<PluginCell>,
-    /// See [`super::host::InvocationContext`]; landed by `invoke_mcp_tool`.
-    invocation: Arc<std::sync::RwLock<Option<super::host::InvocationContext>>>,
-    /// See [`super::host::UserContext`]; landed by `serve_http_authed`,
+    /// See [`super::api::InvocationContext`]; landed by `invoke_mcp_tool`.
+    invocation: Arc<std::sync::RwLock<Option<super::api::InvocationContext>>>,
+    /// See [`super::api::UserContext`]; landed by `serve_http_authed`,
     /// `dispatch_scoped`, and `dispatch_authed`.
-    user: Arc<std::sync::RwLock<Option<super::host::UserContext>>>,
+    user: Arc<std::sync::RwLock<Option<super::api::UserContext>>>,
 }
 
 /// A pool of instances for one plugin's non-provider surface. Dispatch
@@ -891,7 +891,7 @@ pub struct PluginManager {
     /// after `AppState` exists (see [`PluginManager::set_live_host`]). `None`
     /// until then, so the live host functions refuse rather than act — and
     /// always `None` for `empty()`/headless managers.
-    live: Arc<std::sync::RwLock<Option<Arc<dyn super::host::LiveHost>>>>,
+    live: Arc<std::sync::RwLock<Option<Arc<dyn super::api::LiveHost>>>>,
     /// Shared host-side state of in-flight plugin-provider turns; wired into
     /// every plugin's provider host functions and into each
     /// [`crate::provider::plugin_provider::PluginProviderAdapter`] this
@@ -1001,10 +1001,10 @@ impl PluginManager {
             .and_then(|w| w.upgrade())
     }
 
-    /// The late-bound [`super::host::LiveHost`], once `set_live_host` has
+    /// The late-bound [`super::api::LiveHost`], once `set_live_host` has
     /// run. Crate providers pass it to the store impls so their writes
     /// announce `plugin-data` frames exactly like the WASM store host fns.
-    pub(crate) fn live_host(&self) -> Option<Arc<dyn super::host::LiveHost>> {
+    pub(crate) fn live_host(&self) -> Option<Arc<dyn super::api::LiveHost>> {
         self.live.read().ok().and_then(|g| g.clone())
     }
 
@@ -1012,7 +1012,7 @@ impl PluginManager {
     /// functions. Called once from `main.rs` after `AppState` is built; every
     /// already-loaded and future plugin sees it (the slot is shared). Idempotent
     /// — a later call replaces the binding.
-    pub fn set_live_host(&self, live: Arc<dyn super::host::LiveHost>) {
+    pub fn set_live_host(&self, live: Arc<dyn super::api::LiveHost>) {
         if let Ok(mut guard) = self.live.write() {
             *guard = Some(live);
         }
@@ -1148,9 +1148,9 @@ impl PluginManager {
         // pooled instance — and the dedicated provider instance — gets its
         // own pair (see `PluginInstance`), so concurrent calls never share
         // context state.
-        let invocation: Arc<std::sync::RwLock<Option<super::host::InvocationContext>>> =
+        let invocation: Arc<std::sync::RwLock<Option<super::api::InvocationContext>>> =
             Arc::new(std::sync::RwLock::new(None));
-        let user: Arc<std::sync::RwLock<Option<super::host::UserContext>>> =
+        let user: Arc<std::sync::RwLock<Option<super::api::UserContext>>> =
             Arc::new(std::sync::RwLock::new(None));
         // Staging slot `peckboard_register_provider` writes into; applied by
         // `sync_plugin_providers` after a `provider.register` dispatch.
@@ -1453,9 +1453,9 @@ impl PluginManager {
             let plugins_dir = self.plugins_dir.clone();
             let stats = stats.clone();
             Arc::new(move || {
-                let invocation: Arc<std::sync::RwLock<Option<super::host::InvocationContext>>> =
+                let invocation: Arc<std::sync::RwLock<Option<super::api::InvocationContext>>> =
                     Arc::new(std::sync::RwLock::new(None));
-                let user: Arc<std::sync::RwLock<Option<super::host::UserContext>>> =
+                let user: Arc<std::sync::RwLock<Option<super::api::UserContext>>> =
                     Arc::new(std::sync::RwLock::new(None));
                 let mut plugin = build_plugin(call_timeout, invocation.clone(), user.clone())?;
                 let config = read_plugin_config(&plugins_dir, &name);
@@ -1493,9 +1493,9 @@ impl PluginManager {
             .any(|h| h == PROVIDER_SEND_HOOK)
         {
             let provider_timeout = call_timeout.max(self.provider_send_timeout);
-            let p_invocation: Arc<std::sync::RwLock<Option<super::host::InvocationContext>>> =
+            let p_invocation: Arc<std::sync::RwLock<Option<super::api::InvocationContext>>> =
                 Arc::new(std::sync::RwLock::new(None));
-            let p_user: Arc<std::sync::RwLock<Option<super::host::UserContext>>> =
+            let p_user: Arc<std::sync::RwLock<Option<super::api::UserContext>>> =
                 Arc::new(std::sync::RwLock::new(None));
             let mut provider_instance =
                 build_plugin(provider_timeout, p_invocation.clone(), p_user.clone())?;
@@ -1607,7 +1607,7 @@ impl PluginManager {
 
     /// Dispatch a cancellable/modifying hook under the authority of an
     /// authenticated user, scoped to a session — the same trusted
-    /// [`super::host::UserContext`] an authed session-page request gets.
+    /// [`super::api::UserContext`] an authed session-page request gets.
     /// Combines [`dispatch`](Self::dispatch)'s verdict handling with
     /// [`dispatch_authed`](Self::dispatch_authed)'s context landing: for the
     /// span of each plugin's `handle` call the scoped host functions may act
@@ -1645,7 +1645,7 @@ impl PluginManager {
             // slot only while the call holds it, then clear it before the
             // instance returns to the pool — so no other dispatch can ever
             // observe this call's context.
-            let ctx = super::host::UserContext {
+            let ctx = super::api::UserContext {
                 user_id: user_id.to_string(),
                 folder_id: folder_id.clone(),
                 project_id: project_id.clone(),
@@ -1696,7 +1696,7 @@ impl PluginManager {
         HookResult::Allowed(current_payload)
     }
     /// Fire a **notification** hook under the authority of an authenticated
-    /// user. Unlike [`dispatch`], this lands a trusted [`super::host::UserContext`]
+    /// user. Unlike [`dispatch`], this lands a trusted [`super::api::UserContext`]
     /// for the duration of each plugin's `handle` call (exactly as
     /// [`serve_http_authed`] does), so the handler may call the scoped host
     /// functions on the user's behalf — gated by the `user_authority`
@@ -1723,7 +1723,7 @@ impl PluginManager {
             // slot only while the call holds it (a notification carries no
             // request scope), then clear it before the instance returns to
             // the pool.
-            let ctx = super::host::UserContext {
+            let ctx = super::api::UserContext {
                 user_id: user_id.to_string(),
                 folder_id: None,
                 project_id: None,
@@ -2414,7 +2414,7 @@ impl PluginManager {
             // slot only while the call holds it, then clear it before the
             // instance returns to the pool — so a concurrent authed request
             // can't observe it.
-            let ctx = super::host::UserContext {
+            let ctx = super::api::UserContext {
                 user_id: user_id.to_string(),
                 folder_id: scope.folder_id.clone(),
                 project_id: scope.project_id.clone(),
@@ -3020,7 +3020,7 @@ impl PluginManager {
         // the same instance can't clobber it mid-dispatch. `None` (malformed,
         // never expected) leaves scoped host functions to safely refuse.
         let caller_ctx =
-            serde_json::from_value::<super::host::InvocationContext>(context.clone()).ok();
+            serde_json::from_value::<super::api::InvocationContext>(context.clone()).ok();
 
         // The evolving `handle` payload. Phase 1 carries just the tool call;
         // each `Defer` round-trip re-enters with `{resume, op_result}` appended
@@ -3521,7 +3521,7 @@ mod tests {
         let pool = stub_pool(2, builds.clone());
         let a = pool.checkout().await;
         let b = pool.checkout().await;
-        *a.instance().user.write().unwrap() = Some(super::super::host::UserContext {
+        *a.instance().user.write().unwrap() = Some(super::super::api::UserContext {
             user_id: "u1".into(),
             folder_id: None,
             project_id: None,

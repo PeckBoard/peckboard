@@ -161,7 +161,7 @@ impl AppExpertDispatcher {
     }
 }
 
-/// Bridges the plugin layer's [`crate::plugin::host::LiveHost`] to the live
+/// Bridges the plugin layer's [`crate::plugin::api::LiveHost`] to the live
 /// app, so a WASM plugin's `peckboard_dispatch_capture` / `_resume_session`
 /// host calls schedule real agent runs. Holds a `Weak<AppState>` to avoid an
 /// `AppState → PluginManager → LiveHost → AppState` reference cycle, and a
@@ -181,7 +181,7 @@ impl AppLiveHost {
     }
 }
 
-impl crate::plugin::host::LiveHost for AppLiveHost {
+impl crate::plugin::api::LiveHost for AppLiveHost {
     fn dispatch_capture(&self, session_id: String, prompt: String, clear_first: bool) {
         let Some(state) = self.state.upgrade() else {
             return; // app is shutting down — nothing to dispatch to
@@ -287,7 +287,7 @@ impl crate::plugin::host::LiveHost for AppLiveHost {
         &self,
         session_id: String,
         text: String,
-        attachments: Vec<crate::plugin::host::LiveAttachment>,
+        attachments: Vec<crate::plugin::api::LiveAttachment>,
     ) {
         let Some(state) = self.state.upgrade() else {
             return;
