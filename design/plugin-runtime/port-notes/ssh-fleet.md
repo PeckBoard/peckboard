@@ -77,7 +77,7 @@ pgrep -af 'ssh[d] -D -f' | grep -c .scratch/plugin-smoke   # 0: no fixture sshd 
 env -C .wt-plugin-runtime node .scratch/b6/ssh-fleet-browser-check.mjs                     # browser check: ok
 ```
 
-Component: 6,260,933 B, SHA-256 `89cf4d52fc937965e7b5812e6cfeb2b34c0f3b29bfd735affc5e2736bcd5bc7a` (QuickJS; the 1,182-line page is one string; no `URL` shim pulled in).
+Component: 6,260,933 B, SHA-256 `89cf4d52fc937965e7b5812e6cfeb2b34c0f3b29bfd735affc5e2736bcd5bc7a` (QuickJS, SDK rc.2). The rc.2 tarball bundles the about 4 MB `URL` shim into every QuickJS component; the next SDK tag (`e83b6a50` on the branch) includes it only when code names `URL`, which ssh-fleet does not (it names `URLSearchParams` only inside the page string), so the component should shrink to about 2.2 MB after the tag bump. The SHA-256 differs from build to build (the QuickJS snapshot is not byte-reproducible); the size does not.
 
 ## Smoke Scenario
 

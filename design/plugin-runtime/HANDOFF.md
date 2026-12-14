@@ -1343,3 +1343,69 @@ rustfmt --edition 2024 --check <the six files>
 ### Disk
 
 Server built (`df -h /`: 49 GB free before); `.wt-plugin-runtime/target/debug` removed at the end; `.scratch/a9/` holds the loop script (binaries deleted).
+
+## B6: Ports of `ssh-fleet` and `app-manager` (2026-12-14)
+
+Not pushed, no tag. Both TypeScript on QuickJS, SDK tag `plugin-sdk-v1.0.0-rc.2` (`package.json`, committed `package-lock.json` resolving the rc.2 tarball, `release.yml` calling `build-plugin.yml@plugin-sdk-v1.0.0-rc.2` on `component-port` pushes, `v*` tags and `workflow_dispatch`). **No SDK fix, no core edit, no server build.** `app-manager` was ported by a subagent (Opus 5.5, same rules); the parent re-ran its tests, build, `check`, `load` and smoke.
+
+### Per Plugin
+
+| Plugin        | Commit (`component-port`) | Version       | Capabilities (broad ones and why)                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Concurrency / deadline | Smoke (`.tooling/bin/peckboard-1ccd1d7b`)                                                                                                                       | Component   | Tests |
+| ------------- | ------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----- |
+| `ssh-fleet`   | `5399d36`                 | 0.6.0 → 1.0.0 | `store`, `settings`, `ssh` with hosts `*` (hosts are registered by the user at run time; consent shows "any host"; the operator may narrow it), `ssh-keys`, `user-authority`                                                                                                                                                                                                                                                                                                                   | **4** (was 1) / 610 s  | ok, 28 steps (denials: `ssh-keys` dropped → vault-key `ssh_run`; `ssh_hosts` narrowed → `ssh_probe`; both audited)                                              | 6,260,933 B | 66    |
+| `app-manager` | `09d61bb`                 | 0.8.9 → 1.0.0 | `store`, `exec.any` (every local program is `sh -c <script>`: probes, package listings, dependency queries, removals, a hand-added app's remove command), `exec-home-read` (probes find apps installed under the home directory), `paths` read-only `/var/lib/{dpkg,apt,rpm,pacman,flatpak}`, `/var/cache/apt` (package databases), `ssh` hosts `*` (targets registered at run time), `ssh-keys`, `sessions-read`, `sessions-write`, `models`, `user-authority`; **no `exec-network`** (below) | 1 / 300 s              | ok, 28 steps (real sandboxed `exec.any` probe; refused-folder message; denials: `ssh_hosts` narrowed → remote probe; `exec.any` dropped → local probe; audited) | 7,049,948 B | 301   |
+
+Component sizes include the about 4 MB `URL` shim that the rc.2 tarball bundles into every QuickJS component; the tag carrying `e83b6a50` drops it for both (neither names `URL` in code). The packed SHA-256 differs between builds of the same source (QuickJS snapshot); sizes are stable.
+
+`feat/plugin-runtime` commits (`HUSKY=0`, no Rust): `f0dbafcd` (ssh-fleet scenario, new fixture `scripts/plugin-smoke/fixtures/sshd.mjs`, **harness change**: a fixture may return `vars` that become `${NAME}`, port notes, screenshot), `3e561b10` (app-manager scenario, port notes, screenshot), then this section. `echo.json` still passes after the harness change.
+
+### Decisions
+
+- **ssh-fleet concurrency 4 with store leases.** Without `Defer` and with a pool of 1, one 600 s `ssh_run` would block the dashboard, terminal resolution and every other agent (0.x freed the instance during a deferred op; `tests/ssh_fleet_plugin.rs::ssh_fleet_slow_op_does_not_freeze_the_plugin`). Ids are claimed with `store_put_if_absent` on the record's own key (`counter.ts::claimSeq`), host read→modify→write runs under a per-host lease (`locks/host:<id>`, TTL 60 s). Smoke proves it: two `ssh_run` calls that wait for each other both finish; the same step at `concurrency` 1 fails (negative control `.scratch/b6/ssh-fleet-c1.json`). `ssh_run_many` now runs hosts one after another (bounded by the 610 s deadline).
+- **app-manager without `exec-network`.** No plugin program downloads anything: local installs and upgrades are temporary AI sessions, remote ones run over SSH. Consent pre-ticks every requested capability, so asking for it would let every local program (including a user-typed remove command) open connections while reading the home directory. Cost: Docker / `systemctl --user` steps (Unix sockets) fail locally; VoiceStudio reads "Not installed" locally.
+- **app-manager concurrency stays 1.** Its jobs / installs / snapshots / counters are read→modify→write without leases. Cost: a local removal now runs inside its call (up to 240 s; a plugin program cannot outlive its call) and blocks other calls meanwhile; inside the sandbox most removals fail within a second (`sudo` refused by `no_new_privs`).
+- **Refused folder.** app-manager turns core's `check_writable_roots` / no-sandbox refusal into "App Manager could not run its check on the local host: … Run this from a session in a project folder (or from the App Manager page in the sidebar), or have the operator allow App Manager to run programs unsandboxed in Settings → Plugins → App Manager." (`src/exec.ts::explainLocalExecError`, unit-tested, smoke step from a folder at `/home`). ssh-fleet runs no local program.
+- The install folder `~/peckboard-installs/app-manager` is only the `folder_path` of `create_session`; the plugin never reads or writes it, so no path grant for it.
+
+### Commands (All Green on the Build Box)
+
+```sh
+T=/home/infra/peckboard/.wt-plugin-runtime/target-plugins/debug
+P=.wt-plugin-runtime/peck-plugins/<id>      # ssh-fleet | app-manager
+env -C $P npm ci
+env -C $P npm test                                  # 66 / 301
+env -C $P PECK_PLUGIN=$T/peck-plugin npm run build  # dist/<id>.wasm
+$T/peck-plugin check --repo $P $P/dist/<id>.wasm     # ok: <id> 1.0.0
+$T/examples/load $P/dist/<id>.wasm                   # loaded
+$T/examples/call $P/dist/<id>.wasm <hook> '<payload>'   # every hook once: ok
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peck-plugins/<id>/dist/<id>.wasm scripts/plugin-smoke/<id>.json   # plugin smoke: ok
+pgrep -af 'ssh[d] -D -f' | grep .scratch/plugin-smoke   # nothing: the fixture sshd is gone
+env -C .wt-plugin-runtime node .scratch/b6/<id>-browser-check.mjs   # browser check: ok
+```
+
+Browser (headless Chromium, scratch server from the smoke binary, random port, `PECKBOARD_NO_RESUME=1`, killed by PID; scripts in `.scratch/b6/`, not committed): ssh-fleet page with two hosts and real activity (also attaches a core terminal over `/ws/terminal/<id>`, which fires `terminal.host.resolve`: the plugin's `ssh_terminal` entry appears), app-manager page with the app grid from real sandboxed probes. Each: core CSP header, **0 console messages, 0 CSP violations**, outside `fetch` blocked by `connect-src 'self'`. Screenshots `design/plugin-runtime/screens/{ssh-fleet,app-manager}.png`.
+
+### Facts the Next Cards Need
+
+- **sshd smoke fixture**: `"fixture": "scripts/plugin-smoke/fixtures/sshd.mjs"` gives `${SSHD_HOST}`, `${SSHD_PORT}`, `${SSHD_USER}`, `${SSHD_KEY}` (OpenSSH private key text), `${SSHD_DIR}` (writable), key auth for the current user; data under `.scratch/plugin-smoke/sshd-*`; killed with every process naming its config. Import the key into the vault with `POST /api/ssh-keys {name, private_key}` to test `ssh-keys`.
+- `terminal.host.resolve` fires on terminal WebSocket attach, not on `POST /api/terminals`; the smoke harness cannot reach it (no WebSocket step).
+- A lease wait in a TypeScript plugin has no timer: ssh-fleet's `lease.ts` waits on `Date.now()` in 10 ms steps, at most 2 s.
+- A sandboxed local program cannot read `/var` (package databases need a `paths` read grant), cannot use `sudo`, cannot outlive its call, and cannot use Unix sockets without `exec-network`.
+- Another session's server SSH tests leave `sshd -D -f /tmp/.tmp*/sshd_config` processes while they run; they are not from the smoke fixture.
+
+### Core Gaps and Open Port Notes (for C1 / Owner)
+
+1. No long-running local program for plugins (app-manager local removals block the plugin up to 240 s; 0.x detached them with `nohup`).
+2. Root on the local host: `no_new_privs` rules out `sudo`; local removals need `allow_unsandboxed`.
+3. Landlock refusals inside a program are not audited (same as B4 gap 2).
+4. The smoke harness has no `${HOME}`; app-manager's refused-folder step registers `/home` (works where home is under `/home`).
+5. Core test `tests/ssh_fleet_plugin.rs` / `tests/app_manager_plugin.rs` and docs `docs/plugins/{ssh-fleet,app-manager}.md` still describe 0.x (C1 / C2).
+
+### Not Done in B6
+
+- `build-plugin.yml` has not run on GitHub for either repository (coordinator pushes `component-port`); nothing needs a newer SDK tag.
+- app-manager: no real install, upgrade or removal was run (by design); the local removal path and `allow_unsandboxed` behaviour are unit-tested only.
+
+### Disk
+
+No server build. `du -sh .wt-plugin-runtime/target` 7.4G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `node_modules` of both plugins are git-ignored. `df -h /`: 53 GB free.
