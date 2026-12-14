@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.7",
+    "date": "2026-12-14",
+    "highlights": [
+      "Storyboards and other plugin pages that offer a model choice open right away again. On installs with several AI providers they showed \"Peckboard did not answer; retrying…\" because every page request asked all providers for their models. Peckboard now keeps that list ready in the background."
+    ]
+  },
+  {
     "version": "0.2.6",
     "date": "2026-12-14",
     "highlights": [

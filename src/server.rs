@@ -301,6 +301,22 @@ pub async fn run_server(
         .plugins
         .set_provider_registry(&state.provider_registry);
 
+    // Build the plugin-facing model catalog in the background now, so the
+    // first plugin page that lists models (Storyboards, Project Planner, ...)
+    // does not start provider discovery itself. Off on a scratch server:
+    // discovery runs the provider CLIs.
+    if !crate::restart_resume::resume_disabled(
+        std::env::var(crate::restart_resume::NO_RESUME_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        crate::plugin::api::models::warm_model_catalog(
+            state.db.clone(),
+            state.provider_registry.clone(),
+            std::time::Duration::from_secs(5),
+        );
+    }
+
     // Usage-limit holds recorded before the restart still stand: without
     // them every waiting card would burn one doomed turn to relearn its
     // account is out of quota.

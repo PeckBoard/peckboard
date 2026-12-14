@@ -2809,7 +2809,7 @@ async fn list_models_filters_thinking_and_exposes_no_credentials() {
         )
         .await;
 
-    let out = list_models_impl(&db, Some(registry.clone()));
+    let out = list_models_settled(&db, &registry);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let models = v["models"].as_array().unwrap();
     let ids: Vec<&str> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
@@ -3068,6 +3068,24 @@ async fn user_authority_is_held_to_the_signed_in_user() {
     assert_eq!(created.user_id.as_deref(), Some("alice"));
 }
 
+/// A model listing once the first background discovery has landed (a
+/// listing never waits on discovery, so the very first one may be empty).
+fn list_models_settled(
+    db: &Db,
+    registry: &Arc<crate::provider::registry::ProviderRegistry>,
+) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let out = list_models_impl(db, Some(registry.clone()));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let empty = v["models"].as_array().is_none_or(|m| m.is_empty());
+        if !empty || std::time::Instant::now() > deadline {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// A plugin page asks for the model list every time it opens, and building
 /// the catalog probes every provider (tens of seconds on a real install).
 /// The second listing must answer from the cached catalog, without
@@ -3108,10 +3126,7 @@ async fn list_models_answers_from_the_cached_catalog() {
             info("alpha", "a-1"),
         )
         .await;
-    assert_eq!(
-        ids(&list_models_impl(&db, Some(registry.clone()))),
-        ["alpha:a-1"]
-    );
+    assert_eq!(ids(&list_models_settled(&db, &registry)), ["alpha:a-1"]);
 
     registry
         .register(
@@ -3133,5 +3148,108 @@ async fn list_models_answers_from_the_cached_catalog() {
             info("gamma", "g-1"),
         )
         .await;
-    assert_eq!(ids(&list_models_impl(&db, Some(other))), ["gamma:g-1"]);
+    assert_eq!(ids(&list_models_settled(&db, &other)), ["gamma:g-1"]);
+}
+
+/// A plugin page drops a first answer that takes longer than its own timeout
+/// (Storyboards: 2 s) and asks again, so a listing that waits on slow
+/// provider discovery never reaches the page (0.2.3-0.2.6 waited 3 s: the
+/// page showed "Peckboard did not answer" for as long as the build ran).
+/// While discovery runs, every listing must answer at once (empty); once it
+/// is done, the full list is served; a catalog warmed at boot is there for
+/// the first listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_never_waits_on_slow_discovery() {
+    use crate::provider::registry::{ProviderCapabilities, ProviderInfo, ProviderRegistry};
+    use crate::provider::stream::ModelInfo;
+    use std::time::{Duration, Instant};
+
+    let info = |id: &str, model: &str| ProviderInfo {
+        id: id.into(),
+        display_name: id.into(),
+        models: vec![ModelInfo {
+            id: model.into(),
+            display_name: model.into(),
+            capabilities: vec!["code".into(), "reasoning".into()],
+            tier: 1,
+        }],
+        effort_levels: vec![],
+        capabilities: ProviderCapabilities::default(),
+    };
+    let ids = |out: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(out).unwrap();
+        v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let slow = Duration::from_secs(3);
+    let db = Db::in_memory().unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register(
+            Arc::new(crate::provider::test_double::NoopProvider::with_slow_discovery(slow)),
+            info("slow", "s-1"),
+        )
+        .await;
+
+    // During the build: several listings in a row, each answered at once.
+    let began = Instant::now();
+    for _ in 0..3 {
+        let t = Instant::now();
+        let (d, r) = (db.clone(), registry.clone());
+        let out = tokio::task::spawn_blocking(move || list_models_impl(&d, Some(r)))
+            .await
+            .unwrap();
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "a listing waited {:?} on discovery",
+            t.elapsed()
+        );
+        assert!(ids(&out).is_empty(), "the build cannot be done yet");
+    }
+    assert!(
+        began.elapsed() < slow,
+        "the three listings outlasted the build"
+    );
+
+    // After the build: the full list, still at once.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let t = Instant::now();
+        let (d, r) = (db.clone(), registry.clone());
+        let out = tokio::task::spawn_blocking(move || list_models_impl(&d, Some(r)))
+            .await
+            .unwrap();
+        assert!(t.elapsed() < Duration::from_millis(1500));
+        if ids(&out) == ["slow:s-1"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the catalog never arrived");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Warmed at boot: the first listing a page makes already has the list.
+    let warmed = Arc::new(ProviderRegistry::new());
+    warmed
+        .register(
+            Arc::new(
+                crate::provider::test_double::NoopProvider::with_slow_discovery(
+                    Duration::from_millis(600),
+                ),
+            ),
+            info("warm", "w-1"),
+        )
+        .await;
+    super::models::warm_model_catalog(db.clone(), warmed.clone(), Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let t = Instant::now();
+    let (d, r) = (db.clone(), warmed.clone());
+    let out = tokio::task::spawn_blocking(move || list_models_impl(&d, Some(r)))
+        .await
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_millis(1500));
+    assert_eq!(ids(&out), ["warm:w-1"]);
 }

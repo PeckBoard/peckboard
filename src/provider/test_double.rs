@@ -21,12 +21,24 @@ struct BlockedRun {
 
 pub struct NoopProvider {
     blocked: Arc<Mutex<HashMap<String, BlockedRun>>>,
+    /// How long `dynamic_models()` takes, to stand in for slow discovery.
+    discovery_delay: Option<std::time::Duration>,
 }
 
 impl NoopProvider {
     pub fn new() -> Self {
         Self {
             blocked: Arc::new(Mutex::new(HashMap::new())),
+            discovery_delay: None,
+        }
+    }
+
+    /// A provider whose model discovery takes `delay` (then reports nothing
+    /// new, so the registered static list stands).
+    pub fn with_slow_discovery(delay: std::time::Duration) -> Self {
+        Self {
+            blocked: Arc::new(Mutex::new(HashMap::new())),
+            discovery_delay: Some(delay),
         }
     }
 }
@@ -40,6 +52,12 @@ fn scenario(model: &str) -> &str {
 impl AgentProvider for NoopProvider {
     fn id(&self) -> &str {
         "mock"
+    }
+    async fn dynamic_models(&self) -> Option<Vec<ModelInfo>> {
+        if let Some(delay) = self.discovery_delay {
+            tokio::time::sleep(delay).await;
+        }
+        None
     }
     fn model_price(&self, model_id: &str) -> Option<(f64, f64)> {
         match model_id {
