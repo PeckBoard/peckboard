@@ -114,7 +114,7 @@ Commit `ea0bded` on `component-port` (`HUSKY=0`), base `5a4e71d` (rc.3 lockfile)
 ### Not Narrowed (Open Items for the Coordinator)
 
 1. **`exec-network` stays plugin-wide** (manifest cannot grant network per program; core gap 6). Every granted program, `orca-slicer` included, can open connections while it runs. The plugin itself only points `curl` at granted origins; a compromised program is not bound by that.
-2. **curl follows the setting, not the grant.** If the operator unticks `printer_addresses` in the grant but leaves the setting filled, brokered HTTP is refused (smoke) but `curl` still reaches the listed addresses: the plugin cannot read its own grant. Same root cause as 1.
+2. **curl follows the setting, not the grant.** If the operator unticks `printer_addresses` in the grant but leaves the setting filled, brokered HTTP is refused (smoke) but `curl` still reaches the listed addresses: the plugin cannot read its own grant. Same root cause as 1. **Fixed by A14 (1.0.3):** new contract function `scope#granted-network`; `curlTarget` checks the target against the grant it returns (granted origins and host patterns, IP-literal address classes, curl's network grant) and refuses a listed but ungranted address with "… is listed in Printer addresses but not in Print Farm's grant … (curl was not run)" (smoke step "A14 DENIED (curl follows the grant)").
 3. **No self-install path** existed since B7, so there is no install script to give the network to.
 
 ### Tests, Build, Smoke

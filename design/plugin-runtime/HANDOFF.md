@@ -2002,3 +2002,73 @@ The owner decided: cards stop running tests. All testing happens once, in card C
 - Commit with `git commit --no-verify -- <paths>` (the hook runs the server unit suite). Still commit only code that compiles.
 - In the handoff, list every test you added or changed (file and test name) under a heading "Tests for C1b", plus anything you expect might fail. C1b runs them and fixes what fails.
 - Do not create new cards. A problem you find that is out of scope goes in your handoff under "For C1b".
+
+## A14: Plugin Reads Its Own Network Grant; Print-Farm `curl` Follows the Grant (2026-12-14)
+
+Not pushed, no tag. Commits: `feat/plugin-runtime` `89333cb3` (WIT, manifest import table, runtime guard, Rust and TypeScript SDK, fixtures, docs, print-farm smoke step; `HUSKY=0`, no server file), then this section (`HUSKY=0`). print-farm `component-port` `ca2d181` (1.0.3, `HUSKY=0`). `guard.rs`, `docs/plugin-authors.md` and `docs/architecture/plugins.md` also held A11's uncommitted edits: only A14's hunks were staged (`git apply --cached` of patches against A11's snapshot, `.scratch/a14/make-patches.sh`) and that commit was made from the index (checked empty first), so A11's hunks stay uncommitted in the tree, untouched.
+
+### SDK / Contract Changes (Coordinator: Publish a New SDK Tag)
+
+- **WIT** (`wit/plugin.wit`): new function `granted-network` in interface `scope` (additive; `peckboard:plugin@1.0.0` kept, interface count unchanged at 19). Doc comment gives the reply.
+- **Manifest crate** (`imports.rs`): `Import::GrantedNetwork` (`scope`, `granted-network`, legacy `granted_network`, capability `None`); table test now 61 functions.
+- **Runtime crate**: answered by the guard itself, never by `HostApi` (`src/guard/own_grant.rs`, one arm in `Guard::call` after the input-size / capability checks): reply `{http, hosts, origins, loopback, lan, exec_network, network_programs, all_programs_network}`. `hosts`: granted host patterns (normalized `HostPattern` form). `origins`: current values of the **granted** `origin_settings` and entries of the **granted** `origin_list_settings` (`HostApi::setting_value` / `setting_list`, the same values `http-request` is checked against), parsed with `Origin::parse(…, true)` as `scheme://host:port`, grant order, deduplicated, non-origins dropped. `network_programs`: granted `exec_programs` for which `Grant::program_network` holds (only with `exec`); `all_programs_network`: `exec-network` granted, `exec` or `exec.any` granted and the manifest names no `exec.network_programs`. Not audited (read-only, the caller's own grant). An empty grant gives empty lists / `false`. `HostApi` gains the generated `granted_network` method (default "not available"), which is never called; the server needs no change.
+- **Rust SDK**: `host::granted_network` / `host::raw::granted_network` (table) and helper `host::network_grant()`; test `network_grant_calls_granted_network`.
+- **TypeScript SDK**: `networkGrant()` (`hostCall("granted_network", {})`), `NetworkGrant` type in `index.d.ts`, regenerated `types/interfaces/peckboard-plugin-scope.d.ts` (`npm run types`, only that file changed). Imported only when used: the literal sits in the SDK helper, tree-shaken when unused (tests: helper names `granted_network` only when the plugin imports `networkGrant`; absent from a bundle that does not).
+- **Fixtures**: echo fixture dispatches `scope::granted_network` (`echo.wasm` 231,896 → 232,168 B, `SOURCE-HASH`); SDK fixtures rebuilt for the new WIT / `host.rs` / `index.js` (`sdk-ts.wasm` 12,140,918 B, `sdk-ts-quickjs.wasm` 5,700,090 B, `sdk-rust.wasm` 147,696 B, `SDK-SOURCE-HASH`); none of them imports the new function (their `check` import lines unchanged).
+- **Docs**: `docs/plugin-authors.md` (TS export row, Rust helper, "Three imports need no capability", new subsection "Your Own Network Grant" with the reply, semantics and a curl-binding example), `docs/architecture/plugins.md` (always-allowed `scope` functions, answered by the guard, not audited), SDK `README.md`.
+
+### print-farm 1.0.3 (`component-port` `ca2d181`)
+
+- `src/origins.ts`: `currentGrant()` reads `networkGrant()` (fails closed: "cannot read Print Farm's network grant … (curl was not run)"); `curlTarget(url, grant, listed)` allows a target only when its origin is in `grant.origins` or matches a granted host pattern (`hostPatternMatches`, same rules as the guard), refuses an IP-literal loopback / LAN address when the grant leaves `loopback` / `lan` out (`addressClass`, same ranges as the guard; a DNS name is not resolved by the plugin, curl resolves it), and refuses everything when curl has no network grant ("does not let curl reach the network (program curl or exec-network not granted)"). A target still listed in `printer_addresses` but not granted: "http://… is listed in Printer addresses but not in Print Farm's grant (the operator left the printer addresses out at consent): allow them under "Change access…" in Settings → Plugins → Print Farm (curl was not run)". The old `grantedOrigins()` (setting-based, plus the default bridge address) is gone; the default bridge address now comes from the granted host `127.0.0.1:7781`.
+- `src/transport.ts`: `curlTarget(req.url, currentGrant(), printerAddresses())`; `src/host.ts`: `networkGrant()`.
+- Tests: `test/realHost.ts` answers `granted_network` like the server (manifest network + current settings; `grantNetwork` narrows it, `null` = function missing). New: `test/transport.test.ts` (4: listed-but-ungranted refused, empty grant reaches nothing, address classes and curl network, host-pattern / class matchers, reply parsing), `test/component.test.ts` (2: listed address left out of the grant refused before curl, Peckboard without the function runs no curl), `test/shell.test.ts` (1: real HTTP server, listed address unticked in the grant refused, no exec). Changed expectation: curl not granted now fails in the plugin before exec ("does not let curl reach the network") instead of at the guard ("program 'curl' is not granted").
+- `README.md` (capability table row, "curl targets and credentials" limit), version 1.0.3 (`manifest.json`, `package.json`). `package-lock.json` still names rc.3 (built with the local SDK override, lockfile unchanged): it needs the new SDK tag.
+- Component `dist/print-farm.wasm` 6,717,354 B (1.0.2: 6,708,547 B); `peck-plugin check --repo` ok, `imports:` gains `scope#granted-network`; `examples/load` → `loaded`; `npm run typecheck` clean. TypeScript sources keep their existing (non-prettier) style; only `README.md` was run through prettier.
+- `design/plugin-runtime/port-notes/print-farm.md` open item 2 marked fixed by A14.
+
+### Commands (Run Before the "No Test Runs in Cards" Note Arrived; All Green)
+
+The coordinator note above landed while these were finishing; no run was started after it.
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+sh peckboard-plugin-runtime/fixtures/build-echo.sh; sh peckboard-plugin-runtime/fixtures/build-sdk-fixtures.sh   # SOURCE-HASH, SDK-SOURCE-HASH refreshed
+sh .scratch/a14/verify-commit.sh 89333cb3   # git archive of the commit alone (no A11 edits), cargo test per crate:
+#   manifest 31; runtime 112 (lib 25, capabilities 13, fixture_hash 2, limits 11, load 11, narrowing 8, own_grant 4 (new), review_fixes 8, schedules 4, sdk_fixtures 20, timing 6);
+#   tool 13 + 12; Rust SDK 5 (+1 new) + doctest 1 (1 ignored); TypeScript SDK npm test 28 (+2 new)
+# live tree (with A11's edits) the same plus A11's audit_secrets 2 and lib 26
+# fmt --check + clippy --all-targets -D warnings: manifest, runtime, tool clean; Rust SDK clippy --target wasm32-wasip2 clean; echo fixture fmt clean
+env -C peck-plugins/print-farm PATH=…/.tooling/bin-extra:$PATH npx vitest run   # 233 passed (226 + 7 new), 27 files
+env -C peck-plugins/print-farm PECK_PLUGIN=…/target-plugins/debug/peck-plugin npm run build && npm run typecheck   # ok
+peck-plugin check --repo . dist/print-farm.wasm   # ok, imports include scope#granted-network
+cargo run --example load -- peck-plugins/print-farm/dist/print-farm.wasm   # loaded
+bash .scratch/a14/build-server.sh 89333cb3   # git archive of 89333cb3, npm ci, flock + PECKBOARD_E2E_SKIP_TOOLS=1 scripts/build-local-release.sh (46 GB free at start)
+#   → .tooling/bin/peckboard-89333cb3, SHA-256 080edbdebffe7626d1a4346f34b662d189a9bd41a566f2ddb76e825c0888fdc0
+node scripts/plugin-smoke.mjs .tooling/bin/peckboard-89333cb3 peck-plugins/print-farm/dist/print-farm.wasm scripts/plugin-smoke/print-farm.json   # harness of 89333cb3
+#   steps: 43 passed, 0 failed, 0 skipped; scenario steps: 35 passed; plugin smoke: ok
+#   incl. "A14 DENIED (curl follows the grant): the printer's address is still in the setting but not in the grant, so the curl upload is refused before curl runs"
+```
+
+Print-farm's override: `npm install --no-save` of a tarball packed from the worktree SDK (`npm pack` → `.scratch/a14/peckboard-plugin-sdk-1.0.0-rc.1.tgz`; a folder install was reported "up to date" and left the old copy in place). `node_modules` of print-farm still holds that SDK (untracked); `package-lock.json` unchanged.
+
+### Tests for C1b
+
+- `peckboard-plugin-runtime/tests/own_grant.rs` (new): `the_full_grant_lists_every_granted_host_origin_and_network_program`, `a_narrowed_grant_returns_the_narrowed_lists`, `every_program_has_network_when_the_manifest_names_none`, `a_refused_plugin_gets_an_empty_grant`.
+- `peckboard-plugin-sdk/manifest/src/imports.rs` `tests::table_matches_wit_file` (count 60 → 61).
+- `peckboard-plugin-runtime/tests/fixture_hash.rs` (fixtures rebuilt; fails if a later card changes the WIT, `host.rs` or `ts/src/index.js` without `build-echo.sh` / `build-sdk-fixtures.sh`).
+- `peckboard-plugin-sdk/rust/src/host.rs` `tests::network_grant_calls_granted_network` (new), `tests::table_matches_the_contract`.
+- `peckboard-plugin-sdk/ts/test/sdk.test.mjs`: "networkGrant calls granted_network with an empty input" (new), "analyzeBundle: networkGrant names granted_network only when the plugin uses it" (new), the tree-shaking test now also asserts `granted_network` is absent.
+- print-farm (`component-port`): `test/transport.test.ts` "follows the grant, not the setting: a listed address the operator left out is refused", "applies the granted address classes and curl's network grant", "matches host patterns and address classes like Peckboard's guard", "reads a granted_network reply, anything missing as not granted" (new), "rebuilds the target …" / "refuses every other target …" (now take a grant); `test/component.test.ts` "a listed address the operator left out of the grant is refused before curl runs", "a Peckboard that cannot report the grant runs no curl (fails closed)" (new), "a program the grant does not name is refused (curl dropped)" (expects "does not let curl reach the network"); `test/shell.test.ts` "follows the grant, not the setting: …" (new), "refuses a program the grant does not name" (same new message); `test/realHost.ts` answers `granted_network`.
+- Smoke `scripts/plugin-smoke/print-farm.json`: new step "A14 DENIED (curl follows the grant) …" after the narrowed grant.
+- Expected failure: print-farm `npm ci` from its lockfile (rc.3) lacks `networkGrant` → its vitest and build fail until the lockfile names the new SDK tag.
+
+### For C1b / Coordinator
+
+1. **Publish a new SDK tag** (contract change), then point print-farm's lockfile at it (1.0.3 is built with the local override).
+2. A12a's note "fixture_hash fails on the live tree only because A11's uncommitted WIT / fixture changes are mid-regeneration" was A14's work in progress (WIT and fixtures), committed in `89333cb3`.
+3. `target/debug` (16 GB with `target`) was not removed: A14 never built there (its server build used an exported tree, deleted), and A11 is building in it.
+4. The plugin cannot class a DNS-name printer address (loopback / LAN) before curl runs; the guard does that only for brokered HTTP. Pinning curl with `--resolve` to guard-checked addresses would need a resolver function in the contract.
+
+### Disk
+
+One server build (exported tree `.scratch/a14/srv-src`, own `target`, removed after the smoke). `df -h /`: 46 GB free at start and end. `target-plugins` 11G, `target` 16G (A11's `target/debug`). `.scratch/a14/` holds the scripts, patches, SDK tarball and this draft.
