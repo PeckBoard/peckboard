@@ -1,10 +1,11 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Modal from './Modal'
 import { authedFetch } from '../store/auth'
 import { withPluginTheme } from '../util/appearance'
 import usePluginDataForward from '../hooks/usePluginDataForward'
 import { resolvePluginUiPath } from '../utils/pluginUiPath'
 import { pluginFrameSandbox } from '../utils/pluginFrameSandbox'
+import { createPluginFrameGuard } from '../utils/pluginFrameGuard'
 
 interface Props {
   /** Human label for the panel (the iframe/page title). */
@@ -39,8 +40,9 @@ const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
  *   the plugin under the user's authority) and any non-standard method.
  *
  * Message protocol (both directions target the opaque-origin iframe with `*`;
- * the parent authenticates the *source* instead, by identity of the iframe's
- * `contentWindow`):
+ * the parent authenticates the *source* instead: the iframe's `contentWindow`,
+ * the opaque `'null'` origin, and a frame that has not navigated away from
+ * the plugin page, see `createPluginFrameGuard`):
  *   page → parent: `{ type: 'plugin-ui-fetch', requestId, method, path, body? }`
  *   parent → page: `{ type: 'plugin-ui-fetch-result', requestId, status, body }`
  */
@@ -50,14 +52,15 @@ export default function PluginPanelModal({ title, plugin, path, onClose, popups 
   // Push "your data changed" notifications into the sandboxed page so it
   // refreshes on change instead of polling.
   usePluginDataForward(frameRef, plugin)
+  const [guard] = useState(createPluginFrameGuard)
 
   useEffect(() => {
     async function onMessage(e: MessageEvent) {
-      // Only honor messages from THIS panel's iframe. The iframe has an opaque
-      // origin (no allow-same-origin), so `e.origin` is "null" and useless for
-      // trust — identity of the source window is the real check.
+      // Only honor messages from THIS panel's own plugin page: the iframe's
+      // window, the opaque origin of the sandboxed page, and no navigation
+      // since it loaded (`createPluginFrameGuard`).
       const frame = frameRef.current
-      if (!frame || e.source !== frame.contentWindow) return
+      if (!guard.accepts(frame, e)) return
       const msg = e.data
       if (!msg) return
       // The page asking for a one-time /ws/plugin-ui ticket. Minted for this
@@ -116,7 +119,7 @@ export default function PluginPanelModal({ title, plugin, path, onClose, popups 
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [plugin])
+  }, [plugin, guard])
 
   return (
     <Modal
@@ -134,6 +137,7 @@ export default function PluginPanelModal({ title, plugin, path, onClose, popups 
         title={title}
         src={withPluginTheme(path)}
         sandbox={pluginFrameSandbox(popups)}
+        onLoad={(e) => guard.onLoad(e.currentTarget)}
       />
       <div className="form-actions">
         <button type="button" className="btn-secondary" onClick={onClose}>

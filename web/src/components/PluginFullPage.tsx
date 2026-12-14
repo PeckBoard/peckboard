@@ -4,6 +4,7 @@ import { withPluginTheme } from '../util/appearance'
 import usePluginDataForward from '../hooks/usePluginDataForward'
 import { resolvePluginUiPath } from '../utils/pluginUiPath'
 import { pluginFrameSandbox } from '../utils/pluginFrameSandbox'
+import { createPluginFrameGuard } from '../utils/pluginFrameGuard'
 import type { PluginStability, WasmPlugin } from '../utils/pluginApproval'
 import ExperimentalBadge from './ExperimentalBadge'
 
@@ -71,10 +72,13 @@ export default function PluginFullPage({
   // Push "your data changed" notifications into the sandboxed page so it
   // refreshes on change instead of polling.
   usePluginDataForward(frameRef, plugin)
+  // Answers only this frame's own plugin page: right source, opaque origin,
+  // and not navigated away (see `createPluginFrameGuard`).
+  const [guard] = useState(createPluginFrameGuard)
   useEffect(() => {
     async function onMessage(e: MessageEvent) {
       const frame = frameRef.current
-      if (!frame || e.source !== frame.contentWindow) return
+      if (!guard.accepts(frame, e)) return
       const msg = e.data
       if (!msg) return
       // A plugin page asking the host to open a session tab (the app-manager
@@ -207,7 +211,7 @@ export default function PluginFullPage({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [plugin])
+  }, [plugin, guard])
 
   // The plugin's manifest-declared stability, for the header badge. Looked up
   // here (one catalog read per page) so every caller gets it for free.
@@ -249,6 +253,7 @@ export default function PluginFullPage({
         title={title}
         src={src}
         sandbox={pluginFrameSandbox(popups)}
+        onLoad={(e) => guard.onLoad(e.currentTarget)}
       />
     </div>
   )

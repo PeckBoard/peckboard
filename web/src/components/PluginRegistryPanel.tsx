@@ -778,6 +778,9 @@ function BrowseTab({
         const body = await res.json().catch(() => null)
         throw new Error(body?.error ?? `HTTP ${res.status}`)
       }
+      // A provider install or rollback changes the model catalog; nothing
+      // else (no WebSocket event) refreshes the pickers, so fetch it here.
+      if (p.kind === 'provider') void fetchModels()
       if (action === 'install' && p.kind !== 'provider' && p.kind !== 'crate') {
         // A component install lands pending (or update-pending): ask for
         // consent right away.

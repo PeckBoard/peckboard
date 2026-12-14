@@ -590,7 +590,7 @@ sandbox allow-scripts allow-forms allow-downloads[ allow-popups]
 
 Inline scripts and styles work; scripts, styles, fonts and anything else from another origin (a CDN) do not, and neither does `eval` / `new Function` (WebAssembly compiles). Ship what your page needs from your own routes. Your page's own policy, if it sends one, applies too; browsers enforce both. Images, fonts and media come from your own routes or `data:` / `blob:` URLs, and `fetch` reaches only PeckBoard and the `ui.connect` origins.
 
-The policy limits what a page loads and fetches; it does not stop a page from navigating its own frame (or, with `ui.popups`, a new window) to another site, which can carry data in the address. The consent screen says so, and the host frame stops answering a frame that has left your page: it answers only messages from your page's own frame with the sandbox's opaque origin (`"null"`), and once the frame navigates away it answers nothing until it is reloaded.
+The policy limits what a page loads and fetches; it does not stop a page from navigating its own frame (or, with `ui.popups`, a new window) to another site, which can carry data in the address. The consent screen says so, and the host frame stops answering a frame that has left your page: it answers only messages from your page's own frame with the sandbox's opaque origin (`"null"`), and after the frame loads a second document (a navigation, or your page reloading itself) it answers nothing until Peckboard opens the page again. Route inside your page with `location.hash`, never by loading another document into the frame.
 
 To read the user's data, the page asks the host frame over `postMessage` instead of holding a token:
 

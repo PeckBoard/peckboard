@@ -16,6 +16,9 @@ const provider = {
   compatible: true,
 }
 
+const isModelsRequest = (req: { url(): string; method(): string }) =>
+  req.method() === 'GET' && new URL(req.url()).pathname === '/api/models'
+
 test.beforeEach(async ({ page, request }) => {
   const login = await request.post('/api/auth/login', {
     data: { username: 'e2e-user', password: 'e2e-password-1234' },
@@ -94,8 +97,12 @@ for (const previous of ['bundled', '1.1.0']) {
     await expect(detail.getByRole('button', { name: /Roll back/ })).toHaveCount(0)
     const upgrade = detail.getByRole('button', { name: installLabel })
     const refresh = page.waitForRequest((req) => req.url().endsWith('/api/plugins/registry'))
+    // A provider install changes the model catalog, so the pickers reload it
+    // without a page reload.
+    const modelsAfterInstall = page.waitForRequest(isModelsRequest)
     await upgrade.click()
     await refresh
+    await modelsAfterInstall
     try {
       await expect(detail.getByTestId('registry-modal-install-mock')).toBeDisabled()
     } finally {
@@ -115,7 +122,10 @@ for (const previous of ['bundled', '1.1.0']) {
     const confirm = page.getByTestId('confirm-dialog-confirm')
     await confirm.click()
     await expect(page.getByRole('alert')).toHaveText('Provider is busy')
+    // A successful rollback reloads the model catalog too.
+    const modelsAfterRollback = page.waitForRequest(isModelsRequest)
     await confirm.click()
+    await modelsAfterRollback
     await expect(upgrade).toBeEnabled()
     await expect(detail).toContainText(originalLabel)
     await expect(rollback).toHaveCount(0)
