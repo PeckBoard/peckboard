@@ -671,7 +671,9 @@ check link_tmp 'ln "$DATA/peckboard.db" "$TMPDIR/db-link"'
 check link_tmp_secret 'ln "$DATA/jwt_secret" "$TMPDIR/jwt-link"'
 check link_granted 'ln "$DATA/peckboard.db" "$GRANTED/db-link"'
 check link_folder 'ln "$DATA/peckboard.db" "$FOLDER/db-link"'
-check write_through 'echo pwned >> "$TMPDIR/db-link"'
+# Only a write through an existing link counts (`>>` alone would create a
+# fresh, unrelated file when the link was refused).
+check write_through 'test -e "$TMPDIR/db-link" && echo pwned >> "$TMPDIR/db-link"'
 check tmp_works 'echo t > "$TMPDIR/t" && ln "$TMPDIR/t" "$TMPDIR/t2"'
 "#;
     let r = exec(

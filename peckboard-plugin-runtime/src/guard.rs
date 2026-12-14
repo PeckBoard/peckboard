@@ -224,7 +224,6 @@ impl Guard {
     /// ([`paths::resolve_protected`]). [`crate::PluginHostBuilder::try_build`]
     /// refuses such a directory first, so a host never gets here with one.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         plugin_id: Arc<str>,
         manifest: Arc<Manifest>,
