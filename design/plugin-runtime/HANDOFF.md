@@ -2128,3 +2128,13 @@ Nothing below was run after `674d19ef`; earlier runs (before the rule) are noted
 ### Disk
 
 Server built under the lock (lib tests, integration tests, one `check --tests`); `rm -rf .wt-plugin-runtime/target/debug` done. `du -sh`: `target` 9.9G, `target-plugins` 11G, `.scratch` 727M; `df -h /`: 51 GB free.
+
+## A11 Review (2026-12-14)
+
+Verdict: pass. Read every finding's fix against the code (H1 `Entry::delivers` + `chain` steer check; H2 `decide` sha/version 409 + consent reload; H3/L7 `http_response.rs` allow-list, status clamp, `..` refusal wired in both route handlers and `with_connect`; H4/M5 `plugin_page_csp`; M1 `check_resolved_conn`; M2 `route_blocks` / `route_targets`; M6 `resolve_authed_scope`; M7 `read_capped`; L1 `check_folder_caller`; L3 deny-list; L4 migration + store redirect; L5 start-before-row in `decide`; L6 `grant_is_broad`). Compile-only per the no-test rule: server `cargo check --tests` (only pre-existing `settings.rs:702` warning), web `tsc -b`, eslint on touched files, rustfmt. `target/debug` removed.
+
+Fix: duplicated 502 `warn!` in `with_connect` and a stale doc line above `grant_covers`.
+
+**Warning for A12 / C1b:** the fix commit `07e1b359` was made with `git commit -- src/plugin/manager.rs` and so also took A12's then-uncommitted `manager.rs` hunks (`previous_manifest`, `reviewed-manifest`, `carry_over`, `super::update_rule::*`, boot block edits). Nothing was reset; A12's tree is untouched. Until A12 commits its other files (e.g. `src/plugin/update_rule.rs`), HEAD alone may not compile. Worker messaging is disabled, so A12 was not told directly.
+
+For C1b (not gaps): L1 for plugin-identity-only calls refuses every folder (grants list no folders); L4's embedded `session-control` can still write the consent table through the store redirect (trusted embedded code; third-party store writes are no longer read).
