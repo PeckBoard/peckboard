@@ -4,7 +4,11 @@
   "fixture": "scripts/plugin-smoke/fixtures/print-farm.mjs",
   "settings": {
     "bridge_url": "${FIXTURE}",
-    "bridge_token": "${PF_SETTING_TOKEN}"
+    "bridge_token": "${PF_SETTING_TOKEN}",
+    "printer_addresses": [
+      "http://127.0.0.1:${PF_PRINTER_PORT}",
+      "http://127.0.0.1:${PF_PRINTER2_PORT}"
+    ]
   },
   "steps": [
     {
@@ -400,7 +404,116 @@
       }
     },
     {
-      "name": "operator narrows the grant: no '*' host (bridge origin and 127.0.0.1:7781 only)",
+      "name": "exec-real-home, DENIED home reads: the orca-slicer probe ran with the real HOME, read the granted ~/.local/share/orca-slicer, and could not read ~/.ssh or ~/.aws",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "server": "bridge",
+            "path": "/probe/home=real/ssh=denied/aws=denied/orca=read"
+          }
+        }
+      }
+    },
+    {
+      "name": "add a printer whose address is not in the printer addresses",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers",
+        "body": {
+          "name": "Unlisted Moonraker",
+          "type": "moonraker",
+          "host": "127.0.0.1",
+          "port": "${PF_CAMERA_PORT}"
+        }
+      },
+      "expect": {
+        "status": 200
+      },
+      "save": {
+        "UNLISTED_ID": "body.printer.id"
+      }
+    },
+    {
+      "name": "DENIED (http): the guard refuses an address outside the printer addresses, and the plugin says which one to add",
+      "mcp": {
+        "tool": "printer_status",
+        "arguments": {
+          "printer": "${UNLISTED_ID}"
+        }
+      },
+      "expect": {
+        "json": {
+          "status": {
+            "state": "offline",
+            "message": {
+              "$regex": "not in the network grant.*Add http://127.0.0.1:${PF_CAMERA_PORT} in Settings"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the http denial is audited with the address",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http",
+            "detail": {
+              "$regex": "127.0.0.1:${PF_CAMERA_PORT}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "add a listed printer whose camera is on an unlisted address",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers",
+        "body": {
+          "name": "Camera Elsewhere",
+          "type": "moonraker",
+          "host": "127.0.0.1",
+          "port": "${PF_PRINTER2_PORT}"
+        }
+      },
+      "expect": {
+        "status": 200
+      },
+      "save": {
+        "P2_ID": "body.printer.id"
+      }
+    },
+    {
+      "name": "DENIED (curl): the snapshot on the unlisted camera address is refused before curl runs (the camera would have answered a JPEG)",
+      "mcp": {
+        "tool": "camera_capture",
+        "arguments": {
+          "printer": "${P2_ID}"
+        }
+      },
+      "expect": {
+        "json": {
+          "error": {
+            "$regex": "http://127.0.0.1:${PF_CAMERA_PORT} is not one of Print Farm's printer addresses.*curl was not run"
+          }
+        }
+      }
+    },
+    {
+      "name": "the listed printer itself was reached over brokered http (its webcam list)",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "server": "printer2",
+            "path": "/server/webcams/list"
+          }
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: printer addresses unticked (bridge origin and 127.0.0.1:7781 only)",
       "http": {
         "method": "POST",
         "path": "/api/plugins/print-farm/grants",
@@ -414,7 +527,7 @@
               "http",
               "exec",
               "exec-network",
-              "exec-home-read",
+              "exec-real-home",
               "paths",
               "questions",
               "user-authority"
@@ -436,7 +549,6 @@
               "rm",
               "cp",
               "mv",
-              "python3",
               "sleep"
             ],
             "paths": [

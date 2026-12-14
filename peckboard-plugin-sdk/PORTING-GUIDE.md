@@ -68,6 +68,8 @@ Rust plugin `<id>`: build from inside the plugin directory so the local override
 
 Before committing a plugin: `git -C <plugin> checkout -- <lockfile>` if a lockfile changed only because of the local override; run prettier on changed Markdown / JSON / TypeScript.
 
+**The SDK tarball's integrity in `package-lock.json` must match the tag.** The tarball changes with every SDK tag, and `npm install --package-lock-only` does not refresh the hash, so a stale `integrity` makes CI's `npm ci` fail with `EINTEGRITY`. Whenever the tag changes, set `packages["node_modules/peckboard-plugin-sdk"]` to `resolved` = the tag's tarball URL and `integrity` = `sha512-` + the base64 of the tarball's SHA-512 (`curl -sL <url> | openssl dgst -sha512 -binary | base64 -w0`). After any `npm install --no-save` of the local SDK, restore the lockfile and check that entry; `rm -rf node_modules && npm ci` in the plugin directory must succeed before you commit.
+
 ## `release.yml`
 
 ```yaml

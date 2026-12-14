@@ -63,3 +63,7 @@ The only lease of 0.2.0 (`setup_locks/bridge`, `store_put_if_absent` around the 
 ## Lines Changed
 
 `git diff --shortstat 39d94e3 HEAD -- . ':!package-lock.json'`: 24 files changed, 735 insertions(+), 980 deletions(-).
+
+## B8: State Audit Check (No Plugin Change)
+
+The manifest review's nit (`experiments/manifest-review.md`, "the port notes miss one read cache, `src/config.ts:53` `tokenFile`") was checked: the row above (State Audit, `config.ts` `tokenFile`) has been there since B7 (`8619031a`). `git -C peck-plugins/homekit grep -n -E '^(let|var) ' -- src` lists only `src/config.ts:53`, so the audit is complete. No plugin change, no version bump.

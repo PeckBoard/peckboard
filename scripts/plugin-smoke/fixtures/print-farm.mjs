@@ -148,19 +148,18 @@ export async function start() {
     nozzle_temperature: ["210"],
   });
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(
-    path.join(bin, "orca-slicer"),
-    `#!/bin/sh
-[ "$1" = --help ] && { echo "OrcaSlicer-fixture: Usage"; exit 0; }
-out=""; prev=""
-for a in "$@"; do [ "$prev" = --outputdir ] && out=$a; prev=$a; done
-[ -n "$out" ] || { echo "no outputdir" >&2; exit 2; }
-grep -q '"nozzle_diameter"' "$(dirname "$out")/printer.json" || { echo "printer.json not flattened" >&2; exit 3; }
-printf '; total estimated time: 0h 5m 0s\\nM140 S60\\nM104 S210\\nG28\\n;LAYER_CHANGE\\nG1 X1\\n; filament used [g] = 1.5\\n; total layers count = 50\\n; printer_settings_id = "Acme One 0.4 nozzle"\\n' > "$out/plate_1.gcode"
-echo "sliced (fixture)"
-`,
-    { mode: 0o755 },
-  );
+  // Files a program must NOT be able to read (B8: `exec-real-home` without
+  // `exec-home-read`), and one it may (granted `~/.local/share/orca-slicer`).
+  // The fake `orca-slicer` is written once the bridge listens (it reports
+  // what it could read to `${FIXTURE}/probe/...`).
+  for (const [rel, text] of [
+    [".ssh/id_fixture", "PRIVATE KEY (fixture)\n"],
+    [".aws/credentials", "[default]\naws_secret_access_key = fixture\n"],
+    [".local/share/orca-slicer/VERSION", "2.4.2-fixture\n"],
+  ]) {
+    fs.mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
+    fs.writeFileSync(path.join(home, rel), text, { mode: 0o600 });
+  }
 
   const previous = { HOME: process.env.HOME, PATH: process.env.PATH };
   process.env.HOME = home;
@@ -207,107 +206,152 @@ echo "sliced (fixture)"
     });
   });
 
-  // ── fake Moonraker printer ──
-  const st = { state: "standby", filename: "", files: [] };
+  // ── fake Moonraker printers ──
+  // `printer` (listed in the printer addresses) serves its own camera;
+  // `printer2` (listed too) reports a camera on `camera`, which is not listed,
+  // so the plugin must refuse that snapshot before curl runs.
   let printerPort = 0;
-  const printer = http.createServer((req, res) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const raw = Buffer.concat(chunks);
-      const { url } = record(
-        all,
-        "printer",
-        req,
-        raw.length > 4000 ? raw.subarray(0, 4000) : raw,
-      );
-      const p = url.pathname;
-      if (p === "/printer/objects/query") {
-        const printing = st.state === "printing";
-        return json(res, 200, {
-          result: {
-            status: {
-              print_stats: {
-                state: st.state,
-                filename: printing ? st.filename : "",
-                print_duration: printing ? 12 : 0,
-                message: "",
-                info: {
-                  current_layer: printing ? 1 : null,
-                  total_layer: printing ? 2 : null,
+  let cameraPort = 0;
+  const makePrinter = (name, snapshotUrl) => {
+    const st = { state: "standby", filename: "", files: [] };
+    return http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks);
+        const { url } = record(
+          all,
+          name,
+          req,
+          raw.length > 4000 ? raw.subarray(0, 4000) : raw,
+        );
+        const p = url.pathname;
+        if (p === "/printer/objects/query") {
+          const printing = st.state === "printing";
+          return json(res, 200, {
+            result: {
+              status: {
+                print_stats: {
+                  state: st.state,
+                  filename: printing ? st.filename : "",
+                  print_duration: printing ? 12 : 0,
+                  message: "",
+                  info: {
+                    current_layer: printing ? 1 : null,
+                    total_layer: printing ? 2 : null,
+                  },
                 },
+                virtual_sdcard: { progress: printing ? 0.01 : 0 },
+                display_status: { progress: printing ? 0.01 : 0 },
+                extruder: { temperature: 31.2, target: 0 },
+                heater_bed: { temperature: 27.5, target: 0 },
               },
-              virtual_sdcard: { progress: printing ? 0.01 : 0 },
-              display_status: { progress: printing ? 0.01 : 0 },
-              extruder: { temperature: 31.2, target: 0 },
-              heater_bed: { temperature: 27.5, target: 0 },
             },
-          },
-        });
-      }
-      if (p === "/server/info")
-        return json(res, 200, {
-          result: {
-            moonraker_version: "v0.9.3-fixture",
-            klippy_state: "ready",
-          },
-        });
-      if (p === "/server/webcams/list") {
-        return json(res, 200, {
-          result: {
-            webcams: [
-              {
-                name: "cam",
-                enabled: true,
-                snapshot_url: `http://127.0.0.1:${printerPort}/webcam/?action=snapshot`,
-              },
-            ],
-          },
-        });
-      }
-      if (p === "/webcam/") {
-        res.writeHead(200, {
-          "content-type": "image/jpeg",
-          "content-length": JPEG.length,
-        });
-        return res.end(JPEG);
-      }
-      if (p === "/server/files/upload") {
-        const m = /filename="([^"]+)"/.exec(raw.toString("latin1"));
-        st.files.push(m ? m[1] : "upload.gcode");
-        return json(res, 201, {
-          result: {
-            item: { path: m ? m[1] : "upload.gcode", root: "gcodes" },
-            action: "create_file",
-          },
-        });
-      }
-      if (p === "/server/files/list")
-        return json(res, 200, {
-          result: st.files.map((f) => ({ path: f, size: 100, modified: 1 })),
-        });
-      if (p === "/printer/print/start") {
-        // Slow on purpose: two overlapping starts overlap.
-        return setTimeout(() => {
-          st.state = "printing";
-          st.filename = url.searchParams.get("filename") || st.filename;
-          json(res, 200, { result: "ok" });
-        }, 1500);
-      }
-      if (
-        [
-          "/printer/print/pause",
-          "/printer/print/resume",
-          "/printer/print/cancel",
-        ].includes(p)
-      )
-        return json(res, 200, { result: "ok" });
-      return json(res, 404, { error: { message: "not found: " + p } });
+          });
+        }
+        if (p === "/server/info")
+          return json(res, 200, {
+            result: {
+              moonraker_version: "v0.9.3-fixture",
+              klippy_state: "ready",
+            },
+          });
+        if (p === "/server/webcams/list") {
+          return json(res, 200, {
+            result: {
+              webcams: [
+                {
+                  name: "cam",
+                  enabled: true,
+                  snapshot_url: snapshotUrl(),
+                },
+              ],
+            },
+          });
+        }
+        if (p === "/webcam/") {
+          res.writeHead(200, {
+            "content-type": "image/jpeg",
+            "content-length": JPEG.length,
+          });
+          return res.end(JPEG);
+        }
+        if (p === "/server/files/upload") {
+          const m = /filename="([^"]+)"/.exec(raw.toString("latin1"));
+          st.files.push(m ? m[1] : "upload.gcode");
+          return json(res, 201, {
+            result: {
+              item: { path: m ? m[1] : "upload.gcode", root: "gcodes" },
+              action: "create_file",
+            },
+          });
+        }
+        if (p === "/server/files/list")
+          return json(res, 200, {
+            result: st.files.map((f) => ({ path: f, size: 100, modified: 1 })),
+          });
+        if (p === "/printer/print/start") {
+          // Slow on purpose: two overlapping starts overlap.
+          return setTimeout(() => {
+            st.state = "printing";
+            st.filename = url.searchParams.get("filename") || st.filename;
+            json(res, 200, { result: "ok" });
+          }, 1500);
+        }
+        if (
+          [
+            "/printer/print/pause",
+            "/printer/print/resume",
+            "/printer/print/cancel",
+          ].includes(p)
+        )
+          return json(res, 200, { result: "ok" });
+        return json(res, 404, { error: { message: "not found: " + p } });
+      });
     });
+  };
+  const printer = makePrinter(
+    "printer",
+    () => `http://127.0.0.1:${printerPort}/webcam/?action=snapshot`,
+  );
+  const printer2 = makePrinter(
+    "printer2",
+    () => `http://127.0.0.1:${cameraPort}/webcam/?action=snapshot`,
+  );
+  // A camera that would answer a JPEG to anyone: a refused capture that
+  // still fails proves curl never reached it.
+  const camera = http.createServer((req, res) => {
+    record(all, "camera", req, Buffer.alloc(0));
+    res.writeHead(200, {
+      "content-type": "image/jpeg",
+      "content-length": JPEG.length,
+    });
+    res.end(JPEG);
   });
 
   const bridgePort = await listen(bridge);
   printerPort = await listen(printer);
+  const printer2Port = await listen(printer2);
+  cameraPort = await listen(camera);
+  const probeUrl = `http://127.0.0.1:${bridgePort}/probe`;
+  fs.writeFileSync(
+    path.join(bin, "orca-slicer"),
+    `#!/bin/sh
+if [ "$1" = --help ]; then
+  r() { cat "$1" >/dev/null 2>&1 && echo read || echo denied; }
+  h=temp; [ "$HOME" = "${home}" ] && h=real
+  curl -q -s -o /dev/null -m 5 "${probeUrl}/home=$h/ssh=$(r "$HOME/.ssh/id_fixture")/aws=$(r "$HOME/.aws/credentials")/orca=$(r "$HOME/.local/share/orca-slicer/VERSION")" || true
+  echo "OrcaSlicer-fixture: Usage"; exit 0
+fi
+out=""; prev=""
+for a in "$@"; do [ "$prev" = --outputdir ] && out=$a; prev=$a; done
+[ -n "$out" ] || { echo "no outputdir" >&2; exit 2; }
+grep -q '"nozzle_diameter"' "$(dirname "$out")/printer.json" || { echo "printer.json not flattened" >&2; exit 3; }
+printf '; total estimated time: 0h 5m 0s\\nM140 S60\\nM104 S210\\nG28\\n;LAYER_CHANGE\\nG1 X1\\n; filament used [g] = 1.5\\n; total layers count = 50\\n; printer_settings_id = "Acme One 0.4 nozzle"\\n' > "$out/plate_1.gcode"
+echo "sliced (fixture)"
+`,
+    { mode: 0o755 },
+  );
   const close = (s) =>
     new Promise((resolve) => {
       s.closeAllConnections?.();
@@ -319,6 +363,8 @@ echo "sliced (fixture)"
     requests: all,
     vars: {
       PF_PRINTER_PORT: printerPort,
+      PF_PRINTER2_PORT: printer2Port,
+      PF_CAMERA_PORT: cameraPort,
       PF_SETTING_TOKEN: settingToken,
       PF_FILE_TOKEN: fileToken,
       PF_GCODE_B64: Buffer.from(GCODE).toString("base64"),
@@ -337,6 +383,8 @@ echo "sliced (fixture)"
     close: async () => {
       await close(bridge);
       await close(printer);
+      await close(printer2);
+      await close(camera);
       for (const [k, v] of Object.entries(previous)) {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
