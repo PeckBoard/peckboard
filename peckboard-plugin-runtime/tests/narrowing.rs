@@ -20,6 +20,13 @@ use peckboard_plugin_runtime::{
 };
 use serde_json::json;
 
+/// An absolute folder path on the system the tests run on.
+const APP_DIR: &str = if cfg!(windows) {
+    r"C:\srv\repos\app"
+} else {
+    "/srv/repos/app"
+};
+
 fn denied(r: &Result<String, CallError>) -> String {
     match r {
         Err(CallError::Guest(e)) if e.starts_with("denied: ") => e.clone(),
@@ -319,7 +326,7 @@ async fn a_folder_id_needs_exec_folders_and_a_known_folder() {
         .folders
         .lock()
         .unwrap()
-        .insert("f-1".into(), "/srv/repos/app".into());
+        .insert("f-1".into(), APP_DIR.into());
     call_import(
         &l.plugin,
         "exec",
@@ -334,7 +341,7 @@ async fn a_folder_id_needs_exec_folders_and_a_known_folder() {
     assert_eq!(v["folder_id"], "f-1");
     assert_eq!(
         allowed_exec_details(&l)[0],
-        "program 'git', 1 argument, network allowed, in folder /srv/repos/app (id f-1)"
+        format!("program 'git', 1 argument, network allowed, in folder {APP_DIR} (id f-1)")
     );
 
     // Unknown id: an error, the program is not run.
@@ -377,7 +384,7 @@ async fn a_folder_id_needs_exec_folders_and_a_known_folder() {
         .folders
         .lock()
         .unwrap()
-        .insert("f-1".into(), "/srv/repos/app".into());
+        .insert("f-1".into(), APP_DIR.into());
     let r = call_import(
         &l.plugin,
         "exec",
