@@ -2292,3 +2292,16 @@ Might fail (not verified): `features_match_the_engine` if a probe is judged diff
 ### Disk
 
 Server checked under the lock twice (`cargo clippy --lib --tests`); `target/debug` was already gone when the card ended (another card cleaned it). `df -h /`: 51 GB free. `target` 9.9G, `target-plugins` 11G, `.scratch` 742M (`.scratch/a15/` holds the patch script and patch; clippy logs `.scratch/a15-clippy*.log`).
+
+## A12 Review (2026-12-14)
+
+Verdict: pass, after one fix. No test runs (coordinator rule).
+
+- **Fixed (`f78ade1a`)**: `28d93c17` put the five restored `load_installed` lines (`entry.schedules = …` to the closing `}`) inside `set_embedded_active`. Committed HEAD did not compile: E0069/E0308 at `manager.rs:1418`, and `tests.rs:470` could not find `set_embedded_active`. The worker's own check ran on an export patched with its working-tree files, so it missed this. The shared tree already held the correct placement, uncommitted; `f78ade1a` commits only that file.
+- **Checks on a clean `git archive HEAD` export, under the lock**: `cargo clippy --lib --tests` finishes, with no warning in `update_rule.rs`, `manager.rs`, `manager/tests.rs` or `plugin_grants.rs`. Web: `tsc -b` passes, and eslint and prettier are clean on the A12 files. `node --check` passes on both smoke-registry scripts. `target/debug` and the export were removed afterwards.
+- **Code review**: H2 and M1 hold, server and client. Request is compared with request; `narrow_to` keeps unticked items; the reviewed manifest is recorded at a grant, a carry-over and a boot backfill. `consentDefaults` works item by item; `declarationsDifference` matches `request_additions`. M4, M6, L1-L3, L5 and L6 hold as described. No plugin page navigates its own frame (checked the nested plugin repos), so the L3 frame guard breaks no existing page.
+
+### For C1b
+
+- The A12 tests are listed in the A12 section above.
+- `usePluginDataForward` still posts into a navigated frame (noted by A12).
