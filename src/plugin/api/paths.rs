@@ -465,9 +465,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let big = root.join("big");
-        // Sparse: 8 GiB of zeros without using the disk.
+        // Sparse: 1 TiB of zeros without using the disk. Reading it whole
+        // cannot fit in memory and would take minutes even where it did, so
+        // a generous bound (room for a loaded machine) still tells a capped
+        // read from a whole one.
+        const SIZE: u64 = 1 << 40;
         let f = std::fs::File::create(&big).unwrap();
-        f.set_len(8 << 30).unwrap();
+        f.set_len(SIZE).unwrap();
         drop(f);
         let g = grants(&root, PathMode::Read);
         let started = std::time::Instant::now();
@@ -475,8 +479,8 @@ mod tests {
             &g,
             &json!({ "path": big, "encoding": "base64" }).to_string(),
         ));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(r["size"], 8u64 << 30, "{r}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        assert_eq!(r["size"], SIZE, "{r}");
         assert_eq!(r["truncated"], true);
         let b64 = r["base64"].as_str().unwrap();
         let decoded = base64::engine::general_purpose::STANDARD

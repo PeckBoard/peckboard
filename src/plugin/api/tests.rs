@@ -2289,14 +2289,15 @@ async fn exec_sh(db: &Db, script: &str) -> serde_json::Value {
 
 /// `a && b > log &` backgrounds a subshell whose stdout is exec's pipe:
 /// exec must return right after the command exits, not when the
-/// backgrounded process finally closes the pipe.
+/// backgrounded process finally closes the pipe (120 s later; the bound is
+/// half that, so a loaded machine has room).
 #[tokio::test]
 async fn exec_returns_while_a_backgrounded_child_holds_the_pipe() {
     let (db, _dir) = exec_fixture().await;
     let start = std::time::Instant::now();
-    let v = exec_sh(&db, "true && sleep 30 >/dev/null & echo started").await;
+    let v = exec_sh(&db, "true && sleep 120 >/dev/null & echo started").await;
     assert!(
-        start.elapsed() < Duration::from_secs(10),
+        start.elapsed() < Duration::from_secs(60),
         "took {:?}",
         start.elapsed()
     );
@@ -2352,7 +2353,8 @@ async fn exec_runs_inside_the_agent_sandbox() {
 }
 
 /// A timeout takes down the whole process group, so a shell loop's
-/// children can't keep the pipes (and the call) alive past it.
+/// children can't keep the pipes (and the call) alive past it. The child
+/// would run 120 s; the bound is half that, so a loaded machine has room.
 #[tokio::test]
 async fn exec_timeout_kills_the_whole_group() {
     let (db, _dir) = exec_fixture().await;
@@ -2361,7 +2363,7 @@ async fn exec_timeout_kills_the_whole_group() {
     let out = tokio::task::spawn_blocking(move || {
         let req = serde_json::json!({
             "command": "sh",
-            "args": ["-c", "sleep 30; echo never"],
+            "args": ["-c", "sleep 120; echo never"],
             "timeout_secs": 1,
         })
         .to_string();
@@ -2371,7 +2373,7 @@ async fn exec_timeout_kills_the_whole_group() {
     .unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert!(
-        start.elapsed() < Duration::from_secs(10),
+        start.elapsed() < Duration::from_secs(60),
         "took {:?}",
         start.elapsed()
     );

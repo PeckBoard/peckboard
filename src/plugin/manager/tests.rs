@@ -591,15 +591,25 @@ async fn old_permission_checks_use_their_capabilities() {
 
 // ── No synchronous re-entry ──────────────────────────────────────────────
 
-/// When the nested call finished, and its result.
-type NestedDone = tokio::sync::oneshot::Sender<(Instant, Result<String, String>)>;
+/// What the live host saw while the outer call's host operation was running.
+#[derive(Debug, PartialEq, Eq)]
+struct SeenInsideHostOp {
+    /// Instances alive (idle or in use).
+    live: usize,
+    /// Instances idle, i.e. free for another call.
+    idle: usize,
+}
 
 /// A live host whose store notification calls back into the same plugin,
 /// the way the app's live host would dispatch a hook: on a spawned task.
+/// It records the pool state at the moment of the notification (the outer
+/// call is then inside its host operation and holds the only instance)
+/// and hands the nested call's result back on a channel.
 struct ReentrantLive {
     mgr: std::sync::Mutex<Weak<PluginManager>>,
     rt: tokio::runtime::Handle,
-    done: std::sync::Mutex<Option<NestedDone>>,
+    seen: std::sync::Mutex<Option<SeenInsideHostOp>>,
+    done: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<String, String>>>>,
 }
 
 impl super::super::api::LiveHost for ReentrantLive {
@@ -607,6 +617,11 @@ impl super::super::api::LiveHost for ReentrantLive {
     fn resume_session(&self, _: String, _: String) {}
     fn notify_plugin_data(&self, _plugin_id: String, _collection: String) {
         let mgr = self.mgr.lock().unwrap().upgrade().unwrap();
+        let plugin = mgr.find(ECHO_ID).unwrap().plugin.clone().unwrap();
+        *self.seen.lock().unwrap() = Some(SeenInsideHostOp {
+            live: plugin.live_instances(),
+            idle: plugin.idle_instances(),
+        });
         let tx = self.done.lock().unwrap().take();
         self.rt.spawn(async move {
             let r = mgr
@@ -618,7 +633,7 @@ impl super::super::api::LiveHost for ReentrantLive {
                 )
                 .await;
             if let Some(tx) = tx {
-                let _ = tx.send((Instant::now(), r));
+                let _ = tx.send(r);
             }
         });
     }
@@ -627,8 +642,15 @@ impl super::super::api::LiveHost for ReentrantLive {
 /// Invariant: no host operation synchronously dispatches a hook into
 /// plugins. With a pool of ONE instance, a host call whose side effect
 /// reaches back into the same plugin must return first; the nested call
-/// then gets the instance. A synchronous dispatch would deadlock until the
-/// deadline ("plugin busy").
+/// then gets the instance. A synchronous dispatch would leave the nested
+/// call waiting for the instance its own caller holds, until the plugin's
+/// deadline fails it with "plugin busy".
+///
+/// Proven without clocks: the notification is observed while the outer
+/// call holds the only instance (`live 1, idle 0`), so the nested call can
+/// succeed only after the outer call released it; both must succeed. The
+/// only time bound is the plugin's own call deadline, which turns a
+/// deadlock into the `Err` the assertions reject.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_host_operation_dispatches_a_hook_synchronously() {
     let tmp = tempfile::tempdir().unwrap();
@@ -638,9 +660,10 @@ async fn no_host_operation_dispatches_a_hook_synchronously() {
     let live = Arc::new(ReentrantLive {
         mgr: std::sync::Mutex::new(Arc::downgrade(&mgr)),
         rt: tokio::runtime::Handle::current(),
+        seen: std::sync::Mutex::new(None),
         done: std::sync::Mutex::new(Some(tx)),
     });
-    mgr.set_live_host(live);
+    mgr.set_live_host(live.clone());
     mgr.install(ECHO_ID, ECHO).await.unwrap();
     let m = read_manifest(ECHO).unwrap();
     let mut g = Grant::full(&m);
@@ -648,8 +671,9 @@ async fn no_host_operation_dispatches_a_hook_synchronously() {
     mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(g)))
         .await
         .unwrap();
+    let plugin = mgr.find(ECHO_ID).unwrap().plugin.clone().unwrap();
+    assert_eq!(plugin.pool_size(), 1, "the grant caps the pool at one");
 
-    let started = Instant::now();
     let outer = call_import(
         &mgr,
         "store",
@@ -658,24 +682,23 @@ async fn no_host_operation_dispatches_a_hook_synchronously() {
         None,
     )
     .await;
-    let outer_done = Instant::now();
     assert!(
         outer.as_ref().is_ok_and(|o| o.contains("\"ok\":true")),
         "{outer:?}"
     );
-    let (inner_done, inner) = tokio::time::timeout(Duration::from_secs(10), rx)
-        .await
-        .expect("nested call finished")
-        .unwrap();
+    // The host operation reached back into the app while the outer call
+    // held the only instance (set synchronously inside the call, so it is
+    // there once the call has returned).
+    assert_eq!(
+        live.seen.lock().unwrap().take(),
+        Some(SeenInsideHostOp { live: 1, idle: 0 }),
+        "the store write notified while the outer call held the instance"
+    );
+    // Not waiting on any clock: the nested call ends either with the
+    // instance (Ok) or with the plugin's own deadline (Err "plugin busy").
+    let inner = rx.await.expect("the nested call reported");
     assert!(inner.is_ok(), "nested call: {inner:?}");
-    assert!(
-        inner_done >= outer_done,
-        "the nested call waited for the instance"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "no deadline was hit"
-    );
+    assert_eq!(plugin.live_instances(), 1, "one instance served both calls");
     mgr.shutdown().await;
 }
 

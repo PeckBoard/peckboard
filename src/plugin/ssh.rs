@@ -1015,13 +1015,17 @@ mod tests {
         let (db, dir) = test_ctx();
         let token = CancelToken::new();
         let fire = token.clone();
+        // When the cancel lands does not matter (before or during the
+        // connect, the operation ends "cancelled"); the delay only makes the
+        // usual case the in-flight one.
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             fire.cancel();
         });
         let started = Instant::now();
         // TEST-NET-1 (RFC 5737) is unroutable: the connect would hang until
-        // its 60 s timeout.
+        // its 60 s timeout. Returning in well under that (half, so a loaded
+        // machine has room) means the cancel, not the timeout, ended it.
         let input = json!({
             "host": "192.0.2.1", "username": "u", "auth": { "password": "p" },
             "command": "true", "connect_timeout_secs": 60,
@@ -1030,7 +1034,7 @@ mod tests {
         let out = exec_op(db, dir.path().to_path_buf(), false, input, Some(token)).await;
         assert!(out.contains("cancelled"), "{out}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(30),
             "{:?}",
             started.elapsed()
         );

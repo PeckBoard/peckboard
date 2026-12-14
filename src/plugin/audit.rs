@@ -215,6 +215,11 @@ mod tests {
         assert_eq!(w.dropped(), 0);
     }
 
+    /// How long the polls below wait for the writer thread before giving up:
+    /// a hang guard only (the thread writes within [`FLUSH_INTERVAL`] on an
+    /// idle machine), generous so a loaded machine does not fail them.
+    const WRITE_GUARD: Duration = Duration::from_secs(60);
+
     #[tokio::test]
     async fn a_lone_event_is_written_without_a_flush() {
         let db = Db::in_memory().unwrap();
@@ -228,7 +233,7 @@ mod tests {
                 break;
             }
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < WRITE_GUARD,
                 "the event was never written"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -248,7 +253,10 @@ mod tests {
             .unwrap()
             .is_empty()
         {
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(
+                started.elapsed() < WRITE_GUARD,
+                "the event was never written"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
