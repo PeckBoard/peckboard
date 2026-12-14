@@ -1646,3 +1646,9 @@ The deny test of `plugin-consent.spec.ts` (A8) was flaky: its mocked catalog kep
 ### Disk
 
 Server built three times under the lock (tests, clippy, release). After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 7.0G (`target/verify`, release binary of this tree with the A10 UI), `.wt-plugin-runtime/target-plugins` 7.6G. `df -h /`: 53 GB free. `.scratch/a10/` holds the helper scripts, the e2e / shots data dirs and the repacked components (git-ignored).
+
+### Coordinator Note: SDK Tag rc.3 and Smoke Binary (2026-12-14)
+
+- **Current SDK tag: `plugin-sdk-v1.0.0-rc.3`** (tag on `a652ed82`). Rust: `peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.3" }`. TypeScript: `https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.3/peckboard-plugin-sdk.tgz` (SHA-256 `a07167751d246faa9344880e29e6009eb8efe0974361887b18c7257e2183ef13`). Workflow: `PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.3` with `sdk-tag: plugin-sdk-v1.0.0-rc.3`.
+- **Smoke binary: `.wt-plugin-runtime/.tooling/bin/peckboard-a652ed82`** (built from commit `a652ed82`; SHA-256 `e49ef3a359c084db2814252d644609040573ce5a30d43c3114c9eecd5781ed5d`). The `echo` and `session-control` scenarios pass against it. Earlier smoke binaries were removed.
+- The coordinator points every ported plugin at this tag and pushes the `component-port` branches; a plugin's lockfile now names this tag.
