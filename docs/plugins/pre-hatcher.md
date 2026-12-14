@@ -19,6 +19,6 @@ Only plain text messages in chat sessions are intercepted. Worker and expert ses
 
 Hooks: `session.message.before`, `session.prehatch.answer`, `session.prehatch.cancel`, `mcp.tool.invoke`. It needs at least one provider with a priced model catalog for the cheapest-model auto-pick.
 
-At install it asks for its own store, to read sessions (the message and transcript), to create and start sessions and deliver messages, to stop its research session, to ask you questions (the opt-in, approval, and clarifying cards), and to act as the signed-in user, which it needs to take a turn at all. Granted without questions, every message passes through unchanged.
+At install it asks for its own store, to read sessions, to create and start sessions and deliver messages, to stop its research session, to ask you questions (the opt-in, approval, and clarifying cards), and to act as the signed-in user, which it needs to take a turn at all. Since version 1.0.1 reading sessions is marked "(only to receive event details; it cannot use them)": Pre-hatcher receives the message through the `session.message.before` hook but cannot call any session-reading function. Granted without questions, every message passes through unchanged.
 
 </details>

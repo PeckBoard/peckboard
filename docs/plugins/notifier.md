@@ -15,7 +15,7 @@ Per channel you supply the usual coordinates — an ntfy server and topic, a Tel
 <details markdown="1">
 <summary>Capabilities and reachable hosts</summary>
 
-At install it asks for its own settings, two secrets (the Telegram bot token and the Discord webhook URL), read access to the cards, sessions, questions, and projects its five hooks report on, and outbound HTTP. HTTP reaches only `api.telegram.org`, `discord.com`, `discordapp.com`, and the origins of the ntfy URL and generic webhook URL you set, including LAN and loopback addresses for a self-hosted ntfy. Because the Discord webhook URL is a secret, it cannot name its own host: a webhook on any other host, such as a proxy or `ptb.discord.com`, is refused.
+At install it asks for its own settings, two secrets (the Telegram bot token and the Discord webhook URL), the cards, sessions, questions, and projects permissions its five hooks report on, and outbound HTTP. Since version 1.0.1 those four permissions are marked "(only to receive event details; it cannot use them)": the hooks still deliver, but Notifier cannot call a single card, session, question or project function, and its component imports only reading its settings, HTTP and logging. HTTP reaches only `api.telegram.org`, `discord.com`, `discordapp.com`, and the origins of the ntfy URL and generic webhook URL you set, including LAN and loopback addresses for a self-hosted ntfy. Because the Discord webhook URL is a secret, it cannot name its own host: a webhook on any other host, such as a proxy or `ptb.discord.com`, is refused.
 
 If you do not grant the secrets, the Telegram and Discord channels count as unconfigured and the other channels still deliver. A refused call shows in the plugin's audit log.
 

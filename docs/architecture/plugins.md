@@ -79,7 +79,8 @@ Every denial, and every allowed network, program, SSH, path and session-control 
 
 The only network path is the import `http-request`, brokered by the host:
 
-- Grants: host patterns (`api.example.com`, `*.example.com`, `*` = any host), "the origin in setting X" (the URL in a plugin setting; such a setting cannot be secret), and flags `loopback` and `lan`. Loopback, private, link-local and other special addresses (including their IPv4-mapped, NAT64 and 6to4 forms) are refused unless the matching flag is granted.
+- Grants: host patterns (`api.example.com`, `*.example.com`, `*` = any host), "the origin in setting X" (`origin_settings`: the URL in a plugin setting; such a setting cannot be secret), "the origins listed in setting X" (`origin_list_settings`: a `string_list` or `key_value_list` setting whose entries, or values, are URLs the operator types, read through `HostApi::setting_list`; same rules), and flags `loopback` and `lan`. Loopback, private, link-local and other special addresses (including their IPv4-mapped, NAT64 and 6to4 forms) are refused unless the matching flag is granted.
+- A denial for a host outside the grant adds `; not granted: network host '*' (any host), which the plugin requested` when the manifest asks for `*` and the grant leaves it out (SSH denials likewise name `SSH host '*'`).
 - The name is resolved first and the connection is pinned to the checked addresses (`resolve_to_addrs` in `src/plugin/api/http.rs`).
 - Redirects are not followed: the guest gets the 3xx response, and following it is a new request that passes the guard again.
 - The client comes from the shared `crate::http_client::builder()`, built with reqwest's `system-proxy` feature, so proxy variables in the server's environment apply to plugin requests too.
@@ -88,9 +89,17 @@ The only network path is the import `http-request`, brokered by the host:
 
 `exec` (named programs) and `exec.any` run programs in the **plugin exec profile** (`src/sandbox/plugin_exec.rs`), stricter than the agent sandbox: an allow-list of readable and writable locations, a private temp dir per call under `<data>/plugin-exec/tmp/`, an environment cleared to a base set, no network without `exec-network`, no `setsid` / `setpgid`, no device `ioctl`. It is built from Landlock (Linux) plus a seccomp filter (x86-64 and AArch64). `sandbox::plugin_exec::enforcement()` reports which parts the running kernel enforces; the consent screen shows the rest as "not enforced on this system". Where no sandbox exists (macOS, Windows, Linux without Landlock) programs are refused unless the operator ticked "allow unsandboxed" for that plugin (`Grant::allow_unsandboxed`). The operator-facing description is in [Plugins](../plugins.md#programs-a-plugin-runs). Core's own `exec_impl` (MCP tools, background tasks) does not use this profile.
 
+The exec host op (`src/plugin/api/plugin_exec.rs`) adds, on top of the profile:
+
+- **`HOME`** is the call's temp dir, or the real home with `exec-home-read` or `exec-real-home` (`ExecProfile.real_home`). `exec-real-home` changes only `HOME`: the Landlock read set is the same with and without it, so a plugin pairs it with `paths` reads of the directories it needs.
+- **`cwd`**: the guard accepts a working directory only inside a granted `paths` prefix (read access; capability `paths` required) and rewrites it to the resolved path; the host op checks it again (must be a directory) and `ExecProfile.cwd` joins `check_writable_roots`, so `/`, the home directory and its ancestors are refused even under a path grant.
+- **`files`**: at most 16 in-memory files of 64 KiB (`{name: text | {"base64"}}`, names `[A-Za-z0-9._-]`, not starting with `.`) written to `<temp>/files/<name>` (directory 0700, files 0600, `O_CREAT|O_EXCL|O_NOFOLLOW`); `{{file:NAME}}` in `args` becomes the path. Secrets thereby stay out of argv and the environment.
+- **Audit detail** of an allowed run: `program '<name>', N arguments[, working directory <dir>][, files: a, b]` (`exec_detail` in `guard.rs`), never argument values or file contents.
+- **Reply** `not_granted`: the requested `exec-network`, `exec-home-read`, `exec-real-home` and `exec-user-env` the grant lacks, in plain words.
+
 ### Settings and Secrets
 
-A plugin with `settings` may read its non-secret settings and write only those its manifest marks `plugin_writable`. A setting named by a network grant (an origin setting) and every secret setting are written only by the operator through `PUT /api/plugins/{id}/settings`; a plugin write is refused and audited. Secret settings are readable only with `secrets` and only those named under the manifest's `secrets` and granted. Because the guard reads origin settings on every request, a new value takes effect for the next request.
+A plugin with `settings` may read its non-secret settings and write only those its manifest marks `plugin_writable`. A setting named by a network grant (an origin setting or an origin list setting, `Manifest::is_origin_setting`) and every secret setting are written only by the operator through `PUT /api/plugins/{id}/settings`; a plugin write is refused and audited. Secret settings are readable only with `secrets` and only those named under the manifest's `secrets` and granted. Because the guard reads origin settings on every request, a new value takes effect for the next request.
 
 ### Caller Scope
 
@@ -112,7 +121,9 @@ World `peckboard:plugin@1.0.0` (`peckboard-plugin-sdk/wit/plugin.wit`):
 
 Imports are 19 interfaces, one per capability group: `store`, `settings`, `http`, `exec`, `files`, `paths`, `ssh`, `ssh-keys`, `sessions-read`, `sessions-write`, `sessions-control`, `sessions-orchestrate`, `questions`, `cards`, `projects`, `models`, `browser-runs`, `scope`, `log`. Every function is `func(input: string) -> result<string, string>` carrying JSON. `scope` (`caller-scope`) and `log` are always allowed; `secrets` and `user-authority` have no import of their own (the guard checks secret reads; the server checks `user-authority` on authed routes and user scopes). The full capability → import table is in the [Plugin Author Guide](../plugin-authors.md).
 
-Load refuses a component (`PluginHost::load`, also run by `peck-plugin check` and at install) when: the manifest section is missing or invalid; an import goes beyond the requested capabilities or the linkable WASI set (`LINKABLE_WASI`); a hook is subscribed without the capability its payload needs; `setup` / `handle` / `shutdown` are missing; it uses shared memory. This is a static check: no plugin code runs before a grant.
+Load refuses a component (`PluginHost::load`, also run by `peck-plugin check` and at install) when: the manifest section is missing or invalid; an import goes beyond the requested capabilities or the linkable WASI set (`LINKABLE_WASI`); an import belongs to a capability the manifest marks `hooks_only`; a hook is subscribed without the capability its payload needs; `setup` / `handle` / `shutdown` are missing; it uses shared memory. This is a static check: no plugin code runs before a grant.
+
+`hooks_only` lists requested capabilities a plugin holds only so its hooks receive their payloads (`card.step.after` needs `cards`). Each must be requested and needed by a subscribed hook (`Manifest::validate`). Besides the load check (`check_effective_imports` with `ImportViolation::HooksOnly`), the guard refuses every call of such a capability's functions, audited. TypeScript components import only the host functions their code names (`peck-plugin-build`, through `peck-plugin imports` and `peck-plugin wit --functions`); Rust components import only the functions they call.
 
 ## Hooks
 
@@ -193,14 +204,15 @@ stateDiagram-v2
 ```
 
 - **Files.** Components live in `<data>/plugins/components/<id>.wasm`. `install(id, bytes)` reads and validates the manifest (its `id` must match), compiles it and checks imports and exports against the request with no grant, writes the file, and records the SHA-256 as an operator install (plugin store `core.plugin-installs` / `operator`). Callers verify the registry's SHA-256 before.
-- **Grants.** `POST /api/plugins/{id}/grants` (admin) with `{"decision": "grant" | "approve" | "deny", "grant"?: Grant}`; `approve` or `grant` without a body grants everything requested; a grant beyond the request is 400. A `Grant` holds `capabilities`, `network {hosts, origin_settings, loopback, lan}`, `exec_programs`, `paths`, `ssh_hosts`, `secrets`, `concurrency`, `allow_unsandboxed`. Rows live in `plugin_grants (plugin_id, sha256, status granted|denied, grant_json, decided_at)`, tied to the exact bytes.
+- **Grants.** `POST /api/plugins/{id}/grants` (admin) with `{"decision": "grant" | "approve" | "deny", "grant"?: Grant}`; `approve` or `grant` without a body grants everything requested; a grant beyond the request is 400 (`Grant::check_within`). A `Grant` holds `capabilities`, `network {hosts, origin_settings, origin_list_settings, loopback, lan}`, `exec_programs`, `paths`, `ssh_hosts`, `secrets`, `concurrency`, `allow_unsandboxed`. Rows live in `plugin_grants (plugin_id, sha256, status granted|denied, grant_json, decided_at)`, tied to the exact bytes.
+- **Consent defaults** (`consentDefaults` in `web/src/utils/pluginCapabilities.ts`): the dialog opens with everything requested ticked except network host `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH host `*` and allow-unsandboxed, each shown with a warning; on an update those stay ticked only if the previous grant held them. An approved plugin whose grant is narrower than its request shows "Running with reduced permissions" and, in its details, "Asked for but Not Granted".
 - **Boot status** (`boot_status` in `manager.rs`): same bytes as the grant → the decision holds. Other bytes written by the last operator install → still `approved` when the new request is within the grant (the row moves to the new SHA-256), `update_pending` when it asks for something new (the old grant is kept as `previous_grant` for the difference view). Bytes changed any other way → `pending`.
 - **Statuses**: `pending`, `approved`, `update_pending`, `denied`, `legacy`. A `setup` failure keeps `approved` with `error` set.
 - **Uninstall** removes the component, the grant row, the settings and a legacy file of the same id.
 - **Schedules** (`peckboard-plugin-runtime/src/schedule.rs`) deliver `schedule.fire` with `{"name"}`. They start only for approved plugins, and only when the server runs with resume enabled (`start_plugin_schedules`; off under `PECKBOARD_NO_RESUME`, like the `timer.tick` loop). A firing is skipped while the same schedule still runs and when no instance is free (schedules never wait); schedules use at most pool size minus one instances (one when the pool has one, and only while it is idle). They stop at unload.
 - **Legacy.** At boot, old-runtime files `<data>/plugins/*.wasm` and `*.superseded` move to `<data>/plugins/legacy/`; `GET /api/plugins` lists each id with status `legacy`. The Plugins screen's Update button installs the new version from the registry and opens consent.
 
-`GET /api/plugins` adds per component: `request` (everything the manifest asks, as a `Grant`), `grant` (in force), `previous_grant`, `declarations` (`mcp_tools`, `public_routes`, `authed_routes`, `ui_items`, `ui_connect`, `ui_popups`, `schedules`, `concurrency`, `memory_mib`, `deadline_secs`), `enforcement` (only when `exec` / `exec.any` is requested: `sandbox`, `platform`, `abi`, `not_enforced[]`, `limits[]`) and `embedded`.
+`GET /api/plugins` adds per component: `request` (everything the manifest asks, as a `Grant`), `grant` (in force), `previous_grant`, `declarations` (`mcp_tools`, `public_routes`, `authed_routes`, `ui_items`, `ui_connect`, `ui_popups`, `schedules`, `concurrency`, `memory_mib`, `deadline_secs`, `hooks_only`), `enforcement` (only when `exec` / `exec.any` is requested: `sandbox`, `platform`, `abi`, `not_enforced[]`, `limits[]`) and `embedded`.
 
 ## Registry Format
 
@@ -240,14 +252,15 @@ Registries are static JSON files. This version reads only **`registry-v2.json`**
 
 Manifest settings map to the form schema (`setting_field` in `manager.rs`; form `web/src/components/PluginSettingsForm.tsx`):
 
-| Manifest `kind`  | Form type     | Notes                             |
-| ---------------- | ------------- | --------------------------------- |
-| `string`, `text` | `string`      | `secret` renders a password input |
-| `url`            | `url`         | `http(s)://` only                 |
-| `number`         | `integer`     |                                   |
-| `boolean`        | `boolean`     |                                   |
-| `select`         | `enum`        | `options`                         |
-| `string_list`    | `string_list` |                                   |
+| Manifest `kind`  | Form type        | Notes                                                                                           |
+| ---------------- | ---------------- | ----------------------------------------------------------------------------------------------- |
+| `string`, `text` | `string`         | `secret` renders a password input                                                               |
+| `url`            | `url`            | `http(s)://` only                                                                               |
+| `number`         | `integer`        |                                                                                                 |
+| `boolean`        | `boolean`        |                                                                                                 |
+| `select`         | `enum`           | `options`                                                                                       |
+| `string_list`    | `string_list`    |                                                                                                 |
+| `key_value_list` | `key_value_list` | `url_values` (each value checked as an `http(s)` URL on save) when it is an origin list setting |
 
 `label` becomes the title (the id when empty); `hidden` settings are not rendered. Values are stored in `plugin_settings` and survive upgrades. `config.json` plugin blocks are not read, and `setup` receives no configuration: plugins read their settings through the `settings` capability.
 

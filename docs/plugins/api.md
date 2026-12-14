@@ -10,7 +10,7 @@ The Public API plugin exposes an API-key-authenticated REST surface under `/plug
 
 ![The API Keys panel: existing keys with masked values and scopes, and the create form]({{ "/assets/screenshots/plugins/api-keys.png" | relative_url }})
 
-Every request authenticates with `Authorization: Bearer <key>` (or `X-API-Key: <key>`). Keys carry a scope — `read`, `write`, or `admin` — and an admin key can manage keys over the API itself (`GET/POST /plugin-api/v1/keys`, `DELETE /plugin-api/v1/keys/:id`). The data routes are `GET /plugin-api/v1/projects`, `GET /plugin-api/v1/cards`, and `POST /plugin-api/v1/cards`; `GET /plugin-api/v1/health` needs no key. A revoked key fails immediately.
+Every request authenticates with `Authorization: Bearer <key>` (or `X-API-Key: <key>`). Keys carry a scope — `read`, `write`, or `admin` — and an admin key can manage keys over the API itself (`GET/POST /plugin-api/v1/keys`, `DELETE /plugin-api/v1/keys/:id`). The data routes are `GET /plugin-api/v1/projects`, `GET /plugin-api/v1/cards`, and `POST /plugin-api/v1/cards`; `GET /plugin-api/v1/health` needs no key and answers only `{"status": "ok", "plugin": "api", "version": "…"}` — since version 1.0.1 it no longer tells an unauthenticated caller how many keys exist or whether any was ever created. A revoked key fails immediately.
 
 A fresh install has no keys, so the first one is minted with the **Bootstrap admin key** setting (Settings → Plugins → Public API, stored as a secret): set it, paste it on the API Keys page to create managed keys, then clear it. It replaces the `bootstrap_admin_key` that older versions read from `config.json`; `config.json` is no longer read, and its `keys` list no longer seeds the key store. Keys an earlier version already created keep working.
 

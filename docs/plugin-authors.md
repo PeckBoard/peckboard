@@ -123,11 +123,15 @@ Exports of `peckboard-plugin-sdk`:
 | `Verdict.allow(payload?)`, `.cancel(reason, data?)`, `.skip()` | Hook answers (see [Hooks](#hooks)).                                                                                                                   |
 | `setHostFunctionsForTesting(table)`                            | Installs fake host functions for unit tests outside a component. Keys with or without `peckboard_`; each takes and returns a string, throws on error. |
 
-Host function names are the contract functions in snake case (`store_put`, `list_cards`, `read_path`, …). Calling one whose capability the manifest does not request throws `host function '<name>' is not available: the manifest does not request its capability`.
+Host function names are the contract functions in snake case (`store_put`, `list_cards`, `read_path`, …). Calling one the component does not import throws `host function '<name>' is not imported by this component: the manifest does not request its capability (or marks it hooks_only), or the plugin's code does not name it; …`.
 
 `handle` may return a string (passed through) or any other value (serialized as JSON; `undefined` becomes `null`). A thrown error fails the call with its message. **Exports and host calls are synchronous**: an export that returns a `Promise` fails with `returned a Promise; plugin exports must be synchronous`, so drop `async` / `await`.
 
-`peck-plugin-build` options: `--entry` (default `src/index.ts`), `--manifest` (default `manifest.json`), `--out` / `-o` (default `dist/<id>.wasm`), `--peck-plugin <path>` (else `$PECK_PLUGIN`, else `peck-plugin` on `PATH`), `--backend quickjs|starlingmonkey`, and `--keep` (keep the `.peck-build/` work directory; add that directory to `.gitignore`). The build runs `peck-plugin wit` to narrow the contract to the manifest's capabilities, generates an entry that registers exactly those imports for `hostCall`, runs `jco componentize`, then `peck-plugin pack`. Because jco imports every function of the world it builds against, **a TypeScript component imports every function of each requested interface**, used or not; `peck-plugin inspect` lists them.
+`peck-plugin-build` options: `--entry` (default `src/index.ts`), `--manifest` (default `manifest.json`), `--out` / `-o` (default `dist/<id>.wasm`), `--peck-plugin <path>` (else `$PECK_PLUGIN`, else `peck-plugin` on `PATH`), `--backend quickjs|starlingmonkey`, `--keep` (keep the `.peck-build/` work directory; add that directory to `.gitignore`) and `--list-imports` (print the host functions the build would import, then stop).
+
+**A TypeScript component imports only the host functions your code names.** The build bundles your entry once with Rolldown and imports a function when the bundle contains its name as a string literal (or a template literal without expressions): `"store_put"` or `"peckboard_store_put"`. SDK helpers count by the name they carry (`getSetting` imports `get_plugin_setting`, `httpRequest` imports `http_request`), and QuickJS builds always import `log` (the SDK's `console`). A name built at run time is invisible to that scan: list it in `package.json` under `"peckPlugin": { "imports": ["store_put"] }` (legacy names or `interface#function`). A named function whose capability the manifest does not request, or marks `hooks_only`, stops the build: `src code references host function 'create_card' (capability 'cards'), which the manifest does not request`. The build prints the result (`peck-plugin-build: imported host functions: get_plugin_setting, http_request, log`).
+
+The build runs `peck-plugin imports` to learn which functions the manifest allows, `peck-plugin wit --functions <names>` to narrow the contract to exactly those, generates an entry that registers them for `hostCall`, runs `jco componentize`, then `peck-plugin pack`. It needs a `peck-plugin` from the same SDK tag: an older one without the `imports` subcommand fails with "update peck-plugin to the SDK's tag".
 
 If you depend on a local SDK checkout through `file:`, add `install-links=false` to `.npmrc`; npm otherwise copies the package and keeps using a stale copy. `peck-plugin check --repo` refuses such a dependency, so it never reaches a release build.
 
@@ -228,27 +232,28 @@ peck-plugin pack target/wasm32-wasip2/release/<crate_name>.wasm manifest.json -o
 
 `manifest.json` sits at the root of the plugin repository. Unknown fields are refused, and `peck-plugin pack` reports every broken rule at once. The machine-readable schema is [`manifest/manifest.schema.json`](https://github.com/PeckBoard/peckboard/blob/main/peckboard-plugin-sdk/manifest/manifest.schema.json).
 
-| Field           | Default  | Rule                                                                                                                          |
-| --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `id`            | required | 1-64 lowercase letters, digits or `-`; not starting or ending with `-`.                                                       |
-| `name`          | required | Display name, not empty.                                                                                                      |
-| `version`       | required | Semantic version `1.2.3`, optionally with a pre-release (`1.2.3-rc.1`).                                                       |
-| `description`   | `""`     | One line.                                                                                                                     |
-| `capabilities`  | `[]`     | Capability ids (see [Capabilities](#capabilities)).                                                                           |
-| `hooks`         | `[]`     | Hook names (see [Hooks](#hooks)), no duplicates; each needs the capabilities its payload exposes.                             |
-| `settings`      | `[]`     | Settings shown in the Settings form; needs `settings`.                                                                        |
-| `secrets`       | `[]`     | Ids of secret settings the plugin reads; needs `secrets`, and `secrets` needs at least one entry.                             |
-| `network`       | empty    | `{hosts, origin_settings, loopback, lan}`; required by, and only allowed with, `http`.                                        |
-| `exec`          | empty    | `{programs, env}`; `programs` required by, and only allowed with, `exec`; `env` needs `exec` or `exec.any`.                   |
-| `paths`         | `[]`     | `[{prefix, mode}]`; required by, and only allowed with, `paths`.                                                              |
-| `ssh`           | empty    | `{hosts}`; required by, and only allowed with, `ssh`.                                                                         |
-| `mcp_tools`     | `[]`     | `[{name, description, input_schema}]`; needs hook `mcp.tool.invoke`.                                                          |
-| `routes`        | empty    | `{public, authed}`, each `[{method, path}]`; `public` needs hook `http.request.before`, `authed` needs `http.request.authed`. |
-| `ui`            | empty    | `{items, connect, popups}`.                                                                                                   |
-| `schedules`     | `[]`     | `[{name, every_secs}]`, unique names, `every_secs` at least 5; needs hook `schedule.fire`, and that hook needs a schedule.    |
-| `concurrency`   | `1`      | Instance pool size, 1-16.                                                                                                     |
-| `memory_mib`    | `128`    | Memory budget per instance across all its memories, 16-512 MiB.                                                               |
-| `deadline_secs` | `15`     | Per-call deadline, 1-610 seconds.                                                                                             |
+| Field           | Default  | Rule                                                                                                                                                                                                    |
+| --------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`            | required | 1-64 lowercase letters, digits or `-`; not starting or ending with `-`.                                                                                                                                 |
+| `name`          | required | Display name, not empty.                                                                                                                                                                                |
+| `version`       | required | Semantic version `1.2.3`, optionally with a pre-release (`1.2.3-rc.1`).                                                                                                                                 |
+| `description`   | `""`     | One line.                                                                                                                                                                                               |
+| `capabilities`  | `[]`     | Capability ids (see [Capabilities](#capabilities)).                                                                                                                                                     |
+| `hooks_only`    | `[]`     | Capabilities requested only so hooks receive their payloads; each must be in `capabilities` and needed by a subscribed hook. See [Capabilities Used Only for Hooks](#capabilities-used-only-for-hooks). |
+| `hooks`         | `[]`     | Hook names (see [Hooks](#hooks)), no duplicates; each needs the capabilities its payload exposes.                                                                                                       |
+| `settings`      | `[]`     | Settings shown in the Settings form; needs `settings`.                                                                                                                                                  |
+| `secrets`       | `[]`     | Ids of secret settings the plugin reads; needs `secrets`, and `secrets` needs at least one entry.                                                                                                       |
+| `network`       | empty    | `{hosts, origin_settings, origin_list_settings, loopback, lan}`; required by, and only allowed with, `http`.                                                                                            |
+| `exec`          | empty    | `{programs, env}`; `programs` required by, and only allowed with, `exec`; `env` needs `exec` or `exec.any`.                                                                                             |
+| `paths`         | `[]`     | `[{prefix, mode}]`; required by, and only allowed with, `paths`.                                                                                                                                        |
+| `ssh`           | empty    | `{hosts}`; required by, and only allowed with, `ssh`.                                                                                                                                                   |
+| `mcp_tools`     | `[]`     | `[{name, description, input_schema}]`; needs hook `mcp.tool.invoke`.                                                                                                                                    |
+| `routes`        | empty    | `{public, authed}`, each `[{method, path}]`; `public` needs hook `http.request.before`, `authed` needs `http.request.authed`.                                                                           |
+| `ui`            | empty    | `{items, connect, popups}`.                                                                                                                                                                             |
+| `schedules`     | `[]`     | `[{name, every_secs}]`, unique names, `every_secs` at least 5; needs hook `schedule.fire`, and that hook needs a schedule.                                                                              |
+| `concurrency`   | `1`      | Instance pool size, 1-16.                                                                                                                                                                               |
+| `memory_mib`    | `128`    | Memory budget per instance across all its memories, 16-512 MiB.                                                                                                                                         |
+| `deadline_secs` | `15`     | Per-call deadline, 1-610 seconds.                                                                                                                                                                       |
 
 The component manifest has no `stability` field; stability belongs to the [registry entry](#publishing).
 
@@ -324,7 +329,7 @@ The manifest the quick-start plugins go with; `peck-plugin pack` accepts it:
 
 ### Settings
 
-A setting is `{id, label, description, type, placeholder, options, default, secret, plugin_writable, hidden}`; only `id` is required. `type` is `string` (the default), `text`, `number`, `boolean`, `url`, `select` (needs `options`, a list of strings) or `string_list`.
+A setting is `{id, label, description, type, placeholder, options, default, secret, plugin_writable, hidden}`; only `id` is required. `type` is `string` (the default), `text`, `number`, `boolean`, `url`, `select` (needs `options`, a list of strings), `string_list` or `key_value_list` (a list of `{key, value}` pairs).
 
 | Flag              | Meaning                                                                                                                  |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -332,7 +337,7 @@ A setting is `{id, label, description, type, placeholder, options, default, secr
 | `plugin_writable` | The plugin may write it with `set-plugin-setting`. Not allowed on a secret or an origin setting.                         |
 | `hidden`          | Not rendered in the Settings form. Only together with `plugin_writable`, for state the plugin keeps (`last_ping` above). |
 
-The plugin reads any non-secret setting with `get-plugin-setting` (`{key}` → `{value}`, `null` when unset) and writes only `plugin_writable` ones (`{key, value}`; a `null` value deletes). Origin settings (those named in `network.origin_settings`) and secrets are written only by the operator, in Settings or through the admin settings API. **An origin setting cannot be secret**: a URL that must stay secret has to be reached through fixed `network.hosts` instead.
+The plugin reads any non-secret setting with `get-plugin-setting` (`{key}` → `{value}`, `null` when unset) and writes only `plugin_writable` ones (`{key, value}`; a `null` value deletes). Origin settings (those named in `network.origin_settings` or `network.origin_list_settings`) and secrets are written only by the operator, in Settings or through the admin settings API. **An origin setting cannot be secret**: a URL that must stay secret has to be reached through fixed `network.hosts` instead. A `key_value_list` origin setting has its values checked as `http(s)` URLs when the operator saves it; a `string_list` one is not, and the guard ignores entries that are not `http(s)` origins.
 
 ### Routes and UI
 
@@ -364,6 +369,7 @@ A capability unlocks one WIT interface, or part of one, and nothing else. The op
 | `exec.any`             | `exec#exec-any` (any program)                                                                                                                         |                      | `exec.env`                  |
 | `exec-user-env`        | programs also get the user's custom variables                                                                                                         | `exec` or `exec.any` |                             |
 | `exec-home-read`       | programs may read the whole home directory                                                                                                            | `exec` or `exec.any` |                             |
+| `exec-real-home`       | programs get the real home directory as `HOME`; reads stay limited to granted paths                                                                   | `exec` or `exec.any` |                             |
 | `exec-network`         | programs may open network connections                                                                                                                 | `exec` or `exec.any` |                             |
 | `files-read`           | `files#list-project-files`, `read-file`, `read-file-base64` (the caller's folder)                                                                     |                      |                             |
 | `files-write`          | `files#write-file` (the caller's folder)                                                                                                              |                      |                             |
@@ -383,17 +389,32 @@ A capability unlocks one WIT interface, or part of one, and nothing else. The op
 
 Two imports need no capability: `scope#caller-scope` (who the call acts for) and `log#log` (input `{level, message}`). `scope` and `log` are interfaces, not capabilities.
 
+### Capabilities Used Only for Hooks
+
+Some hooks need a capability only because their payload exposes its data: `card.step.after` needs `cards`, `session.agent.ended` needs `sessions-read`. A plugin that only listens should list such a capability in `hooks_only` too:
+
+```json
+{
+  "capabilities": ["store", "cards"],
+  "hooks_only": ["cards"],
+  "hooks": ["card.step.after"]
+}
+```
+
+The operator still grants `cards` (the consent screen adds "(only to receive event details; it cannot use them)"), and the hook is delivered, but the plugin can call none of the capability's functions: `pack`, `check` and install refuse a component that imports one (`import '…#create-card' belongs to capability 'cards', which the manifest marks hooks_only (hook payloads only, no host functions)`), and the guard refuses such a call. Each entry must be in `capabilities` and needed by a subscribed hook (`hooks_only capability 'cards' is not needed by any subscribed hook`). `peck-plugin wit` leaves those functions out, and `peck-plugin inspect` prints `hooks_only: cards`.
+
 <details markdown="1">
 <summary>Parameters: network, programs, paths, SSH</summary>
 
 **`network`** (capability `http`):
 
-| Key               | Meaning                                                                                                                                                                                 |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hosts`           | Host patterns: `api.example.com`, `*.example.com` (any subdomain, not the apex), an IP literal (`10.0.0.5`, `[fd00::1]`), each with an optional `:port`; `*` means any host. Lowercase. |
-| `origin_settings` | Ids of settings whose value is a URL; that URL's origin (scheme, host, port) is allowed. Read again on every request, so an operator change applies at once.                            |
-| `loopback`        | Allow loopback addresses (`127.0.0.0/8`, `::1`).                                                                                                                                        |
-| `lan`             | Allow private, link-local, unique-local and shared (CGNAT) addresses.                                                                                                                   |
+| Key                    | Meaning                                                                                                                                                                                                                                                                                                                                                                 |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hosts`                | Host patterns: `api.example.com`, `*.example.com` (any subdomain, not the apex), an IP literal (`10.0.0.5`, `[fd00::1]`), each with an optional `:port`; `*` means any host. Lowercase.                                                                                                                                                                                 |
+| `origin_settings`      | Ids of settings whose value is a URL; that URL's origin (scheme, host, port) is allowed. Read again on every request, so an operator change applies at once.                                                                                                                                                                                                            |
+| `origin_list_settings` | Ids of settings whose value is a list of URLs the operator types (for example printer addresses): a `string_list` (each entry a URL) or a `key_value_list` (each value a URL). Each entry's origin is allowed, with the same rules as `origin_settings`. Such a setting cannot be secret, `plugin_writable`, or also in `origin_settings`. Satisfies `http` on its own. |
+| `loopback`             | Allow loopback addresses (`127.0.0.0/8`, `::1`).                                                                                                                                                                                                                                                                                                                        |
+| `lan`                  | Allow private, link-local, unique-local and shared (CGNAT) addresses.                                                                                                                                                                                                                                                                                                   |
 
 Host patterns are checked first, then **every** address the name resolves to: public addresses always pass, loopback only with `loopback`, private ones only with `lan`. Unspecified, multicast, broadcast, documentation, benchmarking, reserved and cloud-metadata addresses never pass. IPv6 forms that embed an IPv4 address (mapped, NAT64, 6to4) are judged by that address. `lan` and `loopback` therefore open only the hosts and origins you also list.
 
@@ -444,7 +465,7 @@ An HTTP response payload is `{status, headers, body}`: `status` defaults to 200,
 
 Everything not both requested and granted is denied. A denied host call returns an error that starts with `denied:` (the SDKs raise it as `HostError` / `Err`), and every denial — plus allowed HTTP requests, programs, SSH and path calls, and session control — is written to the plugin's audit log, which the operator sees in Settings. A host-call input above 4 MiB or a result above 16 MiB is refused.
 
-At install, PeckBoard checks the component the same way `peck-plugin check` does and refuses it when it imports a function whose capability the manifest does not request, imports anything outside the contract and the linked WASI interfaces, subscribes to a hook without the capability its payload needs, or lacks an export. There are no sockets: `wasi:sockets` and `wasi:http` are never linked. WASI clocks, random and stdout / stderr (to the log) work; environment, stdin and the filesystem are empty.
+At install, PeckBoard checks the component the same way `peck-plugin check` does and refuses it when it imports a function whose capability the manifest does not request or marks `hooks_only`, imports anything outside the contract and the linked WASI interfaces, subscribes to a hook without the capability its payload needs, or lacks an export. There are no sockets: `wasi:sockets` and `wasi:http` are never linked. WASI clocks, random and stdout / stderr (to the log) work; environment, stdin and the filesystem are empty.
 
 ### HTTP
 
@@ -452,10 +473,16 @@ At install, PeckBoard checks the component the same way `peck-plugin check` does
 
 ### Programs
 
-`exec` / `exec-any` input `{command, args?, timeout_secs?, env?}` (`timeout_secs` defaults to 120, at most 600); reply `{exit_code, stdout, stderr, stdout_truncated, stderr_truncated, timed_out, sandbox, not_enforced?}`, each stream cut at 1 MiB, secret values masked. A program runs in the plugin exec profile:
+`exec` / `exec-any` input `{command, args?, timeout_secs?, env?, cwd?, files?}` (`timeout_secs` defaults to 120, at most 600); reply `{exit_code, stdout, stderr, stdout_truncated, stderr_truncated, timed_out, sandbox, not_enforced?, not_granted?}`, each stream cut at 1 MiB, secret values masked. `not_granted` lists the program capabilities the manifest requests but the operator left out (`not granted: exec-network (programs cannot open network connections)`), so a failure inside the program can be traced to them.
+
+- **`cwd`**: the working directory, a path inside a granted `paths` prefix (read or read-write; needs capability `paths`). The guard resolves it like a path call and passes the resolved directory on; outside the grant the call is denied (`working directory: …`). `/`, the home directory and its ancestors are refused even when a path grant covers them.
+- **`files`**: up to 16 small files for this run only, `{"name": "text"}` or `{"name": {"base64": "…"}}`, each at most 64 KiB, names of 1-64 letters, digits, `-`, `_` or `.`, not starting with `.`. They are written to `<temp>/files/<name>` (directory mode 0700, files 0600) and removed with the temp directory. Write `{{file:NAME}}` in `args` to pass a file's path; an unknown name or an unterminated `{{file:` fails the call. Use this for passwords and API keys: they then never appear in the program's command line (`/proc/<pid>/cmdline`) or environment, e.g. `curl -K {{file:cfg}}` with the headers in `cfg`.
+- **Audit**: an allowed run is recorded as `program '<name>', N arguments[, working directory <dir>][, files: a, b]`; argument values and file contents are never recorded.
+
+A program runs in the plugin exec profile:
 
 - **Environment**: cleared to `PATH`, `HOME`, `TMPDIR` / `TMP` / `TEMP`, `TERM=dumb`, the locale, `TZ`, `USER` / `LOGNAME` and `PECKBOARD_PLUGIN_SANDBOX`. Names from `exec.env` get **only the values your plugin passes in `env`**, never the server's; loader, interpreter, proxy and base names (`LD_*`, `PYTHON*`, `NODE_*`, `GIT_*`, `HTTP_PROXY`, `PATH`, …) are refused. The user's custom variables are added only with `exec-user-env`.
-- **Files**: a private temp directory per run, removed afterwards; `HOME` is that directory unless `exec-home-read` is granted. Writes go only to the temp directory, the caller's folder and granted write paths. Reads go to system directories, the program itself, the caller's folder and granted paths; the whole home directory only with `exec-home-read`, and even then not `~/.ssh` unless a path grant names it. The working directory is the caller's folder, or the temp directory when there is none.
+- **Files**: a private temp directory per run, removed afterwards; `HOME` is that directory unless `exec-home-read` or `exec-real-home` is granted (then the real home directory). Writes go only to the temp directory, the caller's folder and granted write paths. Reads go to system directories, the program itself, the caller's folder and granted paths; the whole home directory only with `exec-home-read`, and even then not `~/.ssh` unless a path grant names it. `exec-real-home` changes only `HOME`, not what programs can read: grant it with `paths` reads of the directories under the home your programs need (for example `~/.local/share/orca-slicer`) instead of asking for `exec-home-read`. The working directory is `cwd`, else the caller's folder, else the temp directory.
 - **Refused outright**: running when the caller's folder (or a write grant) is `/`, the home directory or an ancestor of it; `setsid` / `setpgid` (so Python's `start_new_session=True` and shell job control fail with `EPERM`); `ioctl` on devices; network sockets without `exec-network`.
 - **Lifetime**: the program's whole process group is killed when it exits, times out, or the plugin call ends.
 
@@ -539,10 +566,13 @@ The host frame accepts only paths under `/api/plugin-ui/<your id>/` and the meth
 peck-plugin pack <COMPONENT> <MANIFEST> -o <OUT>   embed the manifest, then check; writes nothing when a check fails
 peck-plugin check <FILE> [--repo <REPO>]           static checks, exit 1 on any problem
 peck-plugin inspect <FILE> [--json]                manifest, imports, exports, size and SHA-256
-peck-plugin wit <MANIFEST> -o <OUT>                the contract narrowed to the manifest (used by the TypeScript build)
+peck-plugin wit <MANIFEST> -o <OUT> [--functions <names>]   the contract narrowed to the manifest (used by the TypeScript build)
+peck-plugin imports <MANIFEST>                     every contract function with its status under the manifest, as JSON
 ```
 
-`check` validates the component, the manifest and its rules, the imports against the requested capabilities, and the three exports. `--repo <dir>` also refuses a local `path` / `file:` SDK dependency in `Cargo.toml`, `.cargo/config.toml` or `package.json`. Neither runs the component.
+`check` validates the component, the manifest and its rules, the imports against the requested capabilities (and `hooks_only`), and the three exports, then prints a second line with the contract functions the component imports (`imports: store#store-put, http#http-request, log#log`, or `imports: none`). `--repo <dir>` also refuses a local `path` / `file:` SDK dependency in `Cargo.toml`, `.cargo/config.toml` or `package.json`. Neither runs the component.
+
+`wit` without `--functions` imports every function of each requested capability except `hooks_only` ones; `--functions` takes comma-separated legacy names (`store_put`, `peckboard_` prefix accepted) or `interface#function` names and refuses unknown, unrequested and hooks-only names. `imports` prints each contract function (`module`, `interface`, `function`, `js`, `legacy`, `capability`) with `status` `allowed`, `not-requested` or `hooks-only`; the TypeScript build reads it.
 
 `peck-plugin pack` with a manifest that breaks rules prints every problem:
 

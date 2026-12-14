@@ -29,42 +29,47 @@ Only admins see the consent screen. It appears by itself, once per page load, fo
 
 The screen lists everything the plugin asks for in plain words, each with a tick box. Ticked is what the plugin gets.
 
-| On the screen                                | Capability             | What it allows                                                                                                              |
-| -------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Keep its own data                            | `store`                | Save and read its own records in PeckBoard                                                                                  |
-| Read its settings                            | `settings`             | Read its own settings; change only those its manifest marks as its own (never a secret or an address it connects to)        |
-| Read secret settings                         | `secrets`              | Read the listed secret settings (API keys, passwords). Needs "Read its settings"                                            |
-| Connect to the internet                      | `http`                 | Send web requests through PeckBoard to the listed places only (below)                                                       |
-| Run programs                                 | `exec`                 | Run the listed programs on this computer, confined as described in [Programs a Plugin Runs](#programs-a-plugin-runs)        |
-| Run any program                              | `exec.any`             | Run any program on this computer, confined the same way                                                                     |
-| Let its programs use the network             | `exec-network`         | Programs it runs may open any network connection. Needs a program permission                                                |
-| Let its programs read your home folder       | `exec-home-read`       | Programs may read your whole home folder (not `~/.ssh` or the PeckBoard and Tailscale settings). Needs a program permission |
-| Give its programs your environment variables | `exec-user-env`        | Programs get the custom variables set in PeckBoard, which can hold keys. Needs a program permission                         |
-| Read project files                           | `files-read`           | Read files in the folder of the session that uses it                                                                        |
-| Change project files                         | `files-write`          | Write files in the folder of the session that uses it                                                                       |
-| Use files outside projects                   | `paths`                | Read, write or list the listed paths, each with a mode                                                                      |
-| Connect over SSH                             | `ssh`                  | Open SSH connections to the listed hosts                                                                                    |
-| Use your SSH keys                            | `ssh-keys`             | Sign in to SSH hosts with keys from the PeckBoard vault; the key itself never reaches the plugin. Needs "Connect over SSH"  |
-| Read sessions                                | `sessions-read`        | Read sessions, their messages and events, **in all folders**                                                                |
-| Create and change sessions                   | `sessions-write`       | Create sessions, change their instructions and send them work                                                               |
-| Control sessions                             | `sessions-control`     | Interrupt, stop, clear, change the model of and message sessions. Its MCP tools are never offered to worker sessions        |
-| Run worker sessions                          | `sessions-orchestrate` | Start and steer worker sessions with nobody watching                                                                        |
-| Ask and answer questions                     | `questions`            | Ask you questions and answer the questions sessions ask                                                                     |
-| Read and change cards                        | `cards`                | List, create and update project cards                                                                                       |
-| See projects and folders                     | `projects`             | List your projects and folders                                                                                              |
-| See the model list                           | `models`               | Read which AI models are available (no credentials)                                                                         |
-| Read browser runs                            | `browser-runs`         | Read the recorded browser test runs                                                                                         |
-| Act as the signed-in user                    | `user-authority`       | On its own pages, act with the rights of whoever is signed in. Its signed-in pages are not served without it                |
+| On the screen                                | Capability             | What it allows                                                                                                                                            |
+| -------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Keep its own data                            | `store`                | Save and read its own records in PeckBoard                                                                                                                |
+| Read its settings                            | `settings`             | Read its own settings; change only those its manifest marks as its own (never a secret or an address it connects to)                                      |
+| Read secret settings                         | `secrets`              | Read the listed secret settings (API keys, passwords). Needs "Read its settings"                                                                          |
+| Connect to the internet                      | `http`                 | Send web requests through PeckBoard to the listed places only (below)                                                                                     |
+| Run programs                                 | `exec`                 | Run the listed programs on this computer, confined as described in [Programs a Plugin Runs](#programs-a-plugin-runs)                                      |
+| Run any program                              | `exec.any`             | Run any program on this computer, confined the same way                                                                                                   |
+| Let its programs use the network             | `exec-network`         | Programs it runs may open any network connection. Needs a program permission                                                                              |
+| Let its programs read your home folder       | `exec-home-read`       | Programs may read your whole home folder (not `~/.ssh` or the PeckBoard and Tailscale settings). Needs a program permission                               |
+| Show its programs your real home folder      | `exec-real-home`       | Programs see your real home folder as `HOME`; in it they still read only the paths granted under "Use files outside projects". Needs a program permission |
+| Give its programs your environment variables | `exec-user-env`        | Programs get the custom variables set in PeckBoard, which can hold keys. Needs a program permission                                                       |
+| Read project files                           | `files-read`           | Read files in the folder of the session that uses it                                                                                                      |
+| Change project files                         | `files-write`          | Write files in the folder of the session that uses it                                                                                                     |
+| Use files outside projects                   | `paths`                | Read, write or list the listed paths, each with a mode                                                                                                    |
+| Connect over SSH                             | `ssh`                  | Open SSH connections to the listed hosts                                                                                                                  |
+| Use your SSH keys                            | `ssh-keys`             | Sign in to SSH hosts with keys from the PeckBoard vault; the key itself never reaches the plugin. Needs "Connect over SSH"                                |
+| Read sessions                                | `sessions-read`        | Read sessions, their messages and events, **in all folders**                                                                                              |
+| Create and change sessions                   | `sessions-write`       | Create sessions, change their instructions and send them work                                                                                             |
+| Control sessions                             | `sessions-control`     | Interrupt, stop, clear, change the model of and message sessions. Its MCP tools are never offered to worker sessions                                      |
+| Run worker sessions                          | `sessions-orchestrate` | Start and steer worker sessions with nobody watching                                                                                                      |
+| Ask and answer questions                     | `questions`            | Ask you questions and answer the questions sessions ask                                                                                                   |
+| Read and change cards                        | `cards`                | List, create and update project cards                                                                                                                     |
+| See projects and folders                     | `projects`             | List your projects and folders                                                                                                                            |
+| See the model list                           | `models`               | Read which AI models are available (no credentials)                                                                                                       |
+| Read browser runs                            | `browser-runs`         | Read the recorded browser test runs                                                                                                                       |
+| Act as the signed-in user                    | `user-authority`       | On its own pages, act with the rights of whoever is signed in. Its signed-in pages are not served without it                                              |
 
-Parameters appear as tick boxes under their permission: each internet host (`*` reads "any host", `*.example.com` "any host under example.com"), "the address in its setting `base_url`" (the plugin may reach only the address you type into that setting), "this computer" (loopback) and "your local network" (LAN), each program, each path (with a choice of read and write, read only, or write only), each SSH host, each secret setting.
+Parameters appear as tick boxes under their permission: each internet host (`*` reads "any host", `*.example.com` "any host under example.com"), "the address in its setting `base_url`" (the plugin may reach only the address you type into that setting), "the addresses listed in its setting `printer_addresses`" (a list setting the manifest names under `origin_list_settings`: the plugin may reach only the addresses you list there, one per entry), "this computer" (loopback) and "your local network" (LAN), each program, each path (with a choice of read and write, read only, or write only), each SSH host, each secret setting.
 
 Under **What It Adds** the screen also shows what the plugin brings rather than what it may do: its agent tools, public routes ("anyone who can reach this server, without signing in"), signed-in routes, pages (and whether they may open pop-up windows), other sites its pages may contact, schedules ("`sync` every 5 min"), the events it listens to, how many calls it may run at once (a **Calls at once** menu you can lower), and its memory and time limits.
 
-TypeScript plugins can technically reach every function of a permission they hold, so read each line as "can", not "does".
+A permission followed by "(only to receive event details; it cannot use them)" is one the plugin's manifest marks `hooks_only`: it is asked for only so the plugin's event hooks receive their details (for example a card that changed step), and the plugin cannot call any of its functions. PeckBoard refuses to install a plugin built to call one, and refuses such a call at run time. Read every other line as "can", not "does".
 
 ### Narrowing a Grant
 
 Untick anything you do not want to give: a whole permission, a host, a program, a path, an SSH host or a secret, or lower the mode of a path. The screen notes that the selection is narrower than the request. The plugin runs with what you ticked; a call that needs something else fails, and the refusal appears in its audit log. A permission that only refines another one (for example "Use your SSH keys") is greyed out while its parent is unticked. If the server refuses a selection, the error shows in the dialog and nothing changes.
+
+Six requests amount to broad access, so the screen opens with them **unticked**, each with a one-line warning: internet host `*` (any host), "Run any program" (`exec.any`), "Let its programs read your home folder" (`exec-home-read`), "Let its programs use the network" (`exec-network`), SSH host `*`, and, where it appears, "Allow unsandboxed". Tick one only if the plugin needs it; everything else starts ticked. On an update, a broad item stays ticked only if the grant in force already held it, and **Change access…** starts from the grant in force.
+
+A plugin running with less than it asked for shows **Running with reduced permissions** on its row in Settings → Plugins (hover it for what was left out) and in its details, which list the missing items under **Asked for but Not Granted**. A refusal caused by an unticked `*` says so: "not granted: network host '\*' (any host), which the plugin requested" (or "SSH host '\*'"), and a program's reply names the program permissions you left out (for example "not granted: exec-network (programs cannot open network connections)").
 
 To change a grant later, open Settings → Plugins → the plugin → **Change access…**. **Deny** (or **Revoke**) switches the plugin off; it stays installed.
 
@@ -78,7 +83,7 @@ When an installed plugin updates (from the registry, the `upgrade_plugin` tool, 
 
 ## The Audit Log
 
-Every refused call of a plugin, and every network, program, SSH, file-path and session-control call it was allowed to make, is recorded. Open Settings → Plugins → the plugin → **Audit log**: newest first, 50 per page (**Load older** for more), filtered by **Everything**, **Refused only** or **Allowed only**. Each row shows Refused or Allowed, the permission in plain words, the time, what was asked (for example the host or program), and the plugin function and event it came from. Changes an admin makes to a plugin's address settings or secret settings are recorded too (secret values are not).
+Every refused call of a plugin, and every network, program, SSH, file-path and session-control call it was allowed to make, is recorded. Open Settings → Plugins → the plugin → **Audit log**: newest first, 50 per page (**Load older** for more), filtered by **Everything**, **Refused only** or **Allowed only**. Each row shows Refused or Allowed, the permission in plain words, the time, what was asked (for example the host or program), and the plugin function and event it came from. A program row names the program, the number of arguments, the working directory the plugin chose and the names of the files it handed the program (`program 'git', 7 arguments, working directory /home/me/repo`), never the argument values or file contents, which may hold passwords. Changes an admin makes to a plugin's address settings or secret settings are recorded too (secret values are not).
 
 Entries are deleted after 30 days by default: Settings → Retention → **Plugin audit log — max age (days)** (0 keeps them forever).
 
@@ -87,13 +92,16 @@ Entries are deleted after 30 days by default: Settings → Retention → **Plugi
 A plugin itself runs inside WebAssembly and cannot touch files, the network or programs except through PeckBoard. A program it is allowed to start (`exec`, `exec.any`) is a real process, so PeckBoard confines it with the operating system's sandbox. On Linux, a plugin's program:
 
 - reads only system locations (`/usr`, `/etc`, `/opt`, …), its own executable, the folder of the session that used the plugin, and granted paths; your home folder only with "read your home folder", and even then not `~/.ssh` or the PeckBoard and Tailscale settings;
+- gets a private temporary folder as its home folder (`HOME`), unless you allowed "read your home folder" or "Show its programs your real home folder"; the latter shows the real path, so programs that look under `$HOME` find their files, but reads stay limited to the granted paths;
 - writes only to a private temporary directory (deleted after the call), the session's folder and granted write paths; never to PeckBoard's data directory;
 - gets a clean environment: no values from PeckBoard's own environment, only what the plugin passes explicitly (names that change how programs load or connect, such as `LD_*`, `PATH`, proxies, `GIT_*`, `SSH_*`, are refused) and your custom variables only with "your environment variables";
 - has no network unless you allowed "Let its programs use the network";
 - cannot detach from the call: everything it starts is stopped when the call ends or runs out of time;
 - cannot use device controls (`ioctl`) on devices it opens.
 
-A plugin cannot run programs for a session whose folder is your home directory or `/` (or when a granted write path is one of those), because shell start-up files would become writable.
+A program starts in the folder of the session that used the plugin. A plugin may start it in another folder only inside a path you granted, and never in your home directory, `/` or a folder above your home directory. A plugin cannot run programs for a session whose folder is your home directory or `/` (or when a granted write path is one of those), because shell start-up files would become writable.
+
+A plugin can hand a program small files that exist only for that run (in the private temporary folder, readable only by PeckBoard's user, deleted afterwards), so a password can reach a program without appearing on its command line.
 
 The consent screen's **Its Programs on This System** section shows, for a plugin that asks to run programs, the sandbox in use, the platform, and two lists:
 
@@ -118,7 +126,7 @@ Where no sandbox exists, the consent screen shows one more tick box: **Allow uns
 
 ## Plugin Settings
 
-Plugins that need configuration declare settings; PeckBoard renders a form for them on Settings → Plugins — click the plugin's row — and stores values per plugin. Secret settings (API keys, passwords) show as password fields and are never shown again. Settings that hold an address the plugin connects to, and secret settings, can be changed only here, by an admin: the plugin cannot change them itself, so it cannot point itself at another server. A new address takes effect with the plugin's next request.
+Plugins that need configuration declare settings; PeckBoard renders a form for them on Settings → Plugins — click the plugin's row — and stores values per plugin. Secret settings (API keys, passwords) show as password fields and are never shown again. Settings that hold an address the plugin connects to (or a list of such addresses, such as Print Farm's **Printer addresses**), and secret settings, can be changed only here, by an admin: the plugin cannot change them itself, so it cannot point itself at another server. A new address takes effect with the plugin's next request.
 
 Registries are static JSON files. This release reads `registry-v2.json` (`schema_version` 2): the default `PeckBoard/plugins` repository points there, an `owner/repo` entered on the Repositories tab resolves to `https://raw.githubusercontent.com/<owner>/<repo>/main/registry-v2.json`, and the `PECKBOARD_PLUGIN_REGISTRY_URL` environment variable must name a v2 file too. A repository that only serves the old `registry.json` is listed as "Old format" and offers nothing to install.
 
