@@ -1,6 +1,6 @@
 [
   {
-    "version": "0.2.4",
+    "version": "0.2.5",
     "date": "2026-12-14",
     "highlights": [
       "Plugin pages such as Storyboards no longer get stuck on \"Peckboard did not answer; retrying…\" when AI providers are slow to report their models: the page opens right away and its model list fills in a moment later."
