@@ -1,14 +1,22 @@
 //! Audit records written by the capability guard.
 //!
-//! The guard records every denial and every allowed network, program, SSH,
-//! path and session-control call. [`AuditSink::record`] is called on the
-//! plugin call's path, so a sink must only enqueue (the server batches the
-//! writes to `plugin_audit` off the call path).
+//! The guard records every denial (collapsed and rate-limited per plugin,
+//! see `Guard`) and every allowed network, program, SSH, path and
+//! session-control call. [`AuditSink::record`] is called on the plugin
+//! call's path, so a sink must only enqueue (the server batches the writes
+//! to `plugin_audit` off the call path). An allowed operation is recorded
+//! through [`AuditSink::try_record_required`] **before** it runs; when the
+//! record cannot be queued the guard refuses the call (fail closed).
+//!
+//! Audit detail never holds request contents: [`audit_url`] keeps only
+//! `scheme://host:port/path` of a URL, and [`input_summary`] only a target
+//! id and the input's length.
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use url::Url;
 
 /// Whether the guard let a call through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -52,8 +60,53 @@ impl AuditEvent {
 
 /// Receives audit records. Must not block.
 pub trait AuditSink: Send + Sync + 'static {
-    /// Record one event.
+    /// Record one event (best effort: a full queue may drop it).
     fn record(&self, event: AuditEvent);
+
+    /// Queue a record that must exist before the operation it describes
+    /// runs (an allowed program run, SSH operation, HTTP request, path or
+    /// session-control call). Returns the event when it cannot be queued
+    /// right now; the guard waits briefly, retries, and then refuses the
+    /// call. Never blocks. The default queues through [`Self::record`].
+    fn try_record_required(&self, event: AuditEvent) -> Result<(), Box<AuditEvent>> {
+        self.record(event);
+        Ok(())
+    }
+}
+
+/// The audit form of a request URL: `scheme://host:port/path`. User
+/// information, query string and fragment (API keys, tokens, signed-URL
+/// signatures) are never recorded.
+pub fn audit_url(url: &Url) -> String {
+    let host = match url.host() {
+        Some(url::Host::Ipv6(ip)) => format!("[{ip}]"),
+        Some(h) => h.to_string(),
+        None => String::new(),
+    };
+    let port = url
+        .port_or_known_default()
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    format!("{}://{host}{port}{}", url.scheme(), url.path())
+}
+
+/// The audit form of a host-call input: the target id (`session_id`) when
+/// there is one, and the input's length. The input's text (a message, a
+/// prompt) is never recorded.
+pub fn input_summary(input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
+    let target = v
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    match target {
+        Some(id) => format!("session {id}, input of {} bytes", input.len()),
+        None => format!("input of {} bytes", input.len()),
+    }
 }
 
 /// Keeps every event in memory (tests, the `load` example).
@@ -79,10 +132,23 @@ impl MemoryAudit {
             .collect()
     }
 }
-
 impl AuditSink for MemoryAudit {
     fn record(&self, event: AuditEvent) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
+}
+
+/// A sink whose queue is full: required records are refused (tests of the
+/// fail-closed path). Best-effort records are kept like [`MemoryAudit`].
+#[derive(Debug, Default)]
+pub struct FullAudit(pub MemoryAudit);
+
+impl AuditSink for FullAudit {
+    fn record(&self, event: AuditEvent) {
+        self.0.record(event);
+    }
+    fn try_record_required(&self, event: AuditEvent) -> Result<(), Box<AuditEvent>> {
+        Err(Box::new(event))
     }
 }
 
@@ -102,5 +168,26 @@ impl AuditSink for LogAudit {
                 plugin = %e.plugin_id, import = %e.import, detail = %e.detail, "denied"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_forms_hold_no_secrets() {
+        let u =
+            Url::parse("https://u:p@api.example.com/v1/x?key=SECRET&access_token=T#frag").unwrap();
+        assert_eq!(audit_url(&u), "https://api.example.com:443/v1/x");
+        let u = Url::parse("http://[::1]:8080/a?b").unwrap();
+        assert_eq!(audit_url(&u), "http://[::1]:8080/a");
+        let input = r#"{"session_id":"abc-1","text":"my password is hunter2"}"#;
+        let s = input_summary(input);
+        assert_eq!(s, format!("session abc-1, input of {} bytes", input.len()));
+        assert!(!s.contains("hunter2"));
+        let s = input_summary(r#"{"session_id":"a b\"; x","text":"t"}"#);
+        assert!(s.starts_with("input of"), "{s}");
+        assert_eq!(input_summary("not json"), "input of 8 bytes");
     }
 }

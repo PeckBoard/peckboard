@@ -7,6 +7,7 @@
 //! use this crate.
 
 mod capability;
+pub mod exports;
 pub mod grant;
 pub mod hooks;
 pub mod imports;
@@ -15,10 +16,11 @@ pub mod pattern;
 pub mod section;
 
 pub use capability::{Capability, UnknownCapability};
-pub use grant::{Grant, GrantError};
+pub use exports::{ExportSig, REQUIRED_EXPORTS, check_exports};
+pub use grant::{Grant, GrantError, HookDelivery};
 pub use imports::{
-    EffectiveImport, Import, ImportKind, ImportViolation, LINKABLE_WASI, check_effective_imports,
-    classify_import, contract_functions, linkable_import_names,
+    EffectiveImport, Import, ImportKind, ImportViolation, LINKABLE_WASI, NOT_AN_INSTANCE,
+    check_effective_imports, classify_import, contract_functions, linkable_import_names,
 };
 pub use manifest::{Manifest, ManifestError, PathMode, PathRequest};
 pub use pattern::{HostPattern, Origin};

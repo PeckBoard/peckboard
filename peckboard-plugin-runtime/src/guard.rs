@@ -1,18 +1,67 @@
 //! The capability guard: every import a plugin calls passes through
 //! [`Guard::call`], which checks the grant, records the audit line and only
 //! then calls the [`HostApi`].
+//!
+//! Denials are collapsed and rate-limited per plugin load: within
+//! [`DENIAL_WINDOW`] the first denial of each import and reason is recorded,
+//! repeats are counted, at most [`DENIALS_PER_WINDOW`] distinct denials are
+//! recorded, and when the window ends one record per repeated denial (with
+//! its count) and one record of the suppressed rest are written. Allowed
+//! operations are recorded before they run, and refused when the record
+//! cannot be queued within [`REQUIRED_AUDIT_WAIT`].
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use peckboard_plugin_manifest::{Capability, Grant, HostPattern, Import, Manifest};
 use serde_json::Value;
 
-use crate::audit::{AuditEvent, AuditSink, Outcome};
+use crate::audit::{AuditEvent, AuditSink, Outcome, audit_url, input_summary};
 use crate::broker::HttpBroker;
 use crate::cancel::CancelToken;
 use crate::host_api::{CallInfo, HostApi, HostCx, HostResult, dispatch};
 use crate::network::{NetPolicy, Resolver};
 use crate::paths::{self, Access, PathGrant};
+
+/// Window over which denials are collapsed and counted.
+pub const DENIAL_WINDOW: Duration = Duration::from_secs(1);
+/// Distinct denials recorded per plugin load and window; the rest are
+/// counted in one "suppressed" record.
+pub const DENIALS_PER_WINDOW: usize = 20;
+/// How long an allowed operation waits for its audit record to be queued
+/// before the call is refused.
+pub const REQUIRED_AUDIT_WAIT: Duration = Duration::from_secs(2);
+/// The `import` of the audit record of a hook not delivered for a missing
+/// grant.
+pub const HOOK_DELIVERY_IMPORT: &str = "hook-delivery";
+
+/// Per-load denial collapsing and rate limiting.
+#[derive(Debug)]
+struct DenialLimiter {
+    window_start: Instant,
+    /// Recorded in this window: (import, capability, reason) → repeats since.
+    seen: HashMap<(Import, String), u64>,
+    /// Denials beyond [`DENIALS_PER_WINDOW`] in this window.
+    suppressed: u64,
+}
+
+impl DenialLimiter {
+    fn new() -> Self {
+        DenialLimiter {
+            window_start: Instant::now(),
+            seen: HashMap::new(),
+            suppressed: 0,
+        }
+    }
+}
+
+/// What the limiter decided for one denial.
+enum DenialAction {
+    Record,
+    Counted,
+}
 
 /// Size limits on data crossing the host-call boundary.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +92,10 @@ pub struct Guard {
     broker: Arc<HttpBroker>,
     ssh_hosts: Vec<HostPattern>,
     paths: Vec<PathGrant>,
+    /// Directories no path or working directory may reach (resolved).
+    protected: Vec<PathBuf>,
     limits: GuardLimits,
+    denials: Mutex<DenialLimiter>,
 }
 
 impl std::fmt::Debug for Guard {
@@ -62,6 +114,7 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// Cap an audit detail at 200 bytes (on a character boundary).
 fn summary(input: &str) -> String {
     const MAX: usize = 200;
     if input.len() <= MAX {
@@ -74,7 +127,6 @@ fn summary(input: &str) -> String {
         format!("{}…", &input[..end])
     }
 }
-
 /// Names of the in-memory files an exec request carries (`files` object:
 /// name → content), sorted. Contents are never looked at here.
 fn exec_file_names(v: &Value) -> Vec<String> {
@@ -120,9 +172,9 @@ fn exec_detail(v: &Value, folder: Option<&str>, network: Option<bool>) -> String
 fn requests_any_host(patterns: &[String]) -> bool {
     patterns.iter().any(|h| h.trim() == "*")
 }
-
 impl Guard {
-    /// Build a guard for one loaded plugin.
+    /// Build a guard for one loaded plugin. `protected` lists directories
+    /// no granted path or program working directory may reach.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         plugin_id: Arc<str>,
@@ -133,6 +185,7 @@ impl Guard {
         resolver: Arc<dyn Resolver>,
         broker: Arc<HttpBroker>,
         limits: GuardLimits,
+        protected: &[PathBuf],
     ) -> Guard {
         let ssh_hosts = grant
             .ssh_hosts
@@ -140,6 +193,7 @@ impl Guard {
             .filter_map(|h| HostPattern::parse(h).ok())
             .collect();
         let paths = paths::resolve_grants(&grant.paths);
+        let protected = paths::resolve_protected(protected);
         Guard {
             plugin_id,
             manifest,
@@ -150,7 +204,9 @@ impl Guard {
             broker,
             ssh_hosts,
             paths,
+            protected,
             limits,
+            denials: Mutex::new(DenialLimiter::new()),
         }
     }
 
@@ -159,8 +215,14 @@ impl Guard {
         &self.broker
     }
 
-    fn record(&self, call: &CallInfo, import: Import, outcome: Outcome, detail: String) {
-        self.audit.record(AuditEvent {
+    fn event(
+        &self,
+        call: &CallInfo,
+        import: Import,
+        outcome: Outcome,
+        detail: String,
+    ) -> AuditEvent {
+        AuditEvent {
             plugin_id: self.plugin_id.to_string(),
             call_id: call.call_id,
             hook: call.hook.clone(),
@@ -169,12 +231,162 @@ impl Guard {
             outcome,
             detail,
             at_ms: AuditEvent::now_ms(),
-        });
+        }
+    }
+
+    /// Record an allowed operation before it runs. Waits up to
+    /// [`REQUIRED_AUDIT_WAIT`] for queue space; when the record still
+    /// cannot be queued (or the call ends meanwhile) the operation is
+    /// refused: nothing runs unaudited.
+    async fn record_required(
+        &self,
+        call: &CallInfo,
+        cancel: &CancelToken,
+        import: Import,
+        detail: String,
+    ) -> Result<(), String> {
+        let mut event = self.event(call, import, Outcome::Allowed, detail);
+        let until = Instant::now() + REQUIRED_AUDIT_WAIT;
+        loop {
+            match self.audit.try_record_required(event) {
+                Ok(()) => return Ok(()),
+                Err(back) => event = *back,
+            }
+            if Instant::now() >= until || cancel.as_tokio().is_cancelled() {
+                tracing::warn!(
+                    target: "peckboard::plugin::audit",
+                    plugin = %self.plugin_id, import = %import,
+                    "audit queue full: operation refused"
+                );
+                return Err(
+                    "denied: the audit record could not be queued (audit queue full); the operation did not run"
+                        .into(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn deny(&self, call: &CallInfo, import: Import, reason: String) -> HostResult {
-        self.record(call, import, Outcome::Denied, reason.clone());
+        let action = {
+            let mut l = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+            let summaries = self.roll_window(&mut l, false);
+            let key = (import, reason.clone());
+            let action = if let Some(n) = l.seen.get_mut(&key) {
+                *n += 1;
+                DenialAction::Counted
+            } else if l.seen.len() >= DENIALS_PER_WINDOW {
+                l.suppressed += 1;
+                DenialAction::Counted
+            } else {
+                l.seen.insert(key, 0);
+                DenialAction::Record
+            };
+            drop(l);
+            for e in summaries {
+                self.audit.record(e);
+            }
+            action
+        };
+        if let DenialAction::Record = action {
+            self.audit
+                .record(self.event(call, import, Outcome::Denied, reason.clone()));
+        }
         Err(format!("denied: {reason}"))
+    }
+
+    /// End the denial window when it is over (or `force`): the summary
+    /// records of repeated and suppressed denials, to be written by the
+    /// caller after the lock is released.
+    fn roll_window(&self, l: &mut DenialLimiter, force: bool) -> Vec<AuditEvent> {
+        let now = Instant::now();
+        if !force && now.duration_since(l.window_start) < DENIAL_WINDOW {
+            return Vec::new();
+        }
+        let secs = now.duration_since(l.window_start).as_secs_f64();
+        let mut out = Vec::new();
+        let mut seen: Vec<((Import, String), u64)> = l.seen.drain().collect();
+        seen.sort_by(|a, b| a.0.1.cmp(&b.0.1));
+        for ((import, reason), n) in seen {
+            if n > 0 {
+                out.push(AuditEvent {
+                    plugin_id: self.plugin_id.to_string(),
+                    call_id: 0,
+                    hook: String::new(),
+                    import: import.to_string(),
+                    capability: import.capability().map(|c| c.as_str().to_string()),
+                    outcome: Outcome::Denied,
+                    detail: format!(
+                        "{reason} (repeated {n} more time{} within {secs:.1} s)",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    at_ms: AuditEvent::now_ms(),
+                });
+            }
+        }
+        if l.suppressed > 0 {
+            out.push(AuditEvent {
+                plugin_id: self.plugin_id.to_string(),
+                call_id: 0,
+                hook: String::new(),
+                import: "denials".into(),
+                capability: None,
+                outcome: Outcome::Denied,
+                detail: format!(
+                    "{} further denial{} suppressed within {secs:.1} s (more than {DENIALS_PER_WINDOW} distinct denials)",
+                    l.suppressed,
+                    if l.suppressed == 1 { "" } else { "s" }
+                ),
+                at_ms: AuditEvent::now_ms(),
+            });
+        }
+        l.suppressed = 0;
+        l.window_start = now;
+        out
+    }
+
+    /// Write the summary records of a denial window that is over. Called
+    /// at the end of every plugin call and by the pool reaper.
+    pub fn flush_audit(&self) {
+        self.flush(false);
+    }
+
+    /// Write every pending denial summary now (at unload).
+    pub fn flush_audit_now(&self) {
+        self.flush(true);
+    }
+
+    fn flush(&self, force: bool) {
+        let summaries = {
+            let mut l = self.denials.lock().unwrap_or_else(|e| e.into_inner());
+            self.roll_window(&mut l, force)
+        };
+        for e in summaries {
+            self.audit.record(e);
+        }
+    }
+
+    /// Record that `hook` was not delivered because `cap` is not granted
+    /// (once per load and hook; the plugin never sees the hook).
+    pub(crate) fn record_hook_refusal(&self, hook: &str, cap: Capability) {
+        self.audit.record(AuditEvent {
+            plugin_id: self.plugin_id.to_string(),
+            call_id: 0,
+            hook: hook.to_string(),
+            import: HOOK_DELIVERY_IMPORT.into(),
+            capability: Some(cap.as_str().to_string()),
+            outcome: Outcome::Denied,
+            detail: format!(
+                "hook '{hook}' not delivered: its payload needs capability '{cap}', which is not granted (recorded once per load)"
+            ),
+            at_ms: AuditEvent::now_ms(),
+        });
+    }
+
+    fn check_path(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        let resolved = paths::check(path, &self.paths, access)?;
+        paths::refuse_protected(&resolved, &self.protected)?;
+        Ok(resolved)
     }
 
     /// Check one import call and, when allowed, run it.
@@ -220,16 +432,24 @@ impl Guard {
             Import::GetPluginSetting => {
                 let v = parse(&input);
                 let key = str_field(&v, "key").unwrap_or("").trim();
-                if let Some(def) = self.manifest.setting(key)
-                    && def.secret
-                    && !(self.grant.has(Capability::Secrets)
-                        && self.grant.secrets.iter().any(|s| s == key))
-                {
-                    return self.deny(
-                        call,
-                        import,
-                        format!("secret setting '{key}' is not granted"),
-                    );
+                // Only keys the current manifest declares: a value stored
+                // under a key an earlier version declared stays unreadable.
+                match self.manifest.setting(key) {
+                    None => {
+                        return self.deny(call, import, format!("setting '{key}' is not declared"));
+                    }
+                    Some(def)
+                        if def.secret
+                            && !(self.grant.has(Capability::Secrets)
+                                && self.grant.secrets.iter().any(|s| s == key)) =>
+                    {
+                        return self.deny(
+                            call,
+                            import,
+                            format!("secret setting '{key}' is not granted"),
+                        );
+                    }
+                    Some(_) => {}
                 }
             }
             Import::SetPluginSetting => {
@@ -287,7 +507,7 @@ impl Guard {
                 let method = str_field(&v, "method")
                     .unwrap_or("GET")
                     .to_ascii_uppercase();
-                allowed_detail = Some(format!("{method} {}", target.url));
+                allowed_detail = Some(format!("{method} {}", audit_url(&target.url)));
                 http = Some(target);
                 http_permit = Some(permit);
             }
@@ -322,7 +542,15 @@ impl Guard {
                             );
                         }
                         match self.api.folder_path(id).await {
-                            Some(dir) => folder = Some(format!("{dir} (id {id})")),
+                            Some(dir) => {
+                                let inside = paths::resolve(std::path::Path::new(&dir))
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|p| paths::refuse_protected(&p, &self.protected));
+                                if let Err(e) = inside {
+                                    return self.deny(call, import, format!("folder '{id}': {e}"));
+                                }
+                                folder = Some(format!("{dir} (id {id})"))
+                            }
                             None => return Err(format!("unknown folder id '{id}'")),
                         }
                     }
@@ -345,7 +573,7 @@ impl Guard {
                                 ),
                             );
                         }
-                        let resolved = match paths::check(dir, &self.paths, Access::Read) {
+                        let resolved = match self.check_path(dir, Access::Read) {
                             Ok(p) => p,
                             Err(e) => {
                                 return self.deny(call, import, format!("working directory: {e}"));
@@ -415,7 +643,7 @@ impl Guard {
                 } else {
                     Access::Read
                 };
-                let resolved = match paths::check(&path, &self.paths, access) {
+                let resolved = match self.check_path(&path, access) {
                     Ok(p) => p,
                     Err(e) => return self.deny(call, import, e),
                 };
@@ -429,12 +657,12 @@ impl Guard {
                 Some(Capability::SessionsControl) | Some(Capability::SessionsOrchestrate)
             ) =>
             {
-                allowed_detail = Some(summary(&input));
+                allowed_detail = Some(input_summary(&input));
             }
             _ => {}
         }
         if let Some(d) = allowed_detail {
-            self.record(call, import, Outcome::Allowed, d);
+            self.record_required(call, cancel, import, d).await?;
         }
 
         let cx = HostCx {

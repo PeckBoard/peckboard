@@ -51,6 +51,27 @@ async fn memory_budget_spans_all_memories() {
     );
 }
 
+/// Host resources (WASI pollables) live outside the memory budget: a guest
+/// creating them in a loop must hit the per-instance cap and trap, not
+/// grow host memory until the deadline.
+#[tokio::test]
+async fn creating_host_handles_in_a_loop_fails_cleanly() {
+    let l = load_with(
+        &default_host(),
+        wat("handles.wat"),
+        Some(bare_manifest("handles")),
+        None,
+    )
+    .await
+    .unwrap();
+    let r = call(&l.plugin, json!({})).await;
+    assert!(matches!(&r, Err(CallError::Trap(_))), "{r:?}");
+    // The instance is discarded with its table; the next call starts over.
+    assert_eq!(l.plugin.live_instances(), 0);
+    let r = call(&l.plugin, json!({})).await;
+    assert!(matches!(&r, Err(CallError::Trap(_))), "{r:?}");
+}
+
 #[tokio::test]
 async fn trap_replaces_the_instance() {
     let l = load_fixture(|m| m.concurrency = 1).await;
@@ -120,19 +141,33 @@ async fn unsubscribed_hook_is_refused() {
 #[tokio::test]
 async fn caller_waits_for_a_free_instance_then_reports_busy() {
     let l = load_fixture(|m| m.concurrency = 1).await;
+    // The single instance is held by a call parked in a host operation
+    // (released explicitly), not by a timed spin.
     let p = l.plugin.clone();
-    let long = tokio::spawn(async move { call(&p, json!({"op": "spin", "ms": 600})).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // Waits for the spinning call to finish, within its own deadline.
-    let waited = call_with(&l.plugin, json!({"op": "echo"}), Duration::from_secs(5)).await;
+    let long =
+        tokio::spawn(async move { call_import(&p, "models", "list-models", json!("park")).await });
+    l.host.wait_parked(1).await;
+    // Waits for the parked call to finish, within its own deadline.
+    let host = l.host.clone();
+    let waiter = call_with(&l.plugin, json!({"op": "echo"}), Duration::from_secs(30));
+    let release = async {
+        // Released only once the second call is queued behind the first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host.release.notify_waiters();
+    };
+    let (waited, ()) = tokio::join!(waiter, release);
     assert!(waited.is_ok(), "{waited:?}");
     long.await.unwrap().unwrap();
 
+    // Busy: the instance stays held for the whole of the second call's
+    // deadline.
     let p = l.plugin.clone();
-    let long = tokio::spawn(async move { call(&p, json!({"op": "spin", "ms": 800})).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let long =
+        tokio::spawn(async move { call_import(&p, "models", "list-models", json!("park")).await });
+    l.host.wait_parked(2).await;
     let busy = call_with(&l.plugin, json!({"op": "echo"}), Duration::from_millis(200)).await;
     assert_eq!(busy, Err(CallError::Busy));
+    l.host.release.notify_waiters();
     long.await.unwrap().unwrap();
 }
 

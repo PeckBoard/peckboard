@@ -230,13 +230,22 @@ pub fn classify_import(name: &str) -> Option<ImportKind> {
 }
 
 /// One component-level import and, for instances, the functions it uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `peck-plugin check` and the runtime fill it the same way: `functions`
+/// holds the function exports of an imported instance, `other_items` every
+/// other item of it (types, resources, nested instances), or the marker
+/// [`NOT_AN_INSTANCE`] when the import is not an instance at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectiveImport {
     /// Import name, e.g. `peckboard:plugin/store@1.0.0`.
     pub name: String,
     /// Function names the component uses from that instance.
     pub functions: Vec<String>,
+    /// Items of the instance that are not functions.
+    pub other_items: Vec<String>,
 }
+
+/// `other_items` marker of an import that is not an instance.
+pub const NOT_AN_INSTANCE: &str = "(not an instance)";
 
 /// Why an import is refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -247,6 +256,11 @@ pub enum ImportViolation {
     /// A function the contract interface does not have.
     #[error("import '{name}' has no function '{function}'")]
     UnknownFunction { name: String, function: String },
+    /// A contract import with an item that is not a function (a type, a
+    /// resource, a nested instance) or that is not an instance at all: the
+    /// contract interfaces export functions only.
+    #[error("import '{name}' has item '{item}', which is not a function of the contract")]
+    NotAFunction { name: String, item: String },
     /// A function whose capability the manifest does not request.
     #[error(
         "import '{name}#{function}' needs capability '{capability}', which the manifest does not request"
@@ -281,6 +295,12 @@ pub fn check_effective_imports(
             None => out.push(ImportViolation::NotLinkable(imp.name.clone())),
             Some(ImportKind::Wasi(_)) => {}
             Some(ImportKind::Contract(iface)) => {
+                for item in &imp.other_items {
+                    out.push(ImportViolation::NotAFunction {
+                        name: imp.name.clone(),
+                        item: item.clone(),
+                    });
+                }
                 for f in &imp.functions {
                     match Import::find(iface, f) {
                         None => out.push(ImportViolation::UnknownFunction {
@@ -378,18 +398,22 @@ mod tests {
             EffectiveImport {
                 name: "peckboard:plugin/store@1.0.0".into(),
                 functions: vec!["store-put".into(), "store-nuke".into()],
+                ..Default::default()
             },
             EffectiveImport {
                 name: "peckboard:plugin/cards@1.0.0".into(),
                 functions: vec!["list-cards".into()],
+                ..Default::default()
             },
             EffectiveImport {
                 name: "peckboard:plugin/log@1.0.0".into(),
                 functions: vec!["log".into()],
+                ..Default::default()
             },
             EffectiveImport {
                 name: "wasi:sockets/tcp@0.2.0".into(),
                 functions: vec![],
+                ..Default::default()
             },
         ];
         let v = check_effective_imports(&imports, &requested, &BTreeSet::new());
@@ -406,6 +430,35 @@ mod tests {
     }
 
     #[test]
+    fn contract_imports_hold_functions_only() {
+        let requested: BTreeSet<_> = [Capability::Store].into();
+        let imports = vec![
+            EffectiveImport {
+                name: "peckboard:plugin/store@1.0.0".into(),
+                functions: vec!["store-get".into()],
+                other_items: vec!["blob".into()],
+            },
+            EffectiveImport {
+                name: "peckboard:plugin/log@1.0.0".into(),
+                functions: vec![],
+                other_items: vec![NOT_AN_INSTANCE.into()],
+            },
+            // WASI interfaces export types and resources: fine.
+            EffectiveImport {
+                name: "wasi:io/poll@0.2.6".into(),
+                functions: vec!["poll".into()],
+                other_items: vec!["pollable".into()],
+            },
+        ];
+        let v = check_effective_imports(&imports, &requested, &BTreeSet::new());
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(
+            v.iter()
+                .all(|x| matches!(x, ImportViolation::NotAFunction { .. }))
+        );
+    }
+
+    #[test]
     fn hooks_only_capabilities_refuse_every_function_of_the_group() {
         let requested: BTreeSet<_> = [Capability::Store, Capability::Cards].into();
         let hooks_only: BTreeSet<_> = [Capability::Cards].into();
@@ -413,10 +466,12 @@ mod tests {
             EffectiveImport {
                 name: "peckboard:plugin/store@1.0.0".into(),
                 functions: vec!["store-get".into()],
+                ..Default::default()
             },
             EffectiveImport {
                 name: "peckboard:plugin/cards@1.0.0".into(),
                 functions: vec!["list-cards".into(), "create-card".into()],
+                ..Default::default()
             },
         ];
         let v = check_effective_imports(&imports, &requested, &hooks_only);

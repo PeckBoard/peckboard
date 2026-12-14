@@ -62,7 +62,7 @@ Parameters appear as tick boxes under their permission: each internet host (`*` 
 
 Under **What It Adds** the screen also shows what the plugin brings rather than what it may do: its agent tools, public routes ("anyone who can reach this server, without signing in"), signed-in routes, pages (and whether they may open pop-up windows), other sites its pages may contact, schedules ("`sync` every 5 min"), the events it listens to, how many calls it may run at once (a **Calls at once** menu you can lower), and its memory and time limits.
 
-A permission followed by "(only to receive event details; it cannot use them)" is one the plugin's manifest marks `hooks_only`: it is asked for only so the plugin's event hooks receive their details (for example a card that changed step), and the plugin cannot call any of its functions. PeckBoard refuses to install a plugin built to call one, and refuses such a call at run time. Read every other line as "can", not "does".
+A permission followed by "(only to receive event details; it cannot use them)" is one the plugin's manifest marks `hooks_only`: it is asked for only so the plugin's event hooks receive their details (for example a card that changed step), and the plugin cannot call any of its functions. PeckBoard refuses to install a plugin built to call one, and refuses such a call at run time. Unticking it is honoured: the events that need it are then not delivered to the plugin at all (recorded once in the audit log). The same holds for every capability an event's details need. Read every other line as "can", not "does".
 
 ### Narrowing a Grant
 

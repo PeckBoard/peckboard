@@ -106,6 +106,41 @@ pub fn resolve_grants(paths: &[PathRequest]) -> Vec<PathGrant> {
         })
         .collect()
 }
+/// Resolve protected directories ([`crate::PluginHostBuilder::protected_dir`]).
+/// A directory that does not exist yet is kept as given (absolute), so it
+/// is protected once it is created.
+pub fn resolve_protected(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter(|d| d.is_absolute())
+        .map(|d| resolve(d).unwrap_or_else(|_| d.clone()))
+        .collect()
+}
+
+/// Refuse a resolved path inside (or equal to) a protected directory
+/// (Peckboard's data directory). A granted prefix that contains the data
+/// directory is clipped by this check; one inside it reaches nothing.
+pub fn refuse_protected(resolved: &Path, protected: &[PathBuf]) -> Result<(), String> {
+    match protected.iter().find(|p| resolved.starts_with(p)) {
+        Some(p) => Err(format!(
+            "path '{}' is inside Peckboard's data directory ({}), which no plugin grant reaches",
+            resolved.display(),
+            p.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether a granted prefix contains (or lies inside) a protected
+/// directory: the consent screen says such a grant is clipped.
+pub fn overlaps_protected(prefix: &str, protected: &[PathBuf]) -> bool {
+    let Some(expanded) = expand_home(prefix) else {
+        return false;
+    };
+    let resolved = resolve(&expanded).unwrap_or(expanded);
+    protected
+        .iter()
+        .any(|p| p.starts_with(&resolved) || resolved.starts_with(p))
+}
 
 /// Resolve `path` and check it lies under a grant allowing `access`.
 /// Returns the resolved path the host operation must use.
@@ -173,5 +208,53 @@ mod tests {
             let dangling = allowed.join("dangling/x");
             assert!(check(&dangling.to_string_lossy(), &grants, Access::Read).is_err());
         }
+    }
+    #[test]
+    fn the_data_directory_is_never_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let data = home.join(".peckboard");
+        std::fs::create_dir_all(data.join("plugins/cache")).unwrap();
+        std::fs::create_dir_all(home.join("notes")).unwrap();
+        // The grant covers the whole home, read-write.
+        let grants = resolve_grants(&[PathRequest {
+            prefix: home.to_string_lossy().into_owned(),
+            mode: PathMode::ReadWrite,
+        }]);
+        let protected = resolve_protected(std::slice::from_ref(&data));
+        let ok = check(
+            &home.join("notes/a.txt").to_string_lossy(),
+            &grants,
+            Access::Write,
+        )
+        .unwrap();
+        refuse_protected(&ok, &protected).unwrap();
+        for inside in [
+            data.clone(),
+            data.join("peckboard.db"),
+            data.join("plugins/cache/x-y.cwasm"),
+            data.join("new/dir/file"),
+        ] {
+            let r = check(&inside.to_string_lossy(), &grants, Access::Write).unwrap();
+            let err = refuse_protected(&r, &protected).unwrap_err();
+            assert!(err.contains("data directory"), "{err}");
+        }
+        #[cfg(unix)]
+        {
+            // Through a symlink in the granted area: still refused.
+            std::os::unix::fs::symlink(&data, home.join("notes/link")).unwrap();
+            let via = home.join("notes/link/plugins/cache/x.cwasm");
+            let r = check(&via.to_string_lossy(), &grants, Access::Write).unwrap();
+            assert!(refuse_protected(&r, &protected).is_err());
+        }
+        assert!(overlaps_protected(&home.to_string_lossy(), &protected));
+        assert!(overlaps_protected(
+            &data.join("plugins").to_string_lossy(),
+            &protected
+        ));
+        assert!(!overlaps_protected(
+            &home.join("notes").to_string_lossy(),
+            &protected
+        ));
     }
 }

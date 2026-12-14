@@ -1,5 +1,6 @@
 //! Loading plugins and calling them through their instance pool.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -8,23 +9,25 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use peckboard_plugin_manifest::exports::{render_func, render_result};
 use peckboard_plugin_manifest::section::read_manifest;
 use peckboard_plugin_manifest::{
-    EffectiveImport, Grant, GrantError, ImportViolation, Manifest, ManifestError, SectionError,
-    check_effective_imports,
+    EffectiveImport, ExportSig, Grant, GrantError, HookDelivery, ImportViolation, Manifest,
+    ManifestError, NOT_AN_INSTANCE, SectionError, check_effective_imports, check_exports,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use wasmtime::component::{
-    Component, ComponentExportIndex, Instance, InstancePre, TypedFunc, types::ComponentItem,
+    Component, ComponentExportIndex, Instance, InstancePre, TypedFunc,
+    types::{ComponentItem, Type},
 };
 use wasmtime::{Store, UpdateDeadline};
 
 use crate::audit::AuditSink;
 use crate::broker::{HttpBroker, MAX_BUFFERED_BYTES, MAX_IN_FLIGHT};
 use crate::cancel::CancelToken;
-use crate::engine::{self, EngineEntry};
+use crate::engine::{self, CompiledLease, EngineEntry};
 use crate::guard::{Guard, GuardLimits};
 use crate::host_api::{CallInfo, HostApi};
 use crate::network::{Resolver, SystemResolver};
@@ -84,6 +87,15 @@ pub enum CallError {
     /// The hook is not in the manifest.
     #[error("plugin is not subscribed to hook '{0}'")]
     NotSubscribed(String),
+    /// The hook's payload needs a capability the grant does not hold
+    /// (requested is not enough). The plugin never sees the hook.
+    #[error("hook '{hook}' is not delivered: capability '{capability}' is not granted")]
+    NotGranted {
+        /// The hook.
+        hook: String,
+        /// The first capability it needs that is not granted.
+        capability: String,
+    },
     /// The plugin was unloaded.
     #[error("plugin unloaded")]
     Unloaded,
@@ -113,6 +125,7 @@ pub struct PluginHost {
     idle_ttl: Duration,
     broker_in_flight: usize,
     broker_buffered: usize,
+    protected: Vec<PathBuf>,
 }
 
 /// Builder for [`PluginHost`].
@@ -124,6 +137,7 @@ pub struct PluginHostBuilder {
     idle_ttl: Duration,
     broker_in_flight: usize,
     broker_buffered: usize,
+    protected: Vec<PathBuf>,
 }
 
 impl PluginHostBuilder {
@@ -158,6 +172,15 @@ impl PluginHostBuilder {
         self.broker_buffered = buffered_bytes;
         self
     }
+    /// A directory no plugin may reach through a granted path or a program
+    /// working directory, whatever its grant says (Peckboard's data
+    /// directory: the database and the compiled-code cache live there). A
+    /// granted prefix that contains it is clipped; one inside it reaches
+    /// nothing.
+    pub fn protected_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.protected.push(dir.into());
+        self
+    }
     /// Finish.
     pub fn build(self) -> PluginHost {
         PluginHost {
@@ -168,6 +191,7 @@ impl PluginHostBuilder {
             idle_ttl: self.idle_ttl,
             broker_in_flight: self.broker_in_flight,
             broker_buffered: self.broker_buffered,
+            protected: self.protected,
         }
     }
 }
@@ -232,6 +256,11 @@ pub struct Plugin {
     idle_ttl: Duration,
     memory_budget: usize,
     pub(crate) schedule_slots: Arc<Semaphore>,
+    /// Hooks refused for a missing grant, so each is audited once per load.
+    refused_hooks: Mutex<HashSet<String>>,
+    /// This load's use of the in-memory compiled component (dropped at
+    /// unload).
+    compiled: Mutex<Option<CompiledLease>>,
 }
 
 impl std::fmt::Debug for Plugin {
@@ -259,6 +288,7 @@ impl PluginHost {
             idle_ttl: DEFAULT_IDLE_TTL,
             broker_in_flight: MAX_IN_FLIGHT,
             broker_buffered: MAX_BUFFERED_BYTES,
+            protected: Vec::new(),
         }
     }
 
@@ -281,31 +311,7 @@ impl PluginHost {
             None => read_manifest(&spec.bytes)?,
         };
         spec.grant.check_within(&manifest)?;
-        let sha256 = engine::sha256_hex(&spec.bytes);
-        let memory_budget = manifest.memory_mib as usize * 1024 * 1024;
-        let entry = engine::engine_for(memory_budget as u64).map_err(LoadError::Compile)?;
-
-        let cache_dir = self.cache_dir.clone();
-        let (entry2, sha2) = (entry.clone(), sha256.clone());
-        let bytes = spec.bytes;
-        let component = self
-            .rt
-            .spawn_blocking(move || engine::compile(&entry2, &sha2, &bytes, cache_dir.as_deref()))
-            .await
-            .map_err(|e| LoadError::Compile(e.to_string()))?
-            .map_err(LoadError::Compile)?;
-
-        let imports = effective_imports(&entry, &component);
-        let violations =
-            check_effective_imports(&imports, &manifest.capabilities, &manifest.hooks_only);
-        if !violations.is_empty() {
-            return Err(LoadError::Imports(violations));
-        }
-        let exports = find_exports(&component)?;
-        let linker = build_linker(&entry.engine).map_err(|e| LoadError::Link(format!("{e:#}")))?;
-        let pre = linker
-            .instantiate_pre(&component)
-            .map_err(|e| LoadError::Link(format!("{e:#}")))?;
+        let p = self.prepare(spec.bytes, &manifest, true).await?;
 
         let id: Arc<str> = Arc::from(manifest.id.as_str());
         let size = spec
@@ -313,6 +319,7 @@ impl PluginHost {
             .concurrency
             .unwrap_or(manifest.concurrency)
             .clamp(1, manifest.concurrency) as usize;
+        let memory_budget = p.memory_budget;
         let manifest = Arc::new(manifest);
         let grant = Arc::new(spec.grant);
         let guard = Arc::new(Guard::new(
@@ -324,17 +331,18 @@ impl PluginHost {
             self.resolver.clone(),
             HttpBroker::new(self.broker_in_flight, self.broker_buffered),
             self.limits,
+            &self.protected,
         ));
         let plugin = Arc::new(Plugin {
             id,
-            sha256,
+            sha256: p.sha256,
             manifest,
             grant,
-            engine: entry,
-            pre,
-            exports,
+            engine: p.entry,
+            pre: p.pre,
+            exports: p.exports,
             guard,
-            imports,
+            imports: p.imports,
             rt: self.rt.clone(),
             size,
             sem: Arc::new(Semaphore::new(size)),
@@ -347,10 +355,75 @@ impl PluginHost {
             idle_ttl: self.idle_ttl,
             memory_budget,
             schedule_slots: Arc::new(Semaphore::new(size.saturating_sub(1).max(1))),
+            refused_hooks: Mutex::new(HashSet::new()),
+            compiled: Mutex::new(p.lease),
         });
         plugin.spawn_reaper();
         Ok(plugin)
     }
+
+    /// The install-time check: the same manifest, compile, import, export
+    /// and link checks as [`PluginHost::load`], without a grant and without
+    /// keeping the compiled component in memory (the disk cache is still
+    /// written). Returns the component's manifest.
+    pub async fn check(&self, bytes: Vec<u8>) -> Result<Manifest, LoadError> {
+        let manifest = read_manifest(&bytes)?;
+        self.prepare(bytes, &manifest, false).await?;
+        Ok(manifest)
+    }
+
+    async fn prepare(
+        &self,
+        bytes: Vec<u8>,
+        manifest: &Manifest,
+        keep: bool,
+    ) -> Result<Prepared, LoadError> {
+        let sha256 = engine::sha256_hex(&bytes);
+        let memory_budget = manifest.memory_mib as usize * 1024 * 1024;
+        let entry = engine::engine_for(memory_budget as u64).map_err(LoadError::Compile)?;
+
+        let cache_dir = self.cache_dir.clone();
+        let (entry2, sha2) = (entry.clone(), sha256.clone());
+        let (component, lease) = self
+            .rt
+            .spawn_blocking(move || {
+                engine::compile(&entry2, &sha2, &bytes, cache_dir.as_deref(), keep)
+            })
+            .await
+            .map_err(|e| LoadError::Compile(e.to_string()))?
+            .map_err(LoadError::Compile)?;
+
+        let imports = effective_imports(&entry, &component);
+        let violations =
+            check_effective_imports(&imports, &manifest.capabilities, &manifest.hooks_only);
+        if !violations.is_empty() {
+            return Err(LoadError::Imports(violations));
+        }
+        let exports = find_exports(&entry, &component)?;
+        let linker = build_linker(&entry.engine).map_err(|e| LoadError::Link(format!("{e:#}")))?;
+        let pre = linker
+            .instantiate_pre(&component)
+            .map_err(|e| LoadError::Link(format!("{e:#}")))?;
+        Ok(Prepared {
+            sha256,
+            memory_budget,
+            entry,
+            imports,
+            exports,
+            pre,
+            lease,
+        })
+    }
+}
+
+struct Prepared {
+    sha256: String,
+    memory_budget: usize,
+    entry: EngineEntry,
+    imports: Vec<EffectiveImport>,
+    exports: Exports,
+    pre: InstancePre<StoreState>,
+    lease: Option<CompiledLease>,
 }
 
 impl Default for PluginHost {
@@ -359,26 +432,77 @@ impl Default for PluginHost {
     }
 }
 
+/// The effective imports, filled the way `peck-plugin check` fills them
+/// (functions of an imported instance; every other item, or
+/// [`NOT_AN_INSTANCE`], in `other_items`).
 fn effective_imports(entry: &EngineEntry, component: &Component) -> Vec<EffectiveImport> {
     let ty = component.component_type();
     ty.imports(&entry.engine)
         .map(|(name, item)| {
-            let functions = match item.ty {
-                ComponentItem::ComponentInstance(inst) => inst
-                    .exports(&entry.engine)
-                    .map(|(n, _)| n.to_string())
-                    .collect(),
-                _ => Vec::new(),
-            };
+            let mut functions = Vec::new();
+            let mut other_items = Vec::new();
+            match item.ty {
+                ComponentItem::ComponentInstance(inst) => {
+                    for (n, e) in inst.exports(&entry.engine) {
+                        match e.ty {
+                            ComponentItem::ComponentFunc(_) => functions.push(n.to_string()),
+                            _ => other_items.push(n.to_string()),
+                        }
+                    }
+                }
+                _ => other_items.push(NOT_AN_INSTANCE.to_string()),
+            }
             EffectiveImport {
                 name: name.to_string(),
                 functions,
+                other_items,
             }
         })
         .collect()
 }
 
-fn find_exports(component: &Component) -> Result<Exports, LoadError> {
+fn render_type(t: &Type) -> String {
+    match t {
+        Type::String => "string".into(),
+        Type::Result(r) => render_result(
+            r.ok().map(|t| render_type(&t)).as_deref(),
+            r.err().map(|t| render_type(&t)).as_deref(),
+        ),
+        _ => "other".into(),
+    }
+}
+
+/// The top-level exports in the text form of
+/// [`peckboard_plugin_manifest::exports`].
+fn export_sigs(entry: &EngineEntry, component: &Component) -> Vec<ExportSig> {
+    component
+        .component_type()
+        .exports(&entry.engine)
+        .map(|(name, e)| ExportSig {
+            name: name.to_string(),
+            func: match e.ty {
+                ComponentItem::ComponentFunc(f) => {
+                    let params: Vec<String> = f.params().map(|(_, t)| render_type(&t)).collect();
+                    let results: Vec<String> = f.results().map(|t| render_type(&t)).collect();
+                    let result = match results.len() {
+                        0 => None,
+                        1 => Some(results[0].clone()),
+                        _ => Some("other".to_string()),
+                    };
+                    Some(render_func(f.async_(), &params, result.as_deref()))
+                }
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// Find `setup`, `handle` and `shutdown`, refusing a component whose
+/// exports are missing, not functions or not of the contract's types (the
+/// check `peck-plugin check` runs, [`check_exports`]).
+fn find_exports(entry: &EngineEntry, component: &Component) -> Result<Exports, LoadError> {
+    check_exports(&export_sigs(entry, component))
+        .map_err(|problems| LoadError::Exports(problems.join("; ")))?;
     let get = |name: &str| {
         component
             .get_export_index(None, name)
@@ -507,6 +631,32 @@ impl Plugin {
         self.sem.clone().try_acquire_owned().ok()
     }
 
+    /// Whether `hook` may be delivered under the grant
+    /// ([`Grant::hook_delivery`], the same decision the server's hook
+    /// routing uses). A hook whose payload needs a capability the grant
+    /// lacks is refused before any instance is touched: the plugin never
+    /// sees it, and the refusal is audited once per load and hook.
+    pub fn check_hook(&self, hook: &str) -> Result<(), CallError> {
+        match self.grant.hook_delivery(&self.manifest, hook) {
+            HookDelivery::Deliver => Ok(()),
+            HookDelivery::NotSubscribed => Err(CallError::NotSubscribed(hook.to_string())),
+            HookDelivery::NotGranted(cap) => {
+                let first = self
+                    .refused_hooks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(hook.to_string());
+                if first {
+                    self.guard.record_hook_refusal(hook, cap);
+                }
+                Err(CallError::NotGranted {
+                    hook: hook.to_string(),
+                    capability: cap.as_str().to_string(),
+                })
+            }
+        }
+    }
+
     /// Deliver `hook` with `payload` (JSON). The returned future may be
     /// dropped to abort the call.
     pub fn call(self: &Arc<Self>, hook: &str, payload: &str, opts: CallOptions) -> PluginCall {
@@ -515,9 +665,9 @@ impl Plugin {
                 state: CallState::Ready(Some(Err(CallError::Unloaded))),
             };
         }
-        if !self.manifest.hooks.iter().any(|h| h == hook) {
+        if let Err(e) = self.check_hook(hook) {
             return PluginCall {
-                state: CallState::Ready(Some(Err(CallError::NotSubscribed(hook.to_string())))),
+                state: CallState::Ready(Some(Err(e))),
             };
         }
         let (join, cancel) = self.spawn_call(hook.to_string(), payload.to_string(), opts, None);
@@ -687,18 +837,22 @@ impl Plugin {
             .map(|i| i.inst)
     }
 
+    /// Return an instance to the pool, or discard it once the plugin is
+    /// unloaded. The flag is read under the pool lock, and [`Self::unload`]
+    /// sets it under the same lock, so an instance released while unload
+    /// runs is either taken (and shut down) by unload or discarded here;
+    /// it never stays in the pool.
     fn release(&self, inst: Inst) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_unloaded() {
+            drop(idle);
             self.discard(inst);
             return;
         }
-        self.idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Idle {
-                inst,
-                since: Instant::now(),
-            });
+        idle.push(Idle {
+            inst,
+            since: Instant::now(),
+        });
     }
 
     fn discard(&self, inst: Inst) {
@@ -715,6 +869,8 @@ impl Plugin {
         context: Option<serde_json::Value>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<String, CallError> {
+        // Every delivery path (calls, schedules) passes the grant check.
+        self.check_hook(&hook)?;
         let permit = match permit {
             Some(p) => p,
             None => self.acquire(deadline).await?,
@@ -768,6 +924,9 @@ impl Plugin {
         drop(slot);
         drop(permit);
         self.reap();
+        // Collapsed denials of this call are written now, not at the next
+        // denial.
+        self.guard.flush_audit();
         r
     }
 
@@ -782,7 +941,10 @@ impl Plugin {
                     _ = tokio::time::sleep(period) => {}
                 }
                 match weak.upgrade() {
-                    Some(p) => p.reap(),
+                    Some(p) => {
+                        p.reap();
+                        p.guard.flush_audit();
+                    }
                     None => break,
                 }
             }
@@ -809,13 +971,24 @@ impl Plugin {
     /// the reaper, run `shutdown` on idle instances (best effort, on the
     /// plugin runtime) and drop them.
     pub async fn unload(self: &Arc<Self>) {
-        if self.unloaded.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        // The flag is set under the pool lock (see `release`).
+        let idle: Vec<Idle> = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if self.unloaded.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            std::mem::take(&mut *idle)
+        };
         self.unload.cancel();
         self.sem.close();
-        let idle: Vec<Idle> =
-            std::mem::take(&mut *self.idle.lock().unwrap_or_else(|e| e.into_inner()));
+        // The in-memory compiled component goes once no other load uses it.
+        drop(
+            self.compiled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        self.guard.flush_audit_now();
         let me = self.clone();
         let join = self.rt.spawn(async move {
             for Idle { mut inst, .. } in idle {
@@ -843,5 +1016,69 @@ impl Drop for InstSlot<'_> {
         if let Some(i) = self.inst.take() {
             self.plugin.discard(i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::MemoryAudit;
+    use crate::host_api::StubHost;
+
+    fn echo() -> Vec<u8> {
+        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/echo.wasm")).unwrap()
+    }
+
+    async fn load_echo() -> Arc<Plugin> {
+        let bytes = echo();
+        let m = read_manifest(&bytes).unwrap();
+        PluginHost::new()
+            .load(LoadSpec {
+                bytes,
+                manifest: None,
+                grant: Grant::full(&m),
+                api: Arc::new(StubHost),
+                audit: Arc::new(MemoryAudit::new()),
+            })
+            .await
+            .unwrap()
+    }
+
+    /// A call that finishes while unload runs must not leave its instance
+    /// in the pool. The release is held at the pool lock while the plugin
+    /// is marked unloaded and the pool emptied under that lock, as unload
+    /// does; the release must then discard the instance.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_racing_unload_discards_the_instance() {
+        let p = load_echo().await;
+        p.warm().await.unwrap();
+        assert_eq!(p.live_instances(), 1);
+        let inst = p.take_idle().unwrap();
+        let p2 = p.clone();
+        let held = p.idle.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            p2.release(inst);
+        });
+        started_rx.recv().unwrap();
+        // Let the releaser reach the lock (and, without the fix, pass the
+        // unloaded check before it).
+        std::thread::sleep(Duration::from_millis(100));
+        p.unloaded.store(true, Ordering::Release);
+        drop(held);
+        releaser.join().unwrap();
+        assert_eq!(p.idle_instances(), 0, "instance left in the pool");
+        assert_eq!(p.live_instances(), 0);
+    }
+    #[tokio::test]
+    async fn unload_gives_back_the_compiled_lease() {
+        let p = load_echo().await;
+        assert!(p.compiled.lock().unwrap().is_some());
+        p.unload().await;
+        assert!(
+            p.compiled.lock().unwrap().is_none(),
+            "the compiled component stayed leased after unload"
+        );
     }
 }

@@ -337,7 +337,7 @@ A setting is `{id, label, description, type, placeholder, options, default, secr
 | `plugin_writable` | The plugin may write it with `set-plugin-setting`. Not allowed on a secret or an origin setting.                         |
 | `hidden`          | Not rendered in the Settings form. Only together with `plugin_writable`, for state the plugin keeps (`last_ping` above). |
 
-The plugin reads any non-secret setting with `get-plugin-setting` (`{key}` → `{value}`, `null` when unset) and writes only `plugin_writable` ones (`{key, value}`; a `null` value deletes). Origin settings (those named in `network.origin_settings` or `network.origin_list_settings`) and secrets are written only by the operator, in Settings or through the admin settings API. **An origin setting cannot be secret**: a URL that must stay secret has to be reached through fixed `network.hosts` instead. A `key_value_list` origin setting has its values checked as `http(s)` URLs when the operator saves it; a `string_list` one is not, and the guard ignores entries that are not `http(s)` origins.
+The plugin reads any non-secret setting its current manifest declares with `get-plugin-setting` (`{key}` → `{value}`, `null` when unset; a key the manifest does not declare is refused, even when a value is stored under it from an earlier version) and writes only `plugin_writable` ones (`{key, value}`; a `null` value deletes). Origin settings (those named in `network.origin_settings` or `network.origin_list_settings`) and secrets are written only by the operator, in Settings or through the admin settings API. **An origin setting cannot be secret**: a URL that must stay secret has to be reached through fixed `network.hosts` instead. A `key_value_list` origin setting has its values checked as `http(s)` URLs when the operator saves it; a `string_list` one is not, and the guard ignores entries that are not `http(s)` origins.
 
 ### Routes and UI
 
@@ -404,6 +404,8 @@ Some hooks need a capability only because their payload exposes its data: `card.
 
 The operator still grants `cards` (the consent screen adds "(only to receive event details; it cannot use them)"), and the hook is delivered, but the plugin can call none of the capability's functions: `pack`, `check` and install refuse a component that imports one (`import '…#create-card' belongs to capability 'cards', which the manifest marks hooks_only (hook payloads only, no host functions)`), and the guard refuses such a call. Each entry must be in `capabilities` and needed by a subscribed hook (`hooks_only capability 'cards' is not needed by any subscribed hook`). `peck-plugin wit` leaves those functions out, and `peck-plugin inspect` prints `hooks_only: cards`.
 
+A hook is delivered only while the grant holds every capability its payload needs, `hooks_only` ones included: when the operator leaves `cards` out (narrowing the grant is accepted), `card.step.after` is simply not delivered. The plugin is not told; the first refusal of each hook is recorded once in the audit log as `hook-delivery`.
+
 <details markdown="1">
 <summary>Parameters: network, programs, paths, SSH</summary>
 
@@ -464,7 +466,7 @@ An HTTP response payload is `{status, headers, body}`: `status` defaults to 200,
 
 ## What the Guard Enforces
 
-Everything not both requested and granted is denied. A denied host call returns an error that starts with `denied:` (the SDKs raise it as `HostError` / `Err`), and every denial — plus allowed HTTP requests, programs, SSH and path calls, and session control — is written to the plugin's audit log, which the operator sees in Settings. A host-call input above 4 MiB or a result above 16 MiB is refused.
+Everything not both requested and granted is denied. A denied host call returns an error that starts with `denied:` (the SDKs raise it as `HostError` / `Err`), and every denial (repeats collapsed into one record with a count) plus allowed HTTP requests, programs, SSH and path calls, and session control is written to the plugin's audit log, which the operator sees in Settings. An allowed operation is recorded before it runs; if its record cannot be queued, the call fails with `denied: the audit record could not be queued`. No path grant, program working directory or folder reaches PeckBoard's data directory, whatever the grant says. A host-call input above 4 MiB or a result above 16 MiB is refused. A plugin's stdout / stderr goes to the server log, at most 64 KiB and 256 lines per call and 100 lines per second; the rest is dropped with one "output truncated" line.
 
 At install, PeckBoard checks the component the same way `peck-plugin check` does and refuses it when it imports a function whose capability the manifest does not request or marks `hooks_only`, imports anything outside the contract and the linked WASI interfaces, subscribes to a hook without the capability its payload needs, or lacks an export. There are no sockets: `wasi:sockets` and `wasi:http` are never linked. WASI clocks, random and stdout / stderr (to the log) work; environment, stdin and the filesystem are empty.
 
@@ -686,7 +688,7 @@ Plugin schedules do not run on the scratch server (it starts with `PECKBOARD_NO_
 
 ## Building in CI
 
-The reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml` builds, packs, checks and inspects the component, uploads `<id>.wasm` and `<id>.wasm.sha256` as an artifact named after the plugin, and on a tag creates a GitHub release with both files. A plugin's `.github/workflows/release.yml`:
+The reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml` builds, packs, checks and inspects the component, uploads `<id>.wasm` and `<id>.wasm.sha256` as an artifact named after the plugin, and on a tag creates a GitHub release with both files. A plugin's `.github/workflows/release.yml` pins the workflow by commit (the comment names the tag) and passes both the SDK tag and the commit that tag points at:
 
 ```yaml
 name: Release
@@ -696,19 +698,21 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 permissions:
-  contents: write # the reusable job requests it on every run; used to create the release on a tag
+  contents: write # only the release job uses it, on a tag
 jobs:
   build:
-    uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.3
+    uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@<commit> # plugin-sdk-v1.0.0-rc.N
     with:
-      sdk-tag: plugin-sdk-v1.0.0-rc.3
+      sdk-tag: plugin-sdk-v1.0.0-rc.N
+      sdk-commit: <commit> # the full 40-character SHA the tag points at
       language: typescript # or rust
       # backend: starlingmonkey   # TypeScript only
 ```
 
 | Input               | Default         | Meaning                                                                         |
 | ------------------- | --------------- | ------------------------------------------------------------------------------- |
-| `sdk-tag`           | required        | The SDK tag; `peck-plugin` is installed from it.                                |
+| `sdk-tag`           | required        | The SDK tag the plugin depends on.                                              |
+| `sdk-commit`        | required        | The commit `sdk-tag` must point at; `peck-plugin` is installed from it.         |
 | `language`          | required        | `rust` or `typescript`.                                                         |
 | `working-directory` | `.`             | The plugin's directory in the repository.                                       |
 | `manifest`          | `manifest.json` | Relative to `working-directory`.                                                |
@@ -716,7 +720,7 @@ jobs:
 | `backend`           | empty           | `quickjs` or `starlingmonkey`; empty uses `package.json`, else the SDK default. |
 | `node-version`      | `22`            | Node.js for TypeScript builds.                                                  |
 
-The workflow fails unless `Cargo.toml` depends on the SDK with `tag = "<sdk-tag>"`, or `package.json` uses the tarball URL containing `/<sdk-tag>/`. On a tag it fails unless the tag is `v<manifest version>`. Rust builds use `cargo build --locked`, TypeScript builds `npm ci`, so commit the lock file. The tag appears twice in `release.yml` and once in `Cargo.toml` or `package.json` (and its lock file); bump all together.
+The workflow fails when `sdk-tag` no longer points at `sdk-commit` (a moved tag), when `Cargo.toml` does not depend on the SDK with `tag = "<sdk-tag>"` (or `package.json` does not use the tarball URL containing `/<sdk-tag>/`), and when the manifest id does not match `^[a-z0-9][a-z0-9-]*$` or its version is not semantic. On a tag it fails unless the tag is `v<manifest version>`. Rust builds use `cargo build --locked`, TypeScript builds `npm ci --ignore-scripts` (no dependency install script runs), so commit the lock file. Building runs with a read-only token; only the separate release job, which runs no build tool, holds `contents: write`. The tag appears twice in `release.yml` and once in `Cargo.toml` or `package.json` (and its lock file), the commit twice in `release.yml`; bump all together.
 
 ## Publishing
 

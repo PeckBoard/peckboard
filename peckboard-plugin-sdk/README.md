@@ -173,4 +173,4 @@ The toolchain choice, the engine probes on real plugins and their limits are in 
 
 ## CI
 
-Plugin repositories call the reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml@<SDK tag>` (inputs `sdk-tag`, `language`, optional `backend` for TypeScript); it builds, packs, checks, uploads `<id>.wasm` and its SHA-256, and releases on `v<version>` tags.
+Plugin repositories call the reusable workflow `PeckBoard/peckboard/.github/workflows/build-plugin.yml@<commit of the SDK tag>` (inputs `sdk-tag`, `sdk-commit` = the commit that tag points at, `language`, optional `backend` for TypeScript); it fails when the tag was moved, builds with a read-only token (`npm ci --ignore-scripts` for TypeScript), packs, checks, uploads `<id>.wasm` and its SHA-256, and a separate job releases on `v<version>` tags.

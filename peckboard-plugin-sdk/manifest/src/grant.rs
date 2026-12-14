@@ -49,6 +49,20 @@ pub struct Grant {
 #[error("grant exceeds the request: {}", .0.join("; "))]
 pub struct GrantError(pub Vec<String>);
 
+/// Whether a hook may be delivered to a plugin under its grant
+/// ([`Grant::hook_delivery`]). The runtime (`Plugin::call`) and the
+/// server's hook routing both ask this one function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookDelivery {
+    /// Subscribed, and every capability the payload exposes is granted.
+    Deliver,
+    /// The manifest does not subscribe to the hook (or the hook is unknown).
+    NotSubscribed,
+    /// Subscribed, but a capability the payload exposes is not granted
+    /// (also when the capability is marked `hooks_only`: it carries hook
+    /// payloads, so the operator unticking it stops the hook).
+    NotGranted(Capability),
+}
 fn prefix_within(narrow: &str, wide: &str) -> bool {
     let n = narrow.trim_end_matches(['/', '\\']);
     let w = wide.trim_end_matches(['/', '\\']);
@@ -82,6 +96,22 @@ impl Grant {
     pub fn program_network(&self, requested: &[String], program: &str) -> bool {
         self.has(Capability::ExecNetwork)
             && (requested.is_empty() || self.exec_network_programs.iter().any(|p| p == program))
+    }
+    /// Whether `hook` may be delivered: the manifest subscribes to it and
+    /// this grant holds every capability its payload exposes
+    /// ([`crate::hooks::hook_capabilities`]). Requested is not enough: the
+    /// operator may narrow a grant below the request.
+    pub fn hook_delivery(&self, m: &Manifest, hook: &str) -> HookDelivery {
+        if !m.hooks.iter().any(|h| h == hook) {
+            return HookDelivery::NotSubscribed;
+        }
+        let Some(caps) = crate::hooks::hook_capabilities(hook) else {
+            return HookDelivery::NotSubscribed;
+        };
+        match caps.iter().find(|c| !self.has(**c)) {
+            Some(c) => HookDelivery::NotGranted(*c),
+            None => HookDelivery::Deliver,
+        }
     }
 
     /// Check that this grant is within what `m` requests.
@@ -203,6 +233,55 @@ mod tests {
     fn full_grant_is_within() {
         let m = manifest();
         Grant::full(&m).check_within(&m).unwrap();
+    }
+
+    #[test]
+    fn hooks_follow_the_grant_not_the_request() {
+        let m = Manifest::from_json(
+            json!({
+                "id": "demo", "name": "Demo", "version": "1.0.0",
+                "capabilities": ["sessions-read", "cards"],
+                "hooks_only": ["sessions-read"],
+                "hooks": ["session.message.before", "card.step.after", "mcp.tool.invoke"]
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let full = Grant::full(&m);
+        for hook in [
+            "session.message.before",
+            "card.step.after",
+            "mcp.tool.invoke",
+        ] {
+            assert_eq!(
+                full.hook_delivery(&m, hook),
+                HookDelivery::Deliver,
+                "{hook}"
+            );
+        }
+        assert_eq!(
+            full.hook_delivery(&m, "question.pending"),
+            HookDelivery::NotSubscribed
+        );
+        // The operator unticks both: the grant is accepted, and neither
+        // payload is delivered (a hooks_only capability included).
+        let mut narrow = full.clone();
+        narrow.capabilities.remove(&Capability::SessionsRead);
+        narrow.capabilities.remove(&Capability::Cards);
+        narrow.check_within(&m).unwrap();
+        assert_eq!(
+            narrow.hook_delivery(&m, "session.message.before"),
+            HookDelivery::NotGranted(Capability::SessionsRead)
+        );
+        assert_eq!(
+            narrow.hook_delivery(&m, "card.step.after"),
+            HookDelivery::NotGranted(Capability::Cards)
+        );
+        assert_eq!(
+            narrow.hook_delivery(&m, "mcp.tool.invoke"),
+            HookDelivery::Deliver
+        );
     }
 
     #[test]

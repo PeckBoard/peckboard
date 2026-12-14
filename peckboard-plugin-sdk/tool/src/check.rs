@@ -2,12 +2,9 @@
 //! Peckboard installs it.
 
 use peckboard_plugin_manifest::section::read_manifest_bytes;
-use peckboard_plugin_manifest::{Manifest, check_effective_imports};
+use peckboard_plugin_manifest::{Manifest, check_effective_imports, check_exports};
 
-use crate::component::{Analysis, ExportKind, analyze};
-
-/// Exports every plugin component must have (component functions).
-pub const REQUIRED_EXPORTS: &[&str] = &["setup", "handle", "shutdown"];
+use crate::component::{Analysis, analyze};
 
 /// Result of checking a component.
 #[derive(Debug)]
@@ -30,7 +27,9 @@ impl Report {
 /// Check a component: valid component; manifest section present and valid
 /// (including hook → capability rules); effective imports within the
 /// linkable set and the requested capabilities, none of a `hooks_only`
-/// capability; required exports present.
+/// capability, and contract imports holding functions only; required
+/// exports present and of the contract's types. Imports and exports are
+/// checked by the same functions the runtime runs at load.
 pub fn check_component(bytes: &[u8]) -> Report {
     let mut problems = Vec::new();
     let analysis = match analyze(bytes) {
@@ -68,14 +67,9 @@ pub fn check_component(bytes: &[u8]) -> Report {
         }
     }
     if let Some(a) = &analysis {
-        for name in REQUIRED_EXPORTS {
-            match a.exports.iter().find(|e| e.name == *name) {
-                None => problems.push(format!("missing export '{name}'")),
-                Some(e) if e.kind != ExportKind::Func => {
-                    problems.push(format!("export '{name}' is not a function"))
-                }
-                Some(_) => {}
-            }
+        let sigs: Vec<_> = a.exports.iter().map(|e| e.sig()).collect();
+        if let Err(errs) = check_exports(&sigs) {
+            problems.extend(errs);
         }
     }
     Report {

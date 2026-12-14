@@ -12,6 +12,7 @@ peckboard-plugin-manifest = { path = "../peckboard-plugin-sdk/manifest" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.51", features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
 tokio-util = "0.7"
@@ -31,8 +32,11 @@ wasmtime = { version = "=51.0.1", default-features = false, features = [
 wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
 wasmtime-wasi-io = { version = "=51.0.1", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# geteuid: compiled-cache files are trusted only when the server's user owns them.
+libc = "0.2"
+
 [dev-dependencies]
-tempfile = "3"
 wat = "1.263"
 # The SDK fixture tests compile a 12 MB JavaScript component; an unoptimised
 # Cranelift makes that take tens of seconds per engine in a debug test build.

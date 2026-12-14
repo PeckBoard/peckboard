@@ -1,9 +1,16 @@
 //! Static reading of a component: validation, top-level imports with the
-//! functions each instance import uses, and top-level exports. No Wasmtime.
+//! functions each instance import uses, and top-level exports with their
+//! types. No Wasmtime. Imports and export types are described exactly the
+//! way the runtime describes them at load
+//! ([`peckboard_plugin_manifest::EffectiveImport`],
+//! [`peckboard_plugin_manifest::exports`]), so `check` and the runtime
+//! refuse the same components.
 
-use peckboard_plugin_manifest::EffectiveImport;
-use wasmparser::component_types::ComponentEntityType;
-use wasmparser::{Encoding, Parser, Payload, Validator, WasmFeatures};
+use peckboard_plugin_manifest::exports::{render_func, render_result};
+use peckboard_plugin_manifest::{EffectiveImport, ExportSig, NOT_AN_INSTANCE};
+use wasmparser::component_types::{ComponentDefinedType, ComponentEntityType, ComponentValType};
+use wasmparser::types::TypesRef;
+use wasmparser::{Encoding, Parser, Payload, PrimitiveValType, Validator, WasmFeatures};
 
 /// Kind of a top-level export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +28,34 @@ pub struct Export {
     pub name: String,
     /// Its kind.
     pub kind: ExportKind,
+    /// For a function, its type in the text form of
+    /// [`peckboard_plugin_manifest::exports`].
+    pub signature: Option<String>,
+}
+
+impl Export {
+    /// The export as the shared export check sees it.
+    pub fn sig(&self) -> ExportSig {
+        ExportSig {
+            name: self.name.clone(),
+            func: self.signature.clone(),
+        }
+    }
+}
+
+fn render_val(types: TypesRef<'_>, t: &ComponentValType) -> String {
+    match t {
+        ComponentValType::Primitive(PrimitiveValType::String) => "string".into(),
+        ComponentValType::Primitive(_) => "other".into(),
+        ComponentValType::Type(id) => match &types[*id] {
+            ComponentDefinedType::Primitive(PrimitiveValType::String) => "string".into(),
+            ComponentDefinedType::Result { ok, err, .. } => render_result(
+                ok.as_ref().map(|t| render_val(types, t)).as_deref(),
+                err.as_ref().map(|t| render_val(types, t)).as_deref(),
+            ),
+            _ => "other".into(),
+        },
+    }
 }
 
 /// What the static reader learned about a component.
@@ -71,30 +106,50 @@ pub fn analyze(bytes: &[u8]) -> Result<Analysis, String> {
             _ => {}
         }
     }
-
     let imports = import_names
         .into_iter()
         .map(|name| {
-            let functions = match types.component_item_for_import(&name).map(|i| &i.ty) {
-                Some(ComponentEntityType::Instance(id)) => types[*id]
-                    .exports
-                    .iter()
-                    .filter(|(_, item)| matches!(item.ty, ComponentEntityType::Func(_)))
-                    .map(|(n, _)| n.to_string())
-                    .collect(),
-                _ => Vec::new(),
-            };
-            EffectiveImport { name, functions }
+            let mut functions = Vec::new();
+            let mut other_items = Vec::new();
+            match types.component_item_for_import(&name).map(|i| &i.ty) {
+                Some(ComponentEntityType::Instance(id)) => {
+                    for (n, item) in types[*id].exports.iter() {
+                        match item.ty {
+                            ComponentEntityType::Func(_) => functions.push(n.to_string()),
+                            _ => other_items.push(n.to_string()),
+                        }
+                    }
+                }
+                _ => other_items.push(NOT_AN_INSTANCE.to_string()),
+            }
+            EffectiveImport {
+                name,
+                functions,
+                other_items,
+            }
         })
         .collect();
     let exports = export_names
         .into_iter()
         .map(|name| {
-            let kind = match types.component_item_for_export(&name).map(|i| &i.ty) {
-                Some(ComponentEntityType::Func(_)) => ExportKind::Func,
-                _ => ExportKind::Other,
+            let (kind, signature) = match types.component_item_for_export(&name).map(|i| &i.ty) {
+                Some(ComponentEntityType::Func(id)) => {
+                    let f = &types[*id];
+                    let params: Vec<String> =
+                        f.params.iter().map(|(_, t)| render_val(types, t)).collect();
+                    let result = f.result.as_ref().map(|t| render_val(types, t));
+                    (
+                        ExportKind::Func,
+                        Some(render_func(f.async_, &params, result.as_deref())),
+                    )
+                }
+                _ => (ExportKind::Other, None),
             };
-            Export { name, kind }
+            Export {
+                name,
+                kind,
+                signature,
+            }
         })
         .collect();
     Ok(Analysis { imports, exports })
@@ -128,7 +183,8 @@ mod tests {
             a.exports,
             vec![Export {
                 name: "shutdown".into(),
-                kind: ExportKind::Func
+                kind: ExportKind::Func,
+                signature: Some("func()".into()),
             }]
         );
     }

@@ -240,9 +240,11 @@ impl Resolver for StaticResolver {
 /// A checked request target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// The parsed URL.
+    /// The canonical URL ([`canonical_url`]): its host is exactly
+    /// [`Target::host`].
     pub url: Url,
-    /// Host as written in the URL (normalized).
+    /// Canonical host: the only name the connection may resolve (an IP
+    /// address for an IP host, without brackets).
     pub host: String,
     /// Port (scheme default filled in).
     pub port: u16,
@@ -301,23 +303,34 @@ impl NetPolicy {
         }
     }
 
+    /// Scheme, canonical host and port of a URL already canonicalized by
+    /// [`canonical_url`]. The host is exactly what the request will name:
+    /// a domain as in the URL, an IP address without brackets.
     fn origin_of(url: &Url) -> Result<(String, String, u16), Denial> {
         let scheme = url.scheme().to_string();
         if scheme != "http" && scheme != "https" {
             return Err(Denial(format!("scheme '{scheme}' is not allowed")));
         }
-        let host = url
-            .host_str()
-            .map(peckboard_plugin_manifest::pattern::normalize_host)
-            .ok_or_else(|| Denial("URL has no host".into()))?;
+        let host = match url.host() {
+            Some(url::Host::Domain(d)) => d.to_string(),
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            None => return Err(Denial("URL has no host".into())),
+        };
         let port = url
             .port_or_known_default()
             .ok_or_else(|| Denial("URL has no port".into()))?;
         Ok((scheme, host, port))
     }
 
-    /// Whether the URL's host is granted (pattern or origin).
+    /// Whether the URL's host is granted (pattern or origin). The URL is
+    /// canonicalized first ([`canonical_url`]).
     pub fn host_allowed(&self, url: &Url) -> Result<(), Denial> {
+        let url = canonical_url(url.as_str())?;
+        self.host_allowed_canonical(&url)
+    }
+
+    fn host_allowed_canonical(&self, url: &Url) -> Result<(), Denial> {
         let (scheme, host, port) = Self::origin_of(url)?;
         if self.hosts.iter().any(|p| p.matches(&host, port))
             || self
@@ -334,14 +347,23 @@ impl NetPolicy {
     }
 
     /// Check a request URL: scheme, no credentials in the URL, granted host,
-    /// and every resolved address in an allowed class.
+    /// and every resolved address in an allowed class. The URL is
+    /// canonicalized once ([`canonical_url`]) and [`Target::url`] is the
+    /// canonical URL, so the request names byte for byte the host that was
+    /// checked and pinned ([`Target::host`]).
     pub async fn check_url(&self, raw: &str, resolver: &dyn Resolver) -> Result<Target, Denial> {
-        let url = Url::parse(raw).map_err(|e| Denial(format!("invalid URL: {e}")))?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(Denial("credentials in the URL are not allowed".into()));
-        }
-        self.host_allowed(&url)?;
+        let url = canonical_url(raw)?;
+        self.host_allowed_canonical(&url)?;
         let (_, host, port) = Self::origin_of(&url)?;
+        // A domain host must be named byte for byte as checked (IP hosts
+        // are typed addresses and need no resolution).
+        if let Some(url::Host::Domain(named)) = url.host()
+            && named != host
+        {
+            return Err(Denial(format!(
+                "URL host '{named}' differs from the checked host '{host}'"
+            )));
+        }
         let ips: Vec<IpAddr> = match host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
             Err(_) => resolver
@@ -370,21 +392,86 @@ impl NetPolicy {
     /// Check a redirect from `from` to `to`. The caller then runs
     /// [`NetPolicy::check_url`] on `to` before connecting.
     pub fn check_redirect(&self, from: &Url, to: &Url) -> Result<RedirectRule, Denial> {
-        let a = Self::origin_of(from)?;
-        let b = Self::origin_of(to)?;
+        let from = canonical_url(from.as_str())?;
+        let to = canonical_url(to.as_str()).map_err(|d| Denial(format!("redirect: {}", d.0)))?;
+        let a = Self::origin_of(&from)?;
+        let b = Self::origin_of(&to)?;
         if a.0 == "https" && b.0 == "http" {
             return Err(Denial("redirect from https to http is not allowed".into()));
         }
-        if !to.username().is_empty() || to.password().is_some() {
-            return Err(Denial(
-                "credentials in the redirect URL are not allowed".into(),
-            ));
-        }
-        self.host_allowed(to)?;
+        self.host_allowed_canonical(&to)?;
         Ok(RedirectRule {
             drop_credentials: a != b,
         })
     }
+}
+
+/// Canonical form of a DNS name from a parsed URL: lower-case, one trailing
+/// dot removed, ASCII only (the URL parser has already applied IDNA to
+/// `http` / `https` hosts), no empty label, labels of letters, digits, `-`
+/// and `_` at most 63 bytes, at most 253 bytes in all, and not an IP
+/// address in disguise.
+pub fn canonical_domain(domain: &str) -> Result<String, Denial> {
+    let bad = |why: &str| Err(Denial(format!("host '{domain}' {why}")));
+    if !domain.is_ascii() {
+        return bad("is not ASCII after IDNA");
+    }
+    let lower = domain.to_ascii_lowercase();
+    let name = lower.strip_suffix('.').unwrap_or(&lower);
+    if name.is_empty() || name.len() > 253 {
+        return bad("has an invalid length");
+    }
+    for label in name.split('.') {
+        if label.is_empty() {
+            return bad("has an empty label");
+        }
+        if label.len() > 63 {
+            return bad("has a label longer than 63 bytes");
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return bad("has a character that is not allowed in a host name");
+        }
+    }
+    if name.parse::<IpAddr>().is_ok() {
+        return bad("is an IP address written as a name");
+    }
+    Ok(name.to_string())
+}
+
+/// Parse a request URL and rebuild it from normalized parts: only `http`
+/// and `https`, no user name or password, and a domain host replaced by
+/// [`canonical_domain`] (so `Example.COM.` becomes `example.com`). IP
+/// hosts come out of the WHATWG parser already canonical: decimal, octal
+/// and hex IPv4 forms (`2130706433`, `0177.0.0.1`, `0x7f.1`) are IPv4
+/// addresses here and are judged as such.
+pub fn canonical_url(raw: &str) -> Result<Url, Denial> {
+    let mut url = Url::parse(raw.trim()).map_err(|e| Denial(format!("invalid URL: {e}")))?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(Denial(format!("scheme '{scheme}' is not allowed")));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Denial("credentials in the URL are not allowed".into()));
+    }
+    let domain = match url.host() {
+        Some(url::Host::Domain(d)) => Some(d.to_string()),
+        Some(_) => None,
+        None => return Err(Denial("URL has no host".into())),
+    };
+    if let Some(d) = domain {
+        let canonical = canonical_domain(&d)?;
+        if canonical != d {
+            url.set_host(Some(&canonical))
+                .map_err(|e| Denial(format!("host '{d}': {e}")))?;
+        }
+        if url.host_str() != Some(canonical.as_str()) {
+            return Err(Denial(format!("host '{d}' does not normalize")));
+        }
+    }
+    Ok(url)
 }
 
 /// Remove [`CREDENTIAL_HEADERS`] (any case) from a header map.
@@ -490,6 +577,97 @@ mod tests {
         p.check_url("https://rebind.example.com/x", &r)
             .await
             .unwrap();
+    }
+
+    /// A trailing dot (or any case) must not let the request name a host
+    /// other than the one checked and pinned: the target URL is rebuilt
+    /// from the canonical host.
+    #[tokio::test]
+    async fn trailing_dot_host_is_canonical_in_the_target_url() {
+        let r = StaticResolver::default()
+            .with("rebind.example.com", &[ip("127.0.0.1")])
+            .with("api.example.com", &[ip("93.184.216.34")]);
+        let p = policy(&["*.example.com"], false, false);
+        let err = p
+            .check_url("http://rebind.example.com./", &r)
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("loopback"), "{err}");
+        for raw in [
+            "https://api.example.com./x?q=1",
+            "https://API.Example.COM./x?q=1",
+            "https://api.example.com:443/x?q=1",
+        ] {
+            let t = p.check_url(raw, &r).await.unwrap();
+            assert_eq!(t.host, "api.example.com", "{raw}");
+            assert_eq!(t.url.host_str(), Some("api.example.com"), "{raw}");
+            assert_eq!(t.url.as_str(), "https://api.example.com/x?q=1", "{raw}");
+        }
+        // Two trailing dots leave an empty label after stripping one.
+        for raw in ["https://api.example.com../", "https://api..example.com/"] {
+            let err = p.check_url(raw, &r).await.unwrap_err();
+            assert!(err.0.contains("empty label"), "{raw}: {err}");
+        }
+        // A redirect to a dotted name is judged on the canonical name.
+        let u = |s: &str| Url::parse(s).unwrap();
+        let rule = p
+            .check_redirect(
+                &u("https://api.example.com/"),
+                &u("https://api.example.com./y"),
+            )
+            .unwrap();
+        assert!(!rule.drop_credentials);
+    }
+
+    #[tokio::test]
+    async fn numeric_ipv4_forms_and_unspecified_are_refused() {
+        let r = StaticResolver::default();
+        let p = policy(&["*"], false, false);
+        for raw in [
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://0x7f.0.0.1/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://127.0.0.1./",
+            "http://0.0.0.0/",
+            "http://0/",
+            "http://[::]/",
+            "http://[::ffff:7f00:1]/",
+        ] {
+            let err = p.check_url(raw, &r).await.unwrap_err();
+            assert!(err.0.contains("refused address"), "{raw}: {err}");
+        }
+        for raw in [
+            "ftp://example.com/",
+            "file:///etc/passwd",
+            "http://u@example.com/",
+        ] {
+            assert!(p.check_url(raw, &r).await.is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn canonical_domain_rules() {
+        assert_eq!(canonical_domain("Example.COM.").unwrap(), "example.com");
+        assert_eq!(
+            canonical_domain("xn--bcher-kva.example").unwrap(),
+            "xn--bcher-kva.example"
+        );
+        for bad in [
+            "",
+            ".",
+            "a..b",
+            "a.b..",
+            "bücher.example",
+            "a b.example",
+            "1.2.3.4",
+        ] {
+            assert!(canonical_domain(bad).is_err(), "{bad}");
+        }
+        // IDNA is applied by the URL parser before the check.
+        let u = canonical_url("https://Bücher.example./").unwrap();
+        assert_eq!(u.host_str(), Some("xn--bcher-kva.example"));
     }
 
     #[tokio::test]

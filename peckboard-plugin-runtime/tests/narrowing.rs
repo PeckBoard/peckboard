@@ -69,6 +69,7 @@ async fn the_guard_refuses_every_import_of_a_hooks_only_capability() {
         resolver(),
         HttpBroker::new(8, 1 << 20),
         GuardLimits::default(),
+        &[],
     );
     let call = Arc::new(CallInfo {
         plugin_id: Arc::from("echo-fixture"),

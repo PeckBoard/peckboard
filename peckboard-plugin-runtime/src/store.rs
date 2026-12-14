@@ -2,9 +2,10 @@
 //! contract linker.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use peckboard_plugin_manifest::Import;
 use peckboard_plugin_manifest::imports::{instance_name, interfaces};
@@ -16,6 +17,22 @@ use crate::cancel::CancelToken;
 use crate::guard::Guard;
 use crate::host_api::CallInfo;
 
+/// Most host resources (WASI pollables, streams, ...) one instance may
+/// hold at once in its resource table. Creating more fails with a trap.
+pub const MAX_RESOURCE_HANDLES: usize = 10_000;
+/// Most elements one table may grow to. Every element is also charged to
+/// the instance's memory budget (a pointer's worth each).
+pub const MAX_TABLE_ELEMENTS: usize = 65_536;
+/// Most tables per instance.
+const MAX_TABLES: usize = 16;
+
+/// Guest stdout / stderr forwarded to the log per call, in bytes.
+pub const MAX_OUTPUT_BYTES_PER_CALL: usize = 64 * 1024;
+/// Guest output lines forwarded to the log per call.
+pub const MAX_OUTPUT_LINES_PER_CALL: usize = 256;
+/// Guest output lines forwarded per instance and second.
+pub const MAX_OUTPUT_LINES_PER_SEC: usize = 100;
+
 /// The call an instance is serving.
 #[derive(Clone)]
 pub(crate) struct ActiveCall {
@@ -23,10 +40,14 @@ pub(crate) struct ActiveCall {
     pub cancel: CancelToken,
 }
 
-/// Budget across every memory of one instance, plus count limits.
+/// Budget across every memory and table of one instance, plus count
+/// limits.
 pub(crate) struct MemoryLimiter {
     budget: usize,
     total: usize,
+    /// `total` before the last permitted growth, until Wasmtime reports
+    /// that growth failed (then `total` goes back to it).
+    before_growth: Option<usize>,
     pub refused: bool,
 }
 
@@ -35,7 +56,39 @@ impl MemoryLimiter {
         MemoryLimiter {
             budget,
             total: 0,
+            before_growth: None,
             refused: false,
+        }
+    }
+
+    /// Charge growing one item from `current` to `desired` bytes.
+    fn grow(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> bool {
+        self.before_growth = None;
+        // A growth past the item's own maximum fails anyway: never charge it.
+        if maximum.is_some_and(|m| desired > m) {
+            return false;
+        }
+        let after = self.total.saturating_sub(current).saturating_add(desired);
+        if after > self.budget {
+            self.refused = true;
+            return false;
+        }
+        self.before_growth = Some(self.total);
+        self.total = after;
+        true
+    }
+
+    /// A permitted growth failed: undo its charge. Only an allocation
+    /// failure of the growth just permitted is undone (Wasmtime reports it
+    /// as an I/O error); a failure reported without a preceding permitted
+    /// growth (a size the item cannot represent) changes nothing, so a
+    /// stale entry can never undo a growth that succeeded.
+    fn growth_failed(&mut self, error: &wasmtime::Error) {
+        let os_failure = error.downcast_ref::<std::io::Error>().is_some();
+        if let Some(before) = self.before_growth.take()
+            && os_failure
+        {
+            self.total = before;
         }
     }
 }
@@ -45,24 +98,37 @@ impl ResourceLimiter for MemoryLimiter {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        let after = self.total.saturating_sub(current).saturating_add(desired);
-        if after > self.budget {
-            self.refused = true;
-            return Ok(false);
-        }
-        self.total = after;
-        Ok(true)
+        Ok(self.grow(current, desired, maximum))
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.growth_failed(&error);
+        Ok(())
     }
 
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= 100_000)
+        if desired > MAX_TABLE_ELEMENTS {
+            self.before_growth = None;
+            return Ok(false);
+        }
+        let size = std::mem::size_of::<usize>();
+        Ok(self.grow(
+            current.saturating_mul(size),
+            desired.saturating_mul(size),
+            maximum.map(|m| m.saturating_mul(size)),
+        ))
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.growth_failed(&error);
+        Ok(())
     }
 
     fn instances(&self) -> usize {
@@ -70,7 +136,7 @@ impl ResourceLimiter for MemoryLimiter {
     }
 
     fn tables(&self) -> usize {
-        64
+        MAX_TABLES
     }
 
     fn memories(&self) -> usize {
@@ -87,34 +153,45 @@ pub(crate) struct StoreState {
     pub active: Option<ActiveCall>,
     pub deadline: Instant,
     pub deadline_hit: bool,
+    output: Arc<OutputBudget>,
+}
+
+/// The resource table of one instance, capped at [`MAX_RESOURCE_HANDLES`].
+fn new_table() -> ResourceTable {
+    let mut table = ResourceTable::new();
+    table.set_max_capacity(MAX_RESOURCE_HANDLES);
+    table
 }
 
 impl StoreState {
     pub fn new(guard: Arc<Guard>, plugin_id: &str, memory_budget: usize) -> Self {
+        let output = Arc::new(OutputBudget::new());
         let wasi = WasiCtx::builder()
             .stdout(wasmtime_wasi::cli::AsyncStdoutStream::new(
                 8192,
-                LogWriter::new(plugin_id, "stdout"),
+                LogWriter::new(plugin_id, "stdout", output.clone()),
             ))
             .stderr(wasmtime_wasi::cli::AsyncStdoutStream::new(
                 8192,
-                LogWriter::new(plugin_id, "stderr"),
+                LogWriter::new(plugin_id, "stderr", output.clone()),
             ))
             .build();
         StoreState {
             wasi,
-            table: ResourceTable::new(),
+            table: new_table(),
             limiter: MemoryLimiter::new(memory_budget),
             guard,
             active: None,
             deadline: Instant::now(),
             deadline_hit: false,
+            output,
         }
     }
 
     pub fn begin(&mut self, info: Arc<CallInfo>, cancel: CancelToken) {
         self.deadline = info.deadline;
         self.deadline_hit = false;
+        self.output.new_call();
         self.active = Some(ActiveCall { info, cancel });
     }
 
@@ -132,30 +209,97 @@ impl WasiView for StoreState {
     }
 }
 
-/// Guest stdout / stderr, forwarded line by line to the log.
+/// What one instance may still forward to the log: per call
+/// [`MAX_OUTPUT_BYTES_PER_CALL`] / [`MAX_OUTPUT_LINES_PER_CALL`], and
+/// [`MAX_OUTPUT_LINES_PER_SEC`] across calls. The rest is dropped, with one
+/// "output truncated" line per call.
+#[derive(Debug)]
+pub(crate) struct OutputBudget {
+    bytes: AtomicUsize,
+    lines: AtomicUsize,
+    truncated: AtomicBool,
+    rate: Mutex<(Instant, usize)>,
+    /// Lines forwarded to the log since the instance was created (tests).
+    forwarded: AtomicU64,
+    /// Bytes dropped since the instance was created.
+    dropped: AtomicU64,
+}
+
+impl OutputBudget {
+    fn new() -> Self {
+        OutputBudget {
+            bytes: AtomicUsize::new(0),
+            lines: AtomicUsize::new(0),
+            truncated: AtomicBool::new(false),
+            rate: Mutex::new((Instant::now(), 0)),
+            forwarded: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn new_call(&self) {
+        self.bytes.store(0, Ordering::Relaxed);
+        self.lines.store(0, Ordering::Relaxed);
+        self.truncated.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a line of `len` bytes may be forwarded. `Err(true)`: drop
+    /// it and write the one "output truncated" line of this call;
+    /// `Err(false)`: drop it silently.
+    fn admit(&self, len: usize) -> Result<(), bool> {
+        let bytes = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
+        let lines = self.lines.fetch_add(1, Ordering::Relaxed) + 1;
+        let within_rate = {
+            let mut r = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+            if r.0.elapsed() >= Duration::from_secs(1) {
+                *r = (Instant::now(), 0);
+            }
+            r.1 += 1;
+            r.1 <= MAX_OUTPUT_LINES_PER_SEC
+        };
+        if bytes <= MAX_OUTPUT_BYTES_PER_CALL && lines <= MAX_OUTPUT_LINES_PER_CALL && within_rate {
+            self.forwarded.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.dropped.fetch_add(len as u64, Ordering::Relaxed);
+        Err(!self.truncated.swap(true, Ordering::Relaxed))
+    }
+}
+
+/// Guest stdout / stderr, forwarded line by line to the log within the
+/// instance's [`OutputBudget`].
 struct LogWriter {
     plugin: String,
     stream: &'static str,
     buf: Vec<u8>,
+    budget: Arc<OutputBudget>,
 }
 
 impl LogWriter {
-    fn new(plugin: &str, stream: &'static str) -> Self {
+    fn new(plugin: &str, stream: &'static str, budget: Arc<OutputBudget>) -> Self {
         LogWriter {
             plugin: plugin.to_string(),
             stream,
             buf: Vec::new(),
+            budget,
         }
     }
 
     fn emit(&mut self, upto: usize) {
         let line: Vec<u8> = self.buf.drain(..upto).collect();
-        let text = String::from_utf8_lossy(&line);
-        let text = text.trim_end_matches(['\n', '\r']);
-        tracing::info!(target: "peckboard::plugin::guest", plugin = %self.plugin, stream = self.stream, "{text}");
+        match self.budget.admit(line.len()) {
+            Ok(()) => {
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_end_matches(['\n', '\r']);
+                tracing::info!(target: "peckboard::plugin::guest", plugin = %self.plugin, stream = self.stream, "{text}");
+            }
+            Err(true) => {
+                tracing::warn!(target: "peckboard::plugin::guest", plugin = %self.plugin, stream = self.stream, "output truncated: the plugin wrote more than its log allowance; the rest of this call's output is dropped");
+            }
+            Err(false) => {}
+        }
     }
 }
-
 impl tokio::io::AsyncWrite for LogWriter {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -262,6 +406,87 @@ pub(crate) fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreStat
 mod tests {
     use super::*;
     use wasmtime::component::Component;
+    #[test]
+    fn a_growth_past_the_maximum_or_a_failed_one_costs_nothing() {
+        let page = 64 * 1024;
+        let mut l = MemoryLimiter::new(16 * page);
+        assert!(l.memory_growing(0, page, Some(2 * page)).unwrap());
+        // `(memory 1 2)` grown to 4 pages, again and again: refused, free.
+        for _ in 0..100 {
+            assert!(!l.memory_growing(page, 4 * page, Some(2 * page)).unwrap());
+        }
+        assert_eq!(l.total, page);
+        assert!(!l.refused);
+        // Permitted, then the allocation fails: the charge is undone.
+        assert!(l.memory_growing(page, 2 * page, Some(2 * page)).unwrap());
+        l.memory_grow_failed(wasmtime::Error::new(std::io::Error::other("mmap failed")))
+            .unwrap();
+        assert_eq!(l.total, page);
+        // A failure without a permitted growth before it (a size the
+        // memory cannot represent) undoes nothing, not even an older,
+        // successful growth.
+        assert!(l.memory_growing(page, 2 * page, Some(2 * page)).unwrap());
+        l.memory_grow_failed(wasmtime::format_err!("size not representable"))
+            .unwrap();
+        assert_eq!(l.total, 2 * page);
+        l.memory_grow_failed(wasmtime::Error::new(std::io::Error::other("late")))
+            .unwrap();
+        assert_eq!(l.total, 2 * page);
+        // Later legitimate growth still fits the budget.
+        assert!(l.memory_growing(0, 14 * page, None).unwrap());
+        assert!(!l.memory_growing(0, page, None).unwrap());
+    }
+
+    #[test]
+    fn tables_are_capped_and_charged_to_the_budget() {
+        let ptr = std::mem::size_of::<usize>();
+        let mut l = MemoryLimiter::new(1024 * ptr);
+        assert!(!l.table_growing(0, MAX_TABLE_ELEMENTS + 1, None).unwrap());
+        assert!(l.table_growing(0, 1000, None).unwrap());
+        assert_eq!(l.total, 1000 * ptr);
+        // Over the budget, though under the element cap.
+        assert!(!l.table_growing(1000, 2000, None).unwrap());
+        assert!(l.refused);
+    }
+
+    #[test]
+    fn the_resource_table_is_capped() {
+        let mut t = new_table();
+        assert_eq!(t.max_capacity(), MAX_RESOURCE_HANDLES);
+        for _ in 0..MAX_RESOURCE_HANDLES {
+            t.push(0u8).unwrap();
+        }
+        assert!(t.push(0u8).is_err(), "a handle past the cap was created");
+    }
+
+    #[test]
+    fn guest_output_is_capped_per_call_with_one_truncation_line() {
+        let b = Arc::new(OutputBudget::new());
+        let mut w = LogWriter::new("p", "stdout", b.clone());
+        let mut truncations = 0;
+        for i in 0..10_000 {
+            w.buf.extend_from_slice(format!("line {i}\n").as_bytes());
+            let n = w.buf.len();
+            let before = b.truncated.load(Ordering::Relaxed);
+            w.emit(n);
+            if !before && b.truncated.load(Ordering::Relaxed) {
+                truncations += 1;
+            }
+        }
+        let forwarded = b.forwarded.load(Ordering::Relaxed) as usize;
+        assert!(forwarded <= MAX_OUTPUT_LINES_PER_SEC, "{forwarded}");
+        assert!(forwarded > 0);
+        assert_eq!(truncations, 1);
+        assert!(b.dropped.load(Ordering::Relaxed) > 0);
+        // A new call gets one more truncation notice, never an unbounded log.
+        b.new_call();
+        let mut big = vec![b'x'; MAX_OUTPUT_BYTES_PER_CALL + 10];
+        big.push(b'\n');
+        w.buf.extend_from_slice(&big);
+        let n = w.buf.len();
+        w.emit(n);
+        assert!(b.truncated.load(Ordering::Relaxed));
+    }
 
     /// Even without the static import check, the linker has no socket or
     /// HTTP interfaces, so such a component cannot be instantiated.

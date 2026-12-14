@@ -1,0 +1,16 @@
+[
+  {
+    "wat": "minimal.wat",
+    "accepted": true
+  },
+  {
+    "wat": "mistyped-handle.wat",
+    "accepted": false,
+    "problem": "export 'handle' has type `func(string) -> result<string, string>`, expected `func(string, string) -> result<string, string>`"
+  },
+  {
+    "wat": "contract-import-type.wat",
+    "accepted": false,
+    "problem": "import 'peckboard:plugin/log@1.0.0' has item 'handle-type', which is not a function of the contract"
+  }
+]

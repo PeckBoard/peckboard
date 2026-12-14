@@ -327,3 +327,34 @@ fn check_refuses_a_hooks_only_function() {
     let (_, out) = run(bin().arg("inspect").arg(&file));
     assert!(out.contains("hooks_only: cards"), "{out}");
 }
+
+/// Shared with the runtime's `tests/load.rs`
+/// (`check_and_load_agree_on_the_edge_cases`): `check` and the runtime's
+/// load accept and refuse the same components, with the same message.
+#[test]
+fn check_agrees_with_the_runtime_on_the_edge_cases() {
+    let wat_dir = fixtures().join("wat");
+    let cases: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(wat_dir.join("edge-cases.json")).unwrap())
+            .unwrap();
+    let manifest = peckboard_plugin_manifest::Manifest::from_json(
+        br#"{"id":"edge","name":"edge","version":"0.1.0","hooks":["mcp.tool.invoke"]}"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for case in cases.as_array().unwrap() {
+        let name = case["wat"].as_str().unwrap();
+        let component = wat::parse_file(wat_dir.join(name)).unwrap();
+        let file = dir.path().join(format!("{name}.wasm"));
+        std::fs::write(
+            &file,
+            peckboard_plugin_manifest::write_manifest(&component, &manifest).unwrap(),
+        )
+        .unwrap();
+        let (ok, out) = run(bin().arg("check").arg(&file));
+        assert_eq!(ok, case["accepted"].as_bool().unwrap(), "{name}: {out}");
+        if let Some(problem) = case["problem"].as_str() {
+            assert!(out.contains(problem), "{name}: {out}");
+        }
+    }
+}

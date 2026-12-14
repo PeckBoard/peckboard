@@ -82,17 +82,18 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: write # only the release job uses it, on a tag
 jobs:
   build:
-    uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.N
+    uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@<commit> # plugin-sdk-v1.0.0-rc.N
     with:
       sdk-tag: plugin-sdk-v1.0.0-rc.N
+      sdk-commit: <commit> # the full SHA the tag points at
       language: typescript # or rust
       # backend: starlingmonkey   # only after a recorded backend switch
 ```
 
-The same tag appears in `release.yml` (twice), `package.json` (tarball URL) or `Cargo.toml` (`tag = …`), and the lockfile; the workflow checks the dependency. A release tag must be `v<manifest version>`.
+The same tag appears in `release.yml` (twice), `package.json` (tarball URL) or `Cargo.toml` (`tag = …`), and the lockfile; the commit the tag points at appears twice in `release.yml`. The workflow checks the dependency and fails when the tag no longer points at that commit. A release tag must be `v<manifest version>`.
 
 ## Checklist for Every Port
 
@@ -104,7 +105,7 @@ The same tag appears in `release.yml` (twice), `package.json` (tarball URL) or `
 6. **Backend**: QuickJS unless a missing Web API forces StarlingMonkey; record the switch and why.
 7. **Tests**: existing unit tests green; add tests for the host-facing paths with `setHostFunctionsForTesting` / `host::mock::set`, including one denied call.
 8. **Build and check**: `npm run build` / `cargo build` + `pack`; `peck-plugin check --repo <plugin dir> dist/<id>.wasm` ok, and its `imports:` line lists only functions the code calls (a capability requested for a hook payload with none of its functions listed belongs in `hooks_only`); runtime `load` example prints `loaded`; `call` example delivers each hook (and MCP tool) once.
-9. **`release.yml`** calls the reusable `build-plugin.yml` at the SDK tag (template above).
+9. **`release.yml`** calls the reusable `build-plugin.yml` pinned by the commit of the SDK tag, with `sdk-tag` and `sdk-commit` (template above).
 10. **`smoke.json`** with at least one tool or route per capability (format from A7's smoke harness); smoke steps blocked by a core gap go into the port notes with the failing call.
 11. **Pass and scope**: everything above green against the A7 binary, except smoke steps blocked by a core gap (each written to the port notes with the failing call; C1 fixes and re-runs exactly those). A port card never edits core (the server crate); a core gap is recorded in the port notes.
 12. **Port notes**: manifest table with a reason per capability, deviations from old behaviour (release notes), state audit, SDK fixes, tests, what is not done, lines changed (`git -C <plugin> diff --shortstat <base>`).

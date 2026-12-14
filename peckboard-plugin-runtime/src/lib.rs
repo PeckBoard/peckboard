@@ -27,9 +27,11 @@ pub mod runtime;
 pub mod schedule;
 mod store;
 
-pub use audit::{AuditEvent, AuditSink, LogAudit, MemoryAudit, Outcome};
+pub use audit::{
+    AuditEvent, AuditSink, FullAudit, LogAudit, MemoryAudit, Outcome, audit_url, input_summary,
+};
 pub use cancel::{Cancel, CancelToken};
-pub use engine::clear_memory_cache;
+pub use engine::{clear_memory_cache, compiled_in_memory};
 pub use guard::GuardLimits;
 pub use host_api::{CallInfo, HostApi, HostCx, HostFuture, HostResult, StubHost};
 pub use peckboard_plugin_manifest as manifest;

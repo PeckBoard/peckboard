@@ -197,3 +197,41 @@ async fn compiled_code_cache_is_written_and_reused() {
     );
     assert!(std::fs::metadata(&file).unwrap().len() > 1000);
 }
+
+/// Shared with the tool's `tests/cli.rs`
+/// (`check_agrees_with_the_runtime_on_the_edge_cases`): load refuses what
+/// `peck-plugin check` refuses (at load, not on the first call), with the
+/// same message, and accepts what it accepts.
+#[tokio::test]
+async fn check_and_load_agree_on_the_edge_cases() {
+    let cases: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/wat/edge-cases.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    for case in cases.as_array().unwrap() {
+        let name = case["wat"].as_str().unwrap();
+        let r = load_with(
+            &default_host(),
+            wat(name),
+            Some(bare_manifest("edge")),
+            None,
+        )
+        .await;
+        match (case["accepted"].as_bool().unwrap(), r) {
+            (true, Ok(l)) => {
+                let out = call(&l.plugin, serde_json::json!({})).await;
+                assert_eq!(out, Ok(String::new()), "{name}");
+            }
+            (false, Err(e)) => {
+                let problem = case["problem"].as_str().unwrap();
+                assert!(e.to_string().contains(problem), "{name}: {e}");
+            }
+            (accepted, Ok(_)) => panic!("{name}: loaded, expected accepted={accepted}"),
+            (accepted, Err(e)) => panic!("{name}: {e}, expected accepted={accepted}"),
+        }
+    }
+}

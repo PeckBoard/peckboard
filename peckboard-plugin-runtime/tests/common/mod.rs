@@ -94,7 +94,7 @@ impl MockHost {
 
     /// Wait until `n` host calls are parked.
     pub async fn wait_parked(&self, n: usize) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         while self.parked.load(Ordering::SeqCst) < n {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -105,16 +105,39 @@ impl MockHost {
     }
 }
 
+/// How long the polling waits give a condition before failing: a hang
+/// guard only, generous so a loaded machine never fails them.
+pub const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// Wait until `cond` holds (polled every 5 ms), failing after
+/// [`HANG_GUARD`].
+pub async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + HANG_GUARD;
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never happened: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 impl HostApi for MockHost {
     fn unhandled<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.calls.lock().unwrap().push((cx.import, input.clone()));
         Box::pin(async move {
             if input.contains("park") {
+                // Register as a waiter for `release` before counting the
+                // call as parked: a `notify_waiters()` issued as soon as
+                // `wait_parked` returns must reach this call.
+                let released = self.release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
                 self.tokens.lock().unwrap().push(cx.cancel.clone());
                 self.parked.fetch_add(1, Ordering::SeqCst);
                 tokio::select! {
                     _ = cx.cancel.as_tokio().cancelled() => Err("cancelled".to_string()),
-                    _ = self.release.notified() => Ok("{\"released\":true}".to_string()),
+                    _ = released => Ok("{\"released\":true}".to_string()),
                     _ = tokio::time::sleep(Duration::from_secs(30)) => Ok("{}".to_string()),
                 }
             } else {

@@ -166,7 +166,8 @@ async fn http_host_and_address_rules() {
         .filter(|e| e.outcome == Outcome::Allowed)
         .collect();
     assert_eq!(allowed.len(), 1);
-    assert_eq!(allowed[0].detail, "GET https://api.example.com/v1");
+    // `scheme://host:port/path` only (A13: no query string or fragment).
+    assert_eq!(allowed[0].detail, "GET https://api.example.com:443/v1");
 }
 
 #[tokio::test]

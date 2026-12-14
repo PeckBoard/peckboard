@@ -803,6 +803,7 @@ dependencies = [
 name = "peckboard-plugin-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "peckboard-plugin-manifest",
  "serde",
  "serde_json",
