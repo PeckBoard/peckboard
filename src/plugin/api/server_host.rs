@@ -150,6 +150,7 @@ impl Caller {
                     project_id,
                     folder_id,
                     authority: false,
+                    user_id: None,
                 }),
                 user: None,
             },

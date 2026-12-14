@@ -243,9 +243,19 @@ pub(crate) fn create_session_impl(db: &Db, input: &str, caller: &TrustedCaller) 
         handover_to_model: None,
         pending_handover_doc: None,
         worker_step: None,
-        // Inherit the caller session's owner (experts/plugin-spawned sessions);
-        // falls back to the sole user, else NULL on multi-user installs.
-        user_id: db.resolve_spawned_session_owner_blocking(inv.session_id.as_deref()),
+        // An authenticated user request owns what it creates (so that user,
+        // and only they among non-admins, may reach it afterwards); otherwise
+        // inherit the caller session's owner (experts/plugin-spawned
+        // sessions), falling back to the sole user, else NULL on multi-user
+        // installs.
+        user_id: match inv
+            .user_id
+            .as_deref()
+            .filter(|u| inv.authority && !u.is_empty())
+        {
+            Some(uid) => Some(uid.to_string()),
+            None => db.resolve_spawned_session_owner_blocking(inv.session_id.as_deref()),
+        },
         context_reset_ts: None,
         model_autoswitch: None,
         system_prompt_name: req.system_prompt_name,

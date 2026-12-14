@@ -484,6 +484,62 @@ async fn plugin_ws_ticket_only_for_approved_plugins() {
     assert_eq!(ticket(&state).await.0, StatusCode::NOT_FOUND);
 }
 
+/// A `plugin-ws` ticket is re-checked when redeemed (C1b): a ticket minted
+/// while the plugin was approved is refused after a deny, after its auth
+/// session is revoked, and when it names another user than the auth
+/// session's; a valid one redeems once.
+#[tokio::test]
+async fn plugin_ws_ticket_is_rechecked_when_redeemed() {
+    use peckboard::ws::plugin_ui::redeem_checked;
+    let (state, _token) = build_state().await;
+    echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+    let approve = || async {
+        let info = state
+            .plugins
+            .grant(echo_fixture::ECHO_ID, GrantDecision::All)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.status, "approved");
+    };
+    approve().await;
+    let mint = |user: &str| {
+        state
+            .plugin_ws_tickets
+            .issue(echo_fixture::ECHO_ID, "as1", user)
+            .unwrap()
+    };
+
+    // Valid: redeems once, with its scope.
+    let t = mint("u1");
+    let scope = redeem_checked(&state, &t).await.expect("valid ticket");
+    assert_eq!(scope.plugin_id, echo_fixture::ECHO_ID);
+    assert_eq!(scope.user_id, "u1");
+    assert!(redeem_checked(&state, &t).await.is_none(), "single use");
+
+    // Another user than the auth session's: refused.
+    let t = mint("u2");
+    assert!(redeem_checked(&state, &t).await.is_none(), "user mismatch");
+
+    // Minted while approved, redeemed after a deny: refused.
+    let t = mint("u1");
+    state
+        .plugins
+        .grant(echo_fixture::ECHO_ID, GrantDecision::Deny)
+        .await
+        .unwrap();
+    assert!(redeem_checked(&state, &t).await.is_none(), "denied plugin");
+
+    // Approved again, but the auth session was revoked: refused.
+    approve().await;
+    let t = mint("u1");
+    assert!(state.db.delete_auth_session("as1").await.unwrap());
+    assert!(
+        redeem_checked(&state, &t).await.is_none(),
+        "revoked session"
+    );
+}
+
 #[tokio::test]
 async fn registry_install_rejects_missing_id() {
     let (state, token) = build_state().await;

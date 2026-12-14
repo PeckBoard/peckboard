@@ -52,7 +52,10 @@ async fn issue_ticket(
         )
             .into_response();
     }
-    match state.plugin_ws_tickets.issue(&plugin_id, &user.session_id) {
+    match state
+        .plugin_ws_tickets
+        .issue(&plugin_id, &user.session_id, &user.user_id)
+    {
         Some(ticket) => Json(serde_json::json!({ "ticket": ticket })).into_response(),
         None => (
             StatusCode::TOO_MANY_REQUESTS,

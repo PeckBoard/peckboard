@@ -6,6 +6,7 @@ use serde::Deserialize;
 use super::context::InvocationContext;
 use super::{
     decode_doc, error_json, fetch_owned_visible_session, require_session, session_visible_to,
+    user_may_access_session,
 };
 use crate::db::Db;
 
@@ -103,7 +104,7 @@ pub(crate) fn list_sessions_impl(
         let Ok(Some(session)) = db.get_session_blocking(&session_id) else {
             continue; // meta orphaned (session gone) — skip
         };
-        if !session_visible_to(&session, inv) {
+        if !session_visible_to(db, &session, inv) {
             continue;
         }
         // `project_only` narrows an MCP caller to its own project; it has no
@@ -291,14 +292,19 @@ pub(crate) fn read_session_events_impl(
     .to_string()
 }
 
-/// Whether the user behind the *caller* session may read `target`, per the
-/// same rule the HTTP/WS layers enforce. A caller session with no owner
-/// (legacy / system row) only ever reaches board-attached sessions.
+/// Whether the user behind the *caller* may read `target`, per the same rule
+/// the HTTP/WS layers enforce. An authenticated user request is held to
+/// its own signed-in user; an MCP invocation to the owner of its calling
+/// session. A caller session with no owner (legacy / system row) only ever
+/// reaches board-attached sessions.
 fn caller_may_read_session(
     db: &Db,
     inv: &InvocationContext,
     target: &crate::db::models::Session,
 ) -> bool {
+    if inv.authority {
+        return user_may_access_session(db, inv.user_id.as_deref(), target);
+    }
     let Some(caller_id) = inv.session_id.as_deref().filter(|s| !s.is_empty()) else {
         return false;
     };

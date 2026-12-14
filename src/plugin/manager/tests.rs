@@ -1168,14 +1168,16 @@ fn broad_grants_do_not_carry_over() {
         .into_iter()
         .collect();
     m.network.hosts = vec!["api.example.com".into(), "*".into()];
-    m.ssh.hosts = vec!["*.lan".into(), "*".into()];
+    // `*.home.lan`, not `*.lan`: a pattern covering a whole top-level domain
+    // is broad itself (A12 L1, `is_broad_host`).
+    m.ssh.hosts = vec!["*.home.lan".into(), "*".into()];
     m.paths.clear();
     m.exec.programs.clear();
     m.exec.network_programs.clear();
     m.secrets.clear();
     let mut narrow = Grant::full(&m);
     narrow.network.hosts = vec!["api.example.com".into()];
-    narrow.ssh_hosts = vec!["*.lan".into()];
+    narrow.ssh_hosts = vec!["*.home.lan".into()];
     for reviewed in [None, Some(&m)] {
         assert!(carry_over(&narrow, reviewed, &m).is_some());
     }

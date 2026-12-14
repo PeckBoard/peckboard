@@ -299,6 +299,7 @@ async fn set_session_model_switches_plainly_and_refuses_cross_provider() {
         project_id: None,
         folder_id: Some("f1".into()),
         authority: false,
+        user_id: None,
     };
     let pid = "session-control";
     let call = |sid: &str, model: &str| {
@@ -369,6 +370,7 @@ async fn send_message_is_held_while_the_user_talks_to_the_target() {
         project_id: None,
         folder_id: Some("f1".into()),
         authority: false,
+        user_id: None,
     };
     let send = |caller: &str, text: &str| {
         send_message_impl(
@@ -459,6 +461,7 @@ async fn session_control_impls_validate_target_and_live() {
         project_id: None,
         folder_id: Some("f1".into()),
         authority: false,
+        user_id: None,
     };
     let pid = "session-control";
 
@@ -554,6 +557,7 @@ async fn read_session_events_enforces_folder_grant_and_ownership() {
         project_id: None,
         folder_id: Some("f1".into()),
         authority: false,
+        user_id: None,
     };
     let pid = "session-control";
     let read = |target: &str| {
@@ -630,6 +634,7 @@ async fn create_session_impl_inherits_caller_owner() {
         project_id: None,
         folder_id: Some("f1".into()),
         authority: false,
+        user_id: None,
     });
     let out = create_session_impl(
         &db,
@@ -784,6 +789,7 @@ fn inv(project: Option<&str>, folder: Option<&str>) -> InvocationContext {
         project_id: project.map(str::to_string),
         folder_id: folder.map(str::to_string),
         authority: false,
+        user_id: None,
     }
 }
 
@@ -794,6 +800,7 @@ fn inv_user() -> InvocationContext {
         project_id: None,
         folder_id: None,
         authority: true,
+        user_id: None,
     }
 }
 
@@ -1750,6 +1757,7 @@ async fn ask_user_and_get_answer_roundtrip() {
         project_id: None,
         folder_id: Some("fA".into()),
         authority: false,
+        user_id: None,
     };
 
     // No question with this token yet → unknown.
@@ -2962,4 +2970,100 @@ async fn orchestrate_impls_work_without_caller_context() {
     let r = orchestrate_terminate_impl(&db, r#"{"session_id":"sO"}"#, Some(rec.clone()));
     assert!(r.contains("\"ok\":true"), "terminate ok: {r}");
     assert_eq!(rec.calls.lock().unwrap().as_slice(), ["terminate:sO"]);
+}
+
+/// A plugin call made for a signed-in user is held to that user (C1b): a
+/// non-admin naming another user's private chat through an authed plugin
+/// request gets nothing (read, list, dispatch); the owner and an admin do;
+/// an authority context without a user reaches no private chat; and a
+/// session the user creates through the plugin is that user's.
+#[tokio::test]
+async fn user_authority_is_held_to_the_signed_in_user() {
+    let db = setup().await; // f1 / p1
+    let ts = chrono::Utc::now().to_rfc3339();
+    for (id, role) in [("alice", "user"), ("bob", "user"), ("root", "admin")] {
+        db.create_user(crate::db::models::NewUser {
+            id: id.into(),
+            username: id.into(),
+            email: None,
+            password_hash: "x".into(),
+            role: role.into(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    // Bob's private chat (no project), managed by the plugin.
+    db.create_session(crate::db::models::NewSession {
+        id: "bob-chat".into(),
+        name: "Bob".into(),
+        folder_id: "f1".into(),
+        user_id: Some("bob".into()),
+        created_at: ts.clone(),
+        last_activity: ts,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let pid = "experts";
+    session_meta_set_impl(&db, pid, r#"{"session_id":"bob-chat","data":{"k":1}}"#);
+
+    let as_user = |uid: &str| {
+        UserContext {
+            user_id: uid.into(),
+            folder_id: Some("f1".into()),
+            project_id: None,
+            session_id: None,
+        }
+        .as_invocation()
+    };
+    let get =
+        |inv: &InvocationContext| get_session_impl(&db, pid, r#"{"session_id":"bob-chat"}"#, inv);
+    let listed = |inv: &InvocationContext| -> usize {
+        let out = list_sessions_impl(&db, pid, "{}", inv);
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["sessions"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    let alice = as_user("alice");
+    assert_eq!(alice.user_id.as_deref(), Some("alice"));
+    let r = get(&alice);
+    assert!(
+        r.contains("not found"),
+        "alice must not read bob's chat: {r}"
+    );
+    assert_eq!(listed(&alice), 0, "alice must not list bob's chat");
+    let live = Arc::new(RecordingLive::default());
+    let live_dyn: Arc<dyn LiveHost> = live.clone();
+    let d = dispatch_capture_impl(
+        &db,
+        r#"{"session_id":"bob-chat","prompt":"x"}"#,
+        &TrustedCaller(alice.clone()),
+        Some(live_dyn),
+        false,
+    );
+    assert!(d.contains("not found"), "alice must not dispatch: {d}");
+    assert!(live.calls.lock().unwrap().is_empty());
+
+    for who in ["bob", "root"] {
+        let inv = as_user(who);
+        let r = get(&inv);
+        assert!(r.contains("\"session\""), "{who} must read: {r}");
+        assert_eq!(listed(&inv), 1, "{who} must list");
+    }
+
+    let anon = InvocationContext {
+        user_id: None,
+        ..alice.clone()
+    };
+    assert!(get(&anon).contains("not found"));
+
+    let out = create_session_impl(&db, r#"{"name":"mine"}"#, &TrustedCaller(alice));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let sid = v["session"]["id"].as_str().expect("created").to_string();
+    let created = db.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!(created.user_id.as_deref(), Some("alice"));
 }

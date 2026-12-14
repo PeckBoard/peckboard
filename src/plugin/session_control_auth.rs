@@ -290,6 +290,7 @@ mod tests {
             project_id: None,
             folder_id: Some("fa".into()),
             authority: false,
+            user_id: None,
         }
     }
 
@@ -332,6 +333,7 @@ mod tests {
             project_id: None,
             folder_id: Some("fb".into()), // even a mismatched folder_id
             authority: false,
+            user_id: None,
         };
         assert!(authorize(&db, "session-control", &inv, &self_sess).is_ok());
     }

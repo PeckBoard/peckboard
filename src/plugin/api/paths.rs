@@ -725,9 +725,12 @@ mod tests {
         // path they resolved and passed.
         let checked_read = home.join("notes/d/peckboard.db");
         let checked_write = home.join("notes/d/planted.cwasm");
-        // Swapped before the open.
+        // Swapped before the open, for a RELATIVE symlink that stays beneath
+        // the grant root (an absolute one is already refused by
+        // `RESOLVE_BENEATH` with EXDEV, checked at the end), so only the
+        // descriptor checks can refuse it.
         std::fs::remove_dir(home.join("notes/d")).unwrap();
-        std::os::unix::fs::symlink(&data, home.join("notes/d")).unwrap();
+        std::os::unix::fs::symlink("../.peckboard", home.join("notes/d")).unwrap();
 
         // The open itself (what the host operation does after `fs_jail`).
         let e = open_beneath(&home, &checked_read, false, false, &protected).unwrap_err();
@@ -779,5 +782,12 @@ mod tests {
             &json!({ "path": ok }).to_string(),
         ));
         assert_eq!(r["content"], "fine", "{r}");
+
+        // An absolute symlink out of the walk is refused too (by the kernel).
+        std::fs::remove_file(home.join("notes/d")).unwrap();
+        std::os::unix::fs::symlink(&data, home.join("notes/d")).unwrap();
+        assert!(open_beneath(&home, &checked_read, false, false, &protected).is_err());
+        assert!(open_beneath(&home, &checked_write, true, false, &protected).is_err());
+        assert!(!data.join("planted.cwasm").exists());
     }
 }

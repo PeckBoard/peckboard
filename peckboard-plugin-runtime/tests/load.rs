@@ -165,15 +165,19 @@ async fn compiled_code_cache_is_written_and_reused() {
         l.plugin.engine_id()
     ));
     assert!(file.is_file(), "{} missing", file.display());
-    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert!(file.is_file(), "{} missing", file.display());
+    // A rewrite goes through a new temporary file renamed over the entry, so
+    // it changes the file's identity; a cache hit only refreshes the
+    // modification time (the age prune keeps what is used).
+    let identity = file_identity(&file);
 
     peckboard_plugin_runtime::clear_memory_cache();
     let l2 = load_with(&host, fixture_bytes(), Some(m.clone()), None)
         .await
         .unwrap();
     assert_eq!(
-        std::fs::metadata(&file).unwrap().modified().unwrap(),
-        modified,
+        file_identity(&file),
+        identity,
         "cache file was rewritten instead of reused"
     );
     assert_eq!(
@@ -196,6 +200,21 @@ async fn compiled_code_cache_is_written_and_reused() {
         "1"
     );
     assert!(std::fs::metadata(&file).unwrap().len() > 1000);
+}
+
+/// What changes when a file is replaced rather than touched: the inode on
+/// Unix, the creation time elsewhere.
+fn file_identity(p: &std::path::Path) -> String {
+    let md = std::fs::metadata(p).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", md.dev(), md.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{:?}", md.created().ok())
+    }
 }
 
 /// Shared with the tool's `tests/cli.rs`

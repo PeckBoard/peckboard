@@ -57,6 +57,7 @@ pub fn inv_from_ctx(ctx: &ToolCallContext) -> InvocationContext {
         project_id: ctx.project_id.clone(),
         folder_id: Some(ctx.folder_id.clone()),
         authority: false,
+        user_id: None,
     }
 }
 

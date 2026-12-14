@@ -83,15 +83,18 @@ pub(in crate::plugin) fn decode_doc(raw: Option<String>) -> serde_json::Value {
 }
 
 /// Whether the caller (per its trusted context) may see `session`. An
-/// authenticated user (`authority`) sees everything — same as core's own
-/// `/api/*` routes. An MCP tool call is held to the hard scope floor: same
-/// folder, same project, or a global (`project_id` NULL) session.
+/// authenticated user (`authority`) sees what that user may access in core
+/// ([`user_may_access_session`]: own sessions, board-attached ones, all as
+/// admin), the rule of core's own `/api/*` routes. An MCP tool call is held
+/// to the hard scope floor: same folder, same project, or a global
+/// (`project_id` NULL) session.
 pub(in crate::plugin) fn session_visible_to(
+    db: &Db,
     session: &crate::db::models::Session,
     inv: &InvocationContext,
 ) -> bool {
     if inv.authority {
-        return true; // authenticated user — full app authority
+        return user_may_access_session(db, inv.user_id.as_deref(), session);
     }
     if session.project_id.is_none() {
         return true; // global session — visible across folders/projects
@@ -100,6 +103,27 @@ pub(in crate::plugin) fn session_visible_to(
         return true; // same folder
     }
     inv.project_id.is_some() && inv.project_id == session.project_id
+}
+
+/// Whether signed-in user `user_id` may access `session`, per
+/// [`crate::auth::access::may_access_session`] (admin, owner, or a
+/// board-attached session). No user (or an empty id) is treated as a
+/// non-admin who owns nothing, so it reaches board-attached sessions only.
+pub(in crate::plugin) fn user_may_access_session(
+    db: &Db,
+    user_id: Option<&str>,
+    session: &crate::db::models::Session,
+) -> bool {
+    let Some(uid) = user_id.map(str::trim).filter(|u| !u.is_empty()) else {
+        return session.project_id.is_some();
+    };
+    let is_admin = db.user_is_admin_blocking(uid).unwrap_or(false);
+    crate::auth::access::may_access_session(
+        is_admin,
+        uid,
+        session.user_id.as_deref(),
+        session.project_id.as_deref(),
+    )
 }
 
 /// Load a session and authorize it for this plugin + caller: it must carry the
@@ -147,7 +171,7 @@ pub(in crate::plugin) fn fetch_visible_session(
         Ok(None) => return Err("session not found".to_string()),
         Err(e) => return Err(e.to_string()),
     };
-    if !session_visible_to(&session, inv) {
+    if !session_visible_to(db, &session, inv) {
         return Err("session not found".to_string());
     }
     Ok(session)

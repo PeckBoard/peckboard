@@ -14,8 +14,12 @@
 //! - every client frame is ignored: no auth, no subscribe, no resume;
 //! - the ticket is single-use and expires in [`TICKET_TTL`], so a leaked URL
 //!   is dead moments later and can never be replayed;
-//! - the ticket is bound to the minting user's auth session, and the socket
-//!   closes when that session is revoked — same revocation story as `/ws`.
+//! - the ticket is bound to the minting user and that user's auth session;
+//!   at redemption and every few seconds afterwards the server re-checks
+//!   that the auth session is live and still that user's, that the user
+//!   exists, and that the plugin is still `approved` — so revoking the
+//!   session, deleting the user or denying / uninstalling the plugin refuses
+//!   an unredeemed ticket and closes an open socket.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -47,11 +51,19 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 
 struct Ticket {
-    plugin_id: String,
+    scope: TicketScope,
+    expires_at: Instant,
+}
+
+/// What a ticket was minted for: one plugin, one user, one auth session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketScope {
+    pub plugin_id: String,
     /// The minting user's auth session (JWT `jti`). The socket re-checks it
     /// periodically so revoking the session also severs the iframe's stream.
-    auth_session_id: String,
-    expires_at: Instant,
+    pub auth_session_id: String,
+    /// The minting user.
+    pub user_id: String,
 }
 
 /// In-memory store of unredeemed tickets. Ephemeral by design: a server
@@ -66,17 +78,19 @@ impl PluginWsTickets {
         Self::default()
     }
 
-    /// Mint a ticket for `plugin_id`, bound to `auth_session_id`. Returns
-    /// `None` when the outstanding cap is hit even after purging expired
-    /// entries (a client gone haywire, not a normal condition).
-    pub fn issue(&self, plugin_id: &str, auth_session_id: &str) -> Option<String> {
-        self.issue_with_ttl(plugin_id, auth_session_id, TICKET_TTL)
+    /// Mint a ticket for `plugin_id`, bound to `user_id` and its
+    /// `auth_session_id`. Returns `None` when the outstanding cap is hit even
+    /// after purging expired entries (a client gone haywire, not a normal
+    /// condition).
+    pub fn issue(&self, plugin_id: &str, auth_session_id: &str, user_id: &str) -> Option<String> {
+        self.issue_with_ttl(plugin_id, auth_session_id, user_id, TICKET_TTL)
     }
 
     fn issue_with_ttl(
         &self,
         plugin_id: &str,
         auth_session_id: &str,
+        user_id: &str,
         ttl: Duration,
     ) -> Option<String> {
         let mut bytes = [0u8; 32];
@@ -92,8 +106,11 @@ impl PluginWsTickets {
         inner.insert(
             token.clone(),
             Ticket {
-                plugin_id: plugin_id.to_string(),
-                auth_session_id: auth_session_id.to_string(),
+                scope: TicketScope {
+                    plugin_id: plugin_id.to_string(),
+                    auth_session_id: auth_session_id.to_string(),
+                    user_id: user_id.to_string(),
+                },
                 expires_at: now + ttl,
             },
         );
@@ -102,15 +119,48 @@ impl PluginWsTickets {
 
     /// Redeem a ticket: removes it (single-use) and returns its scope when it
     /// is still live. An unknown, reused, or expired token returns `None` —
-    /// indistinguishable on purpose.
-    pub(crate) fn redeem(&self, token: &str) -> Option<(String, String)> {
+    /// indistinguishable on purpose. The scope is NOT yet re-checked against
+    /// the user, the auth session and the plugin: use [`redeem_checked`].
+    pub(crate) fn redeem(&self, token: &str) -> Option<TicketScope> {
         let mut inner = self.inner.lock().unwrap();
         let ticket = inner.remove(token)?;
         if ticket.expires_at <= Instant::now() {
             return None;
         }
-        Some((ticket.plugin_id, ticket.auth_session_id))
+        Some(ticket.scope)
     }
+}
+
+/// Whether a ticket's scope still holds: the auth session exists (the same
+/// liveness rule `/ws` applies; expiry is the JWT's) and belongs to the
+/// ticket's user, the user exists, and the plugin is installed and
+/// `approved`. Checked when a ticket is redeemed and periodically on the
+/// open socket.
+pub async fn scope_still_valid(state: &AppState, scope: &TicketScope) -> bool {
+    let session_ok = matches!(
+        state.db.get_auth_session(&scope.auth_session_id).await,
+        Ok(Some(s)) if s.user_id == scope.user_id
+    );
+    if !session_ok {
+        return false;
+    }
+    if !matches!(state.db.get_user(&scope.user_id).await, Ok(Some(_))) {
+        return false;
+    }
+    state
+        .plugins
+        .wasm_plugins()
+        .await
+        .iter()
+        .any(|p| p.name == scope.plugin_id && p.status == "approved")
+}
+
+/// Redeem `token` (single-use) and re-check its scope ([`scope_still_valid`]).
+/// `None` for an unknown, reused or expired ticket, and for one whose user,
+/// auth session or plugin no longer qualifies.
+pub async fn redeem_checked(state: &AppState, token: &str) -> Option<TicketScope> {
+    let scope = state.plugin_ws_tickets.redeem(token)?;
+    scope_still_valid(state, &scope).await.then_some(scope)
 }
 
 /// The frame a plugin page receives. Identifiers only — the page refetches
@@ -139,31 +189,27 @@ pub struct PluginWsQuery {
     ticket: String,
 }
 
-/// Upgrade handler. The ticket is redeemed BEFORE the upgrade completes, so a
-/// bad token costs one 401 and never allocates a socket or a broadcast slot.
+/// Upgrade handler. The ticket is redeemed and its user, auth session and
+/// plugin re-checked BEFORE the upgrade completes, so a bad token costs one
+/// 401 and never allocates a socket or a broadcast slot.
 pub async fn plugin_ws_handler(
     ws: WebSocketUpgrade,
     Query(query): Query<PluginWsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let Some((plugin_id, auth_session_id)) = state.plugin_ws_tickets.redeem(query.ticket.trim())
-    else {
+    let Some(scope) = redeem_checked(&state, query.ticket.trim()).await else {
         return (
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({ "error": "invalid or expired ticket" })),
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_plugin_socket(socket, state, plugin_id, auth_session_id))
+    ws.on_upgrade(move |socket| handle_plugin_socket(socket, state, scope))
         .into_response()
 }
 
-async fn handle_plugin_socket(
-    socket: WebSocket,
-    state: Arc<AppState>,
-    plugin_id: String,
-    auth_session_id: String,
-) {
+async fn handle_plugin_socket(socket: WebSocket, state: Arc<AppState>, scope: TicketScope) {
+    let plugin_id = scope.plugin_id.clone();
     let (mut sender, mut receiver) = socket.split();
     let mut broadcast_rx = state.broadcaster.subscribe_all();
 
@@ -177,18 +223,13 @@ async fn handle_plugin_socket(
     loop {
         tokio::select! {
             _ = auth_check.tick() => {
-                let alive = state
-                    .db
-                    .get_auth_session(&auth_session_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if !alive {
+                // Session revoked, user gone, or the plugin denied /
+                // uninstalled since the ticket was minted: close.
+                if !scope_still_valid(&state, &scope).await {
                     let _ = sender
                         .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                             code: 4001,
-                            reason: "session revoked".into(),
+                            reason: "session revoked or plugin not approved".into(),
                         })))
                         .await;
                     break;
@@ -240,38 +281,46 @@ async fn handle_plugin_socket(
 mod tests {
     use super::*;
 
+    fn scope(plugin: &str, auth: &str, user: &str) -> Option<TicketScope> {
+        Some(TicketScope {
+            plugin_id: plugin.into(),
+            auth_session_id: auth.into(),
+            user_id: user.into(),
+        })
+    }
+
     #[test]
     fn tickets_are_single_use_and_expire() {
         let store = PluginWsTickets::new();
-        let token = store.issue("session-control", "auth-1").unwrap();
+        let token = store.issue("session-control", "auth-1", "u1").unwrap();
 
         // Wrong token: nothing.
         assert!(store.redeem("nope").is_none());
         // First redeem wins and carries the scope.
         assert_eq!(
             store.redeem(&token),
-            Some(("session-control".into(), "auth-1".into()))
+            scope("session-control", "auth-1", "u1")
         );
         // Second redeem of the same token is refused.
         assert!(store.redeem(&token).is_none());
 
         // Expired tickets are dead even on first redeem.
         let stale = store
-            .issue_with_ttl("session-control", "auth-1", Duration::ZERO)
+            .issue_with_ttl("session-control", "auth-1", "u1", Duration::ZERO)
             .unwrap();
         assert!(store.redeem(&stale).is_none());
     }
 
-    /// A ticket carries exactly the plugin and auth session it was minted
-    /// for: the redeemer cannot pick another plugin (the query has only the
-    /// ticket), another plugin's ticket never yields this one's scope, tokens
-    /// are unguessable and distinct, and the outstanding cap holds (expired
-    /// tickets do not count against it).
+    /// A ticket carries exactly the plugin, user and auth session it was
+    /// minted for: the redeemer cannot pick another plugin (the query has
+    /// only the ticket), another plugin's ticket never yields this one's
+    /// scope, tokens are unguessable and distinct, and the outstanding cap
+    /// holds (expired tickets do not count against it).
     #[test]
     fn tickets_bind_one_plugin_and_auth_session() {
         let store = PluginWsTickets::new();
-        let a = store.issue("plugin-a", "auth-1").unwrap();
-        let b = store.issue("plugin-b", "auth-2").unwrap();
+        let a = store.issue("plugin-a", "auth-1", "u1").unwrap();
+        let b = store.issue("plugin-b", "auth-2", "u2").unwrap();
         assert_ne!(a, b);
         for t in [&a, &b] {
             assert_eq!(t.len(), 64);
@@ -280,21 +329,21 @@ mod tests {
         // Whitespace or case variants of a ticket are other tickets.
         assert!(store.redeem(&a.to_uppercase()).is_none());
         assert!(store.redeem("").is_none());
-        assert_eq!(store.redeem(&b), Some(("plugin-b".into(), "auth-2".into())));
-        assert_eq!(store.redeem(&a), Some(("plugin-a".into(), "auth-1".into())));
+        assert_eq!(store.redeem(&b), scope("plugin-b", "auth-2", "u2"));
+        assert_eq!(store.redeem(&a), scope("plugin-a", "auth-1", "u1"));
 
         // The cap: live tickets fill it; expired ones are purged first.
         let store = PluginWsTickets::new();
         for _ in 0..MAX_OUTSTANDING {
             store
-                .issue_with_ttl("plugin-a", "auth-1", Duration::ZERO)
+                .issue_with_ttl("plugin-a", "auth-1", "u1", Duration::ZERO)
                 .unwrap();
         }
-        assert!(store.issue("plugin-a", "auth-1").is_some());
+        assert!(store.issue("plugin-a", "auth-1", "u1").is_some());
         for _ in 1..MAX_OUTSTANDING {
-            store.issue("plugin-a", "auth-1").unwrap();
+            store.issue("plugin-a", "auth-1", "u1").unwrap();
         }
-        assert!(store.issue("plugin-a", "auth-1").is_none());
+        assert!(store.issue("plugin-a", "auth-1", "u1").is_none());
     }
     #[test]
     fn frames_are_scoped_to_the_tickets_plugin_and_carry_no_values() {

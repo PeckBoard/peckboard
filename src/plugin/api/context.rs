@@ -139,18 +139,25 @@ pub(crate) struct InvocationContext {
     pub folder_id: Option<String>,
     /// `true` when the caller is an **authenticated user** acting through the
     /// plugin's UI (set host-side by `serve_http_authed`, never deserialized),
-    /// not an MCP tool invocation. Under user authority the session/dispatch
-    /// scope checks pass for any session (the user has full app authority, like
-    /// core's own authenticated `/api/*` routes), while the per-folder/project
-    /// visibility floor still applies to MCP tool calls (`authority == false`).
+    /// not an MCP tool invocation. Under user authority the scope floor of an
+    /// MCP tool call does not apply; session reads, lists and dispatch are
+    /// held to what [`Self::user_id`] may access instead (the rule core's own
+    /// authenticated `/api/*` routes use, `auth::access::may_access_session`).
     #[serde(skip, default)]
     pub authority: bool,
+    /// The signed-in user an `authority` call runs for (set host-side from
+    /// the `require_auth`-verified user, never deserialized). `None` for an
+    /// MCP tool invocation; an `authority` context without a user reaches
+    /// only sessions every signed-in user may reach (board-attached ones).
+    #[serde(skip, default)]
+    pub user_id: Option<String>,
 }
 
 /// The trusted context of an authenticated, user-facing plugin request — set by
 /// [`crate::plugin::manager::PluginManager::serve_http_authed`] from the
 /// `require_auth`-verified user for exactly the span of the plugin call, then
-/// cleared. Carries the user id (for audit / future per-user scoping); its mere
+/// cleared. Carries the user id (session reads, lists and dispatch are held
+/// to what that user may access); its mere
 /// presence authorizes the scoped host functions to act under the user's
 /// authority. `None` outside an authenticated request.
 #[derive(Clone, Debug)]
@@ -180,6 +187,7 @@ impl UserContext {
             project_id: self.project_id.clone(),
             folder_id: self.folder_id.clone(),
             authority: true,
+            user_id: Some(self.user_id.clone()),
         }
     }
 }
