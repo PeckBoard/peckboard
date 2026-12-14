@@ -1409,3 +1409,11 @@ Browser (headless Chromium, scratch server from the smoke binary, random port, `
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 7.4G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `node_modules` of both plugins are git-ignored. `df -h /`: 53 GB free.
+
+## B6 Review (2026-12-14)
+
+Re-ran for both plugins: `npm ci`, `vitest` (ssh-fleet 66 → 67 after the fix, app-manager 301), build, `peck-plugin check --repo` ok, `examples/load` → `loaded`, smoke against `.tooling/bin/peckboard-1ccd1d7b` ok (DENIED steps pass, no fixture `sshd` left), `echo.json` and `notifier.json` still ok after the harness change, both `.scratch/b6/*-browser-check.mjs` ok (0 console messages, 0 CSP violations, outside fetch blocked).
+
+Fix (ssh-fleet `component-port` `e7b0113`): `ssh_run_many` ran every host before auditing any and had no deadline guard, so a slow or unreachable fleet past 610 s lost every result and the audit of commands that had already run. Each host is now audited as soon as it returns, and a host whose worst case (connect + command timeout) would cross a 600 s budget comes back `skipped: true`. New unit test; smoke re-run green (component 6,255,532 B).
+
+Accepted deviations: app-manager without `exec-network` (no plugin program downloads; costs recorded in its port notes); ssh-fleet `concurrency` 4 with store leases (allowed by the card's rule). No gap cards.
