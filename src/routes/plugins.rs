@@ -23,7 +23,7 @@ use axum::{
     http::StatusCode,
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 
 use crate::auth::middleware::{AuthUser, require_admin, require_auth};
@@ -52,6 +52,7 @@ fn admin_router() -> Router<Arc<AppState>> {
         .route("/api/plugins/{plugin_id}", delete(uninstall_plugin))
         .route("/api/plugins/{plugin_id}/rollback", post(rollback_provider))
         .route("/api/plugins/{plugin_id}/grants", post(record_grants))
+        .route("/api/plugins/{plugin_id}/limits", put(set_limits))
         .route("/api/plugins/{plugin_id}/audit", get(plugin_audit))
         .route(
             "/api/plugins/repositories",
@@ -164,6 +165,51 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 /// Body of `POST /api/plugins/{id}/grants`.
+#[derive(serde::Deserialize)]
+struct LimitsBody {
+    /// Calls handled at once (1–16); `null` for the default.
+    #[serde(default)]
+    calls_at_once: Option<u8>,
+    /// Seconds one call may run (1–610); `null` for the default.
+    #[serde(default)]
+    call_deadline_secs: Option<u32>,
+}
+
+/// `PUT /api/plugins/{id}/limits` (admin): how many calls the plugin
+/// handles at once and how long one may run. Applies at once (the plugin
+/// restarts under the same grant) and is kept across plugin updates. 400
+/// for a value out of range, a plugin not allowed yet or a built-in one.
+async fn set_limits(
+    State(state): State<Arc<AppState>>,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<LimitsBody>,
+) -> impl IntoResponse {
+    match state
+        .plugins
+        .set_limits(&plugin_id, body.calls_at_once, body.call_deadline_secs)
+        .await
+    {
+        Ok(Some(info)) => {
+            state
+                .broadcaster
+                .broadcast(crate::ws::broadcaster::WsEvent {
+                    event_type: "plugin-approval".into(),
+                    session_id: String::new(),
+                    data: serde_json::json!({ "plugin": info.name, "status": info.status }),
+                });
+            Ok(Json(serde_json::json!({ "plugin": info })))
+        }
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown plugin" })),
+        )),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct GrantsBody {
     /// `grant` (or `approve`) or `deny`.

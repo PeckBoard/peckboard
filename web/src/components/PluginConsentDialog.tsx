@@ -161,7 +161,6 @@ function initialGrant(p: WasmPlugin): Grant {
       // A grant made before Peckboard recorded requests: compare with it.
       request: normalizeGrant(p.previous_request ?? p.previous_grant),
       grant: normalizeGrant(p.previous_grant),
-      maxConcurrency: p.declarations?.concurrency,
     })
   }
   return consentDefaults(request)
@@ -255,14 +254,16 @@ export function PluginConsentDialog({
     setDraft((d) => ({ ...d, capabilities: toggle(d.capabilities, cap, on) }))
   const isNew = (cap: string) => !!diff?.capabilities.includes(cap)
 
-  // Allowing less than asked: any item unticked, a path narrowed, or fewer
-  // calls at once (unsandboxed is extra, never "less").
-  const narrowed = useMemo(
-    () =>
-      grantKey({ ...tidyGrant(draft, { sandbox }), allow_unsandboxed: false }) !==
-      grantKey(tidyGrant(request)),
-    [draft, request, sandbox],
-  )
+  // Allowing less than asked: any item unticked or a path narrowed
+  // (unsandboxed is extra, never "less"). The operator's limits are set in
+  // Settings → Plugins and are not "less" either.
+  const narrowed = useMemo(() => {
+    const unlimited = { concurrency: null, deadline_secs: null }
+    return (
+      grantKey({ ...tidyGrant(draft, { sandbox }), ...unlimited, allow_unsandboxed: false }) !==
+      grantKey({ ...tidyGrant(request), ...unlimited })
+    )
+  }, [draft, request, sandbox])
 
   const decide = async (decision: 'grant' | 'deny') => {
     setBusy(true)
@@ -798,29 +799,13 @@ export function PluginConsentDialog({
                 </DeclRow>
               )}
               <DeclRow label="Calls at once">
-                {decl.concurrency > 1 ? (
-                  <select
-                    className="consent-mode"
-                    aria-label="Calls at once"
-                    data-testid="consent-concurrency"
-                    value={draft.concurrency ?? decl.concurrency}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const n = Number(e.target.value)
-                      setDraft((d) => ({ ...d, concurrency: n === decl.concurrency ? null : n }))
-                    }}
-                  >
-                    {Array.from({ length: decl.concurrency }, (_, i) => decl.concurrency - i).map(
-                      (n) => (
-                        <option key={n} value={n}>
-                          {n === decl.concurrency ? `${n} (as asked)` : n}
-                        </option>
-                      ),
-                    )}
-                  </select>
-                ) : (
-                  '1'
-                )}
+                {/* The number that will apply; the operator changes it
+                    (and the time limit) in Settings → Plugins. The draft's
+                    `concurrency` is sent unchanged. */}
+                <span data-testid="consent-concurrency">
+                  {plugin.limits?.calls_at_once ?? Math.max(decl.concurrency, 5)}
+                </span>
+                <span className="consent-hook-note"> (change it in Settings → Plugins)</span>
               </DeclRow>
               <DeclRow label="Limits">
                 {decl.memory_mib} MiB memory per instance · {decl.deadline_secs} s per call

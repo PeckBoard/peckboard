@@ -5,6 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use peckboard_plugin_runtime::manifest::Grant;
 use peckboard_plugin_runtime::{CallError, PluginHost};
 use serde_json::json;
 
@@ -235,4 +236,48 @@ async fn unload_refuses_new_calls_and_cancels_running_ones() {
     assert_eq!(l.host.cancelled(), 1);
     assert_eq!(call(&l.plugin, json!({})).await, Err(CallError::Unloaded));
     assert_eq!(l.plugin.live_instances(), 0);
+}
+
+/// Owner decision (2026-12-14): a plugin the operator set nothing for
+/// handles at least 5 calls at once and gives a call at least 120 s,
+/// whatever smaller numbers its manifest asks for; a larger number in the
+/// manifest stands; the operator's own number wins in both directions.
+#[tokio::test]
+async fn defaults_raise_the_manifest_to_five_calls_and_two_minutes() {
+    let host = default_host();
+    let mut m = fixture_manifest();
+    m.concurrency = 1;
+    m.deadline_secs = 15;
+    let l = load_with(
+        &host,
+        fixture_bytes(),
+        Some(m.clone()),
+        Some(Grant::full(&m)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(l.plugin.pool_size(), 5);
+    assert_eq!(l.plugin.call_deadline(), Duration::from_secs(120));
+
+    m.concurrency = 8;
+    m.deadline_secs = 300;
+    let l = load_with(
+        &host,
+        fixture_bytes(),
+        Some(m.clone()),
+        Some(Grant::full(&m)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(l.plugin.pool_size(), 8);
+    assert_eq!(l.plugin.call_deadline(), Duration::from_secs(300));
+
+    let mut g = Grant::full(&m);
+    g.concurrency = Some(12);
+    g.deadline_secs = Some(30);
+    let l = load_with(&host, fixture_bytes(), Some(m.clone()), Some(g))
+        .await
+        .unwrap();
+    assert_eq!(l.plugin.pool_size(), 12, "above what the manifest asks for");
+    assert_eq!(l.plugin.call_deadline(), Duration::from_secs(30));
 }

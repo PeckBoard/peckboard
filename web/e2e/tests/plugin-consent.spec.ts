@@ -195,7 +195,8 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   await expect(decl.getByTestId('consent-schedules')).toContainText('every 5 min')
 
   // Narrow: drop a host, drop programs (their refinement goes with them),
-  // read-only notes, fewer calls at once.
+  // read-only notes. Calls at once is shown, not chosen here: the number
+  // that will apply (the manifest's 4 raised to 5), set in Settings → Plugins.
   // The broad SSH host `*` and `exec-network` start unticked, so the grant
   // is already narrower than the request.
   await expect(dialog.getByTestId('consent-narrowed')).toBeVisible()
@@ -206,7 +207,7 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   await expect(dialog.getByTestId('consent-cap-exec-network')).toBeDisabled()
   await expect(dialog.getByTestId('consent-cap-exec-network')).not.toBeChecked()
   await dialog.getByTestId('consent-path-mode-~/notes').selectOption('read')
-  await dialog.getByTestId('consent-concurrency').selectOption('2')
+  await expect(dialog.getByTestId('consent-concurrency')).toHaveText('5')
   await expect(dialog.getByTestId('consent-narrowed')).toBeVisible()
 
   await dialog.getByTestId('plugin-consent-allow').click()
@@ -223,7 +224,7 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
     exec_programs: string[]
     paths: { prefix: string; mode: string }[]
     ssh_hosts: string[]
-    concurrency: number
+    concurrency: number | null
     allow_unsandboxed: boolean
   }
   expect(g.capabilities).not.toContain('exec')
@@ -235,7 +236,7 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   expect(g.exec_programs).toEqual([])
   expect(g.paths).toEqual([{ prefix: '~/notes', mode: 'read' }])
   expect(g.ssh_hosts).toEqual([])
-  expect(g.concurrency).toBe(2)
+  expect(g.concurrency).toBeNull()
   expect(g.allow_unsandboxed).toBe(false)
   await page.screenshot({ path: 'e2e/test-results/plugin-consent.png' })
 })
@@ -1110,21 +1111,38 @@ test('the pages row says what a page can still do', async ({ request, page }) =>
 
 /**
  * L5: reopening an approved plugin on a system with a sandbox never
- * re-sends a hidden "allow unsandboxed"; lowering only "calls at once"
- * shows the "allowing less" note.
+ * re-sends a hidden "allow unsandboxed"; the operator's limits (set in
+ * Settings → Plugins) are re-sent unchanged and are not "allowing less".
  */
-test('reopening never re-sends a hidden unsandboxed flag, and fewer calls at once is less', async ({
+test('reopening never re-sends a hidden unsandboxed flag, and keeps the set limits', async ({
   request,
   page,
 }) => {
   const token = await authenticate(request)
-  const grant: Json = { ...richRequest(), allow_unsandboxed: true }
+  const grant: Json = {
+    ...richRequest(),
+    allow_unsandboxed: true,
+    concurrency: 8,
+    deadline_secs: 60,
+  }
   const posts = await mockCatalog(page, () => [
     plugin({
       status: 'approved',
       grant,
       granted: grant.capabilities,
       enforcement: enforcement(true),
+      limits: {
+        calls_at_once: 8,
+        call_deadline_secs: 60,
+        default_calls_at_once: 5,
+        default_call_deadline_secs: 120,
+        plugin_calls_at_once: 4,
+        plugin_call_deadline_secs: 15,
+        set_calls_at_once: 8,
+        set_call_deadline_secs: 60,
+        max_calls_at_once: 16,
+        max_call_deadline_secs: 610,
+      },
     }),
   ])
   await loadAppAt(page, token, '/plugins')
@@ -1136,13 +1154,17 @@ test('reopening never re-sends a hidden unsandboxed flag, and fewer calls at onc
   await expect(dialog).toBeVisible()
   await expect(dialog.getByTestId('consent-allow-unsandboxed')).toHaveCount(0)
   await expect(dialog.getByTestId('consent-narrowed')).toHaveCount(0)
-  await dialog.getByTestId('consent-concurrency').selectOption('3')
-  await expect(dialog.getByTestId('consent-narrowed')).toBeVisible()
+  await expect(dialog.getByTestId('consent-concurrency')).toHaveText('8')
   await dialog.getByTestId('plugin-consent-allow').click()
   await expect.poll(() => posts.length).toBe(1)
-  const g = posts[0].grant as { allow_unsandboxed: boolean; concurrency: number }
+  const g = posts[0].grant as {
+    allow_unsandboxed: boolean
+    concurrency: number
+    deadline_secs: number
+  }
   expect(g.allow_unsandboxed).toBe(false)
-  expect(g.concurrency).toBe(3)
+  expect(g.concurrency).toBe(8)
+  expect(g.deadline_secs).toBe(60)
 })
 
 /**

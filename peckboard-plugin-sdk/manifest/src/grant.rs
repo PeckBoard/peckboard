@@ -6,7 +6,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Capability;
-use crate::manifest::{Manifest, NetworkRequest, PathRequest, valid_path_prefix};
+use crate::manifest::{
+    FLOOR_CONCURRENCY, FLOOR_DEADLINE_SECS, MAX_CONCURRENCY, MAX_DEADLINE_SECS, Manifest,
+    NetworkRequest, PathRequest, valid_path_prefix,
+};
 use crate::pattern::HostPattern;
 
 /// An operator grant, stored with the component's SHA-256.
@@ -36,9 +39,16 @@ pub struct Grant {
     /// Secret settings the plugin may read.
     #[serde(default)]
     pub secrets: Vec<String>,
-    /// Operator-lowered pool size.
+    /// Calls at once set by the operator (1..=[`MAX_CONCURRENCY`], above or
+    /// below what the manifest asks for). `None`: the default of
+    /// [`Grant::calls_at_once`].
     #[serde(default)]
     pub concurrency: Option<u8>,
+    /// Per-call deadline in seconds set by the operator
+    /// (1..=[`MAX_DEADLINE_SECS`]). `None`: the default of
+    /// [`Grant::call_deadline_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u32>,
     /// Programs may run without an OS sandbox ("full access").
     #[serde(default)]
     pub allow_unsandboxed: bool,
@@ -81,8 +91,27 @@ impl Grant {
             ssh_hosts: m.ssh.hosts.clone(),
             secrets: m.secrets.clone(),
             concurrency: None,
+            deadline_secs: None,
             allow_unsandboxed: false,
         }
+    }
+
+    /// How many calls the plugin handles at once under this grant: the
+    /// operator's number when set, else the manifest's, raised to
+    /// [`FLOOR_CONCURRENCY`].
+    pub fn calls_at_once(&self, m: &Manifest) -> u8 {
+        self.concurrency
+            .unwrap_or(m.concurrency.max(FLOOR_CONCURRENCY))
+            .clamp(1, MAX_CONCURRENCY)
+    }
+
+    /// How long one call may run under this grant, in seconds: the
+    /// operator's limit when set, else the manifest's, raised to
+    /// [`FLOOR_DEADLINE_SECS`].
+    pub fn call_deadline_secs(&self, m: &Manifest) -> u32 {
+        self.deadline_secs
+            .unwrap_or(m.deadline_secs.max(FLOOR_DEADLINE_SECS))
+            .clamp(1, MAX_DEADLINE_SECS)
     }
 
     /// Whether a capability is granted.
@@ -195,10 +224,19 @@ impl Grant {
                 e.push(format!("secret '{s}' is not requested"));
             }
         }
+        // The two limits are the operator's to set either way; they are not
+        // bounded by the manifest, only by the runtime's own range.
         if let Some(c) = self.concurrency
-            && (c == 0 || c > m.concurrency)
+            && !(1..=MAX_CONCURRENCY).contains(&c)
         {
-            e.push(format!("concurrency {c} is outside 1..={}", m.concurrency));
+            e.push(format!("concurrency {c} is outside 1..={MAX_CONCURRENCY}"));
+        }
+        if let Some(d) = self.deadline_secs
+            && !(1..=MAX_DEADLINE_SECS).contains(&d)
+        {
+            e.push(format!(
+                "deadline_secs {d} is outside 1..={MAX_DEADLINE_SECS}"
+            ));
         }
         if e.is_empty() {
             Ok(())
@@ -306,9 +344,29 @@ mod tests {
             mode: PathMode::Read,
         }];
         g.ssh_hosts = vec!["box.wan".into()];
-        g.concurrency = Some(5);
+        g.concurrency = Some(17);
+        g.deadline_secs = Some(611);
         let err = g.check_within(&m).unwrap_err();
-        assert_eq!(err.0.len(), 6, "{err}");
+        assert_eq!(err.0.len(), 7, "{err}");
+
+        // The operator may set both limits above what the manifest asks for.
+        let mut g = Grant::full(&m);
+        g.concurrency = Some(16);
+        g.deadline_secs = Some(600);
+        g.check_within(&m).unwrap();
+        assert_eq!(g.calls_at_once(&m), 16);
+        assert_eq!(g.call_deadline_secs(&m), 600);
+        g.concurrency = Some(1);
+        g.deadline_secs = Some(5);
+        g.check_within(&m).unwrap();
+        assert_eq!((g.calls_at_once(&m), g.call_deadline_secs(&m)), (1, 5));
+        // Unset: the manifest's numbers, raised to the floors.
+        let g = Grant::full(&m);
+        assert_eq!(g.calls_at_once(&m), m.concurrency.max(FLOOR_CONCURRENCY));
+        assert_eq!(
+            g.call_deadline_secs(&m),
+            m.deadline_secs.max(FLOOR_DEADLINE_SECS)
+        );
     }
 
     #[cfg(test)]

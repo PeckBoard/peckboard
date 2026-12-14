@@ -24,6 +24,14 @@ pub const MAX_MEMORY_MIB: u32 = 512;
 pub const DEFAULT_DEADLINE_SECS: u32 = 15;
 /// Largest per-call deadline, seconds.
 pub const MAX_DEADLINE_SECS: u32 = 610;
+/// Calls a plugin handles at once unless the operator set another number:
+/// at least this many, whatever (smaller) number the manifest asks for.
+/// Owner decision, 2026-12-14: with one instance, a single slow call made
+/// every other call to the plugin wait behind it and time out.
+pub const FLOOR_CONCURRENCY: u8 = 5;
+/// Per-call deadline unless the operator set another: at least this long,
+/// whatever (shorter) deadline the manifest asks for. Same decision.
+pub const FLOOR_DEADLINE_SECS: u32 = 120;
 /// Shortest schedule period, seconds.
 pub const MIN_SCHEDULE_SECS: u32 = 5;
 

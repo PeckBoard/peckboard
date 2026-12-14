@@ -229,7 +229,9 @@ pub(crate) fn narrow_to(grant: &Grant, m: &Manifest) -> Grant {
             .collect(),
         ssh_hosts: hosts_within(&grant.ssh_hosts, &m.ssh.hosts),
         secrets: keep(&grant.secrets, &m.secrets),
-        concurrency: grant.concurrency.map(|c| c.min(m.concurrency)),
+        // The operator's two limits are kept as set, across updates.
+        concurrency: grant.concurrency,
+        deadline_secs: grant.deadline_secs,
         allow_unsandboxed: grant.allow_unsandboxed
             && (m.requests(Capability::Exec) || m.requests(Capability::ExecAny)),
     }
@@ -451,7 +453,7 @@ mod tests {
         assert_eq!(n.network.hosts, vec!["a.example.com".to_string()]);
         assert!(!n.network.lan);
         assert_eq!(n.exec_programs, vec!["git".to_string()]);
-        assert_eq!(n.concurrency, Some(2));
+        assert_eq!(n.concurrency, Some(3), "the operator's number is kept");
     }
 
     #[test]

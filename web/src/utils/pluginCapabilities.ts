@@ -42,8 +42,10 @@ export interface Grant {
   paths: PathGrant[]
   ssh_hosts: string[]
   secrets: string[]
-  /** Operator-lowered pool size; `null` = what the manifest declares. */
+  /** Operator-set calls at once; `null` = the default. Set in Settings → Plugins. */
   concurrency?: number | null
+  /** Operator-set time limit per call, seconds; `null` = the default. */
+  deadline_secs?: number | null
   /** Programs may run without an OS sandbox ("full access"). */
   allow_unsandboxed: boolean
 }
@@ -354,6 +356,7 @@ export function emptyGrant(): Grant {
     ssh_hosts: [],
     secrets: [],
     concurrency: null,
+    deadline_secs: null,
     allow_unsandboxed: false,
   }
 }
@@ -376,6 +379,7 @@ export function normalizeGrant(g: Partial<Grant> | null | undefined): Grant {
     ssh_hosts: g.ssh_hosts ?? [],
     secrets: g.secrets ?? [],
     concurrency: g.concurrency ?? null,
+    deadline_secs: g.deadline_secs ?? null,
     allow_unsandboxed: g.allow_unsandboxed ?? false,
   }
 }
@@ -643,8 +647,8 @@ export function isGrantEmpty(g: Grant): boolean {
 
 /**
  * Order-independent identity of a grant, for "did the operator narrow it":
- * every field, the operator-lowered `concurrency` and `allow_unsandboxed`
- * included.
+ * every field, the operator's `concurrency` / `deadline_secs` and
+ * `allow_unsandboxed` included.
  */
 export function grantKey(g: Grant): string {
   const s = (l: string[]) => [...l].sort()
@@ -661,6 +665,7 @@ export function grantKey(g: Grant): string {
     s(g.ssh_hosts),
     s(g.secrets),
     g.concurrency ?? null,
+    g.deadline_secs ?? null,
     g.allow_unsandboxed,
   ])
 }
@@ -689,6 +694,7 @@ export function tidyGrant(g: Grant, opts: { sandbox?: boolean } = {}): Grant {
     ssh_hosts: has('ssh') ? g.ssh_hosts : [],
     secrets: has('secrets') ? g.secrets : [],
     concurrency: g.concurrency ?? null,
+    deadline_secs: g.deadline_secs ?? null,
     allow_unsandboxed: exec && g.allow_unsandboxed && !opts.sandbox,
   }
 }
@@ -761,8 +767,6 @@ export function isBroadPath(prefix: string): boolean {
 export interface PreviousDecision {
   request: Grant
   grant: Grant
-  /** The new version's `concurrency`: a lowered value above it is dropped. */
-  maxConcurrency?: number
 }
 
 /**
@@ -792,6 +796,7 @@ export function consentDefaults(request: Grant, previous?: PreviousDecision | nu
     paths: request.paths.filter((p) => !isBroadPath(p.prefix)),
     ssh_hosts: request.ssh_hosts.filter((h) => !isBroadHost(h)),
     concurrency: null,
+    deadline_secs: null,
     allow_unsandboxed: false,
   }
   if (!previous) return first
@@ -818,7 +823,6 @@ export function consentDefaults(request: Grant, previous?: PreviousDecision | nu
     if (had)
       paths.push({ prefix: p.prefix, mode: modeWithin(had.mode, p.mode) ? had.mode : p.mode })
   }
-  const lowered = pg.concurrency ?? null
   return {
     ...request,
     capabilities: keep(
@@ -872,11 +876,10 @@ export function consentDefaults(request: Grant, previous?: PreviousDecision | nu
       isBroadHost,
     ),
     secrets: keep(request.secrets, inList(pr.secrets), inList(pg.secrets), () => true),
-    concurrency:
-      lowered !== null &&
-      (previous.maxConcurrency === undefined || lowered < previous.maxConcurrency)
-        ? lowered
-        : null,
+    // The operator's two limits are kept as set, across updates (as the
+    // server does); they are changed in Settings → Plugins.
+    concurrency: pg.concurrency ?? null,
+    deadline_secs: pg.deadline_secs ?? null,
     allow_unsandboxed: false,
   }
 }

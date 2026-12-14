@@ -336,11 +336,7 @@ impl PluginHost {
         let p = self.prepare(spec.bytes, &manifest, true).await?;
 
         let id: Arc<str> = Arc::from(manifest.id.as_str());
-        let size = spec
-            .grant
-            .concurrency
-            .unwrap_or(manifest.concurrency)
-            .clamp(1, manifest.concurrency) as usize;
+        let size = spec.grant.calls_at_once(&manifest) as usize;
         let memory_budget = p.memory_budget;
         let manifest = Arc::new(manifest);
         let grant = Arc::new(spec.grant);
@@ -628,6 +624,12 @@ impl Plugin {
         &self.imports
     }
     /// Pool size.
+    /// The deadline of one call: the operator's limit when set, else the
+    /// manifest's raised to the default floor ([`Grant::call_deadline_secs`]).
+    pub fn call_deadline(&self) -> Duration {
+        Duration::from_secs(self.grant.call_deadline_secs(&self.manifest) as u64)
+    }
+
     pub fn pool_size(&self) -> usize {
         self.size
     }
@@ -717,9 +719,7 @@ impl Plugin {
         opts: CallOptions,
         permit: Option<OwnedSemaphorePermit>,
     ) -> (JoinHandle<Result<String, CallError>>, CancelToken) {
-        let timeout = opts
-            .timeout
-            .unwrap_or(Duration::from_secs(self.manifest.deadline_secs as u64));
+        let timeout = opts.timeout.unwrap_or(self.call_deadline());
         let deadline = Instant::now() + timeout;
         let cancel = self.unload.child();
         let me = self.clone();
@@ -761,7 +761,7 @@ impl Plugin {
     }
 
     async fn warm_inner(&self, cancel: CancelToken) -> Result<(), CallError> {
-        let deadline = Instant::now() + Duration::from_secs(self.manifest.deadline_secs as u64);
+        let deadline = Instant::now() + self.call_deadline();
         let permit = self.acquire(deadline).await?;
         if self.idle_instances() > 0 {
             return Ok(());

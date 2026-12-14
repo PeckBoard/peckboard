@@ -234,7 +234,7 @@ pub async fn load_with(
     grant: Option<Grant>,
 ) -> Result<Loaded, LoadError> {
     let m = manifest.clone().unwrap_or_else(fixture_manifest);
-    let grant = grant.unwrap_or_else(|| Grant::full(&m));
+    let grant = grant.unwrap_or_else(|| pinned_grant(&m));
     let api = MockHost::new();
     let audit = Arc::new(MemoryAudit::new());
     let plugin = host
@@ -253,6 +253,17 @@ pub async fn load_with(
     })
 }
 
+/// A full grant whose two limits are pinned to the manifest's own numbers,
+/// as an operator would set them: the tests drive pool sizes and deadlines
+/// through the manifest, below the default floors (5 calls, 120 s) that an
+/// unset grant would apply (`limits::defaults_*` test those floors).
+pub fn pinned_grant(m: &Manifest) -> Grant {
+    let mut g = Grant::full(m);
+    g.concurrency = Some(m.concurrency);
+    g.deadline_secs = Some(m.deadline_secs);
+    g
+}
+
 /// The fixture with its own manifest, edited by `edit`, and a full grant.
 pub async fn load_fixture(edit: impl FnOnce(&mut Manifest)) -> Loaded {
     let mut m = fixture_manifest();
@@ -269,7 +280,7 @@ pub async fn load_fixture_granted(
 ) -> Loaded {
     let mut m = fixture_manifest();
     edit(&mut m);
-    let mut g = Grant::full(&m);
+    let mut g = pinned_grant(&m);
     edit_grant(&mut g);
     load_with(&default_host(), fixture_bytes(), Some(m), Some(g))
         .await

@@ -31,6 +31,27 @@ export interface WasmPluginStats {
   component_bytes: number
 }
 
+/**
+ * A plugin's two operator-adjustable limits, from `/api/plugins`. The
+ * `set_*` values are the operator's own (`null`: not set, the default
+ * applies).
+ */
+export interface PluginLimits {
+  /** In force now. */
+  calls_at_once: number
+  call_deadline_secs: number
+  /** What applies when the operator sets nothing. */
+  default_calls_at_once: number
+  default_call_deadline_secs: number
+  /** What the plugin's manifest asks for. */
+  plugin_calls_at_once: number
+  plugin_call_deadline_secs: number
+  set_calls_at_once: number | null
+  set_call_deadline_secs: number | null
+  max_calls_at_once: number
+  max_call_deadline_secs: number
+}
+
 /** Where a plugin stands, from `/api/plugins`. */
 export type WasmPluginStatus = 'pending' | 'approved' | 'update_pending' | 'denied' | 'legacy'
 
@@ -77,6 +98,8 @@ export interface WasmPlugin {
   /** Manifest-declared maturity; absent means stable. */
   stability?: PluginStability
   stats?: WasmPluginStats | null
+  /** Operator-adjustable limits; absent for legacy entries. */
+  limits?: PluginLimits | null
 }
 
 /**
@@ -89,6 +112,27 @@ export function uninstallPlugin(pluginId: string): Promise<Response> {
   })
 }
 
+/**
+ * Set a plugin's two limits (`null`: back to the default). The plugin
+ * restarts with them. Returns the updated plugin; throws the server's error.
+ */
+export async function setPluginLimits(
+  pluginId: string,
+  limits: { calls_at_once: number | null; call_deadline_secs: number | null },
+): Promise<WasmPlugin> {
+  const res = await authedFetch(`/api/plugins/${encodeURIComponent(pluginId)}/limits`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(limits),
+  })
+  const body = (await res.json().catch(() => null)) as {
+    plugin?: WasmPlugin
+    error?: unknown
+  } | null
+  if (!res.ok || !body?.plugin)
+    throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`)
+  return body.plugin
+}
 export interface RegistryPlugin {
   id: string
   name: string

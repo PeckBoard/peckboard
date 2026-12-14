@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useState, type ChangeEvent } from 'react'
 import { authedFetch, useAuthStore } from '../store/auth'
 import { usePluginConsentStore } from '../store/pluginConsent'
 import Modal from './Modal'
@@ -8,9 +8,12 @@ import ConfirmDialog from './ConfirmDialog'
 import CapabilityList, { HookIds } from './CapabilityList'
 import ExperimentalBadge from './ExperimentalBadge'
 import PluginSettingsForm from './PluginSettingsForm'
+import FieldError from './FieldError'
 import {
   installRegistryPlugin,
+  setPluginLimits,
   uninstallPlugin,
+  type PluginLimits,
   type WasmPlugin,
   type WasmPluginStats,
 } from '../utils/pluginApproval'
@@ -127,7 +130,12 @@ export default function PluginsSection({ onBrowseRegistry }: { onBrowseRegistry?
       {error && <p className="settings-loading">Failed to load plugins: {error}</p>}
       {!error && plugins === null && <p className="settings-loading">Loading plugins…</p>}
       {wasmPlugins.length > 0 && (
-        <WasmPluginList plugins={wasmPlugins} panels={panels} onDecided={() => load()} />
+        <WasmPluginList
+          plugins={wasmPlugins}
+          panels={panels}
+          onDecided={() => load()}
+          onUpdated={(u) => setWasmPlugins((list) => list.map((p) => (p.name === u.name ? u : p)))}
+        />
       )}
       {plugins && plugins.length === 0 && wasmPlugins.length === 0 && (
         <p className="settings-loading">No plugins installed.</p>
@@ -211,10 +219,13 @@ function WasmPluginList({
   plugins,
   panels,
   onDecided,
+  onUpdated,
 }: {
   plugins: WasmPlugin[]
   panels: UiPanel[]
   onDecided: () => void
+  /** The server answered with a changed plugin (its limits were saved). */
+  onUpdated: (plugin: WasmPlugin) => void
 }) {
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin')
   const openConsent = usePluginConsentStore((s) => s.open)
@@ -404,6 +415,15 @@ function WasmPluginList({
           <NotGranted plugin={detailsFor} />
           <HookIds hooks={detailsFor.hooks} title="Hooks" />
           {detailsFor.status !== 'legacy' && <PluginUsageBlock stats={detailsFor.stats} />}
+          {detailsFor.status === 'approved' && detailsFor.limits && !detailsFor.embedded && (
+            <PluginLimitsBlock
+              key={detailsFor.name}
+              pluginId={detailsFor.name}
+              limits={detailsFor.limits}
+              isAdmin={isAdmin}
+              onSaved={onUpdated}
+            />
+          )}
           <PluginPanelList panels={panels.filter((panel) => panel.plugin === detailsFor.name)} />
           {detailsFor.status === 'approved' &&
             (detailsFor.settings_schema?.fields?.length ?? 0) > 0 && (
@@ -585,6 +605,190 @@ function PluginUsageBlock({ stats }: { stats?: WasmPluginStats | null }) {
           </div>
         ))}
       </dl>
+    </div>
+  )
+}
+/** A typed limit: a whole number from 1 to `max`, else `null`. */
+function parseLimit(text: string, max: number): number | null {
+  if (!/^\d+$/.test(text.trim())) return null
+  const n = Number(text.trim())
+  return n >= 1 && n <= max ? n : null
+}
+
+/**
+ * The operator's two limits for an approved plugin: calls at once and the
+ * time limit per call. Shows the values in force; Save stores a value equal
+ * to the default as "not set" (`null`), Reset to default clears both. The
+ * plugin restarts with the new limits server-side.
+ */
+function PluginLimitsBlock({
+  pluginId,
+  limits,
+  isAdmin,
+  onSaved,
+}: {
+  pluginId: string
+  limits: PluginLimits
+  isAdmin: boolean
+  onSaved: (plugin: WasmPlugin) => void
+}) {
+  const idBase = useId()
+  const [calls, setCalls] = useState(String(limits.calls_at_once))
+  const [deadline, setDeadline] = useState(String(limits.call_deadline_secs))
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const callsN = parseLimit(calls, limits.max_calls_at_once)
+  const deadlineN = parseLimit(deadline, limits.max_call_deadline_secs)
+  const invalid = callsN === null || deadlineN === null
+  const changed =
+    calls.trim() !== String(limits.calls_at_once) ||
+    deadline.trim() !== String(limits.call_deadline_secs)
+  const hasSet = limits.set_calls_at_once !== null || limits.set_call_deadline_secs !== null
+
+  const send = async (body: {
+    calls_at_once: number | null
+    call_deadline_secs: number | null
+  }) => {
+    setSaving(true)
+    setSaved(false)
+    setError(null)
+    try {
+      const p = await setPluginLimits(pluginId, body)
+      if (p.limits) {
+        setCalls(String(p.limits.calls_at_once))
+        setDeadline(String(p.limits.call_deadline_secs))
+      }
+      onSaved(p)
+      setSaved(true)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'network error')
+    } finally {
+      setSaving(false)
+    }
+  }
+  const save = () => {
+    if (callsN === null || deadlineN === null) return
+    void send({
+      calls_at_once: callsN === limits.default_calls_at_once ? null : callsN,
+      call_deadline_secs: deadlineN === limits.default_call_deadline_secs ? null : deadlineN,
+    })
+  }
+  const edit = (set: (v: string) => void) => (e: ChangeEvent<HTMLInputElement>) => {
+    set(e.target.value)
+    setSaved(false)
+    setError(null)
+  }
+  const setByYou = (field: 'calls' | 'deadline') => (
+    <span className="plugin-limits-set" data-testid={`plugin-limits-${field}-set`}>
+      {' '}
+      · set by you
+    </span>
+  )
+  const rangeError = (max: number) => `Enter a whole number from 1 to ${max}`
+
+  return (
+    <div className="plugin-details-settings plugin-limits" data-testid="plugin-limits">
+      <div className="plugin-section-title">Limits</div>
+      <fieldset className="plugin-settings-fields" disabled={!isAdmin || saving}>
+        <div className="plugin-setting-field">
+          <label className="plugin-setting-label" htmlFor={`${idBase}-calls`}>
+            Calls at once
+            {limits.set_calls_at_once !== null && setByYou('calls')}
+          </label>
+          <input
+            id={`${idBase}-calls`}
+            className="plugin-setting-input"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={limits.max_calls_at_once}
+            step={1}
+            value={calls}
+            aria-invalid={callsN === null}
+            aria-describedby={`${idBase}-calls-help`}
+            data-testid="plugin-limits-calls"
+            onChange={edit(setCalls)}
+          />
+          <span className="plugin-setting-desc" id={`${idBase}-calls-help`}>
+            The plugin asks for {limits.plugin_calls_at_once}. Default:{' '}
+            {limits.default_calls_at_once}.
+          </span>
+          {callsN === null && (
+            <FieldError
+              message={rangeError(limits.max_calls_at_once)}
+              testId="plugin-limits-error"
+            />
+          )}
+          {callsN !== null &&
+            callsN > Math.max(limits.plugin_calls_at_once, limits.default_calls_at_once) && (
+              <p className="form-field-warning" data-testid="plugin-limits-warning">
+                This plugin was built for {limits.plugin_calls_at_once}{' '}
+                {limits.plugin_calls_at_once === 1 ? 'call' : 'calls'} at a time. More can make it
+                act twice on the same data.
+              </p>
+            )}
+        </div>
+        <div className="plugin-setting-field">
+          <label className="plugin-setting-label" htmlFor={`${idBase}-deadline`}>
+            Time limit per call (seconds)
+            {limits.set_call_deadline_secs !== null && setByYou('deadline')}
+          </label>
+          <input
+            id={`${idBase}-deadline`}
+            className="plugin-setting-input"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={limits.max_call_deadline_secs}
+            step={1}
+            value={deadline}
+            aria-invalid={deadlineN === null}
+            aria-describedby={`${idBase}-deadline-help`}
+            data-testid="plugin-limits-deadline"
+            onChange={edit(setDeadline)}
+          />
+          <span className="plugin-setting-desc" id={`${idBase}-deadline-help`}>
+            The plugin asks for {limits.plugin_call_deadline_secs} s. Default:{' '}
+            {limits.default_call_deadline_secs} s.
+          </span>
+          {deadlineN === null && (
+            <FieldError
+              message={rangeError(limits.max_call_deadline_secs)}
+              testId="plugin-limits-error"
+            />
+          )}
+        </div>
+      </fieldset>
+      {!isAdmin && <p className="form-hint">Only an admin can change plugin limits.</p>}
+      {error && <FieldError message={error} testId="plugin-limits-error" />}
+      {isAdmin && (
+        <div className="plugin-settings-actions plugin-limits-actions" aria-live="polite">
+          <button
+            type="button"
+            className="plugin-settings-save"
+            data-testid="plugin-limits-save"
+            disabled={!changed || saving || invalid}
+            onClick={save}
+          >
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            data-testid="plugin-limits-reset"
+            disabled={!hasSet || saving}
+            onClick={() => void send({ calls_at_once: null, call_deadline_secs: null })}
+          >
+            Reset to default
+          </button>
+          {invalid && <span className="form-actions-reason">Fix the number above to save.</span>}
+          {saved && !error && !saving && (
+            <span className="plugin-settings-success">Saved. The plugin restarted.</span>
+          )}
+        </div>
+      )}
     </div>
   )
 }

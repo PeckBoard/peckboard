@@ -1307,3 +1307,115 @@ async fn origins_listed_in_a_list_setting_are_granted_and_operator_only() {
         "{page}"
     );
 }
+
+/// The operator's two limits (Settings → Plugins): by default every plugin
+/// handles at least 5 calls at once and gives a call at least 120 s; the
+/// operator may set either above or below what the plugin asks for through
+/// `PUT /api/plugins/{id}/limits`, the pool restarts with the new size, the
+/// values are reported in `GET /api/plugins`, and `null` goes back to the
+/// default. A value out of range is refused and changes nothing.
+#[tokio::test]
+async fn the_operator_sets_calls_at_once_and_the_call_time_limit() {
+    let (state, token) = build_state().await;
+    let info = echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+    let uri = format!("/api/plugins/{}/limits", echo_fixture::ECHO_ID);
+
+    // Not allowed yet: nothing runs, so there is nothing to limit.
+    let (status, json) = api(
+        &state,
+        &token,
+        "PUT",
+        &uri,
+        Some(json!({ "calls_at_once": 8, "call_deadline_secs": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+
+    let (status, json) = send(
+        &state,
+        post_grants(&token, &info.sha256, json!({ "decision": "grant" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let limits = catalog_entry(&state, &token).await["limits"].clone();
+    let asked = limits["plugin_calls_at_once"].as_u64().unwrap();
+    let asked_secs = limits["plugin_call_deadline_secs"].as_u64().unwrap();
+    assert_eq!(limits["calls_at_once"], json!(asked.max(5)), "{limits}");
+    assert_eq!(limits["call_deadline_secs"], json!(asked_secs.max(120)));
+    assert_eq!(limits["set_calls_at_once"], Value::Null);
+    assert_eq!(
+        state.plugins.pool_size(echo_fixture::ECHO_ID),
+        Some(asked.max(5) as usize)
+    );
+
+    // Above what the plugin asks for, and a shorter time limit.
+    let (status, json) = api(
+        &state,
+        &token,
+        "PUT",
+        &uri,
+        Some(json!({ "calls_at_once": 8, "call_deadline_secs": 45 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["plugin"]["status"], "approved");
+    assert_eq!(json["plugin"]["limits"]["calls_at_once"], 8);
+    assert_eq!(json["plugin"]["limits"]["call_deadline_secs"], 45);
+    assert_eq!(json["plugin"]["limits"]["set_calls_at_once"], 8);
+    assert_eq!(state.plugins.pool_size(echo_fixture::ECHO_ID), Some(8));
+    assert!(
+        invoke_echo(&state.plugins)
+            .await
+            .expect("still serves its tool")
+            .is_ok(),
+        "the plugin keeps its grant"
+    );
+    // Stored with the grant, so it survives a restart and an update.
+    let row = state
+        .db
+        .get_plugin_grant(echo_fixture::ECHO_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.grant_json.contains("\"concurrency\":8"),
+        "{}",
+        row.grant_json
+    );
+    assert!(
+        row.grant_json.contains("\"deadline_secs\":45"),
+        "{}",
+        row.grant_json
+    );
+
+    // Out of range: refused, nothing changes.
+    for bad in [
+        json!({ "calls_at_once": 0, "call_deadline_secs": null }),
+        json!({ "calls_at_once": 17, "call_deadline_secs": null }),
+        json!({ "calls_at_once": null, "call_deadline_secs": 611 }),
+    ] {
+        let (status, json) = api(&state, &token, "PUT", &uri, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {json}");
+    }
+    assert_eq!(state.plugins.pool_size(echo_fixture::ECHO_ID), Some(8));
+
+    // Back to the default.
+    let (status, json) = api(
+        &state,
+        &token,
+        "PUT",
+        &uri,
+        Some(json!({ "calls_at_once": null, "call_deadline_secs": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["plugin"]["limits"]["set_calls_at_once"], Value::Null);
+    assert_eq!(
+        json["plugin"]["limits"]["calls_at_once"],
+        json!(asked.max(5))
+    );
+    assert_eq!(
+        state.plugins.pool_size(echo_fixture::ECHO_ID),
+        Some(asked.max(5) as usize)
+    );
+}

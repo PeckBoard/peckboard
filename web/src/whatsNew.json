@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.6",
+    "date": "2026-12-14",
+    "highlights": [
+      "Every plugin now handles at least 5 calls at once and gives each call up to 2 minutes, so one slow call no longer makes the rest of the plugin time out.",
+      "You can change both per plugin: Settings → Plugins → open a plugin → Limits (calls at once and time limit per call). Changes apply at once and are kept across plugin updates."
+    ]
+  },
+  {
     "version": "0.2.5",
     "date": "2026-12-14",
     "highlights": [

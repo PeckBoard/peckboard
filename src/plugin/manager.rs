@@ -265,6 +265,50 @@ pub struct WasmPluginInfo {
     pub error: Option<String>,
     pub stability: PluginStability,
     pub stats: WasmPluginStats,
+    /// How many calls it handles at once and how long one may run: what
+    /// applies now, what the plugin asks for, and whether the operator set
+    /// it. `None` for an entry that is not a component (a legacy plugin).
+    pub limits: Option<PluginLimits>,
+}
+
+/// The two operator-adjustable limits of a plugin (Settings → Plugins).
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginLimits {
+    /// In force: the operator's number, else the default.
+    pub calls_at_once: u8,
+    pub call_deadline_secs: u32,
+    /// What applies when the operator sets nothing: the manifest's number
+    /// raised to the floor (5 calls, 120 s).
+    pub default_calls_at_once: u8,
+    pub default_call_deadline_secs: u32,
+    /// What the plugin's manifest asks for.
+    pub plugin_calls_at_once: u8,
+    pub plugin_call_deadline_secs: u32,
+    /// The operator's own values (`null`: not set).
+    pub set_calls_at_once: Option<u8>,
+    pub set_call_deadline_secs: Option<u32>,
+    pub max_calls_at_once: u8,
+    pub max_call_deadline_secs: u32,
+}
+
+impl PluginLimits {
+    fn of(m: &Manifest, grant: Option<&Grant>) -> Self {
+        use peckboard_plugin_runtime::manifest::manifest::{MAX_CONCURRENCY, MAX_DEADLINE_SECS};
+        let unset = Grant::default();
+        let g = grant.unwrap_or(&unset);
+        PluginLimits {
+            calls_at_once: g.calls_at_once(m),
+            call_deadline_secs: g.call_deadline_secs(m),
+            default_calls_at_once: unset.calls_at_once(m),
+            default_call_deadline_secs: unset.call_deadline_secs(m),
+            plugin_calls_at_once: m.concurrency,
+            plugin_call_deadline_secs: m.deadline_secs,
+            set_calls_at_once: g.concurrency,
+            set_call_deadline_secs: g.deadline_secs,
+            max_calls_at_once: MAX_CONCURRENCY,
+            max_call_deadline_secs: MAX_DEADLINE_SECS,
+        }
+    }
 }
 
 /// Manifest declarations shown at consent next to the capabilities.
@@ -532,6 +576,7 @@ impl Entry {
                 .as_deref()
                 .map(|m| Declarations::of(m, data_dir)),
             declarations: Declarations::of(&self.manifest, data_dir),
+            limits: Some(PluginLimits::of(&self.manifest, self.grant.as_ref())),
             enforcement: exec_enforcement(&self.manifest, self.grant.as_ref()),
             embedded: self.embedded,
             settings_schema: settings_schema(&self.manifest),
@@ -1058,6 +1103,12 @@ impl PluginManager {
         let old = list.remove(pos);
         self.publish(list);
         Some(old)
+    }
+
+    /// Instances in a running plugin's pool (its "calls at once"); `None`
+    /// when the plugin is not installed or not running.
+    pub fn pool_size(&self, id: &str) -> Option<usize> {
+        self.find(id)?.plugin.as_ref().map(|p| p.pool_size())
     }
 
     fn find(&self, id: &str) -> Option<Arc<Entry>> {
@@ -1970,6 +2021,7 @@ impl PluginManager {
                 error: None,
                 stability: PluginStability::Stable,
                 stats: WasmPluginStats::default(),
+                limits: None,
             });
         }
         out
@@ -2369,6 +2421,48 @@ impl PluginManager {
         decision: GrantDecision,
     ) -> anyhow::Result<Option<WasmPluginInfo>> {
         self.decide(id, decision, None).await
+    }
+
+    /// Set how many calls a plugin handles at once and how long one call
+    /// may run (`None`: back to the default, the manifest's number raised
+    /// to the floor). Not a permission: the plugin keeps its grant and
+    /// restarts with the new pool and deadline. Refused for a plugin that is
+    /// not allowed yet (nothing runs to limit) and for a built-in plugin.
+    /// The one function behind `PUT /api/plugins/{id}/limits`. `None` when
+    /// no such plugin exists.
+    pub async fn set_limits(
+        &self,
+        id: &str,
+        calls_at_once: Option<u8>,
+        call_deadline_secs: Option<u32>,
+    ) -> anyhow::Result<Option<WasmPluginInfo>> {
+        let Some(e) = self.find(id) else {
+            return Ok(None);
+        };
+        if e.embedded {
+            anyhow::bail!("'{id}' is a built-in plugin; its limits are fixed");
+        }
+        let Some(mut grant) = e.grant.clone() else {
+            anyhow::bail!("allow '{id}' first; its limits apply once it runs");
+        };
+        grant.concurrency = calls_at_once;
+        grant.deadline_secs = call_deadline_secs;
+        grant.check_within(&e.manifest)?;
+        let info = self
+            .decide(id, GrantDecision::Grant(Box::new(grant.clone())), None)
+            .await?;
+        if info.is_some() {
+            self.audit_decision(
+                id,
+                format!(
+                    "limits set by the operator: {} calls at once, {} s per call",
+                    grant.calls_at_once(&e.manifest),
+                    grant.call_deadline_secs(&e.manifest)
+                ),
+            )
+            .await;
+        }
+        Ok(info)
     }
 
     /// [`Self::grant`] bound to what the consent screen showed: refused
