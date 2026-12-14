@@ -1892,3 +1892,59 @@ What the three runs found and what was done:
 ### Disk
 
 Server built under the lock for targeted tests, two commits with the server hook (`e1a81f9b`, `33a97dd5`) and three full verifies; the smoke binary was built in a temporary worktree (removed). After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh` `target` 7.2G (`target/verify` and tools), `target-plugins` 7.6G, `.scratch` 3.9G; `df -h /`: 52 GB free. `.tooling/bin/peckboard-e1a81f9b` is the new smoke binary (earlier `peckboard-a652ed82` left in place for the coordinator to remove).
+
+## A13: Runtime and SDK Findings of Branch Review 1 (2026-12-14)
+
+Not pushed, no tag. All 15 findings of `experiments/branch-review-1-runtime-sdk.md` handled (Low 7 belongs to A12); that file now ends with "Status After A13": per finding the fix, where, and the regression test (each fails without its fix). Commits on `feat/plugin-runtime`: `7b371467` (runtime crate, manifest crate, tool, fixtures, `build-plugin.yml`, docs; `HUSKY=0`), `be2797e4` (server + web; with the pre-commit hook: whole server `cargo test --lib` 1743 passed), then this section and the review file's status table (`HUSKY=0`).
+
+### SDK / Contract Changes (Coordinator: Publish a New SDK Tag)
+
+- **Manifest crate**: `Grant::hook_delivery(&Manifest, hook) -> HookDelivery {Deliver, NotSubscribed, NotGranted(Capability)}`, the one decision for hook delivery (runtime uses it; A11 must make the server's `targets()` / `chain()` call it). New module `exports` (`REQUIRED_EXPORTS` with contract types, `ExportSig`, `render_func`, `render_result`, `check_exports`). `EffectiveImport` gained `other_items` (non-function items of an imported instance, or `NOT_AN_INSTANCE`) and `Default`; `ImportViolation::NotAFunction`. No manifest or grant JSON change (`manifest.schema.json` unchanged).
+- **Runtime crate** (server-facing API): `AuditSink::try_record_required(event) -> Result<(), Box<AuditEvent>>` (default: `record`, `Ok`); `audit_url`, `input_summary`, `FullAudit`; `CallError::NotGranted {hook, capability}`; `Plugin::check_hook`; `PluginHost::check(bytes)` (install check, nothing kept in memory); `PluginHostBuilder::protected_dir`; `Guard::new(…, protected: &[PathBuf])`, `Guard::flush_audit`, `flush_audit_now`; `network::canonical_url`, `canonical_domain`; `paths::resolve_protected`, `refuse_protected`, `overlaps_protected`; `compiled_in_memory()`; constants `guard::{DENIAL_WINDOW, DENIALS_PER_WINDOW, REQUIRED_AUDIT_WAIT, HOOK_DELIVERY_IMPORT}`, `store::{MAX_RESOURCE_HANDLES, MAX_TABLE_ELEMENTS, MAX_OUTPUT_*}`. New deps `tempfile` (was dev), `libc` (unix).
+- **Behaviour plugins can see**: `get-plugin-setting` refuses keys the current manifest does not declare (scan of the 22 plugins' sources for literal keys found none undeclared; `.scratch/a13/settings-scan.mjs`, literal keys only); a hook whose capability is not granted is not delivered; allowed HTTP audit rows read `METHOD scheme://host:port/path`; an allowed operation fails with `denied: the audit record could not be queued …` when the audit queue is full; a component with a non-function item in a contract import or mistyped `setup` / `handle` / `shutdown` is refused by `check`, `pack`-time check and install (before: at the first call).
+- **`build-plugin.yml`**: new **required** input `sdk-commit` (the full SHA `sdk-tag` points at; the build fails when the tag moved); jobs `build` (`contents: read`) and `release` (`contents: write`, tag only, no build tool); `npm ci --ignore-scripts`; every input / manifest value through `env:`; id `^[a-z0-9][a-z0-9-]*$`, semver version. **Every plugin's `release.yml` must add `sdk-commit` and pin `uses:` by commit** when the coordinator bumps the tag (template in `docs/plugin-authors.md` "Building in CI" and `PORTING-GUIDE.md`). Not run on GitHub here (YAML parsed; no `${{ }}` inside any `run:`).
+- Fixtures: no rebuild needed (`echo.wasm` and the SDK fixtures unchanged; `fixture_hash` green). New WAT fixtures `minimal.wat`, `mistyped-handle.wat`, `contract-import-type.wat` with `edge-cases.json` (run by both the tool's and the runtime's suite) and `handles.wat`.
+
+### Server (`src/`) and UI (`web/`)
+
+- `src/plugin/api/http.rs`: `PinnedResolver` (`reqwest::dns::Resolve`, answers only the checked name, fails every other name before any lookup) on the plugin client (`pinned_client`) and the legacy `perform_outbound_http`; `resolve_to_addrs` / `resolve` gone. Checked against reqwest 0.13.4 `src/dns/resolve.rs` (overrides are an exact-string map in front of the resolver; `dns_resolver` replaces the system resolver).
+- `src/plugin/audit.rs`: unbounded channel with per-plugin, per-kind caps (4 096 allowed, 1 024 denied waiting), `try_record_required` hands the event back when full, operator records never counted or dropped (A11 still makes them synchronous).
+- `src/plugin/api/files.rs` + `server_host.rs`: granted-path operations and the files scope (`read-file`, `read-file-base64`, `write-file`; `list-project-files` filters) refuse paths inside the data directory.
+- `src/plugin/manager.rs`: host built with `.protected_dir(data_dir)`; install uses `PluginHost::check`; `Declarations.paths_clipped` (requested prefixes containing or inside the data dir).
+- Consent dialog: a requested path in `paths_clipped` shows "Contains Peckboard's data directory: that part is never reachable, whatever is granted here." (`consent-path-clipped-<prefix>`); e2e `plugin-consent.spec.ts` "a requested path that contains the data directory says it is clipped".
+- `tests/plugin_grants.rs::a_denied_call_is_audited_and_paged_by_the_audit_api`: three different denied imports instead of three identical ones (identical ones are now one record).
+
+### `*` Network Grants in the 22 Plugins
+
+Committed `manifest.json` on `component-port`: **no plugin requests network host `*`**. Network hosts: github-bridge `api.github.com`; homekit `127.0.0.1:7782`; notifier `api.telegram.org`, `discord.com`, `discordapp.com`; print-farm `127.0.0.1:7781`; the rest none (origin settings aside). SSH `*` (not network): app-manager, ssh-fleet.
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+T=CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+env $T cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml   # 31
+env $T cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml        # 108: lib 25, capabilities 13, fixture_hash 2, limits 11, load 11, narrowing 8, review_fixes 8 (new), schedules 4, sdk_fixtures 20, timing 6
+env $T cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml       # 13 unit + 12 CLI
+env $T cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/rust/Cargo.toml       # 4 (+1, 1 ignored)
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test                                     # 26
+# cargo fmt + clippy --all-targets -D warnings: manifest, runtime, tool clean
+# cross check --locked --all-targets (A2e stub CC): runtime, tool, manifest for x86_64-pc-windows-gnu and aarch64-apple-darwin clean
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib -- plugin:: sandbox::     # 186 (4 new)
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_grants --test plugin_exec_profile --test plugin_http_no_proxy   # 19, 20, 1
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --tests --no-deps   # lib test 117 (unchanged), none in files A13 touched
+# web: npx tsc -b; eslint + prettier on the touched files: clean
+```
+
+UI: one local release build (`flock /tmp/peckboard-verify.lock env -C .wt-plugin-runtime PECKBOARD_E2E_SKIP_TOOLS=1 scripts/build-local-release.sh`, `target/verify/peckboard` of this tree), then `sh .scratch/a13/e2e.sh tests/plugin-consent.spec.ts`: 10 passed (1 new). Its screenshot `web/e2e/test-results/plugin-consent-path-clipped.png` was looked at: the note sits under the `~/work` row, `~/notes` has none.
+
+### Not Done in A13
+
+- Server `targets()` / `chain()` still route by `manifest.hooks` + requested capabilities; A11 switches them to `Grant::hook_delivery` (the runtime already refuses, so a hook is never delivered either way; A11 removes the wasted dispatch and its audit record).
+- `peck-plugin check` still validates with `wasmparser`'s default features (the engine refuses shared memories at compile, so a threads component passes `check` and fails install).
+- Denial summaries of a window are written when the next denial, the end of a call, the pool reaper (every ≤ 30 s) or unload rolls the window, not exactly at its end.
+- Smokes of the 22 plugins were not re-run (no plugin changed); the coordinator's next smoke binary should run at least github-bridge, print-farm (HTTP audit detail format) and one hooks-only plugin (notifier).
+
+### Disk
+
+Server built under the lock (lib and three integration test binaries, clippy, the hook's `cargo test --lib`, one `verify`-profile build). After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh` `target` 9.9G (`target/verify`), `target-plugins` 8.4G, `.scratch` 4.0G; `df -h /`: 50 GB free. `.scratch/a13/` (git-ignored) holds `e2e.sh`, `settings-scan.mjs` and the clippy output.
