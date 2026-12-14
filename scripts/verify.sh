@@ -124,7 +124,7 @@ SCOPE=full
 RUST_CHANGED=1
 WEB_CHANGED=1
 RELAY_CHANGED=1
-RELAY_CHANGED=1
+INTEGRATION_TESTS=""
 PLUGIN_RUNTIME_CHANGED=1
 WEB_FILES=""
 if [[ "$CHANGED" -eq 1 ]]; then
@@ -172,7 +172,6 @@ hub_steps() {
   run_step "team-format: cargo test" cargo test --manifest-path "$ROOT/peckboard-team-format/Cargo.toml"
   run_step "hub: cargo test" cargo test --manifest-path "$ROOT/peckboard-skills-hub/Cargo.toml"
 }
-
 
 # The plugin runtime, the manifest crate, the peck-plugin tool and the Rust
 # SDK each declare their own [workspace], so the root cargo steps never
