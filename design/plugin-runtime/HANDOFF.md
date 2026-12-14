@@ -2400,3 +2400,9 @@ No fixture or server process left afterwards.
 ### Disk
 
 `rm -rf .wt-plugin-runtime/target/debug` done (also once mid-card, at 35 GB free, before the release builds). `df -h /`: 46 GB free. `target` 15G (`target/verify`, tools), `target-plugins` 12G, `.scratch` 887M (`.scratch/c1b/`: scripts, logs, SDK tarball, migration and provider-setup scratch dirs). New binaries in `.tooling/bin/`: `peckboard-83f6b7fa` (intermediate) and `peckboard-e0b896df` (release candidate); older ones left for the coordinator.
+
+### Coordinator Note: SDK Tag rc.4 and Smoke Binary (2026-12-14)
+
+- **Current SDK tag: `plugin-sdk-v1.0.0-rc.4`** (tag on `8941614c`). Rust: `peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.4" }`. TypeScript: `https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.4/peckboard-plugin-sdk.tgz` (SHA-256 `12c55d69816c55201a1076c759dc7ef7906561b5211c728c0e985a54ac120a10`). Workflow: `PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.4` with `sdk-tag: plugin-sdk-v1.0.0-rc.4`.
+- **Smoke binary: `.wt-plugin-runtime/.tooling/bin/peckboard-8941614c`** (built from commit `8941614c`; SHA-256 `(binary from C1b, see its handoff)`). The `echo` and `session-control` scenarios pass against it. Earlier smoke binaries were removed.
+- The coordinator points every ported plugin at this tag and pushes the `component-port` branches; a plugin's lockfile now names this tag.
