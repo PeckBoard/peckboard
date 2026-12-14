@@ -332,6 +332,11 @@ async fn an_allowed_operation_whose_record_cannot_be_queued_does_not_run() {
             json!({"session_id": "s1", "text": "hi"}),
         ),
     ] {
+        // The fixture grants the Unix root `/`: on Windows no grant covers
+        // the temporary directory, so the path case is refused earlier.
+        if cfg!(windows) && import == Import::ReadPath {
+            continue;
+        }
         let r = guard.call(&call, &cancel, import, input.to_string()).await;
         let e = r.expect_err("ran without an audit record");
         assert!(
@@ -351,6 +356,12 @@ async fn an_allowed_operation_whose_record_cannot_be_queued_does_not_run() {
 
 #[tokio::test]
 async fn granted_paths_and_working_directories_never_reach_the_data_directory() {
+    // The fixture grants the Unix root `/`; on Windows no grant covers the
+    // temporary directory, so there is nothing for the protection to clip
+    // (`paths::tests` covers the protected-directory check itself).
+    if cfg!(windows) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(data.join("plugins/cache")).unwrap();
