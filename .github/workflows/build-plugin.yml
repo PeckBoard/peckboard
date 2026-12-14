@@ -264,6 +264,10 @@ jobs:
           set -euo pipefail
           # No dependency lifecycle script runs (postinstall and the like).
           npm ci --ignore-scripts
+          # The plugin's own `prepare` script (page bundling and the like) is
+          # plugin code, which this job runs anyway; only dependency lifecycle
+          # scripts stay off.
+          npm run --if-present prepare
           backend_args=()
           case "$BACKEND" in
             "") ;;
