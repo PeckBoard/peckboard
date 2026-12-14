@@ -3067,3 +3067,71 @@ async fn user_authority_is_held_to_the_signed_in_user() {
     let created = db.get_session(&sid).await.unwrap().unwrap();
     assert_eq!(created.user_id.as_deref(), Some("alice"));
 }
+
+/// A plugin page asks for the model list every time it opens, and building
+/// the catalog probes every provider (tens of seconds on a real install).
+/// The second listing must answer from the cached catalog, without
+/// rebuilding it: a provider registered in between is not there yet (it
+/// appears after the background rebuild), while availability settings still
+/// apply at once.
+#[tokio::test]
+async fn list_models_answers_from_the_cached_catalog() {
+    use crate::provider::registry::{ProviderCapabilities, ProviderInfo, ProviderRegistry};
+    use crate::provider::stream::ModelInfo;
+
+    let info = |id: &str, model: &str| ProviderInfo {
+        id: id.into(),
+        display_name: id.into(),
+        models: vec![ModelInfo {
+            id: model.into(),
+            display_name: model.into(),
+            capabilities: vec!["code".into(), "reasoning".into()],
+            tier: 1,
+        }],
+        effort_levels: vec![],
+        capabilities: ProviderCapabilities::default(),
+    };
+    let ids = |out: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(out).unwrap();
+        v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let db = Db::in_memory().unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register(
+            Arc::new(crate::provider::test_double::NoopProvider::new()),
+            info("alpha", "a-1"),
+        )
+        .await;
+    assert_eq!(
+        ids(&list_models_impl(&db, Some(registry.clone()))),
+        ["alpha:a-1"]
+    );
+
+    registry
+        .register(
+            Arc::new(crate::provider::test_double::NoopProvider::new()),
+            info("beta", "b-1"),
+        )
+        .await;
+    // Still the cached catalog: no rebuild on this call.
+    assert_eq!(
+        ids(&list_models_impl(&db, Some(registry.clone()))),
+        ["alpha:a-1"]
+    );
+
+    // Another registry (another server in the same process) has its own.
+    let other = Arc::new(ProviderRegistry::new());
+    other
+        .register(
+            Arc::new(crate::provider::test_double::NoopProvider::new()),
+            info("gamma", "g-1"),
+        )
+        .await;
+    assert_eq!(ids(&list_models_impl(&db, Some(other))), ["gamma:g-1"]);
+}

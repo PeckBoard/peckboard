@@ -409,12 +409,20 @@ impl ProviderRegistry {
                 .map(|r| (r.info.clone(), r.provider.clone()))
                 .collect()
         };
-        let mut out = Vec::with_capacity(entries.len());
-        for (info, provider) in entries {
-            let models = self.effective_models(&info, &provider).await;
-            out.push(ProviderInfo { models, ..info });
-        }
-        out
+        // Providers are probed together: each `dynamic_models()` can take
+        // seconds (CLI discovery), and one after another that added up to
+        // tens of seconds on an install with several providers.
+        let catalogs = futures_util::future::join_all(
+            entries
+                .iter()
+                .map(|(info, provider)| self.effective_models(info, provider)),
+        )
+        .await;
+        entries
+            .into_iter()
+            .zip(catalogs)
+            .map(|((info, _), models)| ProviderInfo { models, ..info })
+            .collect()
     }
 
     /// [`list_providers_with_models_except`](Self::list_providers_with_models_except)
@@ -440,9 +448,15 @@ impl ProviderRegistry {
                 .map(|r| (r.info.clone(), r.provider.clone()))
                 .collect()
         };
+        // Probed together, as in `list_providers_with_models_except`.
+        let catalogs = futures_util::future::join_all(
+            entries
+                .iter()
+                .map(|(info, provider)| self.effective_models(info, provider)),
+        )
+        .await;
         let mut out = Vec::with_capacity(entries.len());
-        for (info, provider) in entries {
-            let mut models = self.effective_models(&info, &provider).await;
+        for ((info, _), mut models) in entries.into_iter().zip(catalogs) {
             let scoped_only = models
                 .iter()
                 .all(|d| split_model_account(&d.id).1.is_some());

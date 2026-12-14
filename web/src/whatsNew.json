@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.1",
+    "date": "2026-12-14",
+    "highlights": [
+      "Plugin pages that offer a model choice (Storyboards, Project Planner, UI Gauge, PR Review, Release Testing) open right away. Before, they could wait many seconds while Peckboard asked every AI provider for its models.",
+      "The model list itself loads faster when several AI providers are set up."
+    ]
+  },
+  {
     "version": "0.2.0",
     "date": "2026-12-14",
     "highlights": [
