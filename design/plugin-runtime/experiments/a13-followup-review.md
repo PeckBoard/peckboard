@@ -2,7 +2,7 @@
 
 Commits reviewed: `7b371467` (runtime and SDK) and `be2797e4` (server side), branch `feat/plugin-runtime`. Line numbers are at `be2797e4`. Read-only review: nothing was built, run or tested. The original findings are in `branch-review-1-runtime-sdk.md`.
 
-Result: of the 15 original findings, 10 are closed, 4 partly closed and 1 is still open. There are 13 new findings: 0 critical, 0 high, 3 medium, 7 low and 3 nits. The two highs are closed. The weak area is the data-directory protection: it rests on path prefixes only, and both a relative `--data-dir` and a check-then-open race get around it.
+Result: of the 15 original findings, 11 are closed, 3 partly closed and 1 is still open. There are 13 new findings: 0 critical, 0 high, 3 medium, 7 low and 3 nits. The two highs are closed. The weak area is the data-directory protection: it rests on path prefixes only, and both a relative `--data-dir` and a check-then-open race get around it.
 
 ## Status of the Original Findings
 
