@@ -1,5 +1,5 @@
 {
-  "description": "pre-hatcher (B3): a chat session on mock:happy-path in the smoke folder, the pre-hatch model set to mock:mcp. A chat message fires session.message.before (sessions-read payload, user-authority scope): the plugin creates the idle research session on mock:mcp (sessions-write: create_session, session_meta_set), raises the opt-in card (questions: ask_user), stores the flow records (store) and takes the turn (pre-hatch placeholder). Answering 'Yes, expand it' fires session.prehatch.answer: the research turn is dispatched (dispatch_capture); its prompt carries the message's mcp block, so the mock research session calls pre_hatch_result (mcp.tool.invoke from the plugin-created session), which raises the approval card. Approving fires session.prehatch.answer again: the enriched message is delivered (deliver_message) and the research agent stopped (sessions-control: terminate_agent, audited). A second message is cancelled from its bubble: session.prehatch.cancel delivers the original through the plugin. The tool refuses a non-research caller. Then the operator drops `questions`: the opt-in card is DENIED and audited, and the message goes through unchanged.",
+  "description": "pre-hatcher (B3): a chat session on mock:happy-path in the smoke folder, the pre-hatch model set to mock:mcp. A chat message fires session.message.before (sessions-read payload, user-authority scope): the plugin creates the idle research session on mock:mcp (sessions-write: create_session, session_meta_set), raises the opt-in card (questions: ask_user), stores the flow records (store) and takes the turn (pre-hatch placeholder). Answering 'Yes, expand it' fires session.prehatch.answer: the research turn is dispatched (dispatch_capture); its prompt carries the message's mcp block, so the mock research session calls pre_hatch_result (mcp.tool.invoke from the plugin-created session), which raises the approval card. Approving fires session.prehatch.answer again: the enriched message is delivered (deliver_message) and the research agent stopped (sessions-control: terminate_agent, audited). A second message is cancelled from its bubble: session.prehatch.cancel delivers the original through the plugin. The tool refuses a non-research caller. Then the operator drops `questions`: the opt-in card is DENIED and audited, and the message goes through unchanged. B8: sessions-read is hooks_only (needed only for hook payloads): the catalog declares it, and the component imports none of its functions, so the harness cannot even attempt such a call (no tool or route of the plugin reaches one); the guard's refusal of a hooks-only import is covered by the runtime's tests/narrowing.rs, and the port notes record `peck-plugin check` / `inspect`.",
   "component": "peck-plugins/pre-hatcher/dist/pre-hatcher.wasm",
   "plugin": "pre-hatcher",
   "steps": [
@@ -39,6 +39,23 @@
       "name": "tool listed",
       "mcp": { "method": "tools/list" },
       "expect": { "tools": { "$contains": { "name": "pre_hatch_result" } } }
+    },
+    {
+      "name": "catalog: sessions-read hooks_only, no function of it imported",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "pre-hatcher",
+              "version": "1.0.1",
+              "status": "approved",
+              "declarations": { "hooks_only": ["sessions-read"] }
+            }
+          }
+        }
+      }
     },
     {
       "name": "tool refused to a session that is not a research session",

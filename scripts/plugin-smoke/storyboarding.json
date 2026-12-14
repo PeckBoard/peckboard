@@ -1,5 +1,5 @@
 {
-  "description": "storyboarding (B4): the public page with its own hash-pinned script CSP and core's CSP; the tools listed; the page state (models, store, projects); a manuscript and a pane image written into the smoke folder through core's write_file; the New run file picker lists the scoped folder live (files-read) and keeps the index (store); sbr_list (store, MCP); a run started from the page on mock:mcp (sessions-orchestrate: orchestrate_create_session + orchestrate_send), whose kickoff carries the run title with an mcp block, so the plugin-created orchestrator session calls sbr_set_panes, which reads the pane image from its folder (files-read: read_file_base64); its turn end reaches the session.agent.ended watchdog (sessions-read); the run cancelled from the page (orchestrate_terminate). Then the operator drops files-read: the file picker's listing is DENIED and audited, the state still answers.",
+  "description": "storyboarding (B4): the public page with its own hash-pinned script CSP and core's CSP; the tools listed; the page state (models, store, projects); a manuscript and a pane image written into the smoke folder through core's write_file; the New run file picker lists the scoped folder live (files-read) and keeps the index (store); sbr_list (store, MCP); a run started from the page on mock:mcp (sessions-orchestrate: orchestrate_create_session + orchestrate_send), whose kickoff carries the run title with an mcp block, so the plugin-created orchestrator session calls sbr_set_panes, which reads the pane image from its folder (files-read: read_file_base64); its turn end reaches the session.agent.ended watchdog (sessions-read); the run cancelled from the page (orchestrate_terminate). Then the operator drops files-read: the file picker's listing is DENIED and audited, the state still answers. B8: sessions-read is hooks_only (needed only for hook payloads): the catalog declares it, and the component imports none of its functions, so the harness cannot even attempt such a call (no tool or route of the plugin reaches one); the guard's refusal of a hooks-only import is covered by the runtime's tests/narrowing.rs, and the port notes record `peck-plugin check` / `inspect`.",
   "component": "peck-plugins/storyboarding/dist/storyboarding.wasm",
   "plugin": "storyboarding",
   "steps": [
@@ -25,6 +25,23 @@
       "name": "tools listed",
       "mcp": { "method": "tools/list" },
       "expect": { "tools": { "$contains": { "name": "sbr_set_panes" } } }
+    },
+    {
+      "name": "catalog: sessions-read hooks_only, no function of it imported",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "storyboarding",
+              "version": "1.0.1",
+              "status": "approved",
+              "declarations": { "hooks_only": ["sessions-read"] }
+            }
+          }
+        }
+      }
     },
     {
       "name": "setup: switch on the bundled mock provider",

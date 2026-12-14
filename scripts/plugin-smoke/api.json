@@ -1,5 +1,5 @@
 {
-  "description": "api (public /plugin-api/v1 surface). Granted as requested: settings (plugin_writable hidden key store managed_keys), the secret bootstrap_admin_key, cards, projects. The operator sets the bootstrap key in Settings; it mints a managed read+write key (the plugin writes managed_keys), which lists projects and creates and lists cards; scope, missing-key and page checks follow. Then the operator narrows the grant (no cards): card creation is DENIED by the guard, answered 500 and audited. The plugin makes no outbound requests, so it has no fixture.",
+  "description": "api (public /plugin-api/v1 surface). Granted as requested: settings (plugin_writable hidden key store managed_keys), the secret bootstrap_admin_key, cards, projects. The public /health answers a plain status without the key count (before and after a key exists). The operator sets the bootstrap key in Settings; it mints a managed read+write key (the plugin writes managed_keys), which lists projects and creates and lists cards; scope, missing-key and page checks follow. Then the operator narrows the grant (no cards): card creation is DENIED by the guard, answered 500 and audited. The plugin makes no outbound requests, so it has no fixture.",
   "component": "peck-plugins/api/dist/api.wasm",
   "plugin": "api",
   "grant": {
@@ -36,7 +36,12 @@
       },
       "expect": {
         "status": 200,
-        "body": { "status": "ok", "version": "1.0.0", "keys": 0 }
+        "body": {
+          "status": "ok",
+          "version": "1.0.1",
+          "keys": { "$exists": false },
+          "seeded": { "$exists": false }
+        }
       }
     },
     {
@@ -70,13 +75,20 @@
       "save": { "KEY": "body.key", "KEY_ID": "body.id" }
     },
     {
-      "name": "health counts the stored key",
+      "name": "health does not disclose the stored key",
       "http": {
         "method": "GET",
         "path": "/plugin-api/v1/health",
         "auth": false
       },
-      "expect": { "status": 200, "body": { "keys": 1, "seeded": true } }
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": "ok",
+          "keys": { "$exists": false },
+          "seeded": { "$exists": false }
+        }
+      }
     },
     {
       "name": "create a project",

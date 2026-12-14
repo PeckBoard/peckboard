@@ -2,7 +2,16 @@
 // for repository `smoke/repo` with Bearer `ghp_smoke_token`: issue #1 (open)
 // and pull request #2 in the issues list, the issue itself, comments, close
 // (PATCH), `/rate_limit`, and pull request #5 with one green check run.
+//
+// github-bridge requests `lan` but not `loopback` (manifest review, finding
+// 7), and a grant cannot exceed the request. So the plugin reaches this API
+// on a LAN address of this machine: `${FIXTURE}` is a TCP relay on the first
+// private IPv4 address (10/8, 172.16/12, 192.168/16, then 100.64/10) to the
+// loopback server, and `${FIXTURE_LOOPBACK}` is the loopback server itself,
+// which the shipped grant must refuse.
 
+import net from "node:net";
+import os from "node:os";
 import { startFixture } from "./http-fixture.mjs";
 
 const TOKEN = "Bearer ghp_smoke_token";
@@ -16,7 +25,71 @@ const ISSUE = {
   html_url: "https://github.com/smoke/repo/issues/1",
 };
 
-export function start() {
+const PRIVATE_V4 = [/^10\./, /^172\.(1[6-9]|2\d|3[01])\./, /^192\.168\./];
+const SHARED_V4 = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
+
+function lanAddress() {
+  const v4 = Object.values(os.networkInterfaces())
+    .flat()
+    .filter((a) => a && a.family === "IPv4" && !a.internal)
+    .map((a) => a.address);
+  const pick =
+    v4.find((a) => PRIVATE_V4.some((re) => re.test(a))) ??
+    v4.find((a) => SHARED_V4.test(a));
+  if (!pick) {
+    throw new Error(
+      "no private IPv4 address on this machine: the github-bridge smoke reaches its fixture over lan (the plugin does not request loopback)",
+    );
+  }
+  return pick;
+}
+
+/** Relay TCP connections on `host` (random port) to 127.0.0.1:`port`. */
+async function relay(host, port) {
+  const sockets = new Set();
+  const server = net.createServer((client) => {
+    const upstream = net.connect(port, "127.0.0.1");
+    for (const s of [client, upstream]) {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+      s.on("error", () => {
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, host, resolve);
+  });
+  return {
+    port: server.address().port,
+    close: () =>
+      new Promise((resolve) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+export async function start() {
+  const api = await serveApi();
+  const host = lanAddress();
+  const lan = await relay(host, new URL(api.url).port);
+  return {
+    url: `http://${host}:${lan.port}`,
+    requests: api.requests,
+    vars: { FIXTURE_LOOPBACK: api.url },
+    close: async () => {
+      await lan.close();
+      await api.close();
+    },
+  };
+}
+
+function serveApi() {
   let issueState = "open";
   return startFixture((req) => {
     if (req.headers.authorization !== TOKEN) {

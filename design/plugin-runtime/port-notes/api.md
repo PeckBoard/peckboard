@@ -52,3 +52,11 @@ No core gap found.
 ## Lines Changed
 
 `git -C peck-plugins/api diff --shortstat 932a91e 03c2f2d -- . ':(exclude)Cargo.lock'`: 9 files, +708 / −592 (new `manifest.json` 54, `src/tests.rs` 372; `src/lib.rs` 1348 → 1178; README rewritten).
+
+## B8: Narrowed Permissions (Version 1.0.1)
+
+- **Narrowed.** `GET /plugin-api/v1/health` (public, no auth) answers a plain `{"status": "ok", "plugin": "api", "version": "1.0.1"}` (`src/lib.rs` `health`). It no longer reports `keys` (how many managed keys exist) or `seeded` (whether the key store was ever written: the same disclosure, one bit), and makes no host call. Release note in `README.md` (Install). Manifest capabilities unchanged: `settings`, `secrets` (`bootstrap_admin_key`), `cards`, `projects`; Rust already imported only the functions it calls.
+- **imports before / after** (unchanged): `settings#get-plugin-setting, settings#set-plugin-setting, cards#list-cards, cards#create-card, projects#list-projects, log#log`.
+- **Component**: 245,977 → 245,490 B. `peck-plugin pack` of `peckboard_api_plugin.wasm`, `check` ok, `load` → `loaded`. `Cargo.lock`: only the package version; the local-override `source` change restored.
+- **Tests**: 10 (`health_is_public_and_touches_no_setting` asserts the exact body and no host call; the key-minting test asserts `/health` has neither `keys` nor `seeded` after a key exists).
+- **Smoke** (`scripts/plugin-smoke/api.json`): ok, 24 PASS lines. The two `/health` steps now expect `keys` and `seeded` absent (`$exists: false`), before and after a key is minted; the DENIED step (card creation without `cards`) unchanged.

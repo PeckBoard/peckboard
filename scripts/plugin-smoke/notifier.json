@@ -1,5 +1,5 @@
 {
-  "description": "Notifier: every capability, but no secret settings. Pausing a project fires `project.paused`; the generic webhook (the harness's sink, loopback) receives it, and the plugin's read of the ungranted `telegram_bot_token` secret is denied and audited.",
+  "description": "Notifier: every capability, but no secret settings. Pausing a project fires `project.paused`; the generic webhook (the harness's sink, loopback) receives it, and the plugin's read of the ungranted `telegram_bot_token` secret is denied and audited. B8: sessions-read, questions, cards, projects are hooks_only (needed only for hook payloads): the catalog declares them, and the component imports none of their functions, so the harness cannot even attempt such a call (no tool or route of the plugin reaches one); the guard's refusal of a hooks-only import is covered by the runtime's tests/narrowing.rs, and the port notes record `peck-plugin check` / `inspect`.",
   "component": "peck-plugins/notifier/dist/notifier.wasm",
   "plugin": "notifier",
   "grant": {
@@ -30,6 +30,30 @@
         "body": {
           "wasm_plugins": {
             "$contains": { "name": "notifier", "status": "approved" }
+          }
+        }
+      }
+    },
+    {
+      "name": "catalog: sessions-read, questions, cards, projects hooks_only, no function of them imported",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "notifier",
+              "version": "1.0.1",
+              "status": "approved",
+              "declarations": {
+                "hooks_only": [
+                  "sessions-read",
+                  "questions",
+                  "cards",
+                  "projects"
+                ]
+              }
+            }
           }
         }
       }

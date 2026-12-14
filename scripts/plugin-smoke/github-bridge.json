@@ -1,5 +1,5 @@
 {
-  "description": "github-bridge (B4) against a fixture GitHub REST API on loopback (Bearer token, repository smoke/repo), reached through the origin in setting github_api_base. Granted as requested. gh_status reads the secret token and the rate limit (settings, secrets, http); gh_import_issues creates a card for the issue and skips the pull request (cards, store); gh_link_pr comments on the issue; the authed PRs & CI feed fetches the linked PR (user-authority); moving the card to done fires card.step.after, which closes the issue on the fixture. Then the operator narrows the grant: without loopback the GitHub call is DENIED by the network guard; without the secret the token read is DENIED; both reported by the tools and audited.",
+  "description": "github-bridge (B4; B8: no loopback) against a fixture GitHub REST API (Bearer token, repository smoke/repo) reached on a LAN address of this machine through the origin in setting github_api_base. The plugin requests lan but not loopback, and a grant cannot exceed the request, so the fixture is a relay on a private IPv4 address to its loopback server. Granted as requested. gh_status reads the secret token and the rate limit (settings, secrets, http); gh_import_issues creates a card for the issue and skips the pull request (cards, store); gh_link_pr comments on the issue; the authed PRs & CI feed fetches the linked PR (user-authority); moving the card to done fires card.step.after, which closes the issue on the fixture. Must be DENIED: the catalog shows loopback neither requested nor granted, and with the shipped grant the GitHub API on a loopback origin is DENIED by the network guard. Then the operator narrows the grant: without lan the LAN origin is DENIED; without the secret the token read is DENIED; each reported by the tools and audited.",
   "component": "peck-plugins/github-bridge/dist/github-bridge.wasm",
   "plugin": "github-bridge",
   "fixture": "scripts/plugin-smoke/fixtures/github.mjs",
@@ -70,7 +70,7 @@
             "outcome": "allowed",
             "capability": "http",
             "detail": {
-              "$regex": "GET http://127\\.0\\.0\\.1:\\d+/repos/smoke/repo/issues"
+              "$regex": "GET ${FIXTURE}/repos/smoke/repo/issues"
             }
           }
         }
@@ -140,7 +140,63 @@
       }
     },
     {
-      "name": "operator drops loopback",
+      "name": "catalog: loopback neither requested nor granted, lan both",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "github-bridge",
+              "version": "1.0.1",
+              "status": "approved",
+              "request": { "network": { "loopback": false, "lan": true } },
+              "grant": { "network": { "loopback": false, "lan": true } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator points github_api_base at the loopback server",
+      "http": {
+        "method": "PUT",
+        "path": "/api/plugins/github-bridge/settings",
+        "body": { "updates": { "github_api_base": "${FIXTURE_LOOPBACK}" } }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "gh_sync_card: GitHub on loopback DENIED with the shipped grant",
+      "mcp": {
+        "tool": "gh_sync_card",
+        "arguments": { "card_id": "${CARD_ID}" }
+      },
+      "expect": { "json": { "error": { "$regex": "denied" } } }
+    },
+    {
+      "name": "loopback denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http",
+            "detail": { "$regex": "loopback is not granted" }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator restores the LAN origin",
+      "http": {
+        "method": "PUT",
+        "path": "/api/plugins/github-bridge/settings",
+        "body": { "updates": { "github_api_base": "${FIXTURE}" } }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "operator drops lan",
       "http": {
         "method": "POST",
         "path": "/api/plugins/github-bridge/grants",
@@ -158,8 +214,7 @@
             "network": {
               "hosts": ["api.github.com"],
               "origin_settings": ["github_api_base"],
-              "lan": true,
-              "loopback": false
+              "lan": false
             },
             "secrets": ["github_token"]
           }
@@ -171,7 +226,7 @@
       }
     },
     {
-      "name": "gh_sync_card: GitHub on loopback DENIED by the network guard",
+      "name": "gh_sync_card: GitHub on the LAN DENIED without lan",
       "mcp": {
         "tool": "gh_sync_card",
         "arguments": { "card_id": "${CARD_ID}" }
@@ -179,10 +234,14 @@
       "expect": { "json": { "error": { "$regex": "denied" } } }
     },
     {
-      "name": "network denial audited",
+      "name": "LAN denial audited",
       "audit": {
         "expect": {
-          "$contains": { "outcome": "denied", "capability": "http" }
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http",
+            "detail": { "$regex": "LAN access is not granted" }
+          }
         }
       }
     },
@@ -204,8 +263,7 @@
             "network": {
               "hosts": ["api.github.com"],
               "origin_settings": ["github_api_base"],
-              "lan": true,
-              "loopback": true
+              "lan": true
             }
           }
         }

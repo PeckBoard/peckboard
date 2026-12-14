@@ -1,5 +1,5 @@
 {
-  "description": "experts (B3): the page with core CSP; the tools listed; a source file seeded through core's write_file and spin_up_experts on mock:mcp (files-read: list_project_files; sessions-write: create_session, session_meta_set, dispatch_capture) creating one knowledge expert plus the permanent question and PM experts; the page's expert list (sessions-read: list_sessions; user-authority); ask_expert delivers a question carrying an mcp block to the knowledge expert (sessions-write: resume_session), so the plugin-created mock session calls record_expert_brief itself and read_expert_brief returns its brief (store); a PM decision recorded for an explicit project, checked, listed on the page and edited from the page's {title, decision} body (store). Then the operator drops sessions-read: list_experts is DENIED and audited. Not covered here: `questions` (the session.user.answer hook fires only when a user answers a project worker's question) and the project-scoped PM escalation; both run in test/component.test.ts and through the runtime `call` example.",
+  "description": "experts (B3): the page with core CSP; the tools listed; a source file seeded through core's write_file and spin_up_experts on mock:mcp (files-read: list_project_files; sessions-write: create_session, session_meta_set, dispatch_capture) creating one knowledge expert plus the permanent question and PM experts; the page's expert list (sessions-read: list_sessions; user-authority); ask_expert delivers a question carrying an mcp block to the knowledge expert (sessions-write: resume_session), so the plugin-created mock session calls record_expert_brief itself and read_expert_brief returns its brief (store); a PM decision recorded for an explicit project, checked, listed on the page and edited from the page's {title, decision} body (store). Then the operator drops sessions-read: list_experts is DENIED and audited. Not covered here: `questions` (the session.user.answer hook fires only when a user answers a project worker's question) and the project-scoped PM escalation; both run in test/component.test.ts and through the runtime `call` example. B8: questions is hooks_only (needed only for hook payloads): the catalog declares it, and the component imports none of its functions, so the harness cannot even attempt such a call (no tool or route of the plugin reaches one); the guard's refusal of a hooks-only import is covered by the runtime's tests/narrowing.rs, and the port notes record `peck-plugin check` / `inspect`.",
   "component": "peck-plugins/experts/dist/experts.wasm",
   "plugin": "experts",
   "steps": [
@@ -25,6 +25,23 @@
       "name": "tools listed",
       "mcp": { "method": "tools/list" },
       "expect": { "tools": { "$contains": { "name": "spin_up_experts" } } }
+    },
+    {
+      "name": "catalog: questions hooks_only, no function of it imported",
+      "http": { "method": "GET", "path": "/api/plugins" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "wasm_plugins": {
+            "$contains": {
+              "name": "experts",
+              "version": "1.0.1",
+              "status": "approved",
+              "declarations": { "hooks_only": ["questions"] }
+            }
+          }
+        }
+      }
     },
     {
       "name": "setup: switch on the bundled mock provider",
