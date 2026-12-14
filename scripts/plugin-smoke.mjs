@@ -56,7 +56,11 @@
 // Run it against a test server, not one people work on.
 //
 // Every step prints PASS, FAIL or SKIPPED (<reason>); the run ends with the
-// counts and `plugin smoke: ok` (or `plugin smoke: FAILED`).
+// counts (all steps including setup, then the scenario steps alone) and
+// `plugin smoke: ok` (exit 0) or `plugin smoke: FAILED` (exit 1). A run in
+// which no scenario step passed and none failed (every step skipped, as
+// remote mode can do, or a scenario without steps) verified nothing: it
+// ends with `plugin smoke: NOTHING VERIFIED` and exits 3.
 //
 // Scenario (JSON):
 //   plugin     manifest id of the component (must match its
@@ -337,6 +341,8 @@ class Harness {
     this.failed = false;
     this.rpcId = 0;
     this.counts = { pass: 0, fail: 0, skip: 0 };
+    // The scenario's own steps (setup excluded).
+    this.stepCounts = { pass: 0, fail: 0, skip: 0 };
     // Remote mode: what to undo on the server, and what was installed there
     // before the run.
     this.undo = [];
@@ -1225,7 +1231,13 @@ class Harness {
       await this.startServer();
     }
     await this.bootstrap(manifest);
-    for (const step of this.scenario.steps ?? []) await this.runStep(step);
+    for (const step of this.scenario.steps ?? []) {
+      const before = { ...this.counts };
+      await this.runStep(step);
+      for (const k of Object.keys(before)) {
+        this.stepCounts[k] += this.counts[k] - before[k];
+      }
+    }
   }
 
   async cleanup() {
@@ -1354,7 +1366,19 @@ async function main(argv) {
   }
   await h.cleanup();
   const c = h.counts;
+  const s = h.stepCounts;
   console.log(`steps: ${c.pass} passed, ${c.fail} failed, ${c.skip} skipped`);
+  console.log(
+    `scenario steps: ${s.pass} passed, ${s.fail} failed, ${s.skip} skipped`,
+  );
+  // Setup alone (install, grant, OAuth client) proves nothing about the
+  // plugin: a run in which no scenario step passed verified nothing.
+  if (!h.failed && s.pass === 0) {
+    console.log(
+      `plugin smoke: NOTHING VERIFIED (no scenario step ran: ${s.skip} of ${s.skip} skipped${remote ? " in remote mode" : ""})`,
+    );
+    return 3;
+  }
   console.log(h.failed ? "plugin smoke: FAILED" : "plugin smoke: ok");
   return h.failed ? 1 : 0;
 }

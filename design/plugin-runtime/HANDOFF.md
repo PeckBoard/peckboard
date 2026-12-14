@@ -1948,3 +1948,47 @@ UI: one local release build (`flock /tmp/peckboard-verify.lock env -C .wt-plugin
 ### Disk
 
 Server built under the lock (lib and three integration test binaries, clippy, the hook's `cargo test --lib`, one `verify`-profile build). After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh` `target` 9.9G (`target/verify`), `target-plugins` 8.4G, `.scratch` 4.0G; `df -h /`: 50 GB free. `.scratch/a13/` (git-ignored) holds `e2e.sh`, `settings-scan.mjs` and the clippy output.
+
+## A12a: CI, Scripts, Release-Note and Docs Findings of Branch Review 3 (2026-12-14)
+
+Not pushed, no tag. One commit on `feat/plugin-runtime` (`HUSKY=0`; nothing under `src/`, `tests/`, `migrations/` or the root `Cargo.*`). `experiments/branch-review-3-ui-ci-docs.md` now ends with "Status After A12a".
+
+### DONE Here (Card A12 Skips Them)
+
+- **H1**: `scripts/verify.sh` `plugin_runtime_steps` (fmt, clippy `-D warnings`, `cargo test --locked` for runtime, manifest, tool, Rust SDK into `${PECKBOARD_PLUGIN_TARGET_DIR:-$ROOT/target-plugins}`; `npm ci --ignore-scripts && npm test` for the TypeScript SDK), in the full run and in `--changed` on `PLUGIN_RUNTIME_CHANGED=1`; `scripts/verify-changed.mjs` (`RELEVANT` widened, runtime / manifest sources in `RUST`, new `PLUGIN_RUNTIME`); `plugin-runtime-test.yml` on `push` to `main` + `feat/plugin-runtime` and on `pull_request` (paths filter on both).
+- **M2**: `web/e2e/impact-map.json` edited by hand (deleted spec → `plugin-consent.spec.ts` in 235 lists; consent / audit / CSP specs for `PluginsSection.tsx`, `pluginApproval.ts`, `App.tsx`, `src/security.rs`; new entries `PluginConsentDialog.tsx`, `PluginAuditModal.tsx`). Not done: the `e2e-impacted.mjs` fallback when the map names a missing spec.
+- **M3**: `peck-plugins-components/session-control.provenance` + `scripts/check-plugin-blobs.sh` (SHA-256 always, version with a checkout, warning when the source moved past `source_commit`); `build-main.yml` step "Check embedded plugin components". Whoever re-commits the blob must update the provenance file (the script prints how).
+- **M5**: 0.2.0 entry in `web/src/whatsNew.json` (dated 2026-12-14; coordinator: adjust the date, bump `Cargo.toml`, update `docs/downloads.md` at release).
+- **L4**: A13 had done the id validation, `env:` and the per-job tokens; A12a fixed the stale `sdk-tag` example (`rc.3`).
+- **L7**: `scripts/plugin-smoke.mjs` prints `scenario steps: P passed, F failed, S skipped` after the overall counts; no scenario step passed and none failed → `plugin smoke: NOTHING VERIFIED`, exit 3.
+- **L8**: `docs/plugins.md` upgrade bullet for SSH Fleet and App Manager broad items.
+
+Still open for A12: H2, M1, M4, M6, L1, L2, L3, L5, L6.
+
+### Shared File
+
+A11 has an uncommitted hunk in `scripts/plugin-smoke.mjs` (`request()` adds `sha256` / `version` to grant posts). A12a staged only its own hunks (`git apply --cached` of a patch without that hunk, `.scratch/a12a/split-smoke-patch.mjs`), so A11's hunk is still unstaged in the working tree for A11 to commit.
+
+### Commands
+
+```sh
+bash -n scripts/verify.sh scripts/check-plugin-blobs.sh; node --check scripts/verify-changed.mjs scripts/plugin-smoke.mjs   # ok
+# the plugin_runtime_steps commands, by hand (.scratch/a12a/plugin-runtime-steps.sh):
+#   fmt --check + clippy -D warnings: runtime, manifest, tool, rust SDK clean
+#   cargo test: manifest 31, tool 25, rust SDK 6 (+1 ignored), ts SDK npm test 26: green
+#   runtime: fixture_hash fails on the live tree only because A11's uncommitted WIT / fixture changes are mid-regeneration;
+#            the HEAD export (git archive HEAD → .scratch/a12a/head) gives 108 passed, 0 failed
+.scratch/a12a/verify-changed-test.sh   # tool / ts / wit / rust SDK / runtime tests only → SCOPE=rust PLUGIN_RUNTIME_CHANGED=1 RUST_CHANGED=0;
+                                       # runtime or manifest src → RUST_CHANGED=1 too; SDK README / docs → SCOPE=none
+.scratch/a12a/blob-check.sh            # real tree ok; copy unchanged ok; one byte flipped → SHA-256 MISMATCH exit 1;
+                                       # no provenance → exit 1; without peck-plugins/ checkout ok, one byte changed → exit 1
+node .scratch/a12a/remote-allskip.mjs  # smoke binary peckboard-e1a81f9b on a scratch dir, remote mode, echo fixture:
+                                       # every step local-only → "NOTHING VERIFIED", exit 3; echo.json → 5/0/0 scenario steps, exit 0
+npx --prefix web --no-install prettier --check <changed JSON / Markdown / YAML / mjs>   # clean
+```
+
+No server build, no e2e run (the map change is data; the specs themselves are unchanged).
+
+### Disk
+
+No server build. `target-plugins` 9.2G; `.scratch/a12a` 19M (scripts and logs; the HEAD export is there); `df -h /`: 47 GB free.

@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.2.0",
+    "date": "2026-12-14",
+    "highlights": [
+      "A new plugin system. Plugins now run side by side without slowing each other down, and each plugin gets only the permissions you allow it.",
+      "When a plugin is installed or asks for more, a consent screen lists what it wants to do. Untick anything you don't want to give; broad items such as running any program or connecting to any host start unticked.",
+      "Each plugin has an audit log in Settings → Plugins showing what it did and what was refused.",
+      "Your plugins need one update and one consent each: Settings → Plugins marks them \"Needs update\". Until you tick their broad items, SSH Fleet refuses every host and App Manager refuses its checks and remote targets.",
+      "Plugin settings in config.json are no longer read: enter them once in Settings → Plugins. Plugins from other authors must be rebuilt for this version before they load.",
+      "Back up your data folder before upgrading: going back to an older version is not supported.",
+      "Known limits: programs run by plugins are confined on Linux only; App Manager installs stop after 300 seconds; plugin programs cannot use sudo; Playwright Video replays do not show images from other sites."
+    ]
+  },
+  {
     "version": "0.1.192",
     "date": "2026-12-12",
     "highlights": [

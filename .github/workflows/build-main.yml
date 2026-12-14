@@ -64,6 +64,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # The embedded session-control component (include_bytes!) must be the
+      # blob its committed provenance file records (version and SHA-256).
+      - name: Check embedded plugin components
+        shell: bash
+        run: scripts/check-plugin-blobs.sh
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

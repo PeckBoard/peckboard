@@ -1,0 +1,6 @@
+# Provenance of session-control.wasm (checked by scripts/check-plugin-blobs.sh).
+# source_commit: github.com/PeckBoard/session-control, branch component-port;
+# rebuilt there with build.sh, the output is byte-identical to this blob.
+version=1.0.0
+source_commit=e4e8ce23dcc13bc77cb66eb056f98e2590b64dfe
+sha256=0d773b45fefeaa21ebc0e5f682ce851ad82ec895defcdb1cd366e398c7bbe242

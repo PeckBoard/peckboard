@@ -38,7 +38,7 @@ on:
   workflow_call:
     inputs:
       sdk-tag:
-        description: "Peckboard SDK tag, e.g. plugin-sdk-v1.0.0-rc.1"
+        description: "Peckboard SDK tag, e.g. plugin-sdk-v1.0.0-rc.3"
         required: true
         type: string
       sdk-commit:

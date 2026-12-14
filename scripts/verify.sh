@@ -124,7 +124,8 @@ SCOPE=full
 RUST_CHANGED=1
 WEB_CHANGED=1
 RELAY_CHANGED=1
-INTEGRATION_TESTS=""
+RELAY_CHANGED=1
+PLUGIN_RUNTIME_CHANGED=1
 WEB_FILES=""
 if [[ "$CHANGED" -eq 1 ]]; then
   plan="$(node "$ROOT/scripts/verify-changed.mjs" "$BASE")" || exit 1
@@ -172,9 +173,33 @@ hub_steps() {
   run_step "hub: cargo test" cargo test --manifest-path "$ROOT/peckboard-skills-hub/Cargo.toml"
 }
 
+
+# The plugin runtime, the manifest crate, the peck-plugin tool and the Rust
+# SDK each declare their own [workspace], so the root cargo steps never
+# format, lint or test them; the TypeScript SDK has its own npm tests. They
+# build into one shared target dir (PECKBOARD_PLUGIN_TARGET_DIR, default
+# target-plugins/), not the server's target/.
+plugin_runtime_ts_test() {
+  (cd "$ROOT/peckboard-plugin-sdk/ts" &&
+    npm ci --ignore-scripts --no-audit --no-fund &&
+    npm test)
+}
+plugin_runtime_steps() {
+  local crate m
+  local target="${PECKBOARD_PLUGIN_TARGET_DIR:-$ROOT/target-plugins}"
+  for crate in peckboard-plugin-runtime peckboard-plugin-sdk/manifest peckboard-plugin-sdk/tool peckboard-plugin-sdk/rust; do
+    m="$ROOT/$crate/Cargo.toml"
+    run_step "$crate: cargo fmt --check" cargo fmt --manifest-path "$m" --check
+    run_step "$crate: cargo clippy" env CARGO_TARGET_DIR="$target" \
+      cargo clippy --locked --manifest-path "$m" --all-targets --no-deps -- -D warnings
+    run_step "$crate: cargo test" env CARGO_TARGET_DIR="$target" \
+      cargo test --locked --manifest-path "$m"
+  done
+  run_step "peckboard-plugin-sdk/ts: npm test" plugin_runtime_ts_test
+}
 cd "$ROOT"
 if [[ "$CHANGED" -eq 1 ]]; then
-  echo "▶ proportional verify: scope=$SCOPE (rust=$RUST_CHANGED web=$WEB_CHANGED) vs $BASE"
+  echo "▶ proportional verify: scope=$SCOPE (rust=$RUST_CHANGED web=$WEB_CHANGED plugin-runtime=$PLUGIN_RUNTIME_CHANGED) vs $BASE"
   if [[ "$RUST_CHANGED" -eq 1 ]]; then
     run_step "cargo fmt --check" cargo fmt --check
     run_step "cargo clippy" cargo clippy --all-targets --no-deps
@@ -186,6 +211,7 @@ if [[ "$CHANGED" -eq 1 ]]; then
     fi
   fi
   [[ "$RELAY_CHANGED" -eq 1 ]] && relay_steps
+  [[ "$PLUGIN_RUNTIME_CHANGED" -eq 1 ]] && plugin_runtime_steps
   run_step "embedded plugin components current" "$ROOT/scripts/check-plugin-blobs.sh"
   # The browser sidecar is embedded JS outside the web lint scope and no e2e
   # spec runs it: syntax-check it here so a broken edit can't ship.
@@ -212,6 +238,7 @@ else
   run_step "cargo test" cargo test
   relay_steps
   hub_steps
+  plugin_runtime_steps
   run_step "embedded plugin components current" "$ROOT/scripts/check-plugin-blobs.sh"
 
   run_step "embedded JS syntax" node --check "$ROOT/src/service/browser_sidecar.mjs"
@@ -246,7 +273,7 @@ echo "Summary"
 echo "══════════════════════════════════════════════════"
 failed=0
 for i in "${!NAMES[@]}"; do
-  printf '  %-34s %s\n' "${NAMES[$i]}" "${RESULTS[$i]}"
+  printf '  %-46s %s\n' "${NAMES[$i]}" "${RESULTS[$i]}"
   [[ "${RESULTS[$i]}" == FAILED* ]] && failed=1
 done
 exit "$failed"

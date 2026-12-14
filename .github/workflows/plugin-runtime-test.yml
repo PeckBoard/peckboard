@@ -2,10 +2,18 @@ name: Plugin Runtime Tests
 
 # The plugin runtime crate, the manifest crate, the peck-plugin tool and the
 # SDKs on the three desktop platforms. Needs nothing outside the
-# repository: the test guests are the committed fixtures/*.wasm.
+# repository: the test guests are the committed fixtures/*.wasm. Runs on
+# pushes to main (after the merge) and the feature branch, and on every pull
+# request that touches these paths; scripts/verify.sh runs the same tests
+# locally (plugin_runtime_steps).
 on:
   push:
-    branches: [feat/plugin-runtime]
+    branches: [main, feat/plugin-runtime]
+    paths:
+      - "peckboard-plugin-runtime/**"
+      - "peckboard-plugin-sdk/**"
+      - ".github/workflows/plugin-runtime-test.yml"
+  pull_request:
     paths:
       - "peckboard-plugin-runtime/**"
       - "peckboard-plugin-sdk/**"

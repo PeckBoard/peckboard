@@ -8,7 +8,8 @@
  * tree + untracked files) and prints shell assignments verify.sh `eval`s:
  *
  *   SCOPE=none|web|rust|full
- *   RUST_CHANGED=0|1  WEB_CHANGED=0|1
+ *   RUST_CHANGED=0|1  WEB_CHANGED=0|1  RELAY_CHANGED=0|1
+ *   PLUGIN_RUNTIME_CHANGED=0|1  # the plugin runtime / SDK crates (own workspaces)
  *   INTEGRATION_TESTS='a b'   # tests/<name>.rs to run on top of --lib
  *   WEB_FILES='src/x.tsx …'   # changed web files, relative to web/
  *
@@ -37,9 +38,13 @@ const RELEVANT = [
   /^tests\//,
   /^peck-plugins\/[^/]+\/(src\/|Cargo\.toml$|build\.rs$)/,
   /^peck-plugins-components\//,
-  // The plugin runtime and its manifest crate are path dependencies.
-  /^peckboard-plugin-runtime\/(src\/|Cargo\.toml$)/,
-  /^peckboard-plugin-sdk\/manifest\/(src\/|Cargo\.toml$)/,
+  // The plugin runtime and its manifest crate are path dependencies of the
+  // server; they, the peck-plugin tool and the SDKs are also their own
+  // workspaces, tested by verify.sh's plugin-runtime step.
+  /^peckboard-plugin-runtime\/(src\/|tests\/|examples\/|fixtures\/|Cargo\.(toml|lock)$|clippy\.toml$)/,
+  /^peckboard-plugin-sdk\/(manifest|tool|rust)\/(src\/|tests\/|examples\/|Cargo\.(toml|lock)$)/,
+  /^peckboard-plugin-sdk\/ts\/((bin|scripts|src|test|types)\/|package(-lock)?\.json$)/,
+  /^peckboard-plugin-sdk\/(wit\/|clippy\.toml$|manifest\/manifest\.schema\.json$)/,
   /^peckboard-agent-protocol\//,
   // The relay/tunnel crate: its own tests + the box that links it.
   /^peckboard-relay\/(src\/|tests\/|examples\/|Cargo\.(toml|lock)$|build\.rs$)/,
@@ -70,7 +75,22 @@ const FULL = [
   /^web\/(index\.html|package(-lock)?\.json|vite\.config\.ts|tsconfig[^/]*\.json|eslint\.config\.[cm]?js)$/,
 ];
 
-const RUST = [/^src\//, /^tests\//, /^peck-plugins\//, /^peckboard-relay\//];
+const RUST = [
+  /^src\//,
+  /^tests\//,
+  /^peck-plugins\//,
+  /^peckboard-relay\//,
+  // Path dependencies of the server: a change there can break it too.
+  /^peckboard-plugin-runtime\/(src\/|Cargo\.toml$)/,
+  /^peckboard-plugin-sdk\/manifest\/(src\/|Cargo\.toml$)/,
+];
+// Everything RELEVANT lists under these runs the plugin-runtime step
+// (fmt, clippy and tests of the runtime, manifest, tool and Rust SDK
+// crates, and the TypeScript SDK tests).
+const PLUGIN_RUNTIME = [
+  /^peckboard-plugin-runtime\//,
+  /^peckboard-plugin-sdk\//,
+];
 const RELAY = [/^peckboard-relay\//];
 const WEB = [/^web\//];
 
@@ -140,6 +160,9 @@ const full = changed.filter((f) => FULL.some((re) => re.test(f)));
 const rust = changed.filter((f) => RUST.some((re) => re.test(f)));
 const web = changed.filter((f) => WEB.some((re) => re.test(f)));
 const relay = changed.filter((f) => RELAY.some((re) => re.test(f)));
+const pluginRuntime = changed.filter((f) =>
+  PLUGIN_RUNTIME.some((re) => re.test(f)),
+);
 
 // Integration tests: a changed tests/<name>.rs selects itself; a changed
 // source file selects every tests/*.rs whose name mentions one of its path
@@ -184,7 +207,7 @@ for (const f of rust) {
 
 let scope = "web";
 if (full.length) scope = "full";
-else if (rust.length) scope = "rust";
+else if (rust.length || pluginRuntime.length) scope = "rust";
 
 console.error(
   `verify --changed: scope=${scope} for ${changed.length} changed inputs vs ${base} (${summarise(changed)})` +
@@ -194,6 +217,7 @@ console.log(`SCOPE=${scope}`);
 console.log(`RUST_CHANGED=${rust.length ? 1 : 0}`);
 console.log(`WEB_CHANGED=${web.length ? 1 : 0}`);
 console.log(`RELAY_CHANGED=${relay.length ? 1 : 0}`);
+console.log(`PLUGIN_RUNTIME_CHANGED=${pluginRuntime.length ? 1 : 0}`);
 console.log(`INTEGRATION_TESTS=${q([...integration].sort())}`);
 // Relative to web/, only files that still exist (deletions have nothing to
 // lint), and only what eslint / prettier understand.
