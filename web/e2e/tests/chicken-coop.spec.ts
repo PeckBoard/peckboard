@@ -162,13 +162,22 @@ async function coopState(
   return body.birds ?? body.chickens ?? []
 }
 
-/** Open the app authenticated and navigate to the Chicken Coop page. */
-async function openCoopPage(page: Page, token: string) {
+/** Open the app authenticated and navigate to the Chicken Coop page.
+ *  `focus` (a card id) opens it in the page's model-inspection mode
+ *  (`?focus=`, forwarded to the iframe by the app): only that bird is drawn.
+ *  On the shared full-suite server earlier specs leave dozens of birds, and
+ *  software WebGL then renders so few frames (each capped at 50 ms of
+ *  movement) that a hen needs minutes to walk out of the coop. */
+async function openCoopPage(page: Page, token: string, focus?: string) {
   await page.addInitScript((injectedToken: string) => {
     localStorage.setItem('peckboard_token', injectedToken)
   }, token)
-  await page.goto('/')
-  await page.getByTestId('plugin-sidebar-chicken-coop-chicken-coop').click()
+  if (focus) {
+    await page.goto(`/plugin-page/chicken-coop/chicken-coop?focus=${encodeURIComponent(focus)}`)
+  } else {
+    await page.goto('/')
+    await page.getByTestId('plugin-sidebar-chicken-coop-chicken-coop').click()
+  }
   await expect(page.locator(FRAME_SEL)).toBeVisible({ timeout: 10_000 })
   return page.frameLocator(FRAME_SEL)
 }
@@ -228,7 +237,7 @@ test('hen lifecycle: out of the coop → working → nesting in review → home 
     .toBe('working')
 
   // UI: the hen is out in the run.
-  const frame = await openCoopPage(page, token)
+  const frame = await openCoopPage(page, token, card.id)
   const hen = frame.locator(`[data-testid="coop-chicken"][data-card-id="${card.id}"]`)
   await expect(hen).toHaveAttribute('data-phase', 'working', { timeout: 15_000 })
   await expect(frame.getByTestId('coop-hud')).toContainText('working')
@@ -245,14 +254,15 @@ test('hen lifecycle: out of the coop → working → nesting in review → home 
       card.id,
     )
   expect(henFound).toBe(true)
-  // A queued peck plays once the hen is idle (wandering, not mid-walk). On
-  // the shared full-suite server the page animates dozens of birds from
-  // earlier specs, so frames are slow under load: allow 45 s.
+  // A queued peck plays once the hen is idle (wandering, not mid-walk).
+  // Polled as `pecks:mode` so a failure shows what the hen was doing.
   await expect
-    .poll(async () => Number(await hen.getAttribute('data-pecks').then((v) => v ?? '0')), {
-      timeout: 45_000,
-    })
-    .toBeGreaterThan(0)
+    .poll(
+      async () =>
+        `${(await hen.getAttribute('data-pecks')) ?? '0'}:${await hen.getAttribute('data-anim')}`,
+      { timeout: 45_000 },
+    )
+    .toMatch(/^[1-9]/)
   await page.screenshot({ path: test.info().outputPath('2-peck.png') })
 
   // Review step → the hen nests.
