@@ -833,6 +833,10 @@
   background: var(--danger-bg);
   color: color-mix(in srgb, var(--danger) 65%, var(--text));
 }
+.plugin-badge--reduced {
+  background: var(--warning-bg);
+  color: color-mix(in srgb, var(--warning) 55%, var(--text));
+}
 .plugin-badge--denied {
   background: rgba(120, 120, 120, 0.14);
   color: var(--text2);
@@ -1404,6 +1408,33 @@ a.wasm-plugin-repo:hover {
   flex-wrap: wrap;
   gap: 4px 6px;
   font-size: var(--text-sm);
+}
+/* A broad request's one-line warning (unticked by default). */
+.consent-broad {
+  display: block;
+  flex-basis: 100%;
+  margin-top: 2px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: color-mix(in srgb, var(--danger) 70%, var(--text));
+}
+.consent-param .consent-broad {
+  margin-left: 24px;
+}
+.consent-cap-text .consent-broad,
+.consent-unsandboxed .consent-broad {
+  margin-top: 4px;
+}
+.consent-hooks-only {
+  font-style: italic;
+  color: var(--text3);
+}
+.plugin-not-granted-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: var(--text-sm);
+  color: var(--text);
+  line-height: 1.5;
 }
 .consent-narrowed {
   margin: 14px 0 0;

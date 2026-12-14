@@ -23,8 +23,17 @@
 //!   allowed the plugin to run programs unsandboxed;
 //! - the program runs in its own process group under the profile (which
 //!   also keeps it from leaving the group: `setsid` / `setpgid` fail); the
-//!   cwd is the caller's folder, or the temp directory when the call has
-//!   none;
+//!   cwd is the request's `cwd` (inside a granted path, checked by the guard
+//!   and again here; `/`, the home directory and its ancestors refused),
+//!   else the caller's folder, else the temp directory;
+//! - the request's in-memory `files` (name → text or `{"base64"}`, at most
+//!   16 of 64 KiB) are written to `<temp>/files/<name>` (0600) and every
+//!   `{{file:NAME}}` in `args` becomes that path, so a secret never sits in
+//!   argv (`/proc/<pid>/cmdline`) or the environment; they go with the temp
+//!   directory;
+//! - `HOME` is the real home directory with `exec-home-read` or
+//!   `exec-real-home` (the latter without widening reads); the reply's
+//!   `not_granted` names `exec-*` refinements the operator left out;
 //! - on the call's cancellation (deadline, caller gone, unload), on the
 //!   request's timeout and on normal exit the whole process group is
 //!   killed (`SIGKILL`), so nothing the program started outlives the call.
@@ -32,7 +41,7 @@
 //! The common MCP tools and background tasks keep using
 //! [`super::exec::exec_impl`] (the agent sandbox); nothing here changes them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +73,9 @@ pub(crate) struct ExecCall {
     pub grant: Arc<Grant>,
     /// The manifest's `exec.env` names.
     pub declared_env: Arc<Vec<String>>,
+    /// The capabilities the manifest requests (the reply names refinements
+    /// the operator left out of the grant).
+    pub requested: Arc<BTreeSet<Capability>>,
     /// The caller's scope, when the call has one.
     pub caller: Option<InvocationContext>,
     /// Where refusals of this module are recorded.
@@ -102,6 +114,154 @@ struct ExecRequest {
     /// Values for declared environment names.
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// Working directory inside a granted path (the guard has resolved and
+    /// checked it); default the caller's folder.
+    #[serde(default)]
+    cwd: Option<String>,
+    /// Small in-memory files, by name, written into the call's temp
+    /// directory (mode 0600) and referenced from `args` as `{{file:NAME}}`;
+    /// keeps secrets out of argv and the environment.
+    #[serde(default)]
+    files: BTreeMap<String, FileContent>,
+}
+
+/// Content of one in-memory file: text, or `{"base64": "…"}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileContent {
+    Text(String),
+    Base64 { base64: String },
+}
+
+/// Most in-memory files one request may carry.
+const MAX_FILES: usize = 16;
+/// Largest in-memory file, bytes.
+const MAX_FILE_BYTES: usize = 64 * 1024;
+/// Directory under the call's temp directory holding the in-memory files.
+const FILES_DIR: &str = "files";
+
+fn valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Decode and check the request's files: names, count and sizes.
+fn decode_files(files: &BTreeMap<String, FileContent>) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use base64::Engine as _;
+    if files.len() > MAX_FILES {
+        return Err(format!(
+            "at most {MAX_FILES} files per program run ({} given)",
+            files.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(files.len());
+    for (name, content) in files {
+        if !valid_file_name(name) {
+            return Err(format!(
+                "file name '{name}' must be 1-64 letters, digits, '-', '_' or '.', not starting with '.'"
+            ));
+        }
+        let bytes = match content {
+            FileContent::Text(s) => s.as_bytes().to_vec(),
+            FileContent::Base64 { base64 } => base64::engine::general_purpose::STANDARD
+                .decode(base64.trim())
+                .map_err(|e| format!("file '{name}' is not valid base64: {e}"))?,
+        };
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(format!(
+                "file '{name}' has {} bytes; the limit is {MAX_FILE_BYTES}",
+                bytes.len()
+            ));
+        }
+        out.push((name.clone(), bytes));
+    }
+    Ok(out)
+}
+
+/// Replace every `{{file:NAME}}` in `args` with the file's path. A name
+/// that is not one of `names` is an error.
+fn substitute_files(args: &[String], dir: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    const OPEN: &str = "{{file:";
+    args.iter()
+        .map(|arg| {
+            let mut out = String::with_capacity(arg.len());
+            let mut rest = arg.as_str();
+            while let Some(start) = rest.find(OPEN) {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + OPEN.len()..];
+                let Some(end) = after.find("}}") else {
+                    return Err(format!("unterminated '{{{{file:' in argument '{arg}'"));
+                };
+                let name = &after[..end];
+                if !names.iter().any(|n| n == name) {
+                    return Err(format!(
+                        "argument references file '{name}', which the request does not carry"
+                    ));
+                }
+                out.push_str(&dir.join(name).to_string_lossy());
+                rest = &after[end + 2..];
+            }
+            out.push_str(rest);
+            Ok(out)
+        })
+        .collect()
+}
+
+/// Write the in-memory files into `<tmp>/files/` (directory 0700, files
+/// 0600, never following or replacing an existing entry).
+fn write_files(tmp: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    let dir = tmp.join(FILES_DIR);
+    if files.is_empty() {
+        return Ok(dir);
+    }
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(&dir)?;
+    for (name, bytes) in files {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        o.open(dir.join(name))?.write_all(bytes)?;
+    }
+    Ok(dir)
+}
+
+/// Refinements of `exec` the manifest requests and the operator left out,
+/// in plain words (a program reply carries them, so a failure inside the
+/// program can be traced to the missing permission).
+fn not_granted(requested: &BTreeSet<Capability>, grant: &Grant) -> Vec<String> {
+    [
+        (
+            Capability::ExecNetwork,
+            "programs cannot open network connections",
+        ),
+        (
+            Capability::ExecHomeRead,
+            "programs cannot read your home folder beyond the granted paths",
+        ),
+        (
+            Capability::ExecRealHome,
+            "programs get a private temporary folder as HOME",
+        ),
+        (
+            Capability::ExecUserEnv,
+            "programs do not get your custom environment variables",
+        ),
+    ]
+    .into_iter()
+    .filter(|(c, _)| requested.contains(c) && !grant.has(*c))
+    .map(|(c, what)| format!("not granted: {c} ({what})"))
+    .collect()
 }
 
 /// The directory under the data dir holding every call's temp directory.
@@ -300,6 +460,30 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             "environment variable '{k}' is not declared in the manifest's exec.env"
         ));
     }
+    let files = match decode_files(&req.files) {
+        Ok(f) => f,
+        Err(e) => return error_json(e),
+    };
+    let granted = peckboard_plugin_runtime::paths::resolve_grants(&call.grant.paths);
+    // A working directory inside a granted path. The guard resolved and
+    // checked it; check again against this host's view of the grant.
+    let work_dir = match req.cwd.as_deref() {
+        None => None,
+        Some(dir) => match peckboard_plugin_runtime::paths::check(
+            dir,
+            &granted,
+            peckboard_plugin_runtime::paths::Access::Read,
+        ) {
+            Ok(p) if p.is_dir() => Some(p),
+            Ok(p) => {
+                return error_json(format!(
+                    "working directory '{}' is not a directory",
+                    p.display()
+                ));
+            }
+            Err(e) => return call.refuse(format!("working directory: {e}")),
+        },
+    };
     let timeout = Duration::from_secs(
         req.timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -329,7 +513,19 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
     let mut env: Vec<(String, String)> = prepared.user_env.clone();
     env.extend(req.env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    let granted = peckboard_plugin_runtime::paths::resolve_grants(&grant.paths);
+    // In-memory files go into the temp directory; arguments name them as
+    // `{{file:NAME}}`.
+    let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+    let args = match write_files(tmp.path(), &files)
+        .map_err(|e| format!("could not write the request's files: {e}"))
+        .and_then(|dir| substitute_files(&req.args, &dir, &names))
+    {
+        Ok(a) => a,
+        Err(e) => {
+            tmp.remove().await;
+            return error_json(e);
+        }
+    };
     let exec_profile = ExecProfile {
         data_dir: call.data_dir.clone(),
         tmp_dir: tmp.path().to_path_buf(),
@@ -345,7 +541,9 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             .map(|g| g.prefix.clone())
             .collect(),
         home_read: grant.has(Capability::ExecHomeRead),
+        real_home: grant.has(Capability::ExecRealHome),
         network: grant.has(Capability::ExecNetwork),
+        cwd: work_dir.clone(),
     };
     if let Err(e) = profile::check_writable_roots(&exec_profile, grant.allow_unsandboxed) {
         tmp.remove().await;
@@ -359,11 +557,10 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
                 return error_json(e);
             }
         };
-    let cwd = prepared
-        .folder
-        .clone()
+    let cwd = work_dir
+        .or_else(|| prepared.folder.clone())
         .unwrap_or_else(|| tmp.path().to_path_buf());
-    cmd.args(&req.args)
+    cmd.args(&args)
         .current_dir(&cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -435,5 +632,82 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
     if let Some(note) = crate::service::secret_mask::locked_secrets_notice(&prepared.locked) {
         v["secret_env_notice"] = serde_json::json!(note);
     }
+    let missing = not_granted(&call.requested, &grant);
+    if !missing.is_empty() {
+        v["not_granted"] = serde_json::json!(missing);
+    }
     v.to_string()
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn files_are_named_in_arguments_and_checked() {
+        let files: BTreeMap<String, FileContent> = serde_json::from_value(serde_json::json!({
+            "cfg": "header = \"X-Api-Key: k\"",
+            "key.bin": { "base64": "AAEC" }
+        }))
+        .unwrap();
+        let decoded = decode_files(&files).unwrap();
+        assert_eq!(decoded[1], ("key.bin".to_string(), vec![0, 1, 2]));
+        let names: Vec<String> = decoded.iter().map(|(n, _)| n.clone()).collect();
+        let dir = Path::new("/t/files");
+        let args = substitute_files(
+            &[
+                "-K".into(),
+                "{{file:cfg}}".into(),
+                "--key={{file:key.bin}}".into(),
+            ],
+            dir,
+            &names,
+        )
+        .unwrap();
+        assert_eq!(args, ["-K", "/t/files/cfg", "--key=/t/files/key.bin"]);
+        assert!(substitute_files(&["{{file:nope}}".into()], dir, &names).is_err());
+        assert!(substitute_files(&["{{file:cfg".into()], dir, &names).is_err());
+
+        let bad: BTreeMap<String, FileContent> =
+            serde_json::from_value(serde_json::json!({ "../x": "a" })).unwrap();
+        assert!(decode_files(&bad).is_err());
+        let big: BTreeMap<String, FileContent> =
+            serde_json::from_value(serde_json::json!({ "x": "a".repeat(MAX_FILE_BYTES + 1) }))
+                .unwrap();
+        assert!(decode_files(&big).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_written_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_files(tmp.path(), &[("s".into(), b"secret".to_vec())]).unwrap();
+        let meta = std::fs::metadata(dir.join("s")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read(dir.join("s")).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn left_out_refinements_are_named() {
+        let requested: BTreeSet<Capability> = [
+            Capability::Exec,
+            Capability::ExecNetwork,
+            Capability::ExecHomeRead,
+        ]
+        .into();
+        let mut grant = Grant::default();
+        grant.capabilities.insert(Capability::Exec);
+        grant.capabilities.insert(Capability::ExecHomeRead);
+        let missing = not_granted(&requested, &grant);
+        assert_eq!(missing.len(), 1);
+        assert!(
+            missing[0].starts_with("not granted: exec-network"),
+            "{missing:?}"
+        );
+    }
 }

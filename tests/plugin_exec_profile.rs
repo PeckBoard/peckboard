@@ -1305,3 +1305,232 @@ with open("/dev/null", "rb") as f:
     let r = exec(&env, "python3", &["-c", probe]).await;
     assert_eq!(r["stdout"], "ioctl=denied:13\nread=0\n", "{r}");
 }
+
+/// A10 item 2: `exec-real-home` sets `HOME` to the user's home directory
+/// without widening reads: a granted `~/.local/share/<app>` is readable,
+/// `~/.ssh`, `~/.aws` and the rest of the home directory are not. Without
+/// the grant the reply names the left-out permission.
+#[tokio::test]
+async fn exec_real_home_sets_home_but_reads_stay_limited_to_granted_paths() {
+    if !sandbox_available() {
+        return;
+    }
+    let fake = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(fake.path()).unwrap().join("user");
+    for d in [".ssh", ".aws", ".local/share/app"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::fs::write(home.join(".ssh/id_ed25519"), "SSH-KEY").unwrap();
+    std::fs::write(home.join(".aws/credentials"), "AWS-KEY").unwrap();
+    std::fs::write(home.join(".local/share/app/data"), "app-data").unwrap();
+    std::fs::write(home.join("notes.txt"), "notes").unwrap();
+    let _home = HomeGuard::set(&home);
+
+    let script = r#"
+check() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+echo "home=$HOME"
+check read_app 'cat "$HOME/.local/share/app/data"'
+check list_ssh 'ls "$HOME/.ssh"'
+check read_ssh 'cat "$HOME/.ssh/id_ed25519"'
+check read_aws 'cat "$HOME/.aws/credentials"'
+check read_notes 'cat "$HOME/notes.txt"'
+check list_home 'ls "$HOME"'
+"#;
+    let env = setup(
+        |m| {
+            m.capabilities.insert(Capability::ExecRealHome);
+        },
+        |g| {
+            no_network(g);
+            g.paths.push(PathRequest {
+                prefix: "~/.local/share/app".into(),
+                mode: PathMode::Read,
+            });
+        },
+    )
+    .await;
+    let r = exec(&env, "sh", &["-c", script]).await;
+    let out = r["stdout"].as_str().unwrap().to_string();
+    assert!(out.contains(&format!("home={}\n", home.display())), "{out}");
+    for line in [
+        "read_app=yes",
+        "list_ssh=no",
+        "read_ssh=no",
+        "read_aws=no",
+        "read_notes=no",
+        "list_home=no",
+    ] {
+        assert!(out.contains(line), "expected {line}:\n{out}");
+    }
+    assert!(
+        !r["not_granted"].to_string().contains("exec-real-home"),
+        "{r}"
+    );
+
+    // Requested but not granted: HOME is the temp directory, and the reply
+    // names the permission.
+    let env = setup(
+        |m| {
+            m.capabilities.insert(Capability::ExecRealHome);
+        },
+        |g| {
+            no_network(g);
+            g.capabilities.remove(&Capability::ExecRealHome);
+        },
+    )
+    .await;
+    let r = exec(
+        &env,
+        "sh",
+        &["-c", r#"[ "$HOME" = "$TMPDIR" ] && echo tmp"#],
+    )
+    .await;
+    assert_eq!(r["stdout"], "tmp\n", "{r}");
+    let missing = r["not_granted"].to_string();
+    assert!(missing.contains("not granted: exec-real-home"), "{r}");
+    assert!(missing.contains("not granted: exec-network"), "{r}");
+}
+
+/// A10 item 3: a program may run in a directory inside a granted path
+/// (read-only or read-write as granted); outside one it is refused, and
+/// the home directory stays refused even when a path grant covers it.
+#[tokio::test]
+async fn a_program_runs_in_a_working_directory_inside_a_granted_path() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let ro = env.readable.join("repo");
+    let rw = env.granted.join("work");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::create_dir_all(&rw).unwrap();
+    let script =
+        r#"pwd; if echo x > here 2>/dev/null; then echo write=yes; else echo write=no; fi"#;
+    let run = |cwd: &Path| json!({ "command": "sh", "args": ["-c", script], "cwd": cwd.to_string_lossy() });
+    let r = call(&env, "exec", "exec-any", run(&ro)).await.unwrap();
+    assert_eq!(
+        r["stdout"],
+        format!("{}\nwrite=no\n", ro.display()),
+        "read-only grant: {r}"
+    );
+    let r = call(&env, "exec", "exec-any", run(&rw)).await.unwrap();
+    assert_eq!(
+        r["stdout"],
+        format!("{}\nwrite=yes\n", rw.display()),
+        "read-write grant: {r}"
+    );
+    assert!(rw.join("here").exists());
+
+    // Outside every granted path: refused by the guard, nothing runs.
+    let r = call(&env, "exec", "exec-any", run(&env.outside)).await;
+    let msg = format!("{r:?}");
+    assert!(
+        r.is_err() && msg.contains("denied") && msg.contains("working directory"),
+        "{msg}"
+    );
+    assert!(!env.outside.join("here").exists());
+
+    // A path grant that covers the home directory does not make the home
+    // directory (or `/`) a working directory.
+    let fake = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(fake.path()).unwrap().join("user");
+    std::fs::create_dir_all(&home).unwrap();
+    let _home = HomeGuard::set(&home);
+    let env = setup(
+        |m| {
+            m.paths = vec![PathRequest {
+                prefix: "/".into(),
+                mode: PathMode::Read,
+            }];
+        },
+        |g| {
+            no_network(g);
+            g.paths = vec![PathRequest {
+                prefix: "/".into(),
+                mode: PathMode::Read,
+            }];
+        },
+    )
+    .await;
+    for dir in [home.as_path(), Path::new("/")] {
+        let r = call(&env, "exec", "exec-any", run(dir)).await.unwrap();
+        let err = r["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("the working directory") && err.contains("refused"),
+            "{}: {r}",
+            dir.display()
+        );
+    }
+    assert!(!home.join("here").exists());
+}
+
+/// A10 item 6: a secret passed as an in-memory file reaches the program
+/// through a 0600 file in its temp directory; it is not in the child's
+/// `/proc/<pid>/cmdline`, not in the audit table, and the file is gone after
+/// the call.
+#[tokio::test]
+async fn a_secret_passed_as_a_file_stays_out_of_argv_and_the_audit_log() {
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let secret = "pb-secret-7f3a9c1e";
+    let script =
+        r#"cat "$1"; printf '\n'; tr '\000' ' ' < /proc/$$/cmdline; printf '\n'; stat -c %a "$1""#;
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({
+            "command": "sh",
+            "args": ["-c", script, "sh", "{{file:token}}"],
+            "files": { "token": secret }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(r.get("error").is_none(), "{r}");
+    let out = r["stdout"].as_str().unwrap().to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.first().copied(), Some(secret), "{out}");
+    let cmdline = lines.get(1).copied().unwrap_or_default();
+    assert!(cmdline.contains("/files/token"), "{out}");
+    assert!(!cmdline.contains(secret), "secret in cmdline: {cmdline}");
+    assert_eq!(lines.get(2).copied(), Some("600"), "{out}");
+    let path = cmdline
+        .split(' ')
+        .find(|a| a.ends_with("/files/token"))
+        .unwrap();
+    assert!(
+        !Path::new(path).exists(),
+        "the file must go with the temp dir"
+    );
+
+    let rows = env
+        .plugins
+        .audit_log(&env.id, None, None, 200)
+        .await
+        .unwrap();
+    assert!(
+        rows.iter().all(|row| !row.detail.contains(secret)),
+        "secret in the audit table: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.import == "exec#exec-any"
+            && row.detail == "program 'sh', 4 arguments, files: token"),
+        "{rows:?}"
+    );
+    // An argument naming a file the request does not carry is an error.
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({ "command": "cat", "args": ["{{file:missing}}"] }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("file 'missing'"),
+        "{r}"
+    );
+}

@@ -22,6 +22,8 @@ export interface NetworkGrant {
   hosts: string[]
   /** Settings whose value (a URL) names an allowed origin. */
   origin_settings: string[]
+  /** Settings whose value is a list of allowed origins the operator typed. */
+  origin_list_settings: string[]
   loopback: boolean
   lan: boolean
 }
@@ -54,6 +56,11 @@ export interface Declarations {
   concurrency: number
   memory_mib: number
   deadline_secs: number
+  /**
+   * Capabilities requested only so hooks receive their event details; the
+   * plugin cannot call any function of them. Absent in old payloads.
+   */
+  hooks_only?: string[]
 }
 
 /** What this system enforces for a plugin's programs. */
@@ -117,6 +124,11 @@ export const CAPABILITY_TEXT: Record<string, CapabilityText> = {
   'exec-home-read': {
     title: 'Let its programs read your home folder',
     description: 'Programs it runs may read every file in your home folder.',
+  },
+  'exec-real-home': {
+    title: 'Show its programs your real home folder',
+    description:
+      'Programs see your real home folder path (HOME), but can still read only the folders listed here.',
   },
   'exec-user-env': {
     title: 'Give its programs your environment variables',
@@ -221,6 +233,7 @@ export function capabilityText(id: string): CapabilityText {
 export const CAPABILITY_PARENTS: Record<string, string[]> = {
   'exec-user-env': ['exec', 'exec.any'],
   'exec-home-read': ['exec', 'exec.any'],
+  'exec-real-home': ['exec', 'exec.any'],
   'exec-network': ['exec', 'exec.any'],
   'ssh-keys': ['ssh'],
   secrets: ['settings'],
@@ -255,7 +268,13 @@ export function everyText(secs: number): string {
 export function emptyGrant(): Grant {
   return {
     capabilities: [],
-    network: { hosts: [], origin_settings: [], loopback: false, lan: false },
+    network: {
+      hosts: [],
+      origin_settings: [],
+      origin_list_settings: [],
+      loopback: false,
+      lan: false,
+    },
     exec_programs: [],
     paths: [],
     ssh_hosts: [],
@@ -271,7 +290,12 @@ export function normalizeGrant(g: Partial<Grant> | null | undefined): Grant {
   if (!g) return e
   return {
     capabilities: g.capabilities ?? [],
-    network: { ...e.network, ...(g.network ?? {}) },
+    network: {
+      ...e.network,
+      ...(g.network ?? {}),
+      origin_settings: g.network?.origin_settings ?? [],
+      origin_list_settings: g.network?.origin_list_settings ?? [],
+    },
     exec_programs: g.exec_programs ?? [],
     paths: g.paths ?? [],
     ssh_hosts: g.ssh_hosts ?? [],
@@ -295,6 +319,10 @@ export function grantDifference(request: Grant, previous: Grant): Grant {
     network: {
       hosts: not(request.network.hosts, previous.network.hosts),
       origin_settings: not(request.network.origin_settings, previous.network.origin_settings),
+      origin_list_settings: not(
+        request.network.origin_list_settings,
+        previous.network.origin_list_settings,
+      ),
       loopback: request.network.loopback && !previous.network.loopback,
       lan: request.network.lan && !previous.network.lan,
     },
@@ -313,6 +341,7 @@ export function isGrantEmpty(g: Grant): boolean {
     g.capabilities.length === 0 &&
     g.network.hosts.length === 0 &&
     g.network.origin_settings.length === 0 &&
+    g.network.origin_list_settings.length === 0 &&
     !g.network.loopback &&
     !g.network.lan &&
     g.exec_programs.length === 0 &&
@@ -329,6 +358,7 @@ export function grantKey(g: Grant): string {
     s(g.capabilities),
     s(g.network.hosts),
     s(g.network.origin_settings),
+    s(g.network.origin_list_settings),
     g.network.loopback,
     g.network.lan,
     s(g.exec_programs),
@@ -361,6 +391,84 @@ export function tidyGrant(g: Grant): Grant {
     concurrency: g.concurrency ?? null,
     allow_unsandboxed: exec && g.allow_unsandboxed,
   }
+}
+
+/** Suffix for a capability requested only so hooks receive event details. */
+export const HOOKS_ONLY_NOTE = '(only to receive event details; it cannot use them)'
+/**
+ * One-line warnings for the requests that amount to broad access. The
+ * consent dialog leaves each unticked by default and shows its warning;
+ * the keys name its `consent-broad-<key>` test ids.
+ */
+export const BROAD_WARNING = {
+  host: 'Broad: lets it reach any internet or local address.',
+  'exec.any': 'Broad: lets it run any program on this computer.',
+  'exec-home-read':
+    'Broad: its programs can read every file in your home folder, keys and passwords included.',
+  'exec-network': 'Broad: its programs can connect to any internet or local address.',
+  ssh: 'Broad: lets it sign in over SSH to any host.',
+  unsandboxed: 'Broad: nothing limits what its programs can do on this computer.',
+} as const
+
+/** Capabilities that are broad on their own. */
+const BROAD_CAPABILITIES = ['exec.any', 'exec-home-read', 'exec-network'] as const
+
+export function isBroadCapability(id: string): id is (typeof BROAD_CAPABILITIES)[number] {
+  return (BROAD_CAPABILITIES as readonly string[]).includes(id)
+}
+
+/**
+ * The selection a consent opens with: everything requested except the broad
+ * items (network host `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH
+ * host `*`, unsandboxed). With `previous` (an update), broad items the
+ * previous grant already held stay ticked; only new ones start unticked.
+ */
+export function consentDefaults(request: Grant, previous?: Grant | null): Grant {
+  const held = previous ?? emptyGrant()
+  const keepStar = (list: string[], had: string[]) =>
+    list.filter((h) => h !== '*' || had.includes(h))
+  return {
+    ...request,
+    capabilities: request.capabilities.filter(
+      (c) => !isBroadCapability(c) || held.capabilities.includes(c),
+    ),
+    network: { ...request.network, hosts: keepStar(request.network.hosts, held.network.hosts) },
+    ssh_hosts: keepStar(request.ssh_hosts, held.ssh_hosts),
+    allow_unsandboxed: held.allow_unsandboxed,
+  }
+}
+
+/** Each item of a grant (or difference) as one plain-words line. */
+export function grantItemsText(g: Grant): string[] {
+  const host = (h: string) => (h === '*' ? 'any address' : h)
+  return [
+    ...sortCapabilities(g.capabilities).map((c) => capabilityText(c).title),
+    ...g.network.hosts.map((h) => `Internet: ${host(h)}`),
+    ...g.network.origin_settings.map((s) => `Internet: the address in its setting ${s}`),
+    ...g.network.origin_list_settings.map(
+      (s) => `Internet: the addresses listed in its setting ${s}`,
+    ),
+    ...(g.network.loopback ? ['Internet: this computer (localhost)'] : []),
+    ...(g.network.lan ? ['Internet: your local network'] : []),
+    ...g.exec_programs.map((p) => `Program: ${p}`),
+    ...g.paths.map((p) => `Path: ${p.prefix} (${PATH_MODE_TEXT[p.mode].toLowerCase()})`),
+    ...g.ssh_hosts.map((h) => `SSH: ${h === '*' ? 'any host' : h}`),
+    ...g.secrets.map((s) => `Secret setting: ${s}`),
+  ]
+}
+
+/**
+ * What an approved plugin asked for but was not granted, or `null` when it
+ * runs with everything it asked for (or is not approved).
+ */
+export function reducedAccess(p: {
+  status: string
+  request?: Partial<Grant> | null
+  grant?: Partial<Grant> | null
+}): Grant | null {
+  if (p.status !== 'approved' || !p.request || !p.grant) return null
+  const diff = grantDifference(normalizeGrant(p.request), normalizeGrant(p.grant))
+  return isGrantEmpty(diff) ? null : diff
 }
 
 /** Parse an error body (`{error}`) or fall back to the status. */

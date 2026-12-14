@@ -459,8 +459,16 @@ pub struct ExecProfile {
     pub write_paths: Vec<PathBuf>,
     /// Capability `exec-home-read`.
     pub home_read: bool,
+    /// Capability `exec-real-home`: `HOME` is the user's real home
+    /// directory. Changes only the environment; the read set stays as
+    /// planned (no home directory unless `home_read` or a granted path).
+    pub real_home: bool,
     /// Capability `exec-network`.
     pub network: bool,
+    /// A working directory inside a granted path (the request's `cwd`),
+    /// instead of the caller's folder. Must not be `/`, the home directory
+    /// or an ancestor of it.
+    pub cwd: Option<PathBuf>,
 }
 
 fn canon(p: &Path) -> Option<PathBuf> {
@@ -591,11 +599,13 @@ fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
-/// The base environment for `profile`.
+/// The base environment for `profile`. `HOME` is the user's real home
+/// directory with `exec-home-read` or `exec-real-home`, else the call's
+/// temp directory.
 pub fn base_env(profile: &ExecProfile) -> Vec<(String, String)> {
     let mut env = vec![("PATH".to_string(), base_path())];
     let tmp = profile.tmp_dir.to_string_lossy().into_owned();
-    let home = match (profile.home_read, super::home_dir()) {
+    let home = match (profile.home_read || profile.real_home, super::home_dir()) {
         (true, Some(h)) => h.to_string_lossy().into_owned(),
         _ => tmp.clone(),
     };
@@ -630,12 +640,12 @@ pub fn confinement_for(abi: i32, allow_unsandboxed: bool) -> Result<Confinement,
     }
 }
 
-/// Refuse a writable root (the caller's folder, a granted write path) that
-/// is `/`, the home directory or an ancestor of it, unless the operator
-/// allowed the plugin to run programs unsandboxed: a program could write
-/// shell start-up files (`~/.bashrc`, `~/.profile`) and autostart entries
-/// (`~/.config/autostart`, `~/.config/systemd/user`) that run outside any
-/// sandbox at the next login.
+/// Refuse a writable root (the caller's folder, a granted write path) or a
+/// requested working directory that is `/`, the home directory or an
+/// ancestor of it, unless the operator allowed the plugin to run programs
+/// unsandboxed: a program could write shell start-up files (`~/.bashrc`,
+/// `~/.profile`) and autostart entries (`~/.config/autostart`,
+/// `~/.config/systemd/user`) that run outside any sandbox at the next login.
 pub fn check_writable_roots(profile: &ExecProfile, allow_unsandboxed: bool) -> Result<(), String> {
     check_writable_roots_with_home(profile, super::home_dir().as_deref(), allow_unsandboxed)
 }
@@ -659,7 +669,8 @@ pub fn check_writable_roots_with_home(
                 .write_paths
                 .iter()
                 .map(|p| ("the granted write path", p)),
-        );
+        )
+        .chain(profile.cwd.iter().map(|p| ("the working directory", p)));
     for (what, root) in roots {
         // A root that does not exist gets no rule; compare it as given.
         let c = canon(root).unwrap_or_else(|| root.clone());
@@ -1091,7 +1102,9 @@ mod tests {
             read_paths: vec![sneaky.clone(), root.clone()],
             write_paths: vec![],
             home_read: false,
+            real_home: false,
             network: false,
+            cwd: None,
         };
         let rules = plan_rules(&profile, None);
         let has = |p: &Path, a: Access| rules.iter().any(|r| r.path == p && r.access == a);
@@ -1116,6 +1129,61 @@ mod tests {
         assert_eq!(get("TEMP"), Some("/x/tmp"));
         assert_eq!(get("HOME"), Some("/x/tmp"));
         assert!(get("PATH").is_some());
+    }
+
+    #[test]
+    fn real_home_sets_home_without_widening_the_read_set() {
+        let Some(home) = super::super::home_dir() else {
+            eprintln!("skipped: no home directory");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = ExecProfile {
+            data_dir: tmp.path().join("data"),
+            tmp_dir: tmp.path().join("call"),
+            real_home: true,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&profile.tmp_dir).unwrap();
+        let env = base_env(&profile);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("HOME"), Some(home.to_string_lossy().into_owned()));
+        // Same rules as without it: no rule reaches the home directory.
+        let with = plan_rules(&profile, None);
+        let without = plan_rules(
+            &ExecProfile {
+                real_home: false,
+                ..profile.clone()
+            },
+            None,
+        );
+        assert_eq!(
+            with.iter().map(|r| (&r.path, r.access)).collect::<Vec<_>>(),
+            without
+                .iter()
+                .map(|r| (&r.path, r.access))
+                .collect::<Vec<_>>()
+        );
+        assert!(with.iter().all(|r| r.path != home));
+    }
+
+    #[test]
+    fn a_working_directory_at_or_above_home_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home/user");
+        let repo = home.join("src/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let with = |cwd: &Path| ExecProfile {
+            cwd: Some(cwd.to_path_buf()),
+            ..Default::default()
+        };
+        for bad in [Path::new("/"), home.as_path(), root.join("home").as_path()] {
+            let err = check_writable_roots_with_home(&with(bad), Some(home.as_path()), false)
+                .unwrap_err();
+            assert!(err.contains("working directory"), "{err}");
+        }
+        assert!(check_writable_roots_with_home(&with(&repo), Some(home.as_path()), false).is_ok());
     }
 
     #[cfg(unix)]

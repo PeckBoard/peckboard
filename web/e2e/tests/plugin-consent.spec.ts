@@ -192,7 +192,11 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
 
   // Narrow: drop a host, drop programs (their refinement goes with them),
   // read-only notes, fewer calls at once.
-  await expect(dialog.getByTestId('consent-narrowed')).toHaveCount(0)
+  // The broad SSH host `*` and `exec-network` start unticked, so the grant
+  // is already narrower than the request.
+  await expect(dialog.getByTestId('consent-narrowed')).toBeVisible()
+  await expect(caps.locator('[data-param="ssh:*"] input')).not.toBeChecked()
+  await expect(dialog.getByTestId('consent-cap-exec-network')).not.toBeChecked()
   await caps.locator('[data-param="host:*.cdn.example.com"] input').uncheck()
   await dialog.getByTestId('consent-cap-exec').uncheck()
   await expect(dialog.getByTestId('consent-cap-exec-network')).toBeDisabled()
@@ -223,7 +227,7 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   expect(g.network.lan).toBe(true)
   expect(g.exec_programs).toEqual([])
   expect(g.paths).toEqual([{ prefix: '~/notes', mode: 'read' }])
-  expect(g.ssh_hosts).toEqual(['*'])
+  expect(g.ssh_hosts).toEqual([])
   expect(g.concurrency).toBe(2)
   expect(g.allow_unsandboxed).toBe(false)
   await page.screenshot({ path: 'e2e/test-results/plugin-consent.png' })
@@ -231,7 +235,10 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
 
 test('consent can deny, and a refused grant keeps the dialog open', async ({ request, page }) => {
   const token = await authenticate(request)
-  const posts = await mockCatalog(page, () => [plugin({})])
+  // The catalog answers like the server: `denied` once the deny is posted
+  // (a catalog stuck at `pending` would make the host prompt again).
+  let status = 'pending'
+  const posts = await mockCatalog(page, () => [plugin({ status })])
   // A refused grant: the server says the grant exceeds the request.
   await page.route('**/api/plugins/demo/grants', async (route) => {
     const body = route.request().postDataJSON() as Json
@@ -243,6 +250,7 @@ test('consent can deny, and a refused grant keeps the dialog open', async ({ req
         body: JSON.stringify({ error: "grant exceeds the request: program 'sh' is not requested" }),
       })
     } else {
+      status = 'denied'
       await route.fulfill({
         contentType: 'application/json',
         body: JSON.stringify({ plugin: { name: 'demo', status: 'denied' } }),
@@ -267,9 +275,11 @@ test('an update that asks for more shows the difference', async ({ request, page
   const previous = richRequest() as {
     capabilities: string[]
     network: { hosts: string[] }
+    ssh_hosts: string[]
   }
   previous.capabilities = previous.capabilities.filter((c) => c !== 'ssh' && c !== 'ssh-keys')
   previous.network.hosts = ['api.example.com']
+  previous.ssh_hosts = []
   const posts = await mockCatalog(page, () => [
     plugin({ status: 'update_pending', version: '2.0.0', previous_grant: previous }),
   ])
@@ -287,11 +297,20 @@ test('an update that asks for more shows the difference', async ({ request, page
   // The same items carry a "New" tag in the full list.
   await expect(dialog.locator('[data-capability="ssh"] .consent-new').first()).toBeVisible()
   await expect(dialog.locator('[data-capability="http"] > label .consent-new')).toHaveCount(0)
+  // A broad item new in this version starts unticked; one the previous grant
+  // already held stays ticked.
+  const all = dialog.getByTestId('consent-capabilities')
+  await expect(all.locator('[data-param="ssh:*"] input')).not.toBeChecked()
+  await expect(all.getByTestId('consent-broad-ssh')).toBeVisible()
+  await expect(dialog.getByTestId('consent-cap-exec-network')).toBeChecked()
   await page.screenshot({ path: 'e2e/test-results/plugin-consent-update.png' })
 
   await dialog.getByTestId('plugin-consent-allow').click()
   await expect.poll(() => posts.length).toBe(1)
-  expect((posts[0].grant as { capabilities: string[] }).capabilities).toContain('ssh')
+  const g = posts[0].grant as { capabilities: string[]; ssh_hosts: string[] }
+  expect(g.capabilities).toContain('ssh')
+  expect(g.capabilities).toContain('exec-network')
+  expect(g.ssh_hosts).toEqual([])
 })
 
 test('without a sandbox, programs need the full-access tick box', async ({ request, page }) => {
@@ -306,10 +325,200 @@ test('without a sandbox, programs need the full-access tick box', async ({ reque
   await expect(enforce).toContainText('has no sandbox')
   const tick = dialog.getByTestId('consent-allow-unsandboxed')
   await expect(tick).not.toBeChecked()
+  await expect(dialog.getByTestId('consent-broad-unsandboxed')).toContainText('Broad:')
   await tick.check()
   await dialog.getByTestId('plugin-consent-allow').click()
   await expect.poll(() => posts.length).toBe(1)
   expect((posts[0].grant as { allow_unsandboxed: boolean }).allow_unsandboxed).toBe(true)
+})
+
+/** A request with every kind of broad access, plus the newer fields. */
+function broadRequest(): Json {
+  return {
+    capabilities: [
+      'store',
+      'http',
+      'exec',
+      'exec.any',
+      'exec-home-read',
+      'exec-network',
+      'exec-real-home',
+      'ssh',
+      'sessions-read',
+    ],
+    network: {
+      hosts: ['api.example.com', '*'],
+      origin_settings: [],
+      origin_list_settings: ['printers'],
+      loopback: false,
+      lan: false,
+    },
+    exec_programs: ['git'],
+    paths: [],
+    ssh_hosts: ['*', 'build.example.com'],
+    secrets: [],
+    concurrency: null,
+    allow_unsandboxed: false,
+  }
+}
+
+/** A pending plugin asking for `broadRequest()`, with no sandbox. */
+function broadPlugin(over: Json): Json {
+  const request = broadRequest()
+  return plugin({
+    request,
+    permissions: (request.capabilities as string[]).slice(),
+    declarations: { ...richDeclarations(), hooks_only: ['sessions-read'] },
+    enforcement: enforcement(false),
+    ...over,
+  })
+}
+
+type PostedGrant = {
+  capabilities: string[]
+  network: { hosts: string[]; origin_list_settings: string[] }
+  exec_programs: string[]
+  ssh_hosts: string[]
+  allow_unsandboxed: boolean
+}
+
+test('broad access starts unticked with a warning, and the row shows reduced permissions', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  let state: Json = { status: 'pending', grant: null, granted: [] }
+  const posts = await mockCatalog(
+    page,
+    () => [broadPlugin(state)],
+    (body) => {
+      const grant = body.grant as PostedGrant
+      state = { status: 'approved', grant, granted: grant.capabilities }
+    },
+  )
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const caps = dialog.getByTestId('consent-capabilities')
+
+  // The six broad items: unticked, each with its warning.
+  for (const cap of ['exec.any', 'exec-home-read', 'exec-network']) {
+    await expect(dialog.getByTestId(`consent-cap-${cap}`)).not.toBeChecked()
+    await expect(dialog.getByTestId(`consent-broad-${cap}`)).toContainText('Broad:')
+  }
+  await expect(caps.locator('[data-param="host:*"] input')).not.toBeChecked()
+  await expect(caps.getByTestId('consent-broad-host')).toContainText(
+    'Broad: lets it reach any internet or local address.',
+  )
+  await expect(caps.locator('[data-param="ssh:*"] input')).not.toBeChecked()
+  await expect(caps.getByTestId('consent-broad-ssh')).toContainText('Broad:')
+  await expect(dialog.getByTestId('consent-allow-unsandboxed')).not.toBeChecked()
+  await expect(dialog.getByTestId('consent-broad-unsandboxed')).toContainText('Broad:')
+
+  // Everything else is pre-ticked.
+  for (const cap of ['store', 'http', 'exec', 'exec-real-home', 'ssh', 'sessions-read']) {
+    await expect(dialog.getByTestId(`consent-cap-${cap}`)).toBeChecked()
+  }
+  await expect(caps.locator('[data-param="host:api.example.com"] input')).toBeChecked()
+  await expect(caps.locator('[data-param="program:git"] input')).toBeChecked()
+  await expect(caps.locator('[data-param="ssh:build.example.com"] input')).toBeChecked()
+  // Not broad, so no warning.
+  await expect(dialog.getByTestId('consent-broad-exec-real-home')).toHaveCount(0)
+
+  // The newer fields render.
+  const list = caps.locator('[data-param="origin-list:printers"]')
+  await expect(list).toContainText('the addresses listed in its setting printers')
+  await expect(list.locator('input')).toBeChecked()
+  await expect(caps.locator('[data-capability="exec-real-home"]')).toContainText(
+    'real home folder path (HOME)',
+  )
+  await expect(dialog.getByTestId('consent-hooks-only-sessions-read')).toContainText(
+    'only to receive event details; it cannot use them',
+  )
+  await expect(dialog.getByTestId('consent-hooks-only-store')).toHaveCount(0)
+  await expect(dialog.getByTestId('consent-narrowed')).toBeVisible()
+  await page.screenshot({ path: 'e2e/test-results/plugin-consent-broad.png' })
+
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect(dialog).toHaveCount(0)
+  expect(posts).toHaveLength(1)
+  const g = posts[0].grant as PostedGrant
+  expect(g.network.hosts).toEqual(['api.example.com'])
+  expect(g.network.origin_list_settings).toEqual(['printers'])
+  for (const cap of ['exec.any', 'exec-home-read', 'exec-network']) {
+    expect(g.capabilities).not.toContain(cap)
+  }
+  expect(g.capabilities).toContain('exec-real-home')
+  expect(g.exec_programs).toEqual(['git'])
+  expect(g.ssh_hosts).toEqual(['build.example.com'])
+  expect(g.allow_unsandboxed).toBe(false)
+
+  // Approved with less than it asked for: the row says so.
+  await page.goto('/plugins')
+  const row = page.getByTestId('wasm-plugin-demo')
+  await expect(row).toBeVisible({ timeout: 10_000 })
+  const reduced = row.getByTestId('plugin-reduced-demo')
+  await expect(reduced).toHaveText('Running with reduced permissions')
+  await expect(reduced).toHaveAttribute('title', /Run any program/)
+  await page.screenshot({ path: 'e2e/test-results/plugin-reduced-row.png' })
+
+  await row.getByTestId('wasm-plugin-open-demo').click()
+  const details = page.getByTestId('plugin-details-demo')
+  await expect(details.getByTestId('plugin-details-reduced-demo')).toBeVisible()
+  const missing = details.getByTestId('plugin-not-granted-demo')
+  await expect(missing).toContainText('Run any program')
+  await expect(missing).toContainText('Internet: any address')
+  await expect(missing).toContainText('SSH: any host')
+  await expect(
+    details.locator(
+      '[data-testid="plugin-details-capabilities"] [data-capability="sessions-read"]',
+    ),
+  ).toContainText('only to receive event details')
+  await page.screenshot({ path: 'e2e/test-results/plugin-reduced-details.png' })
+})
+
+test('ticking a broad item includes it in the grant', async ({ request, page }) => {
+  const token = await authenticate(request)
+  const posts = await mockCatalog(page, () => [broadPlugin({})])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const caps = dialog.getByTestId('consent-capabilities')
+  await dialog.getByTestId('consent-cap-exec.any').check()
+  await caps.locator('[data-param="host:*"] input').check()
+  await caps.locator('[data-param="ssh:*"] input').check()
+  await dialog.getByTestId('consent-allow-unsandboxed').check()
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect.poll(() => posts.length).toBe(1)
+  const g = posts[0].grant as PostedGrant
+  expect(g.capabilities).toContain('exec.any')
+  expect(g.capabilities).not.toContain('exec-home-read')
+  expect(g.network.hosts.sort()).toEqual(['*', 'api.example.com'])
+  expect(g.ssh_hosts.sort()).toEqual(['*', 'build.example.com'])
+  expect(g.allow_unsandboxed).toBe(true)
+})
+
+test('reopening an approved plugin starts from the grant in force', async ({ request, page }) => {
+  const token = await authenticate(request)
+  const grant: Json = { ...broadRequest(), allow_unsandboxed: true }
+  await mockCatalog(page, () => [
+    broadPlugin({ status: 'approved', grant, granted: grant.capabilities }),
+  ])
+  await loadAppAt(page, token, '/plugins')
+  const row = page.getByTestId('wasm-plugin-demo')
+  await expect(row).toBeVisible({ timeout: 10_000 })
+  // Everything granted: no reduced-permissions label.
+  await expect(row.getByTestId('plugin-reduced-demo')).toHaveCount(0)
+  await row.getByTestId('wasm-plugin-open-demo').click()
+  await page.getByTestId('wasm-plugin-approve-demo').click()
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByTestId('consent-cap-exec.any')).toBeChecked()
+  await expect(
+    dialog.getByTestId('consent-capabilities').locator('[data-param="host:*"] input'),
+  ).toBeChecked()
+  await expect(dialog.getByTestId('consent-allow-unsandboxed')).toBeChecked()
+  await expect(dialog.getByTestId('consent-narrowed')).toHaveCount(0)
 })
 
 test('a legacy plugin updates in one click and opens consent', async ({ request, page }) => {

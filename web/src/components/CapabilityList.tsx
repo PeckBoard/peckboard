@@ -1,20 +1,23 @@
-import { capabilityText, sortCapabilities } from '../utils/pluginCapabilities'
+import { HOOKS_ONLY_NOTE, capabilityText, sortCapabilities } from '../utils/pluginCapabilities'
 
 /**
  * Read-only list of capability ids in plain words (a bold title over a
  * muted description), keyed by `data-capability`. Used where a plugin's
  * capabilities are shown without deciding them (registry details); the
  * consent dialog renders its own editable rows. An unknown id is shown as
- * itself, never hidden.
+ * itself, never hidden. `hooksOnly` (from the plugin's declarations) marks
+ * capabilities requested only to receive event details from hooks.
  */
 export default function CapabilityList({
   capabilities,
   title,
   testId,
+  hooksOnly = [],
 }: {
   capabilities: string[]
   title?: string
   testId?: string
+  hooksOnly?: string[]
 }) {
   if (capabilities.length === 0) return null
   return (
@@ -26,7 +29,15 @@ export default function CapabilityList({
           return (
             <li key={c} className="plugin-hook" data-capability={c}>
               <span className="plugin-hook-label">{label}</span>
-              <span className="plugin-hook-desc">{description}</span>
+              <span className="plugin-hook-desc">
+                {description}
+                {hooksOnly.includes(c) && (
+                  <span className="consent-hooks-only" data-hooks-only="">
+                    {' '}
+                    {HOOKS_ONLY_NOTE}
+                  </span>
+                )}
+              </span>
             </li>
           )
         })}

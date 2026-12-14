@@ -238,6 +238,9 @@ pub struct Declarations {
     pub concurrency: u8,
     pub memory_mib: u32,
     pub deadline_secs: u32,
+    /// Capabilities requested only to receive hook payloads (manifest
+    /// `hooks_only`): the plugin cannot call any of their functions.
+    pub hooks_only: Vec<Capability>,
 }
 
 impl Declarations {
@@ -260,6 +263,7 @@ impl Declarations {
             concurrency: m.concurrency,
             memory_mib: m.memory_mib,
             deadline_secs: m.deadline_secs,
+            hooks_only: m.hooks_only.iter().copied().collect(),
         }
     }
 }
@@ -743,9 +747,10 @@ impl PluginManager {
             return Err("this plugin manager cannot run plugins".into());
         };
         // `exec.env`: the names a plugin may set (with its own values) for
-        // its programs.
-        let exec_env = read_manifest(&bytes)
-            .map(|m| m.exec.env)
+        // its programs. The requested capabilities name what the operator
+        // left out of the grant in program replies.
+        let (exec_env, requested) = read_manifest(&bytes)
+            .map(|m| (m.exec.env, m.capabilities))
             .unwrap_or_default();
         let audit = self.audit_sink();
         let api = Arc::new(ServerHost::new(
@@ -754,6 +759,7 @@ impl PluginManager {
             self.data_dir(),
             grant.clone(),
             exec_env,
+            requested,
             self.live.clone(),
             self.provider_registry.clone(),
             audit.clone(),
@@ -2156,13 +2162,15 @@ fn settings_schema(m: &Manifest) -> SettingsSchema {
         m.settings
             .iter()
             .filter(|d| !d.hidden)
-            .map(setting_field)
+            .map(|d| setting_field(d, m.is_origin_setting(&d.id)))
             .collect(),
     )
 }
 
-/// One manifest setting as a Settings-form field.
-fn setting_field(d: &SettingDef) -> SettingField {
+/// One manifest setting as a Settings-form field. `origin`: the setting
+/// names network origins (a `key_value_list` then validates each value as
+/// an http(s) URL when saved).
+fn setting_field(d: &SettingDef, origin: bool) -> SettingField {
     let default_str = d
         .default
         .as_ref()
@@ -2199,6 +2207,12 @@ fn setting_field(d: &SettingDef) -> SettingField {
         },
         "string_list" => FieldKind::StringList {
             item_placeholder: placeholder,
+        },
+        "key_value_list" => FieldKind::KeyValueList {
+            secret_values: false,
+            url_values: origin,
+            key_placeholder: None,
+            value_placeholder: placeholder,
         },
         _ => FieldKind::String {
             secret: d.secret,

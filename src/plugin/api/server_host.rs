@@ -202,6 +202,9 @@ pub(crate) struct ServerHost {
     grant: Arc<Grant>,
     /// The manifest's `exec.env` names.
     exec_env: Arc<Vec<String>>,
+    /// The capabilities the manifest requests (to name what the grant left
+    /// out in program replies).
+    requested: Arc<std::collections::BTreeSet<Capability>>,
     /// The granted path prefixes, resolved like the guard resolves them.
     paths: Arc<Vec<PathGrant>>,
     live: LiveSlot,
@@ -219,6 +222,7 @@ impl ServerHost {
         data_dir: PathBuf,
         grant: Grant,
         exec_env: Vec<String>,
+        requested: std::collections::BTreeSet<Capability>,
         live: LiveSlot,
         registry: ProviderRegistrySlot,
         audit: Arc<dyn AuditSink>,
@@ -230,6 +234,7 @@ impl ServerHost {
             data_dir,
             grant: Arc::new(grant),
             exec_env: Arc::new(exec_env),
+            requested: Arc::new(requested),
             paths: Arc::new(paths),
             live,
             registry,
@@ -246,6 +251,7 @@ impl ServerHost {
             call_id: cx.call.call_id,
             grant: self.grant.clone(),
             declared_env: self.exec_env.clone(),
+            requested: self.requested.clone(),
             caller: Caller::from_cx(cx).effective(&self.grant),
             audit: self.audit.clone(),
             hook: cx.call.hook.clone(),
@@ -743,5 +749,81 @@ impl HostApi for ServerHost {
                 _ => None,
             }
         })
+    }
+
+    fn setting_list<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
+        let db = self.db.clone();
+        let (plugin_id, key) = (plugin_id.to_string(), key.to_string());
+        Box::pin(async move {
+            let value = tokio::task::spawn_blocking(move || {
+                db.get_plugin_setting_blocking(&plugin_id, &key)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            list_setting_entries(value.as_ref())
+        })
+    }
+}
+
+/// The entries of a list setting's stored value: each string of a
+/// `string_list` array, each `value` of a `key_value_list` array (an object
+/// form `{"name": "url"}` is read too). Blank entries are dropped; anything
+/// else yields nothing.
+pub(crate) fn list_setting_entries(value: Option<&serde_json::Value>) -> Vec<String> {
+    use serde_json::Value;
+    let entries: Vec<String> = match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) => o.get("value").and_then(Value::as_str).map(str::to_string),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::Object(o)) => o
+            .values()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    entries
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod list_setting_tests {
+    use super::list_setting_entries;
+    use serde_json::json;
+
+    #[test]
+    fn list_settings_yield_their_entries() {
+        assert_eq!(
+            list_setting_entries(Some(&json!([" http://a:1 ", "", "http://b"]))),
+            vec!["http://a:1", "http://b"]
+        );
+        assert_eq!(
+            list_setting_entries(Some(&json!([
+                { "key": "mk4", "value": "http://192.168.1.20" },
+                { "key": "x", "value": 3 }
+            ]))),
+            vec!["http://192.168.1.20"]
+        );
+        assert_eq!(
+            list_setting_entries(Some(&json!({ "mk4": "http://c" }))),
+            vec!["http://c"]
+        );
+        assert!(list_setting_entries(Some(&json!("http://single"))).is_empty());
+        assert!(list_setting_entries(None).is_empty());
     }
 }

@@ -1069,3 +1069,109 @@ async fn a_plugin_write_to_its_origin_setting_is_refused_and_the_new_host_stays_
         "{page}"
     );
 }
+
+/// A10 item 1: a network grant from a list setting. The origins the
+/// operator lists in `printers` (a `string_list`) are allowed, others are
+/// not; the plugin cannot change the list (refused, audited); the
+/// operator's change takes effect at once and is audited.
+#[tokio::test]
+async fn origins_listed_in_a_list_setting_are_granted_and_operator_only() {
+    let (state, token) = build_state().await;
+    let port_a = ok_server().await;
+    let port_b = ok_server().await;
+    let wasm = echo_fixture::echo_with(|m| {
+        m.network.hosts.clear();
+        m.network.lan = false;
+        m.settings.push(
+            serde_json::from_value::<peckboard_plugin_runtime::manifest::manifest::SettingDef>(
+                json!({ "id": "printers", "type": "string_list" }),
+            )
+            .unwrap(),
+        );
+        m.network.origin_list_settings.push("printers".into());
+    });
+    echo_fixture::install_granted(&state.plugins, &wasm).await;
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+    let origin_b = format!("http://127.0.0.1:{port_b}");
+    let settings_uri = format!("/api/plugins/{}/settings", echo_fixture::ECHO_ID);
+    let (status, body) = api(
+        &state,
+        &token,
+        "PUT",
+        &settings_uri,
+        Some(json!({ "updates": { "printers": [origin_a] } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let get = |url: String| {
+        let plugins = state.plugins.clone();
+        async move {
+            call_import(
+                &plugins,
+                "http",
+                "http-request",
+                json!({ "url": url, "method": "GET" }),
+            )
+            .await
+        }
+    };
+    let r = get(format!("{origin_a}/x")).await.expect("listed origin");
+    assert_eq!(r["status"], 200, "{r}");
+    let denied = get(format!("{origin_b}/x")).await;
+    assert!(
+        format!("{denied:?}").contains("not in the network grant"),
+        "{denied:?}"
+    );
+
+    let w = call_import(
+        &state.plugins,
+        "settings",
+        "set-plugin-setting",
+        json!({ "key": "printers", "value": [origin_a, origin_b] }),
+    )
+    .await;
+    assert!(
+        format!("{w:?}").contains("admin settings API"),
+        "list write refused: {w:?}"
+    );
+    assert!(get(format!("{origin_b}/x")).await.is_err());
+
+    let (status, body) = api(
+        &state,
+        &token,
+        "PUT",
+        &settings_uri,
+        Some(json!({ "updates": { "printers": [origin_a, origin_b] } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let r = get(format!("{origin_b}/y"))
+        .await
+        .expect("operator added it");
+    assert_eq!(r["status"], 200, "{r}");
+
+    let (_, page) = api(
+        &state,
+        &token,
+        "GET",
+        &format!("/api/plugins/{}/audit", echo_fixture::ECHO_ID),
+        None,
+    )
+    .await;
+    let entries = page["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["outcome"] == "denied"
+            && e["import"] == "settings#set-plugin-setting"
+            && e["detail"].as_str().unwrap().contains("printers")),
+        "{page}"
+    );
+    assert!(
+        entries.iter().any(|e| e["import"] == "settings#admin-write"
+            && e["detail"]
+                .as_str()
+                .unwrap()
+                .contains("origin setting 'printers' set to")),
+        "{page}"
+    );
+}

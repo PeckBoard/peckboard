@@ -4,13 +4,17 @@ import { usePluginConsentStore } from '../store/pluginConsent'
 import Modal from './Modal'
 import type { WasmPlugin } from '../utils/pluginApproval'
 import {
+  BROAD_WARNING,
   CAPABILITY_PARENTS,
+  HOOKS_ONLY_NOTE,
   PATH_MODE_TEXT,
   capabilityText,
+  consentDefaults,
   everyText,
   grantDifference,
   grantKey,
   hostText,
+  isBroadCapability,
   isGrantEmpty,
   narrowerModes,
   normalizeGrant,
@@ -94,11 +98,29 @@ export default function PluginConsentHost() {
   )
 }
 
-/** The selection a dialog opens with. */
+/**
+ * The selection a dialog opens with: the grant in force when reopened for an
+ * approved plugin; otherwise the request without its broad items, keeping
+ * on an update those the previous grant already held.
+ */
 function initialGrant(p: WasmPlugin): Grant {
   const request = normalizeGrant(p.request)
   if (p.status === 'approved' && p.grant) return normalizeGrant(p.grant)
-  return request
+  if (p.status === 'update_pending') {
+    return consentDefaults(request, normalizeGrant(p.previous_grant))
+  }
+  return consentDefaults(request)
+}
+
+type BroadKey = keyof typeof BROAD_WARNING
+
+/** The one-line warning under a broad request. */
+function BroadWarning({ kind }: { kind: BroadKey }) {
+  return (
+    <span className="consent-broad" data-testid={`consent-broad-${kind}`}>
+      {BROAD_WARNING[kind]}
+    </span>
+  )
 }
 
 const toggle = <T,>(list: T[], item: T, on: boolean): T[] =>
@@ -137,6 +159,7 @@ export function PluginConsentDialog({
   const [error, setError] = useState<string | null>(null)
   const decl = plugin.declarations
   const enforcement = plugin.enforcement
+  const hooksOnly = decl?.hooks_only ?? []
 
   const has = (cap: string) => draft.capabilities.includes(cap)
   const parentMissing = (cap: string) => {
@@ -174,6 +197,7 @@ export function PluginConsentDialog({
       onChange: (on: boolean) => void,
       label: ReactNode,
       fresh = false,
+      broad?: BroadKey,
     ) => (
       <li key={key} className="consent-param" data-param={key}>
         <label>
@@ -186,6 +210,7 @@ export function PluginConsentDialog({
           <span className="consent-param-label">{label}</span>
           {fresh && <span className="consent-new">New</span>}
         </label>
+        {broad && <BroadWarning kind={broad} />}
       </li>
     )
     switch (cap) {
@@ -206,6 +231,7 @@ export function PluginConsentDialog({
                 {h.includes('*') && <span className="consent-param-hint">{hostText(h)}</span>}
               </>,
               !!diff?.network.hosts.includes(h),
+              h === '*' ? 'host' : undefined,
             ),
           ),
           ...n.origin_settings.map((s) =>
@@ -224,6 +250,24 @@ export function PluginConsentDialog({
                 the address in its setting <code>{s}</code>
               </>,
               !!diff?.network.origin_settings.includes(s),
+            ),
+          ),
+          ...n.origin_list_settings.map((s) =>
+            row(
+              `origin-list:${s}`,
+              draft.network.origin_list_settings.includes(s),
+              (on) =>
+                setDraft((d) => ({
+                  ...d,
+                  network: {
+                    ...d.network,
+                    origin_list_settings: toggle(d.network.origin_list_settings, s, on),
+                  },
+                })),
+              <>
+                the addresses listed in its setting <code>{s}</code>
+              </>,
+              !!diff?.network.origin_list_settings.includes(s),
             ),
           ),
         ]
@@ -340,6 +384,7 @@ export function PluginConsentDialog({
                   </>
                 ),
                 !!diff?.ssh_hosts.includes(h),
+                h === '*' ? 'ssh' : undefined,
               ),
             )}
           </ul>
@@ -397,7 +442,7 @@ export function PluginConsentDialog({
         {!isUpdate && plugin.status !== 'approved' && (
           <p className="plugin-approval-intro">
             It is installed but runs nothing until you allow it. Untick anything you do not want it
-            to have; it can then do only what stays ticked.
+            to have; it can then do only what stays ticked. Broad access starts unticked.
           </p>
         )}
 
@@ -429,7 +474,19 @@ export function PluginConsentDialog({
                           {text.title}
                           {isNew(cap) && <span className="consent-new">New</span>}
                         </span>
-                        <span className="consent-cap-desc">{text.description}</span>
+                        <span className="consent-cap-desc">
+                          {text.description}
+                          {hooksOnly.includes(cap) && (
+                            <span
+                              className="consent-hooks-only"
+                              data-testid={`consent-hooks-only-${cap}`}
+                            >
+                              {' '}
+                              {HOOKS_ONLY_NOTE}
+                            </span>
+                          )}
+                        </span>
+                        {isBroadCapability(cap) && <BroadWarning kind={cap} />}
                       </span>
                     </label>
                     {params(cap)}
@@ -486,6 +543,7 @@ export function PluginConsentDialog({
                 <span>
                   <strong>Allow unsandboxed: full access.</strong> Its programs run with everything
                   your account can do.
+                  <BroadWarning kind="unsandboxed" />
                 </span>
               </label>
             )}
@@ -641,6 +699,14 @@ function DifferenceView({ diff }: { diff: Grant }) {
       text: (
         <>
           Internet: the address in its setting <code>{s}</code>
+        </>
+      ),
+    })),
+    ...diff.network.origin_list_settings.map((s) => ({
+      key: `origin-list:${s}`,
+      text: (
+        <>
+          Internet: the addresses listed in its setting <code>{s}</code>
         </>
       ),
     })),

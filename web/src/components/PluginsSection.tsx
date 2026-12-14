@@ -14,7 +14,7 @@ import {
   type WasmPlugin,
   type WasmPluginStats,
 } from '../utils/pluginApproval'
-import { recordGrant } from '../utils/pluginCapabilities'
+import { grantItemsText, recordGrant, reducedAccess } from '../utils/pluginCapabilities'
 
 interface Permission {
   id: string
@@ -159,6 +159,40 @@ function badgeFor(status: WasmPlugin['status']) {
   )
 }
 
+/**
+ * "Running with reduced permissions": an approved plugin whose grant is
+ * narrower than its request. The title lists what was not granted.
+ */
+function ReducedBadge({ plugin, testId }: { plugin: WasmPlugin; testId: string }) {
+  const missing = reducedAccess(plugin)
+  if (!missing) return null
+  return (
+    <span
+      className="plugin-badge plugin-badge--reduced"
+      data-testid={testId}
+      title={`Not granted: ${grantItemsText(missing).join('; ')}`}
+    >
+      Running with reduced permissions
+    </span>
+  )
+}
+
+/** Details-modal list of what an approved plugin asked for but was not granted. */
+function NotGranted({ plugin }: { plugin: WasmPlugin }) {
+  const missing = reducedAccess(plugin)
+  if (!missing) return null
+  return (
+    <div className="plugin-permissions" data-testid={`plugin-not-granted-${plugin.name}`}>
+      <div className="plugin-section-title">Asked for but Not Granted</div>
+      <ul className="plugin-not-granted-list">
+        {grantItemsText(missing).map((t) => (
+          <li key={t}>{t}</li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 /** A provider (a bundled crate that registers an AI provider). */
 function isProvider(p: PluginEntry): boolean {
   return p.permissions.some((perm) => perm.id === 'register_provider')
@@ -282,6 +316,7 @@ function WasmPluginList({
                 testId={`wasm-plugin-experimental-${p.name}`}
               />
               {badgeFor(p.status)}
+              <ReducedBadge plugin={p} testId={`plugin-reduced-${p.name}`} />
               <span className="plugin-row-summary">{firstSentence(p.description)}</span>
               {p.stats && p.status !== 'legacy' && <PluginUsageChips stats={p.stats} />}
             </button>
@@ -321,6 +356,10 @@ function WasmPluginList({
             <h2>{detailsFor.name}</h2>
             <ExperimentalBadge stability={detailsFor.stability} />
             {badgeFor(detailsFor.status)}
+            <ReducedBadge
+              plugin={detailsFor}
+              testId={`plugin-details-reduced-${detailsFor.name}`}
+            />
           </header>
           <div className="plugin-card-meta">
             {detailsFor.version && <span>v{detailsFor.version}</span>}
@@ -351,7 +390,9 @@ function WasmPluginList({
             }
             title={detailsFor.status === 'approved' ? 'Allowed' : 'Asks for'}
             testId="plugin-details-capabilities"
+            hooksOnly={detailsFor.declarations?.hooks_only}
           />
+          <NotGranted plugin={detailsFor} />
           <HookIds hooks={detailsFor.hooks} title="Hooks" />
           {detailsFor.status !== 'legacy' && <PluginUsageBlock stats={detailsFor.stats} />}
           <PluginPanelList panels={panels.filter((panel) => panel.plugin === detailsFor.name)} />
