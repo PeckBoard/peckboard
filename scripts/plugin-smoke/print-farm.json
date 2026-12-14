@@ -1,0 +1,518 @@
+{
+  "plugin": "print-farm",
+  "component": "peck-plugins/print-farm/dist/print-farm.wasm",
+  "fixture": "scripts/plugin-smoke/fixtures/print-farm.mjs",
+  "settings": {
+    "bridge_url": "${FIXTURE}",
+    "bridge_token": "${PF_SETTING_TOKEN}"
+  },
+  "steps": [
+    {
+      "name": "tools/list has the print tools",
+      "mcp": {
+        "method": "tools/list"
+      },
+      "expect": {
+        "tools": {
+          "$contains": {
+            "name": "print_start"
+          }
+        }
+      }
+    },
+    {
+      "name": "user-authority + store: add a Moonraker printer from the page API",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/printers",
+        "body": {
+          "name": "Fixture Moonraker",
+          "type": "moonraker",
+          "host": "127.0.0.1",
+          "port": "${PF_PRINTER_PORT}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "printer": {
+            "type": "moonraker"
+          }
+        }
+      },
+      "save": {
+        "PRINTER_ID": "body.printer.id"
+      }
+    },
+    {
+      "name": "http (printer on loopback/LAN): printer_status reads Moonraker",
+      "mcp": {
+        "tool": "printer_status",
+        "arguments": {
+          "printer": "${PRINTER_ID}"
+        }
+      },
+      "expect": {
+        "json": {
+          "id": "${PRINTER_ID}",
+          "status": {
+            "state": "idle"
+          }
+        }
+      }
+    },
+    {
+      "name": "the printer fixture was queried",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "server": "printer",
+            "path": "/printer/objects/query"
+          }
+        }
+      }
+    },
+    {
+      "name": "settings + secrets: bridge health with the secret token",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/diagnostics?bridge=1"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "bridge": {
+            "reachable": true,
+            "token_source": "setting"
+          }
+        }
+      }
+    },
+    {
+      "name": "the bridge saw the secret setting's token",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "server": "bridge",
+            "path": "/health",
+            "headers": {
+              "authorization": "Bearer ${PF_SETTING_TOKEN}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator clears the token setting",
+      "http": {
+        "method": "PUT",
+        "path": "/api/plugins/print-farm/settings",
+        "body": {
+          "updates": {
+            "bridge_token": ""
+          }
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "paths (read): the token comes from ~/.config/print-bridge/token",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/diagnostics?bridge=1"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "bridge": {
+            "reachable": true,
+            "token_source": "file"
+          }
+        }
+      }
+    },
+    {
+      "name": "the bridge saw the token file's token",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "server": "bridge",
+            "path": "/health",
+            "headers": {
+              "authorization": "Bearer ${PF_FILE_TOKEN}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "exec curl + exec-network + paths (read-write): camera_capture stores a snapshot",
+      "mcp": {
+        "tool": "camera_capture",
+        "arguments": {
+          "printer": "${PRINTER_ID}"
+        }
+      },
+      "expect": {
+        "content": {
+          "$contains": {
+            "mimeType": "image/jpeg"
+          }
+        }
+      }
+    },
+    {
+      "name": "capture_view reads the stored snapshot back",
+      "mcp": {
+        "tool": "capture_view",
+        "arguments": {
+          "printer": "${PRINTER_ID}"
+        }
+      },
+      "expect": {
+        "content": {
+          "$contains": {
+            "mimeType": "image/jpeg"
+          }
+        }
+      }
+    },
+    {
+      "name": "the program run and the storage write are audited as allowed",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "import": "exec#exec",
+            "detail": {
+              "$regex": "curl"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "upload a G-code through the page API (write-path chunks)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/uploads",
+        "body": {
+          "name": "fixture.gcode",
+          "data_base64": "${PF_GCODE_B64}",
+          "done": true
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "file": {
+            "kind": "gcode",
+            "complete": true
+          }
+        }
+      },
+      "save": {
+        "GCODE_ID": "body.file.id"
+      }
+    },
+    {
+      "name": "send it to the printer (curl multipart upload), not started",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/print",
+        "body": {
+          "printer_id": "${PRINTER_ID}",
+          "file_id": "${GCODE_ID}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "print": {
+            "status": "uploaded"
+          }
+        }
+      },
+      "save": {
+        "PRINT_ID": "body.print.id"
+      }
+    },
+    {
+      "name": "the printer received the multipart upload",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "server": "printer",
+            "method": "POST",
+            "path": "/server/files/upload"
+          }
+        }
+      }
+    },
+    {
+      "name": "lease: two overlapping starts of the same print, one wins",
+      "parallel": {
+        "calls": [
+          {
+            "http": {
+              "method": "POST",
+              "path": "/api/plugin-ui/print-farm/prints/${PRINT_ID}/start"
+            }
+          },
+          {
+            "http": {
+              "method": "POST",
+              "path": "/api/plugin-ui/print-farm/prints/${PRINT_ID}/start"
+            }
+          }
+        ],
+        "repeat": 1,
+        "min_ok": 1,
+        "min_error": 1,
+        "ok": {
+          "status": 200,
+          "body": {
+            "print": {
+              "status": "started"
+            }
+          }
+        },
+        "error": {
+          "body": {
+            "error": {
+              "$regex": "already being started|already started"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the print is started exactly once",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/prints"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "prints": {
+            "$contains": {
+              "id": "${PRINT_ID}",
+              "status": "started"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "questions: an agent's print_start asks the user and does not start",
+      "mcp": {
+        "tool": "print_start",
+        "arguments": {
+          "printer": "${PRINTER_ID}",
+          "file_id": "${GCODE_ID}"
+        }
+      },
+      "expect": {
+        "json": {
+          "status": "awaiting_confirmation",
+          "print": {
+            "status": "awaiting_confirmation"
+          }
+        }
+      }
+    },
+    {
+      "name": "upload a model for slicing",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/uploads",
+        "body": {
+          "name": "cube.stl",
+          "data_base64": "${PF_STL_B64}",
+          "done": true
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "file": {
+            "kind": "model",
+            "complete": true
+          }
+        }
+      },
+      "save": {
+        "MODEL_ID": "body.file.id"
+      }
+    },
+    {
+      "name": "paths (profile tree) + exec orca-slicer (--help probe): slice_model prepares and queues a job",
+      "mcp": {
+        "tool": "slice_model",
+        "arguments": {
+          "file_id": "${MODEL_ID}",
+          "printer_profile": "Acme One 0.4 nozzle",
+          "filament_profile": "Acme PLA",
+          "process_profile": "0.20mm Standard @Acme",
+          "vendor": "Acme"
+        }
+      },
+      "expect": {
+        "json": {
+          "status": "running",
+          "target": "gcode"
+        }
+      },
+      "save": {
+        "JOB_ID": "json.job_id"
+      }
+    },
+    {
+      "name": "the presets were read from the granted profile tree and the orca probe ran",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "import": "exec#exec",
+            "detail": {
+              "$regex": "orca-slicer"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the job is queued for the schedule (blocked by core: schedules are off under PECKBOARD_NO_RESUME)",
+      "mcp": {
+        "tool": "slice_status",
+        "arguments": {
+          "job_id": "${JOB_ID}"
+        }
+      },
+      "expect": {
+        "json": {
+          "status": "running",
+          "phase": "queued"
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no '*' host (bridge origin and 127.0.0.1:7781 only)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/print-farm/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "settings",
+              "secrets",
+              "http",
+              "exec",
+              "exec-network",
+              "exec-home-read",
+              "paths",
+              "questions",
+              "user-authority"
+            ],
+            "network": {
+              "hosts": ["127.0.0.1:7781"],
+              "origin_settings": ["bridge_url"],
+              "loopback": true,
+              "lan": true
+            },
+            "exec_programs": [
+              "curl",
+              "orca-slicer",
+              "unzip",
+              "grep",
+              "head",
+              "tail",
+              "dd",
+              "rm",
+              "cp",
+              "mv",
+              "python3",
+              "sleep"
+            ],
+            "paths": [
+              {
+                "prefix": "~/.local/share/peckboard-print-farm",
+                "mode": "read-write"
+              },
+              {
+                "prefix": "~/.config/print-bridge",
+                "mode": "read"
+              },
+              {
+                "prefix": "~/.config/OrcaSlicer",
+                "mode": "read-write"
+              }
+            ],
+            "secrets": ["bridge_token"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "DENIED: the printer's address is outside the grant",
+      "mcp": {
+        "tool": "printer_status",
+        "arguments": {
+          "printer": "${PRINTER_ID}"
+        }
+      },
+      "expect": {
+        "json": {
+          "status": {
+            "state": "offline",
+            "message": {
+              "$regex": "denied|not granted|outside"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the denial is audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http"
+          }
+        }
+      }
+    },
+    {
+      "name": "the bridge origin is still allowed",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/print-farm/diagnostics?bridge=1"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "bridge": {
+            "reachable": true
+          }
+        }
+      }
+    }
+  ],
+  "blocked_by_core": [
+    "schedule.fire never fires on a PECKBOARD_NO_RESUME server (src/server.rs start_plugin_schedules), so the queued slice is not run here; the runner is covered by the plugin test test/shell.test.ts (runSliceJobs with a fake orca-slicer). Failing call when this step expects success: mcp slice_status {job_id} until status succeeded -> stays {status: running, phase: queued}. See design/plugin-runtime/port-notes/print-farm.md."
+  ]
+}
