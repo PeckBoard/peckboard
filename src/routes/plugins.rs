@@ -634,7 +634,7 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let mut releases = std::collections::HashMap::new();
     let mut mcp_servers = Vec::new();
     for (label, url, removable) in repos {
-        let fetched = registry::fetch_index(&client, &url).await;
+        let fetched = registry::fetch_index_following_v2(&client, &url).await;
         // A stored repository that serves no v2 index is "old format".
         let old_format = registry::old_format_reason(&url, &fetched);
         match fetched {
@@ -924,7 +924,7 @@ async fn install_provider_release(
     };
     let client = crate::http_client::client();
     for source in sources {
-        let index = match registry::fetch_index(&client, &source).await {
+        let index = match registry::fetch_index_following_v2(&client, &source).await {
             Ok(index) => index,
             Err(error) if repository.is_some() => return Err(error),
             Err(_) => continue,
@@ -1021,7 +1021,7 @@ async fn install_registry(
     // Find the entry for `id` in the candidate repositories.
     let mut found: Option<registry::RegistryEntry> = None;
     for (_, url, _) in &candidates {
-        if let Ok(index) = registry::fetch_index(&client, url).await
+        if let Ok(index) = registry::fetch_index_following_v2(&client, url).await
             && let Some(entry) = index.into_v2_listings().0.into_iter().find(|e| e.id == id)
         {
             found = Some(entry);

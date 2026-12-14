@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.2",
+    "date": "2026-12-14",
+    "highlights": [
+      "Plugin repositories you added yourself before 0.2.0 work again without removing and re-adding them: Peckboard now finds their new-format plugin list on its own."
+    ]
+  },
+  {
     "version": "0.2.1",
     "date": "2026-12-14",
     "highlights": [

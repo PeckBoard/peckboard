@@ -107,6 +107,38 @@ pub fn old_format_reason(url: &str, fetched: &anyhow::Result<RegistryIndex>) -> 
         }
     }
 }
+/// [`fetch_index`], following a repository that was added before the v2
+/// format to its new file.
+///
+/// A repository stored as `…/registry.json` (what an `owner/repo` slug
+/// resolved to before this release) keeps serving the old index to older
+/// Peckboard versions, and publishes `registry-v2.json` next to it. Only
+/// the built-in repository row is rewritten at upgrade, so without this an
+/// operator-added repository stayed "old format" until it was removed and
+/// added again. When the stored address is old format and the sibling
+/// `registry-v2.json` is a v2 index, that index is the answer; otherwise
+/// the first result stands (so "old format" is still reported for a
+/// repository that has no v2 file).
+pub async fn fetch_index_following_v2(
+    client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<RegistryIndex> {
+    let first = fetch_index(client, url).await;
+    if old_format_reason(url, &first).is_none() {
+        return first;
+    }
+    let Some(base) = url
+        .strip_suffix("registry.json")
+        .filter(|b| b.ends_with('/'))
+    else {
+        return first;
+    };
+    match fetch_index(client, &format!("{base}{REGISTRY_FILE}")).await {
+        Ok(index) if index.is_v2() => Ok(index),
+        _ => first,
+    }
+}
+
 /// A parsed registry index (`registry-v2.json`; older indexes parse too and
 /// are recognised by [`RegistryIndex::is_v2`]).
 #[derive(Debug, Clone, Deserialize)]
@@ -768,5 +800,57 @@ mod tests {
         // An unknown future level must not break parsing of the whole index.
         assert_eq!(parse(r#","stability":"beta""#), PluginStability::Stable);
         assert!(parse(r#","stability":"experimental""#).is_experimental());
+    }
+
+    /// A repository added before the v2 format (stored as `…/registry.json`)
+    /// is followed to its `registry-v2.json`; one without a v2 file stays
+    /// old format.
+    #[tokio::test]
+    async fn a_stored_v1_address_is_followed_to_the_v2_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve(with_v2: bool) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = if path.ends_with("/registry.json") {
+                        Some(r#"{"schema_version":1,"plugins":[],"mcp_servers":[]}"#.to_string())
+                    } else if with_v2 && path.ends_with("/registry-v2.json") {
+                        Some(
+                            r#"{"schema_version":2,"plugins":[{"id":"story","name":"Story","description":"d","author":"a","version":"1.0.0","url":"https://e/s.wasm","sha256":"00"}],"mcp_servers":[]}"#
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    let resp = match body {
+                        Some(b) => format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}",
+                            b.len()
+                        ),
+                        None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            addr
+        }
+        let client = reqwest::Client::new();
+
+        let addr = serve(true).await;
+        let stored = format!("http://{addr}/acme/plugins/main/registry.json");
+        let fetched = fetch_index_following_v2(&client, &stored).await;
+        assert!(old_format_reason(&stored, &fetched).is_none());
+        let (plugins, _) = fetched.unwrap().into_v2_listings();
+        assert_eq!(plugins[0].id, "story");
+
+        let addr = serve(false).await;
+        let stored = format!("http://{addr}/acme/plugins/main/registry.json");
+        let fetched = fetch_index_following_v2(&client, &stored).await;
+        assert!(old_format_reason(&stored, &fetched).is_some());
     }
 }

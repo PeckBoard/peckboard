@@ -2567,7 +2567,7 @@ impl PluginManager {
         let client = crate::http_client::client();
         let mut found: Option<registry::RegistryEntry> = None;
         for url in &repos {
-            if let Ok(index) = registry::fetch_index(&client, url).await
+            if let Ok(index) = registry::fetch_index_following_v2(&client, url).await
                 && let Some(entry) = index.into_v2_listings().0.into_iter().find(|e| e.id == id)
             {
                 found = Some(entry);
