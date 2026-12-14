@@ -80,6 +80,7 @@ macro_rules! for_each_import {
             (BrowserRunDom, browser_run_dom, "browser-runs", "browser-run-dom", Some($crate::Capability::BrowserRuns)),
             (BrowserRunFrame, browser_run_frame, "browser-runs", "browser-run-frame", Some($crate::Capability::BrowserRuns)),
             (CallerScope, caller_scope, "scope", "caller-scope", None),
+            (GrantedNetwork, granted_network, "scope", "granted-network", None),
             (Log, log, "log", "log", None),
         }
     };
@@ -369,8 +370,9 @@ mod tests {
             .map(|i| (i.interface().to_string(), i.function().to_string()))
             .collect();
         assert_eq!(in_wit, table);
-        // 56 kept host functions, the three path functions and `log`.
-        assert_eq!(Import::ALL.len(), 60);
+        // 56 kept host functions, the three path functions, `log` and
+        // `granted-network`.
+        assert_eq!(Import::ALL.len(), 61);
     }
 
     #[test]

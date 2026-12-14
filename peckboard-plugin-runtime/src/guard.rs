@@ -37,6 +37,8 @@ pub const REQUIRED_AUDIT_WAIT: Duration = Duration::from_secs(2);
 /// grant.
 pub const HOOK_DELIVERY_IMPORT: &str = "hook-delivery";
 
+mod own_grant;
+
 /// Per-load denial collapsing and rate limiting.
 #[derive(Debug)]
 struct DenialLimiter {
@@ -423,6 +425,18 @@ impl Guard {
                     "capability '{cap}' is marked hooks_only in the manifest: it only delivers hook payloads, its host functions cannot be called"
                 ),
             );
+        }
+        // The plugin's own network grant: no capability, nothing to audit
+        // (read-only, reveals only the caller's grant); answered here, not
+        // by the host.
+        if import == Import::GrantedNetwork {
+            return Ok(own_grant::granted_network(
+                &self.plugin_id,
+                &self.manifest,
+                &self.grant,
+                self.api.as_ref(),
+            )
+            .await);
         }
 
         let mut allowed_detail: Option<String> = None;

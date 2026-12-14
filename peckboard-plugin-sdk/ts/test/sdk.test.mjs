@@ -39,6 +39,7 @@ import {
   getSetting,
   hostCall,
   hostCallRaw,
+  networkGrant,
   log,
   setHostFunctionsForTesting,
 } from "../src/index.js";
@@ -58,6 +59,18 @@ test("hostCall serializes input, parses the reply and accepts the peckboard_ pre
   assert.deepEqual(seen, [{ key: "k" }, { key: "j" }]);
   assert.equal(getSetting("a"), "x");
   assert.deepEqual(callerScope(), { folder: "/f" });
+});
+
+test("networkGrant calls granted_network with an empty input", () => {
+  const seen = [];
+  setHostFunctionsForTesting({
+    granted_network: (input) => {
+      seen.push(input);
+      return '{"hosts":[],"origins":["http://10.0.0.5:80"],"exec_network":true}';
+    },
+  });
+  assert.deepEqual(networkGrant().origins, ["http://10.0.0.5:80"]);
+  assert.deepEqual(seen, ["{}"]);
 });
 
 test("errors become HostError: thrown payloads, error replies, missing functions", () => {
@@ -629,7 +642,31 @@ export function unused() { return hostCall("create_card", {}); }
     // SDK helpers the plugin does not use are tree-shaken with their names.
     assert.ok(!literals.has("http_request"));
     assert.ok(!literals.has("caller_scope"));
+    assert.ok(!literals.has("granted_network"));
     assert.ok(!literals.has("log"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("analyzeBundle: networkGrant names granted_network only when the plugin uses it", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "peck-imports-"));
+  try {
+    const entry = path.join(dir, "index.ts");
+    writeFileSync(
+      entry,
+      `import { networkGrant } from ${JSON.stringify(SDK_INDEX)};
+export function handle(h: string, p: string) {
+  return networkGrant().origins.join(",");
+}
+`,
+    );
+    const { literals } = await analyzeBundle(entry, []);
+    const table = [...TABLE, { legacy: "granted_network", status: "allowed" }];
+    assert.deepEqual(
+      referencedFunctions(literals, table).map((e) => e.legacy),
+      ["granted_network"],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -123,6 +123,15 @@ export function httpRequest(input) {
 export function callerScope() {
   return hostCall("caller_scope", {});
 }
+/** This plugin's own effective network grant: `{http, hosts, origins,
+ * loopback, lan, exec_network, network_programs, all_programs_network}`.
+ * `origins` are the granted origin settings' current values and the
+ * entries of the granted origin list settings, as `scheme://host:port`.
+ * Needs no capability. Use it to bind a program with network access (for
+ * example `curl`) to the granted targets. */
+export function networkGrant() {
+  return hostCall("granted_network", {});
+}
 
 /** Hook verdicts (`{"verdict": "allow" | "cancel" | "skip", …}`). */
 export const Verdict = Object.freeze({

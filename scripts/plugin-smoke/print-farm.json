@@ -656,6 +656,25 @@
       }
     },
     {
+      "name": "A14 DENIED (curl follows the grant): the printer's address is still in the setting but not in the grant, so the curl upload is refused before curl runs",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/print-farm/print",
+        "body": {
+          "printer_id": "${PRINTER_ID}",
+          "file_id": "${GCODE_ID}"
+        }
+      },
+      "expect": {
+        "body": {
+          "error": {
+            "$regex": "http://127.0.0.1:${PF_PRINTER_PORT} is listed in Printer addresses but not in Print Farm's grant.*curl was not run"
+          }
+        }
+      }
+    },
+    {
       "name": "the bridge origin is still allowed",
       "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {

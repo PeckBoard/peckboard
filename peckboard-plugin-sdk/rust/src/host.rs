@@ -75,6 +75,7 @@ macro_rules! for_each_host_fn {
             (browser_run_dom, browser_runs, "browser-runs", "browser-run-dom"),
             (browser_run_frame, browser_runs, "browser-runs", "browser-run-frame"),
             (caller_scope, scope, "scope", "caller-scope"),
+            (granted_network, scope, "scope", "granted-network"),
             (log, log, "log", "log"),
         }
     };
@@ -144,6 +145,14 @@ pub fn scope() -> Result<Value, String> {
     caller_scope(&serde_json::json!({}))
 }
 
+/// This plugin's own effective network grant (`granted_network` reply):
+/// `{hosts, origins, loopback, lan, exec_network, network_programs,
+/// all_programs_network}`. Needs no capability. Use it to bind a program
+/// with network access (for example `curl`) to the granted origins.
+pub fn network_grant() -> Result<Value, String> {
+    granted_network(&serde_json::json!({}))
+}
+
 /// Host calls on native targets, for plugin unit tests: a per-thread
 /// handler receives `(name, input)` (name as in [`HOST_FUNCTIONS`]) and
 /// returns the raw reply.
@@ -211,6 +220,20 @@ mod tests {
         );
         mock::clear();
         assert!(raw::log("{}").unwrap_err().contains("without a handler"));
+    }
+
+    #[test]
+    fn network_grant_calls_granted_network() {
+        mock::set(|name, input| match name {
+            "granted_network" => {
+                assert_eq!(input, "{}");
+                Ok(r#"{"hosts":[],"origins":["http://10.0.0.5:80"]}"#.into())
+            }
+            other => Err(format!("unexpected {other}")),
+        });
+        let g = network_grant().unwrap();
+        assert_eq!(g["origins"][0], "http://10.0.0.5:80");
+        mock::clear();
     }
 
     #[test]

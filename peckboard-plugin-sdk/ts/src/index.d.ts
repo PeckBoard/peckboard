@@ -50,6 +50,28 @@ export declare function httpRequest(input: HttpRequestInput): any;
 /** Who the current call acts for. */
 export declare function callerScope(): any;
 
+/** This plugin's own effective network grant (`networkGrant()`). */
+export interface NetworkGrant {
+  /** Capability `http` is granted. */
+  http: boolean;
+  /** Granted host patterns (`api.example.com`, `*.example.org:8443`). */
+  hosts: string[];
+  /** Current values of the granted origin settings and entries of the
+   * granted origin list settings, as `scheme://host:port`. */
+  origins: string[];
+  loopback: boolean;
+  lan: boolean;
+  /** Capability `exec-network` is granted. */
+  exec_network: boolean;
+  /** Granted `exec` programs that may open network connections. */
+  network_programs: string[];
+  /** Every program may (the manifest names no `exec.network_programs`). */
+  all_programs_network: boolean;
+}
+
+/** This plugin's own effective network grant. Needs no capability. */
+export declare function networkGrant(): NetworkGrant;
+
 /** A hook verdict as Peckboard reads it. */
 export type VerdictValue =
   | { verdict: "allow"; payload?: unknown }

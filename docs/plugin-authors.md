@@ -120,6 +120,7 @@ Exports of `peckboard-plugin-sdk`:
 | `getSetting(key)`                                              | One of the plugin's settings; `null` when unset.                                                                                                      |
 | `httpRequest(input)`                                           | Brokered HTTP (see [HTTP](#http)).                                                                                                                    |
 | `callerScope()`                                                | Who the current call acts for.                                                                                                                        |
+| `networkGrant()`                                               | The plugin's own effective network grant (see [Your Own Network Grant](#your-own-network-grant)).                                                     |
 | `Verdict.allow(payload?)`, `.cancel(reason, data?)`, `.skip()` | Hook answers (see [Hooks](#hooks)).                                                                                                                   |
 | `setHostFunctionsForTesting(table)`                            | Installs fake host functions for unit tests outside a component. Keys with or without `peckboard_`; each takes and returns a string, throws on error. |
 
@@ -220,7 +221,7 @@ peck-plugin pack target/wasm32-wasip2/release/<crate_name>.wasm manifest.json -o
 <summary>The Rust SDK in detail</summary>
 
 - **`Plugin`** has `setup() -> Result<(), String>` (default: does nothing), `handle(hook, payload) -> Result<String, String>` and `shutdown()` (default: does nothing). **`export_plugin!(Type)`** exports them. Use it once per `cdylib` crate; the crate must depend on the SDK under its own name, `peckboard-plugin-sdk`.
-- **`host::<name>(&input)`** exists for every contract import, named after the function in snake case (`host::store_put`, `host::http_request`, `host::list_cards`, …). It serializes `input`, calls the import and returns the reply as a `serde_json::Value`. A denial, a failed operation or a reply with an `error` field becomes `Err(String)`. **`host::raw::<name>(&str)`** does the same on strings. Helpers: `host::log_at(level, message)` (never fails), `host::scope()` (the caller scope), `host::parse_reply`.
+- **`host::<name>(&input)`** exists for every contract import, named after the function in snake case (`host::store_put`, `host::http_request`, `host::list_cards`, …). It serializes `input`, calls the import and returns the reply as a `serde_json::Value`. A denial, a failed operation or a reply with an `error` field becomes `Err(String)`. **`host::raw::<name>(&str)`** does the same on strings. Helpers: `host::log_at(level, message)` (never fails), `host::scope()` (the caller scope), `host::network_grant()` (the plugin's own network grant, see [Your Own Network Grant](#your-own-network-grant)), `host::parse_reply`.
 - **Only the functions you call become imports** of the component, so `peck-plugin check` compares exactly those with the manifest.
 - **`Verdict`**: `allow()`, `allow_with(payload)`, `cancel(reason)`, `cancel_with(reason, data)`, `skip()`, and `to_json()` for the string `handle` returns.
 - **Native tests** (`cargo test` on your machine's target) send host calls to a per-thread handler: `host::mock::set(|name, input| …)` receives the snake-case name and the raw input and returns the raw reply; `host::mock::clear()` removes it. Without a handler a host call fails with a message naming `host::mock::set`.
@@ -388,7 +389,7 @@ A capability unlocks one WIT interface, or part of one, and nothing else. The op
 | `browser-runs`         | `browser-runs#browser-runs`, `browser-run`, `browser-run-dom`, `browser-run-frame`                                                                    |                      |                             |
 | `user-authority`       | serving authed routes, acting as the logged-in user while doing so (no import of its own)                                                             |                      |                             |
 
-Two imports need no capability: `scope#caller-scope` (who the call acts for) and `log#log` (input `{level, message}`). `scope` and `log` are interfaces, not capabilities.
+Three imports need no capability: `scope#caller-scope` (who the call acts for), `scope#granted-network` (the plugin's own network grant, see [Your Own Network Grant](#your-own-network-grant)) and `log#log` (input `{level, message}`). `scope` and `log` are interfaces, not capabilities.
 
 ### Capabilities Used Only for Hooks
 
@@ -491,6 +492,45 @@ A program runs in the plugin exec profile:
 - **Lifetime**: the program's whole process group is killed when it exits, times out, or the plugin call ends.
 
 Enforcement depends on the platform: it uses Landlock and a seccomp filter on Linux, the reply's `not_enforced` lists the parts this system cannot enforce, and where no sandbox exists programs are refused unless the operator allows the plugin to run unsandboxed. The operator's view is on the [Plugins]({{ "/plugins.html" | relative_url }}) page.
+
+### Your Own Network Grant
+
+`scope#granted-network` (TypeScript `networkGrant()`, Rust `host::network_grant()`; legacy name `granted_network`) returns what the operator granted this plugin for the network, read-only and without a capability. It reveals nothing beyond the caller's own grant. The input is ignored; the reply:
+
+```json
+{
+  "http": true,
+  "hosts": ["127.0.0.1:7781"],
+  "origins": ["http://127.0.0.1:7781", "http://192.168.1.50:7125"],
+  "loopback": true,
+  "lan": true,
+  "exec_network": true,
+  "network_programs": ["curl"],
+  "all_programs_network": false
+}
+```
+
+- `http`: capability `http` is granted.
+- `hosts`: the granted host patterns (the request's `network.hosts` minus what the operator unticked).
+- `origins`: the current value of each **granted** `origin_settings` setting and every entry of each **granted** `origin_list_settings` setting, as `scheme://host:port`, in grant order, without duplicates; entries that are not http(s) origins are left out, as `http-request` ignores them. A setting the operator left out of the grant contributes nothing, whatever it holds.
+- `loopback`, `lan`: the granted address classes.
+- `exec_network`: capability `exec-network` is granted. `network_programs`: the granted `exec` programs that may open connections. `all_programs_network`: every program may (the manifest names no `exec.network_programs`).
+- A plugin without a grant gets empty lists and `false` everywhere.
+
+The guard answers it itself (the host never sees the call) and does not audit it. The TypeScript build imports it only when the code uses `networkGrant()` or names `granted_network`, like every other function. Use it when a program with network access, which the guard does not see, must reach only what `http-request` may reach: check the program's target against `origins` and `hosts` (and the address classes) before running it, and refuse otherwise. Print Farm does this before every `curl` run, so a printer address the operator left out of the grant is refused even while the setting still lists it:
+
+```ts
+import { networkGrant } from "peckboard-plugin-sdk";
+
+const g = networkGrant();
+const u = new URL(url);
+// The reply's form: scheme://host:port, default port filled in.
+const origin = `${u.protocol}//${u.hostname}:${u.port || (u.protocol === "https:" ? 443 : 80)}`;
+if (!g.origins.includes(origin))
+  throw new Error(`${origin} is not in this plugin's grant (program not run)`);
+```
+
+The example checks `origins` only; a plugin whose manifest names `network.hosts` matches those patterns too (Print Farm's `src/origins.ts` has a matcher). A PeckBoard older than this function refuses a component that imports it at install (unknown contract function), so the plugin never runs without it; if the call fails anyway, refuse to run the program.
 
 ## Instances, Deadlines and Memory
 

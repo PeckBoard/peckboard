@@ -93,7 +93,7 @@ fn call_import(iface: &str, func: &str, input: &str) -> Result<String, String> {
         projects::list_projects, projects::list_folders,
         models::list_models,
         browser_runs::browser_runs, browser_runs::browser_run, browser_runs::browser_run_dom,
-        browser_runs::browser_run_frame,
+        scope::caller_scope, scope::granted_network,
         scope::caller_scope,
         log::log,
     )
