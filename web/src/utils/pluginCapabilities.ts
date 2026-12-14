@@ -1006,7 +1006,8 @@ export class ComponentChangedError extends Error {
  * Record the operator's decision: `grant` with the (possibly narrowed)
  * grant, or `deny`, for the component the operator `reviewed` (its SHA-256
  * and version bind the decision to those bytes). The plugin starts or stops
- * at once. Throws [`ComponentChangedError`] when the component changed.
+ * at once. Throws [`ComponentChangedError`] when the component changed, and
+ * the server's error for any other refusal (the caller keeps its screen open).
  */
 export async function recordGrant(
   pluginId: string,
@@ -1028,6 +1029,7 @@ export async function recordGrant(
     const err = await failure(res)
     throw new ComponentChangedError(err.message)
   }
+  if (!res.ok) throw await failure(res)
 }
 
 /** One page of a plugin's audit log, newest first. */

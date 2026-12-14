@@ -888,7 +888,10 @@ test('an update keeps what the operator left out unticked and marks only new ite
   for (const key of ['cap:sessions-read', 'host:*.cdn.example.com', 'program:rg', 'lan']) {
     await expect(diff.locator(`[data-diff="${key}"]`)).toHaveCount(0)
   }
-  await expect(diff.locator('li')).toHaveCount(1)
+  // Only `curl` is new. (The previous grant's `exec-network` for every
+  // program is broad, so it is listed apart under `consent-rebroad`.)
+  await expect(diff.locator('li[data-diff]')).toHaveCount(1)
+  await expect(diff.getByTestId('consent-rebroad')).toBeVisible()
   const caps = dialog.getByTestId('consent-capabilities')
   await expect(dialog.locator('[data-capability="sessions-read"] .consent-new')).toHaveCount(0)
   await expect(caps.locator('[data-param="program:curl"] .consent-new')).toBeVisible()
