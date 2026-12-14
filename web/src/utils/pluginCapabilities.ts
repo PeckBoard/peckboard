@@ -67,6 +67,12 @@ export interface Declarations {
    * plugin cannot call any function of them. Absent in old payloads.
    */
   hooks_only?: string[]
+  /**
+   * Requested path prefixes that contain (or lie inside) Peckboard's data
+   * directory: the grant is clipped, nothing inside the data directory is
+   * ever reachable. Absent in old payloads.
+   */
+  paths_clipped?: string[]
 }
 
 /** What this system enforces for a plugin's programs. */

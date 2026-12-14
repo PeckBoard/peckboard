@@ -664,3 +664,42 @@ test('named network programs are not broad, and a path at or above home is', asy
     details.locator('[data-testid="plugin-details-capabilities"] [data-capability="exec-network"]'),
   ).toContainText('Programs that may connect: curl')
 })
+
+test('a requested path that contains the data directory says it is clipped', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const req: Json = {
+    ...broadRequest(),
+    capabilities: ['store', 'paths'],
+    paths: [
+      { prefix: '~/work', mode: 'read-write' },
+      { prefix: '~/notes', mode: 'read' },
+    ],
+  }
+  await mockCatalog(page, () => [
+    plugin({
+      request: req,
+      permissions: (req.capabilities as string[]).slice(),
+      status: 'pending',
+      grant: null,
+      granted: [],
+      // The server lists the requested prefixes that contain (or lie in)
+      // its data directory.
+      declarations: { ...richDeclarations(), paths_clipped: ['~/work'] },
+    }),
+  ])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const caps = dialog.getByTestId('consent-capabilities')
+  const clipped = caps.locator('[data-param="path:~/work"]')
+  await expect(clipped.getByTestId('consent-path-clipped-~/work')).toContainText(
+    "Contains Peckboard's data directory: that part is never reachable",
+  )
+  await expect(
+    caps.locator('[data-param="path:~/notes"] [data-testid^="consent-path-clipped-"]'),
+  ).toHaveCount(0)
+  await page.screenshot({ path: 'e2e/test-results/plugin-consent-path-clipped.png' })
+})

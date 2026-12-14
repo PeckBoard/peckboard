@@ -188,3 +188,83 @@ pub(crate) fn write_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> 
     })
     .to_string()
 }
+
+// ── Peckboard's data directory is never reachable ─────────────────────
+//
+// A caller's folder, a granted path prefix or a program write root may
+// contain the data directory (the database, the plugin grants and the
+// compiled-code cache live there). The runtime's guard refuses granted
+// paths inside it; these checks are the host side of the same rule, for
+// the granted paths and for the files scope (the caller's folder), whose
+// paths the guard never sees resolved.
+
+/// Refuse `path` (resolved symlink-safely) when it is inside `data_dir`.
+pub(in crate::plugin) fn refuse_data_dir(data_dir: &Path, path: &Path) -> Result<(), String> {
+    let protected = peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
+    match peckboard_plugin_runtime::paths::resolve(path) {
+        Ok(resolved) => peckboard_plugin_runtime::paths::refuse_protected(&resolved, &protected),
+        // Unresolvable paths are refused by the operation itself.
+        Err(_) => Ok(()),
+    }
+}
+
+/// The `path` of a host-call input, if any.
+fn input_path(input: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()?
+        .get("path")?
+        .as_str()
+        .map(String::from)
+}
+
+/// Refuse a granted-path operation (`read-path`, `write-path`,
+/// `list-path`) whose path is inside the data directory.
+pub(in crate::plugin) fn granted_path_allowed(data_dir: &Path, input: &str) -> Result<(), String> {
+    match input_path(input) {
+        Some(p) => refuse_data_dir(data_dir, Path::new(&p)),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a files-scope operation (`read-file`, `read-file-base64`,
+/// `write-file`) whose path in the caller's folder is inside the data
+/// directory.
+pub(in crate::plugin) fn folder_path_allowed(
+    db: &Db,
+    inv: &InvocationContext,
+    input: &str,
+    data_dir: &Path,
+) -> Result<(), String> {
+    let Some(rel) = input_path(input) else {
+        return Ok(());
+    };
+    let root = caller_folder_root(db, inv)?;
+    refuse_data_dir(data_dir, &root.join(rel))
+}
+
+/// `list-project-files` without the entries inside the data directory
+/// (when the caller's folder contains it).
+pub(in crate::plugin) fn list_without_data_dir(
+    db: &Db,
+    inv: &InvocationContext,
+    out: String,
+    data_dir: &Path,
+) -> String {
+    let Ok(root) = caller_folder_root(db, inv) else {
+        return out;
+    };
+    let protected = peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
+    if !protected.iter().any(|d| d.starts_with(&root)) {
+        return out;
+    }
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return out;
+    };
+    if let Some(files) = v.get_mut("files").and_then(|f| f.as_array_mut()) {
+        files.retain(|f| {
+            let rel = f.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+            !protected.iter().any(|d| root.join(rel).starts_with(d))
+        });
+    }
+    v.to_string()
+}

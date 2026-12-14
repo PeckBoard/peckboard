@@ -268,13 +268,21 @@ impl ServerHost {
         Box::pin(async move { Ok(super::plugin_exec::run(call, input, cancel).await) })
     }
 
-    /// A granted-path operation, on a blocking thread.
+    /// A granted-path operation, on a blocking thread. A path inside
+    /// Peckboard's data directory is refused here too (the guard already
+    /// refused it).
     fn path_op<'a>(&'a self, input: String, f: fn(&[PathGrant], &str) -> String) -> HostFuture<'a> {
         let paths = self.paths.clone();
+        let data_dir = self.data_dir.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || f(&paths, &input))
-                .await
-                .map_err(|e| format!("host operation failed: {e}"))
+            tokio::task::spawn_blocking(move || {
+                match super::files::granted_path_allowed(&data_dir, &input) {
+                    Ok(()) => f(&paths, &input),
+                    Err(e) => super::error_json(e),
+                }
+            })
+            .await
+            .map_err(|e| format!("host operation failed: {e}"))
         })
     }
 
@@ -370,6 +378,20 @@ struct Op {
     caller: Caller,
 }
 
+/// Run a files-scope operation unless its path in the caller's folder is
+/// inside Peckboard's data directory.
+fn outside_data_dir(
+    op: &Op,
+    inv: &InvocationContext,
+    input: &str,
+    f: fn(&Db, &str, &InvocationContext) -> String,
+) -> String {
+    match super::files::folder_path_allowed(&op.db, inv, input, &op.data_dir) {
+        Ok(()) => f(&op.db, input, inv),
+        Err(e) => super::error_json(e),
+    }
+}
+
 fn ok<'a>(s: String) -> HostFuture<'a> {
     Box::pin(async move { Ok(s) })
 }
@@ -445,22 +467,23 @@ impl HostApi for ServerHost {
     // ── files ──
     fn list_project_files<'a>(&'a self, cx: &'a HostCx, _input: String) -> HostFuture<'a> {
         self.scoped(cx, "list-project-files", move |op, inv| {
-            list_project_files_impl(&op.db, inv)
+            let out = list_project_files_impl(&op.db, inv);
+            super::files::list_without_data_dir(&op.db, inv, out, &op.data_dir)
         })
     }
     fn read_file<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.scoped(cx, "read-file", move |op, inv| {
-            read_file_impl(&op.db, &input, inv)
+            outside_data_dir(op, inv, &input, read_file_impl)
         })
     }
     fn read_file_base64<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.scoped(cx, "read-file-base64", move |op, inv| {
-            read_file_base64_impl(&op.db, &input, inv)
+            outside_data_dir(op, inv, &input, read_file_base64_impl)
         })
     }
     fn write_file<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.scoped(cx, "write-file", move |op, inv| {
-            write_file_impl(&op.db, &input, inv)
+            outside_data_dir(op, inv, &input, write_file_impl)
         })
     }
 

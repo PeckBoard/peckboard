@@ -162,6 +162,7 @@ export function PluginConsentDialog({
   const decl = plugin.declarations
   const enforcement = plugin.enforcement
   const hooksOnly = decl?.hooks_only ?? []
+  const clipped = decl?.paths_clipped ?? []
 
   const has = (cap: string) => draft.capabilities.includes(cap)
   const parentMissing = (cap: string) => {
@@ -390,6 +391,15 @@ export function PluginConsentDialog({
                     <span className="consent-mode-text">{PATH_MODE_TEXT[p.mode]}</span>
                   )}
                   {isBroadPath(p.prefix) && <BroadWarning kind="path" />}
+                  {clipped.includes(p.prefix) && (
+                    <span
+                      className="consent-clipped"
+                      data-testid={`consent-path-clipped-${p.prefix}`}
+                    >
+                      Contains Peckboard&apos;s data directory: that part is never reachable,
+                      whatever is granted here.
+                    </span>
+                  )}
                 </li>
               )
             })}

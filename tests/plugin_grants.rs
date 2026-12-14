@@ -875,12 +875,14 @@ async fn a_denied_call_is_audited_and_paged_by_the_audit_api() {
         .unwrap()
         .unwrap();
 
-    for n in 0..3 {
+    // Three different imports: identical denials are collapsed into one
+    // record with a count (A13), distinct ones are each recorded.
+    for func in ["store-put", "store-get", "store-delete"] {
         let r = call_import(
             &state.plugins,
             "store",
-            "store-put",
-            json!({ "collection": "c", "key": format!("k{n}"), "value": {} }),
+            func,
+            json!({ "collection": "c", "key": "k", "value": {} }),
         )
         .await;
         assert!(r.is_err(), "store is not granted: {r:?}");
@@ -892,7 +894,7 @@ async fn a_denied_call_is_audited_and_paged_by_the_audit_api() {
     let entries = page["entries"].as_array().unwrap();
     let denials: Vec<&Value> = entries
         .iter()
-        .filter(|e| e["outcome"] == "denied" && e["import"] == "store#store-put")
+        .filter(|e| e["outcome"] == "denied" && e["capability"] == "store")
         .collect();
     assert_eq!(denials.len(), 3, "{page}");
     assert_eq!(denials[0]["capability"], "store");

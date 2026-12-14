@@ -241,13 +241,19 @@ pub struct Declarations {
     /// Capabilities requested only to receive hook payloads (manifest
     /// `hooks_only`): the plugin cannot call any of their functions.
     pub hooks_only: Vec<Capability>,
+    /// Requested path prefixes that contain (or lie inside) Peckboard's
+    /// data directory. Such a grant is clipped: nothing inside the data
+    /// directory is ever reachable (consent says so).
+    pub paths_clipped: Vec<String>,
 }
 
 impl Declarations {
-    fn of(m: &Manifest) -> Declarations {
+    fn of(m: &Manifest, data_dir: &Path) -> Declarations {
         let route = |r: &peckboard_plugin_runtime::manifest::manifest::RouteDecl| {
             format!("{} {}", r.method, r.path)
         };
+        let protected =
+            peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
         Declarations {
             mcp_tools: m.mcp_tools.iter().map(|t| t.name.clone()).collect(),
             public_routes: m.routes.public.iter().map(route).collect(),
@@ -264,6 +270,14 @@ impl Declarations {
             memory_mib: m.memory_mib,
             deadline_secs: m.deadline_secs,
             hooks_only: m.hooks_only.iter().copied().collect(),
+            paths_clipped: m
+                .paths
+                .iter()
+                .filter(|p| {
+                    peckboard_plugin_runtime::paths::overlaps_protected(&p.prefix, &protected)
+                })
+                .map(|p| p.prefix.clone())
+                .collect(),
         }
     }
 }
@@ -381,7 +395,7 @@ impl Entry {
         self.grant.as_ref().is_some_and(|g| g.has(cap))
     }
 
-    fn info(&self) -> WasmPluginInfo {
+    fn info(&self, data_dir: &Path) -> WasmPluginInfo {
         let s = &self.stats;
         let calls = s.calls.load(Ordering::Relaxed);
         let last_ms = s.last_call_unix_ms.load(Ordering::Relaxed);
@@ -405,7 +419,7 @@ impl Entry {
             request: Some(Grant::full(&self.manifest)),
             grant: self.grant.clone(),
             previous_grant: self.previous_grant.clone(),
-            declarations: Declarations::of(&self.manifest),
+            declarations: Declarations::of(&self.manifest, data_dir),
             enforcement: exec_enforcement(&self.manifest, self.grant.as_ref()),
             embedded: self.embedded,
             settings_schema: settings_schema(&self.manifest),
@@ -589,6 +603,9 @@ impl PluginManager {
         self.host.get_or_init(|| {
             PluginHost::builder()
                 .cache_dir(self.plugins_dir.join("cache"))
+                // No granted path or program working directory reaches the
+                // data directory (database, grants, compiled-code cache).
+                .protected_dir(self.data_dir())
                 .build()
         })
     }
@@ -1444,7 +1461,9 @@ impl PluginManager {
 
     /// Every installed plugin and every legacy file, for `/api/plugins`.
     pub async fn wasm_plugins(&self) -> Vec<WasmPluginInfo> {
-        let mut out: Vec<WasmPluginInfo> = self.snapshot().iter().map(|e| e.info()).collect();
+        let data_dir = self.data_dir();
+        let mut out: Vec<WasmPluginInfo> =
+            self.snapshot().iter().map(|e| e.info(&data_dir)).collect();
         // The component carries no stability: the registry entry it was
         // installed from does (recorded at install).
         if let Some(db) = &self.db {
@@ -1724,20 +1743,13 @@ impl PluginManager {
         if manifest.id != id {
             anyhow::bail!("component declares id '{}', not '{id}'", manifest.id);
         }
-        // The refusal rules: compile and check imports / exports with an
-        // empty grant. Nothing runs; the compiled code is cached for later.
-        let probe = self
-            .host()
-            .load(LoadSpec {
-                bytes: wasm.to_vec(),
-                manifest: None,
-                grant: Grant::default(),
-                api: Arc::new(peckboard_plugin_runtime::StubHost),
-                audit: Arc::new(LogAudit),
-            })
+        // The refusal rules: compile and check imports / exports. Nothing
+        // runs; the compiled code goes to the disk cache only (an install
+        // check keeps nothing in memory).
+        self.host()
+            .check(wasm.to_vec())
             .await
             .map_err(|e| anyhow::anyhow!("component refused: {e}"))?;
-        probe.unload().await;
 
         let _w = self.write.lock().await;
         let dir = self.components_dir();
@@ -1800,7 +1812,7 @@ impl PluginManager {
                 entry.previous_grant = Some(grant);
             }
         }
-        let info = entry.info();
+        let info = entry.info(&self.data_dir());
         self.put(entry);
         info!("Installed plugin '{id}' ({})", info.status);
         Ok(info)
@@ -1865,7 +1877,7 @@ impl PluginManager {
             if let Some(old) = e.plugin.clone() {
                 old.unload().await;
             }
-            let info = entry.info();
+            let info = entry.info(&self.data_dir());
             self.put(entry);
             return Ok(Some(info));
         };
@@ -1892,7 +1904,7 @@ impl PluginManager {
                 entry.error = Some(err);
             }
         }
-        let info = entry.info();
+        let info = entry.info(&self.data_dir());
         self.put(entry);
         Ok(Some(info))
     }

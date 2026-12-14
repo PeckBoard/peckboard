@@ -1425,6 +1425,14 @@ a.wasm-plugin-repo:hover {
 .consent-unsandboxed .consent-broad {
   margin-top: 4px;
 }
+/* A requested path that contains Peckboard's data directory: clipped. */
+.consent-clipped {
+  display: block;
+  flex-basis: 100%;
+  margin: 2px 0 0 24px;
+  font-size: var(--text-xs);
+  color: var(--text2);
+}
 .consent-hooks-only {
   font-style: italic;
   color: var(--text3);

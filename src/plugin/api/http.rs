@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -20,6 +21,62 @@ use super::error_json;
 // the body is size- and time-capped. The actual request runs on a fresh
 // `std::thread` with its own current-thread runtime so it never nests inside
 // the host's tokio worker.
+
+/// A DNS resolver that answers only the name pinned for one request, with
+/// the addresses checked for it, and fails every other name. Given to the
+/// HTTP client instead of the system resolver, it makes the client unable
+/// to look anything up itself: neither a name spelled differently from
+/// the checked one (a trailing dot) nor a redirect target is ever
+/// resolved.
+pub(crate) struct PinnedResolver {
+    name: String,
+    addrs: Vec<SocketAddr>,
+}
+
+impl PinnedResolver {
+    pub(crate) fn new(name: &str, addrs: Vec<SocketAddr>) -> Self {
+        PinnedResolver {
+            name: name.to_string(),
+            addrs,
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let r: Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> =
+            if name.as_str().eq_ignore_ascii_case(&self.name) {
+                Ok(Box::new(self.addrs.clone().into_iter()))
+            } else {
+                Err(format!(
+                    "'{}' is not the name checked for this request; it is not looked up",
+                    name.as_str()
+                )
+                .into())
+            };
+        Box::pin(std::future::ready(r))
+    }
+}
+
+/// The client of a plugin's `http-request`: no proxy, `redirect`, and a
+/// [`PinnedResolver`] for the target's checked host and addresses.
+fn pinned_client(
+    target: &peckboard_plugin_runtime::network::Target,
+    redirect: reqwest::redirect::Policy,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    crate::http_client::builder()
+        .no_proxy()
+        .redirect(redirect)
+        .timeout(timeout)
+        .user_agent("Peckboard-plugin/0.1")
+        .dns_resolver(Arc::new(PinnedResolver::new(
+            &target.host,
+            target.addrs.clone(),
+        )))
+        .build()
+        .map_err(|e| format!("client: {e}"))
+}
 
 const HTTP_FETCH_MAX_BYTES: usize = 5 * 1024 * 1024; // 5 MiB body cap
 const HTTP_FETCH_TIMEOUT_SECS: u64 = 20;
@@ -113,13 +170,14 @@ fn perform_outbound_http(req: OutboundHttp) -> Result<serde_json::Value, String>
             .map_err(|e| format!("runtime: {e}"))?;
         rt.block_on(async move {
             // No system proxy: the connection is pinned to the checked
-            // address, which a proxy would bypass.
+            // address, which a proxy would bypass. The resolver answers
+            // only the pinned name: no other name is ever looked up.
             let client = crate::http_client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(req.timeout_secs))
                 .user_agent(req.user_agent)
-                .resolve(&req.host, req.pinned)
+                .dns_resolver(Arc::new(PinnedResolver::new(&req.host, vec![req.pinned])))
                 .build()
                 .map_err(|e| format!("client: {e}"))?;
             let mut rb = client.request(req.method, req.url);
@@ -369,15 +427,14 @@ pub(crate) async fn http_request_plugin(
     let exchange = async {
         // No system proxy (`HTTP(S)_PROXY` of the server's environment):
         // the guard checked these addresses, and a proxy would connect
-        // elsewhere.
-        let client = crate::http_client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(timeout_secs))
-            .user_agent("Peckboard-plugin/0.1")
-            .resolve_to_addrs(&target.host, &target.addrs)
-            .build()
-            .map_err(|e| format!("client: {e}"))?;
+        // elsewhere. The client resolves nothing itself: only the name the
+        // guard checked (the canonical host of `target.url`) answers, with
+        // the checked addresses.
+        let client = pinned_client(
+            target,
+            reqwest::redirect::Policy::none(),
+            Duration::from_secs(timeout_secs),
+        )?;
         let mut rb = client.request(method, target.url.as_str());
         for (k, v) in req.headers.iter().flatten() {
             rb = rb.header(k.as_str(), v.as_str());
@@ -435,5 +492,116 @@ pub(crate) async fn http_request_plugin(
             Ok(v) => v.to_string(),
             Err(e) => error_json(e),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peckboard_plugin_runtime::CancelToken;
+    use peckboard_plugin_runtime::manifest::manifest::NetworkRequest;
+    use peckboard_plugin_runtime::network::{NetPolicy, StaticResolver, Target};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// An HTTP server on loopback answering every connection with
+    /// `response`; returns its port.
+    async fn serve(response: String) -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(response.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    /// `pinned.invalid` exists only in the guard's (fixture) resolver: any
+    /// lookup through the system resolver fails.
+    async fn checked(url: &str) -> Target {
+        let resolver =
+            StaticResolver::default().with("pinned.invalid", &["127.0.0.1".parse().unwrap()]);
+        let policy = NetPolicy::new(
+            &NetworkRequest {
+                hosts: vec!["pinned.invalid".into()],
+                loopback: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        policy.check_url(url, &resolver).await.unwrap()
+    }
+
+    fn error_chain(e: &dyn std::error::Error) -> String {
+        let mut out = e.to_string();
+        let mut cur = e.source();
+        while let Some(s) = cur {
+            out.push_str(&format!(": {s}"));
+            cur = s.source();
+        }
+        out
+    }
+
+    /// The request names the host the guard checked and connects to the
+    /// checked address, even when the plugin wrote the host with a trailing
+    /// dot (before, the dotted name missed the pin and went to system DNS).
+    #[tokio::test]
+    async fn a_trailing_dot_url_reaches_only_the_pinned_address() {
+        let port =
+            serve("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npinned".into())
+                .await;
+        let target = checked(&format!("http://pinned.invalid.:{port}/x?q=1")).await;
+        assert_eq!(target.url.host_str(), Some("pinned.invalid"));
+        let out =
+            http_request_plugin(r#"{"url":"-"}"#, Some(&target), None, &CancelToken::new()).await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["status"], 200, "{out}");
+        assert_eq!(v["body"], "pinned", "{out}");
+    }
+
+    /// The client resolves nothing but the pinned name: a URL spelled
+    /// differently and a redirect to another name both fail at the pinned
+    /// resolver, before any DNS lookup.
+    #[tokio::test]
+    async fn other_names_and_redirect_targets_are_never_resolved() {
+        let port = serve(
+            "HTTP/1.1 302 Found\r\nLocation: http://unpinned.invalid:9/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+        .await;
+        let target = checked(&format!("http://pinned.invalid:{port}/")).await;
+        // A client that follows redirects: the hop's name is refused.
+        let client = pinned_client(
+            &target,
+            reqwest::redirect::Policy::limited(3),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let err = client.get(target.url.as_str()).send().await.unwrap_err();
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains("'unpinned.invalid' is not the name checked"),
+            "{chain}"
+        );
+        // A URL whose host differs from the pinned one (a trailing dot).
+        let dotted = format!("http://pinned.invalid.:{port}/");
+        let client = pinned_client(
+            &target,
+            reqwest::redirect::Policy::none(),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let err = client.get(&dotted).send().await.unwrap_err();
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains("'pinned.invalid.' is not the name checked"),
+            "{chain}"
+        );
     }
 }
