@@ -460,7 +460,8 @@ async fn plugin_ws_ticket_only_for_approved_plugins() {
         "{json}"
     );
 
-    // A new version requesting more than that grant: update_pending.
+    // A new version of a grant holding broad items (`exec.any`, …):
+    // update_pending (broad items are never carried over to new bytes).
     let v2 = echo_fixture::echo_with(|m| m.version = "0.1.1".into());
     let info = echo_fixture::install(&state.plugins, &v2).await;
     assert_eq!(info.status, "update_pending");
@@ -799,6 +800,11 @@ async fn an_update_that_adds_a_capability_is_disabled_until_accepted() {
     let previous = e["previous_grant"]["capabilities"].as_array().unwrap();
     assert!(!previous.contains(&json!("user-authority")), "{e}");
     assert!(previous.contains(&json!("store")), "{e}");
+    // H2: the difference view compares with the previous REQUEST.
+    let previous_request = e["previous_request"]["capabilities"].as_array().unwrap();
+    assert!(!previous_request.contains(&json!("user-authority")), "{e}");
+    assert!(previous_request.contains(&json!("store")), "{e}");
+    assert!(e["previous_declarations"].is_object(), "{e}");
     assert!(
         state
             .plugins

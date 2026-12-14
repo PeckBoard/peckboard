@@ -1384,6 +1384,11 @@ impl PluginManager {
         let _w = self.write.lock().await;
         if let Ok(mut g) = self.embedded_off.write() {
             g.retain(|x| x != id);
+                    entry.schedules = self.schedules_for(&plugin);
+                    entry.grant = Some(grant);
+                    entry.plugin = Some(plugin);
+                    entry.error = error;
+                }
             if !active {
                 g.push(id.to_string());
             }
@@ -2880,8 +2885,8 @@ fn carry_over(grant: &Grant, reviewed: Option<&Manifest>, manifest: &Manifest) -
 /// for every program, a network or SSH host pattern covering everything or
 /// a whole top-level domain / public suffix (`*`, `*.com`, `*.co.uk`,
 /// [`super::update_rule::is_broad_host`]), or a path prefix at or above the
-/// home directory. Mirrors `isCarriedBroad` in
-/// `web/src/utils/pluginCapabilities.ts`. (`lan` starts unticked at a first
+/// home directory. Mirrors `broadItemsText` / the `neverCarried` checks of
+/// `consentDefaults` in `web/src/utils/pluginCapabilities.ts`. (`lan` starts unticked at a first
 /// consent but, once granted, carries over.)
 fn grant_is_broad(grant: &Grant, manifest: &Manifest) -> bool {
     let broad = |list: &[String]| list.iter().any(|h| super::update_rule::is_broad_host(h));

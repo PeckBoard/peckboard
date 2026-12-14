@@ -13,6 +13,7 @@ pub mod registry;
 pub mod session_control_auth;
 pub mod settings;
 pub mod ssh;
+pub(crate) mod update_rule;
 
 // Untrusted plugins are WebAssembly components (`peckboard:plugin` world)
 // run by `peckboard-plugin-runtime`, installed under

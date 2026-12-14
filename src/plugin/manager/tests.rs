@@ -228,27 +228,84 @@ async fn boot_and_reinstall_follow_the_stored_grant() {
     // `exec.any`, which need a fresh tick on the update consent (L6).
     let info = mgr.install(ECHO_ID, &changed).await.unwrap();
     assert_eq!(info.status, "update_pending");
+    // The difference view gets the previous REQUEST (recorded at the grant).
+    assert_eq!(
+        info.previous_request,
+        Some(Grant::full(&read_manifest(ECHO).unwrap()))
+    );
+    assert!(info.previous_declarations.is_some());
     assert_eq!(
         db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap().sha256,
         sha256_hex(ECHO)
     );
-    // A narrower grant, then an upgrade: the request exceeds it.
+    // A narrower (non-broad) grant, then an upgrade asking for nothing new:
+    // it carries over, still narrowed (H2: narrowing alone never sends an
+    // update to the operator).
+    let mut narrow = Grant::default();
+    narrow.capabilities.insert(Capability::Store);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(narrow.clone())))
+        .await
+        .unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
+    let info = mgr.install(ECHO_ID, ECHO).await.unwrap();
+    assert_eq!(info.status, "approved");
+    assert_eq!(info.grant, Some(narrow.clone()));
+    assert!(info.previous_request.is_none());
+    let row = db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap();
+    assert_eq!(row.sha256, sha256_hex(ECHO));
+    assert_eq!(
+        serde_json::from_str::<Grant>(&row.grant_json).unwrap(),
+        narrow
+    );
+    // Still approved, still narrowed, after a restart.
+    mgr.shutdown().await;
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.load_all().await.unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
+    mgr.shutdown().await;
+}
+
+/// H2 / M1 through install and boot: an upgrade whose request adds a
+/// parameter is `update_pending` (disabled) and carries the previous
+/// request; one that adds nothing keeps the narrowed grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_that_adds_a_parameter_waits_for_the_operator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::in_memory().unwrap();
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
     let mut narrow = Grant::default();
     narrow.capabilities.insert(Capability::Store);
     mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(narrow)))
         .await
         .unwrap();
-    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
-    let info = mgr.install(ECHO_ID, ECHO).await.unwrap();
+    // Same component id, one more network host in the manifest.
+    let mut m = read_manifest(ECHO).unwrap();
+    m.version = "9.9.9".into();
+    m.network.hosts.push("added.example.com".into());
+    let wider = peckboard_plugin_runtime::manifest::write_manifest(ECHO, &m).unwrap();
+    let info = mgr.install(ECHO_ID, &wider).await.unwrap();
     assert_eq!(info.status, "update_pending");
-    // Disabled: its tool is gone (session-control, loaded by `load_all`,
-    // still listens on `mcp.tool.invoke`).
-    assert!(mgr.mcp_tools().await.iter().all(|t| t.plugin != ECHO_ID));
+    let prev = info.previous_request.expect("previous request");
     assert!(
-        mgr.call_raw(ECHO_ID, MCP_TOOL_INVOKE_HOOK, serde_json::json!({}), None)
-            .await
-            .is_err()
+        !prev
+            .network
+            .hosts
+            .contains(&"added.example.com".to_string())
     );
+    assert!(
+        info.request
+            .unwrap()
+            .network
+            .hosts
+            .contains(&"added.example.com".to_string())
+    );
+    assert!(mgr.mcp_tools().await.iter().all(|t| t.plugin != ECHO_ID));
+    // Still waiting after a restart: the recorded request survives.
+    mgr.shutdown().await;
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.load_all().await.unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::UpdatePending));
     mgr.shutdown().await;
 }
 
@@ -261,44 +318,52 @@ fn boot_status_rules() {
     for op in [false, true] {
         // The exact bytes of the decision: the decision holds.
         assert_eq!(
-            boot_status(GRANT_GRANTED, true, op, Some(&full), &m),
+            boot_status(GRANT_GRANTED, true, op, Some(&full), None, &m),
             PluginStatus::Approved
         );
         assert_eq!(
-            boot_status(GRANT_GRANTED, true, op, Some(&narrow), &m),
+            boot_status(GRANT_GRANTED, true, op, Some(&narrow), None, &m),
             PluginStatus::Approved
         );
         assert_eq!(
-            boot_status(GRANT_DENIED, true, op, None, &m),
+            boot_status(GRANT_DENIED, true, op, None, None, &m),
             PluginStatus::Denied
         );
         assert_eq!(
-            boot_status(GRANT_GRANTED, true, op, None, &m),
+            boot_status(GRANT_GRANTED, true, op, None, None, &m),
             PluginStatus::Pending
         );
         assert_eq!(
-            boot_status(GRANT_DENIED, false, op, None, &m),
+            boot_status(GRANT_DENIED, false, op, None, None, &m),
             PluginStatus::Pending
         );
     }
     // Other bytes from an operator install: the update rules. The fixture's
     // full grant holds broad items (`exec.any`, …): never carried over (L6);
     // the non-broad case is in `broad_grants_do_not_carry_over`.
+    for reviewed in [None, Some(&m)] {
+        assert_eq!(
+            boot_status(GRANT_GRANTED, false, true, Some(&full), reviewed, &m),
+            PluginStatus::UpdatePending
+        );
+    }
+    // A narrowed grant: with the recorded previous request (nothing new)
+    // it carries over; without one, the old capability rule applies.
     assert_eq!(
-        boot_status(GRANT_GRANTED, false, true, Some(&full), &m),
-        PluginStatus::UpdatePending
+        boot_status(GRANT_GRANTED, false, true, Some(&narrow), Some(&m), &m),
+        PluginStatus::Approved
     );
     assert_eq!(
-        boot_status(GRANT_GRANTED, false, true, Some(&narrow), &m),
+        boot_status(GRANT_GRANTED, false, true, Some(&narrow), None, &m),
         PluginStatus::UpdatePending
     );
     // Bytes changed outside an operator install: pending, whatever the grant.
     assert_eq!(
-        boot_status(GRANT_GRANTED, false, false, Some(&full), &m),
+        boot_status(GRANT_GRANTED, false, false, Some(&full), Some(&m), &m),
         PluginStatus::Pending
     );
     assert_eq!(
-        boot_status(GRANT_GRANTED, false, false, Some(&narrow), &m),
+        boot_status(GRANT_GRANTED, false, false, Some(&narrow), Some(&m), &m),
         PluginStatus::Pending
     );
 }
@@ -1111,21 +1176,36 @@ fn broad_grants_do_not_carry_over() {
     let mut narrow = Grant::full(&m);
     narrow.network.hosts = vec!["api.example.com".into()];
     narrow.ssh_hosts = vec!["*.lan".into()];
-    assert!(grant_covers(&narrow, &m));
+    for reviewed in [None, Some(&m)] {
+        assert!(carry_over(&narrow, reviewed, &m).is_some());
+    }
 
     let mut star_host = narrow.clone();
     star_host.network.hosts.push("*".into());
-    assert!(!grant_covers(&star_host, &m));
     let mut star_ssh = narrow.clone();
     star_ssh.ssh_hosts.push("*".into());
-    assert!(!grant_covers(&star_ssh, &m));
+    for reviewed in [None, Some(&m)] {
+        assert!(carry_over(&star_host, reviewed, &m).is_none());
+        assert!(carry_over(&star_ssh, reviewed, &m).is_none());
+    }
+    // L1: a pattern covering a whole top-level domain is as broad as `*`.
+    let mut tld = m.clone();
+    tld.network.hosts.push("*.com".into());
+    let mut tld_grant = narrow.clone();
+    tld_grant.network.hosts.push("*.com".into());
+    assert!(carry_over(&tld_grant, Some(&tld), &tld).is_none());
 
     // Boot follows the same rule.
     for (g, want) in [
         (&narrow, PluginStatus::Approved),
         (&star_host, PluginStatus::UpdatePending),
     ] {
-        assert_eq!(boot_status(GRANT_GRANTED, false, true, Some(g), &m), want);
+        for reviewed in [None, Some(&m)] {
+            assert_eq!(
+                boot_status(GRANT_GRANTED, false, true, Some(g), reviewed, &m),
+                want
+            );
+        }
     }
 
     assert!(is_broad_path("~") && is_broad_path("~/") && is_broad_path("/"));
@@ -1133,6 +1213,111 @@ fn broad_grants_do_not_carry_over() {
     assert!(!is_broad_path("~/work") && !is_broad_path("/srv/data"));
     let full = Grant::full(&read_manifest(ECHO).unwrap());
     assert!(grant_is_broad(&full, &read_manifest(ECHO).unwrap()));
+}
+
+/// H2 / M1: the update rule compares the new request with the previous
+/// REQUEST. A grant the operator narrowed carries over (narrowed as it
+/// was) when the update asks for nothing new; anything new in the request
+/// (a capability, a parameter, a declaration, a limit, or a dropped
+/// per-program network list) makes it `update_pending`.
+#[test]
+fn updates_compare_the_new_request_with_the_previous_request() {
+    let mut prev = read_manifest(ECHO).unwrap();
+    prev.capabilities = [
+        Capability::Store,
+        Capability::Http,
+        Capability::Exec,
+        Capability::ExecNetwork,
+        Capability::SessionsControl,
+    ]
+    .into_iter()
+    .collect();
+    prev.network = Default::default();
+    prev.network.hosts = vec!["a.example.com".into(), "b.example.com".into()];
+    prev.exec.programs = vec!["git".into(), "curl".into()];
+    prev.exec.network_programs = vec!["curl".into()];
+    prev.exec.env.clear();
+    prev.paths.clear();
+    prev.ssh.hosts.clear();
+    prev.secrets.clear();
+    prev.hooks.clear();
+    prev.schedules.clear();
+    prev.mcp_tools.clear();
+    prev.routes = Default::default();
+    prev.ui = Default::default();
+    // The operator unticked sessions-control and b.example.com.
+    let mut narrowed = Grant::full(&prev);
+    narrowed.capabilities.remove(&Capability::SessionsControl);
+    narrowed.network.hosts = vec!["a.example.com".into()];
+
+    // The same request: carried over, still narrowed (H2).
+    let same = prev.clone();
+    let carried = carry_over(&narrowed, Some(&prev), &same).expect("carried over");
+    assert_eq!(carried, narrowed);
+    assert_eq!(
+        boot_status(
+            GRANT_GRANTED,
+            false,
+            true,
+            Some(&narrowed),
+            Some(&prev),
+            &same
+        ),
+        PluginStatus::Approved
+    );
+    // The old rule (no recorded request) sent this to the operator.
+    assert!(carry_over(&narrowed, None, &same).is_none());
+
+    // A request that drops something: carried over, narrowed to it.
+    let mut less = prev.clone();
+    less.network.hosts = vec!["a.example.com".into()];
+    less.exec.programs = vec!["curl".into()];
+    less.exec.network_programs = vec!["curl".into()];
+    let carried = carry_over(&narrowed, Some(&prev), &less).expect("carried over");
+    assert_eq!(carried.exec_programs, vec!["curl".to_string()]);
+    carried.check_within(&less).unwrap();
+
+    // Anything new: update_pending (M1).
+    let mut host = prev.clone();
+    host.network.hosts.push("c.example.com".into());
+    let mut program = prev.clone();
+    program.exec.programs.push("rsync".into());
+    let mut env = prev.clone();
+    env.exec.env.push("TOKEN".into());
+    let mut lan = prev.clone();
+    lan.network.lan = true;
+    let mut cap = prev.clone();
+    cap.capabilities.insert(Capability::Cards);
+    let mut more_calls = prev.clone();
+    more_calls.concurrency = prev.concurrency + 1;
+    let mut popups = prev.clone();
+    popups.ui.popups = true;
+    let mut connect = prev.clone();
+    connect.ui.connect = vec!["https://cdn.example.com".into()];
+    // Dropping the per-program list lets every program connect.
+    let mut every_program = prev.clone();
+    every_program.exec.network_programs.clear();
+    for (what, m) in [
+        ("host", &host),
+        ("program", &program),
+        ("env", &env),
+        ("lan", &lan),
+        ("capability", &cap),
+        ("concurrency", &more_calls),
+        ("popups", &popups),
+        ("ui.connect", &connect),
+        ("network_programs dropped", &every_program),
+    ] {
+        assert!(
+            carry_over(&narrowed, Some(&prev), m).is_none(),
+            "{what} must need consent"
+        );
+        assert_eq!(
+            boot_status(GRANT_GRANTED, false, true, Some(&narrowed), Some(&prev), m),
+            PluginStatus::UpdatePending,
+            "{what}"
+        );
+    }
 }
 
 /// M2: overlapping routes of a later-installed plugin are not served for
