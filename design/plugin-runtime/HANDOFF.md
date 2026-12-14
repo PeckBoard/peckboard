@@ -1724,3 +1724,29 @@ node .wt-plugin-runtime/design/plugin-runtime/experiments/b8-slice-exp.mjs && en
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 7.0G, `.wt-plugin-runtime/target-plugins` 7.6G. `df -h /`: 53 GB free. `.scratch/b8/` (git-ignored) holds the brief, `verify-ts.sh`, the experiment outputs and the downloaded rc.3 tarball check.
+
+## C2 Gap: A10 Grants and B8 Plugin Changes in the Docs (2026-12-14)
+
+Not pushed, no tag. Docs only, no build. Commit `f3715f3c` (`HUSKY=0`, prettier on every file) and this section. Every statement was checked against the branch code: manifest crate (`capability.rs`, `grant.rs`, `imports.rs`, `manifest.rs`), runtime `guard.rs` (hooks-only refusal, list origins, `cwd`, `exec_detail`, `*` denial suffix), server `plugin_exec.rs` (`cwd`, `files`, `not_granted`), `sandbox/plugin_exec.rs` (`real_home`), `server_host.rs` (`setting_list`), `manager.rs` (`Declarations.hooks_only`, `setting_field`), TS SDK `bin/build.mjs`, `bin/host-functions.mjs`, `src/index.js`, tool `main.rs`, web `pluginCapabilities.ts` / `PluginsSection.tsx` / `PluginConsentDialog.tsx`, and the plugin manifests on `component-port`.
+
+### What Changed
+
+- `docs/plugins.md`: consent table row `exec-real-home`; list-origin parameter (`origin_list_settings`); hooks-only suffix (`hooks_only`) replaces "TypeScript plugins can reach every function"; broad items unticked by default (six, with warnings; update keeps previously granted ones); "Running with reduced permissions" + "Asked for but Not Granted"; `*` denial suffix and program `not_granted`; audit detail of program rows; `HOME` / real home, `cwd` and in-memory files in Programs; list address settings are admin-only.
+- `docs/plugin-authors.md`: per-function TS imports (`--list-imports`, `peckPlugin.imports`, build failure message, needs `peck-plugin imports`); new `hostCallRaw` message; manifest `hooks_only` row and `network.origin_list_settings`; setting kind `key_value_list` (URL check on save only for it); capability row `exec-real-home`; new subsection "Capabilities Used Only for Hooks"; network table row `origin_list_settings`; exec input `cwd` / `files`, reply `not_granted`, audit detail, `HOME` rules; tool `wit --functions`, `imports`, `check` imports line.
+- `docs/architecture/plugins.md`: Network grants (list origins, `*` suffix), Programs (exec host op: `HOME`, `cwd`, `files`, audit detail, `not_granted`), settings write rule covers list settings, load refusal + `hooks_only` paragraph, `Grant` field list with `origin_list_settings`, consent defaults, `declarations.hooks_only`, `key_value_list` form kind.
+- Plugin pages: print-farm (printer addresses instead of any host, kept `127.0.0.1:7781`, no `python3`, curl bound to the setting not the grant, `exec-real-home`, credentials via `-K` file; also restored the missing `<details markdown="1">` opener and removed two duplicated paragraphs), app-manager (`exec-real-home` + exact home prefixes, consent leaves `exec.any` and SSH `*` unticked, manual apps without a version, expanded OrcaSlicer wrapper), ssh-fleet (SSH `*` unticked by default, denial text), github-bridge (no loopback), api (`/health` body without `keys` / `seeded`), notifier and pre-hatcher (hooks-only). homekit: no change needed.
+- Corrected while there: app-manager, print-farm and ssh-fleet said the operator can "narrow `*` to host patterns on the consent screen"; the dialog has only tick boxes (no pattern input), so those sentences were removed.
+
+### Not Done
+
+- No `docs/plugins/` page exists for `experts`, `release-testing` or `storyboarding` (C2 never wrote them), so release-testing's deadline 120 s, `find` and `~` read path + `cwd` are not documented anywhere user-facing. Writing three new pages is beyond a gap card; worth a docs card.
+- Pre-existing, untouched: B8 open item 3 (consent does not flag a `~` path prefix as broad) is not documented as a consent rule because it is a core gap, not behaviour to describe.
+
+### Checks
+
+- `git -C .wt-plugin-runtime grep -n -i -e exec-real-home -e origin_list_settings -e hooks_only -- docs`: hits in `docs/plugins.md` (3), `docs/plugin-authors.md` (14), `docs/architecture/plugins.md` (7), plus app-manager and print-farm pages.
+- `npx --prefix .wt-plugin-runtime/web --no-install prettier --check` on the ten files: clean. New heading "Capabilities Used Only for Hooks" in Title Case.
+
+### Disk
+
+No build.
