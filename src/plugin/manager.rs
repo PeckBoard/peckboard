@@ -243,6 +243,13 @@ pub struct WasmPluginInfo {
     /// `update_pending`: the stored grant of the previous version, so the
     /// operator sees the difference to accept.
     pub previous_grant: Option<Grant>,
+    /// `update_pending`: everything the previous version requested (the
+    /// request the stored grant was decided on). What is new in this
+    /// version is `request` minus this, never `request` minus the grant:
+    /// an item the operator left unticked before is not new.
+    pub previous_request: Option<Grant>,
+    /// `update_pending`: the previous version's declarations.
+    pub previous_declarations: Option<Declarations>,
     /// What the manifest declares beyond capabilities (shown at consent).
     pub declarations: Declarations,
     /// For a plugin that requests `exec` / `exec.any`: what this system
@@ -278,6 +285,10 @@ pub struct Declarations {
     pub concurrency: u8,
     pub memory_mib: u32,
     pub deadline_secs: u32,
+    /// Hook subscriptions (the catalog entry's `hooks` too).
+    pub hooks: Vec<String>,
+    /// Environment variable names passed to its programs (`exec.env`).
+    pub exec_env: Vec<String>,
     /// Capabilities requested only to receive hook payloads (manifest
     /// `hooks_only`): the plugin cannot call any of their functions.
     pub hooks_only: Vec<Capability>,
@@ -347,6 +358,8 @@ impl Declarations {
             concurrency: m.concurrency,
             memory_mib: m.memory_mib,
             deadline_secs: m.deadline_secs,
+            hooks: m.hooks.clone(),
+            exec_env: m.exec.env.clone(),
             hooks_only: m.hooks_only.iter().copied().collect(),
             paths_clipped: m
                 .paths
@@ -451,6 +464,9 @@ struct Entry {
     grant: Option<Grant>,
     /// `UpdatePending`: the grant stored for the previous version.
     previous_grant: Option<Grant>,
+    /// `UpdatePending`: the manifest the stored grant was decided on (the
+    /// previous request), when recorded.
+    previous_manifest: Option<Arc<Manifest>>,
     plugin: Option<Arc<Plugin>>,
     error: Option<String>,
     stats: Arc<CallStats>,
@@ -511,6 +527,11 @@ impl Entry {
             request: Some(Grant::full(&self.manifest)),
             grant: self.grant.clone(),
             previous_grant: self.previous_grant.clone(),
+            previous_request: self.previous_manifest.as_deref().map(Grant::full),
+            previous_declarations: self
+                .previous_manifest
+                .as_deref()
+                .map(|m| Declarations::of(m, data_dir)),
             declarations: Declarations::of(&self.manifest, data_dir),
             enforcement: exec_enforcement(&self.manifest, self.grant.as_ref()),
             embedded: self.embedded,
@@ -1242,6 +1263,7 @@ impl PluginManager {
             embedded: true,
             grant: None,
             previous_grant: None,
+            previous_manifest: None,
             plugin: None,
             error: None,
             stats: Arc::default(),
@@ -1279,6 +1301,7 @@ impl PluginManager {
             embedded: false,
             grant: None,
             previous_grant: None,
+            previous_manifest: None,
             plugin: None,
             error: None,
             stats: Arc::default(),
@@ -1293,20 +1316,43 @@ impl PluginManager {
             (Some(db), false) => operator_install_sha(db, id).await.as_deref() == Some(&sha),
             _ => false,
         };
+        // The request the stored grant was decided on (the update rule
+        // compares the new request with it).
+        let reviewed = match &self.db {
+            Some(db) if row.status == GRANT_GRANTED => reviewed_manifest(db, id).await,
+            _ => None,
+        };
         entry.status = boot_status(
             &row.status,
             same_bytes,
             operator_installed,
             stored.as_ref(),
+            reviewed.as_ref(),
             &entry.manifest,
         );
         if entry.status == PluginStatus::UpdatePending {
             entry.previous_grant = stored.clone();
+            entry.previous_manifest = reviewed.clone().map(Arc::new);
         }
         if entry.status == PluginStatus::Approved {
-            let grant = stored.unwrap_or_default();
+            let stored = stored.unwrap_or_default();
+            // Other bytes: the stored grant narrowed to the new request
+            // (what it no longer asks for is dropped; nothing is added).
+            let grant = if same_bytes {
+                stored
+            } else {
+                carry_over(&stored, reviewed.as_ref(), &entry.manifest).unwrap_or(stored)
+            };
             match self.start(id, bytes, grant.clone()).await {
                 Ok((plugin, error)) => {
+                    if let Some(db) = &self.db
+                        && (!same_bytes || reviewed.is_none())
+                    {
+                        // The request this grant now stands for: recorded
+                        // for grants made before the record existed, and
+                        // moved with the grant below.
+                        record_reviewed_manifest(db, id, &entry.manifest).await;
+                    }
                     if !same_bytes
                         && let Some(db) = &self.db
                         && let Ok(json) = serde_json::to_string(&grant)
@@ -1319,11 +1365,6 @@ impl PluginManager {
                             return Err(e.to_string());
                         }
                     }
-                    entry.schedules = self.schedules_for(&plugin);
-                    entry.grant = Some(grant);
-                    entry.plugin = Some(plugin);
-                    entry.error = error;
-                }
                 Err(e) => {
                     entry.status = PluginStatus::Pending;
                     entry.error = Some(e);
@@ -1879,6 +1920,8 @@ impl PluginManager {
                 request: None,
                 grant: None,
                 previous_grant: None,
+                previous_request: None,
+                previous_declarations: None,
                 declarations: Declarations::default(),
                 enforcement: None,
                 embedded: false,
@@ -2148,13 +2191,31 @@ impl PluginManager {
             .filter(|r| r.status == GRANT_GRANTED)
             .and_then(|r| serde_json::from_str(&r.grant_json).ok());
         let manifest = Arc::new(manifest);
-        // An operator install within the old grant carries it over to the
-        // new bytes. The new version is started FIRST, while the previous
-        // one keeps running; only a successful start replaces the file, the
-        // grant row and the running instance. A failed start leaves
-        // everything as it was and is reported.
-        let carried = match previous.as_ref() {
-            Some(grant) if grant_covers(grant, &manifest) => {
+        // The request the stored grant was decided on; for a grant made
+        // before that record existed, the manifest the plugin now runs
+        // under that grant.
+        let reviewed: Option<Manifest> = match previous {
+            Some(_) => match reviewed_manifest(&db, id).await {
+                Some(m) => Some(m),
+                None => self
+                    .find(id)
+                    .filter(|e| e.status == PluginStatus::Approved)
+                    .map(|e| Manifest::clone(&e.manifest)),
+            },
+            None => None,
+        };
+        // An operator install whose request adds nothing to the previous
+        // request carries the old grant over to the new bytes, narrowed to
+        // the new request (the update rule, [`carry_over`]). The new
+        // version is started FIRST, while the previous one keeps running;
+        // only a successful start replaces the file, the grant row and the
+        // running instance. A failed start leaves everything as it was and
+        // is reported.
+        let carried = match previous
+            .as_ref()
+            .and_then(|g| carry_over(g, reviewed.as_ref(), &manifest))
+        {
+            Some(grant) => {
                 let started = self
                     .start(id, wasm.to_vec(), grant.clone())
                     .await
@@ -2164,10 +2225,24 @@ impl PluginManager {
                              the installed version is unchanged"
                         )
                     })?;
-                Some((grant.clone(), started))
+                Some((grant, started))
             }
-            _ => None,
+            None => None,
         };
+        if carried.is_none()
+            && previous.is_some()
+            && let Some(prev) = &reviewed
+        {
+            let adds = super::update_rule::request_additions(prev, &manifest);
+            if !adds.is_empty() {
+                info!(
+                    "Plugin '{id}' {} asks for more than {}: {}",
+                    manifest.version,
+                    prev.version,
+                    adds.join("; ")
+                );
+            }
+        }
 
         let dir = self.components_dir();
         let dest = dir.join(format!("{id}.wasm"));
@@ -2189,6 +2264,8 @@ impl PluginManager {
             if let Some((grant, _)) = &carried {
                 db.set_plugin_grant(id, &sha, GRANT_GRANTED, &serde_json::to_string(grant)?)
                     .await?;
+                // The grant now stands for this request.
+                record_reviewed_manifest(&db, id, &manifest).await;
             }
             self.note_installed(&db, id).await?;
             anyhow::Ok(())
@@ -2215,6 +2292,7 @@ impl PluginManager {
             embedded: false,
             grant: None,
             previous_grant: None,
+            previous_manifest: None,
             plugin: None,
             error: None,
             stats: Arc::default(),
@@ -2231,6 +2309,7 @@ impl PluginManager {
             (None, Some(grant)) => {
                 entry.status = PluginStatus::UpdatePending;
                 entry.previous_grant = Some(grant);
+                entry.previous_manifest = reviewed.map(Arc::new);
             }
             (None, None) => {}
         }
@@ -2324,6 +2403,7 @@ impl PluginManager {
             embedded: false,
             grant: None,
             previous_grant: None,
+            previous_manifest: None,
             plugin: None,
             error: None,
             stats: e.stats.clone(),
@@ -2371,6 +2451,9 @@ impl PluginManager {
             plugin.unload().await;
             return Err(err);
         }
+        // The request this decision was made on: the next update is compared
+        // with it (the update rule), not with this possibly narrowed grant.
+        record_reviewed_manifest(&db, id, &e.manifest).await;
         if let Some(old) = e.plugin.clone() {
             old.unload().await;
         }
@@ -2588,14 +2671,16 @@ impl PluginManager {
 /// The status an installed component loads in, from its stored decision
 /// (the update rules). A grant counts for the exact bytes it was made for.
 /// Other bytes that an operator install put there (`operator_installed`)
-/// keep running when the old grant covers every capability they request,
-/// and are `update_pending` when they request a new one. Bytes changed
-/// outside an operator install load `pending`: the operator decides anew.
+/// keep running when [`carry_over`] carries the old grant over (their
+/// request adds nothing to the request the grant was decided on,
+/// `reviewed`), and are `update_pending` otherwise. Bytes changed outside
+/// an operator install load `pending`: the operator decides anew.
 fn boot_status(
     row_status: &str,
     same_bytes: bool,
     operator_installed: bool,
     stored: Option<&Grant>,
+    reviewed: Option<&Manifest>,
     manifest: &Manifest,
 ) -> PluginStatus {
     match (row_status, same_bytes, stored) {
@@ -2604,7 +2689,7 @@ fn boot_status(
             PluginStatus::Approved
         }
         (s, false, Some(g)) if s == GRANT_GRANTED && operator_installed => {
-            if grant_covers(g, manifest) {
+            if carry_over(g, reviewed, manifest).is_some() {
                 PluginStatus::Approved
             } else {
                 PluginStatus::UpdatePending
@@ -2644,10 +2729,45 @@ async fn forget_operator_install(db: &Db, id: &str) -> anyhow::Result<()> {
     let (db, id) = (db.clone(), id.to_string());
     tokio::task::spawn_blocking(move || {
         db.plugin_store_delete_blocking(INSTALLS_NS, INSTALLS_COLLECTION, &id)?;
+        db.plugin_store_delete_blocking(INSTALLS_NS, REVIEWED_COLLECTION, &id)?;
         db.plugin_store_delete_blocking(INSTALLS_NS, INSTALLED_AT_COLLECTION, &id)
     })
     .await??;
     Ok(())
+}
+
+/// Store collection of the manifest each stored grant was decided on (the
+/// previous request of the update rule, [`carry_over`]): written when the
+/// operator grants, when a grant carries over to new bytes, and at boot for
+/// a grant made before the record existed.
+const REVIEWED_COLLECTION: &str = "reviewed-manifest";
+
+/// Record `m` as the request the stored grant of `id` stands for. A failed
+/// write is logged: the next update then compares with the grant instead
+/// (the rule before this record existed).
+async fn record_reviewed_manifest(db: &Db, id: &str, m: &Manifest) {
+    let (db, key, data) = (db.clone(), id.to_string(), m.to_json());
+    let res = tokio::task::spawn_blocking(move || {
+        db.plugin_store_put_blocking(INSTALLS_NS, REVIEWED_COLLECTION, &key, &data)
+    })
+    .await;
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => warn!("Plugin '{id}': reviewed request not recorded: {e}"),
+        Err(e) => warn!("Plugin '{id}': reviewed request not recorded: {e}"),
+    }
+}
+
+/// The manifest the stored grant of `id` was decided on, if recorded.
+async fn reviewed_manifest(db: &Db, id: &str) -> Option<Manifest> {
+    let (db, id) = (db.clone(), id.to_string());
+    let raw = tokio::task::spawn_blocking(move || {
+        db.plugin_store_get_blocking(INSTALLS_NS, REVIEWED_COLLECTION, &id)
+    })
+    .await
+    .ok()?
+    .ok()??;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Store collection of each installed plugin's first-install time (ms):
@@ -2717,32 +2837,60 @@ async fn experimental_ids(db: &Db) -> Vec<String> {
     .map(|(id, _)| id)
     .collect()
 }
-/// Whether `grant` still fits `manifest` and covers every capability it
-/// requests (an upgrade that keeps running under the old grant).
-/// Whether a stored grant carries over to new bytes without the operator:
-/// it must cover every capability they request and hold no broad item
-/// ([`grant_is_broad`]). A broad grant never carries over silently: the
-/// upgrade is `update_pending` and the update consent asks for a fresh
-/// tick of each broad item.
-fn grant_covers(grant: &Grant, manifest: &Manifest) -> bool {
-    grant.check_within(manifest).is_ok()
-        && manifest.capabilities.iter().all(|c| grant.has(*c))
-        && !grant_is_broad(grant, manifest)
+
+/// The update rule: the grant an operator install of new bytes runs under
+/// without asking, or `None` when the update needs the operator
+/// (`update_pending`).
+///
+/// With the request the stored grant was decided on (`reviewed`): the
+/// update carries over when its request adds nothing to that request
+/// ([`super::update_rule::request_additions`], parameter by parameter,
+/// declarations and limits included). The grant is narrowed to the new
+/// request; what the operator left unticked stays unticked, so narrowing a
+/// grant never by itself sends an update to the operator. Without that
+/// record (a grant from before it existed): the old rule, the grant must
+/// hold every requested capability.
+///
+/// Either way a grant holding a broad item ([`grant_is_broad`]) never
+/// carries over silently: the update consent asks for a fresh tick of
+/// each broad item.
+fn carry_over(grant: &Grant, reviewed: Option<&Manifest>, manifest: &Manifest) -> Option<Grant> {
+    let carried = match reviewed {
+        Some(prev) => {
+            if !super::update_rule::request_additions(prev, manifest).is_empty() {
+                return None;
+            }
+            super::update_rule::narrow_to(grant, manifest)
+        }
+        None => {
+            let covers = grant.check_within(manifest).is_ok()
+                && manifest.capabilities.iter().all(|c| grant.has(*c));
+            if !covers {
+                return None;
+            }
+            grant.clone()
+        }
+    };
+    (carried.check_within(manifest).is_ok() && !grant_is_broad(&carried, manifest))
+        .then_some(carried)
 }
 
-/// Whether `grant` holds an item consent treats as broad (it starts
-/// unticked there): full access without a sandbox, `exec.any`,
-/// `exec-home-read`, `exec-network` for every program, network host `*`,
-/// SSH host `*`, or a path prefix at or above the home directory. Mirrors
-/// `isBroadCapability` / `isBroadPath` in `web/src/utils/pluginCapabilities.ts`.
+/// Whether `grant` holds an item that never carries over to new bytes: full
+/// access without a sandbox, `exec.any`, `exec-home-read`, `exec-network`
+/// for every program, a network or SSH host pattern covering everything or
+/// a whole top-level domain / public suffix (`*`, `*.com`, `*.co.uk`,
+/// [`super::update_rule::is_broad_host`]), or a path prefix at or above the
+/// home directory. Mirrors `isCarriedBroad` in
+/// `web/src/utils/pluginCapabilities.ts`. (`lan` starts unticked at a first
+/// consent but, once granted, carries over.)
 fn grant_is_broad(grant: &Grant, manifest: &Manifest) -> bool {
-    let star = |list: &[String]| list.iter().any(|h| h.trim() == "*");
+    let broad = |list: &[String]| list.iter().any(|h| super::update_rule::is_broad_host(h));
     grant.allow_unsandboxed
         || grant.has(Capability::ExecAny)
         || grant.has(Capability::ExecHomeRead)
         || (grant.has(Capability::ExecNetwork) && manifest.exec.network_programs.is_empty())
-        || star(&grant.network.hosts)
-        || star(&grant.ssh_hosts)
+        || broad(&grant.network.hosts)
+        || broad(&grant.ssh_hosts)
         || grant.paths.iter().any(|p| is_broad_path(&p.prefix))
 }
 
@@ -3107,7 +3255,6 @@ pub(super) fn with_connect(
     let (status, headers, body) = if super::http_response::status_allowed(status) {
         (status, headers, body)
     } else {
-        warn!("Plugin '{plugin}' returned HTTP status {status}; answering 502");
         warn!("Plugin '{plugin}' returned HTTP status {status}; answering 502");
         let body = serde_json::json!({ "error": "plugin returned an invalid HTTP status" });
         (
