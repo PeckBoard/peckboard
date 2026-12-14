@@ -2144,3 +2144,95 @@ For C1b (not gaps): L1 for plugin-identity-only calls refuses every folder (gran
 - Fix, do not only record, the item A11 left under "For C1b": a plugin call made for a signed-in user must carry that user's id, so session reads and lists through plugin routes are limited to sessions that user may access. Add a test (a non-admin user naming another user's private session through an authed plugin route gets nothing).
 - The WebSocket ticket item A11 left: re-check the ticket's user and plugin when it is redeemed; add a test.
 - The SDK is not tagged before C1b: build plugins with the local SDK override. The coordinator tags after C1b's fixes.
+
+## A12: UI and Update-Rule Findings of Branch Review 3 (2026-12-14)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`, all `--no-verify` (coordinator rule):
+
+- `28d93c17`: server update rule.
+- `e6328da7`: consent UI, specs and docs.
+- `4c9b6252`: Escape while a decision is in flight.
+- `15338e82`: M4, the L3 bridge, the M6 workflow, screenshots and review status.
+- This section.
+
+Two Opus 5.5 subagents did M6 (workflow and registry download script) and M4 plus the L3 bridge. The parent reviewed both diffs. `experiments/branch-review-3-ui-ci-docs.md` now ends with "Status After A12" (per finding: fix, where, tests) and "Browser Checks (A12)".
+
+The A11 review's commit `07e1b359` took A12's then-unfinished `manager.rs` hunks, including a `load_installed` block with four lines missing. `28d93c17` restores those lines and adds `update_rule.rs` / `mod.rs`, so HEAD compiles again. My `manager.rs` hunks were staged with `git apply --cached --unidiff-zero` (`.scratch/a12/split-hunks.mjs`). A15's uncommitted `manager.rs` hunks are untouched in the tree.
+
+### Behaviour Changes Others Need to Know
+
+- **Update rule (H2, M1)**:
+  - The manifest each grant was decided on is stored in the plugin store `core.plugin-installs` / `reviewed-manifest`. It is written at a grant, at a carry-over, and at boot for an approved grant without one, and forgotten at uninstall.
+  - An operator install of other bytes is compared request against request (`src/plugin/update_rule.rs::request_additions`, every item of the coordinator's M1 list) and no longer against the grant.
+  - Adds nothing: the grant carries over, narrowed (`narrow_to`; unticked items stay unticked).
+  - Adds anything: `update_pending`.
+  - A broad grant still never carries over (A11). `grant_is_broad` now also counts TLD-wide host and SSH patterns (`is_broad_host`).
+  - Without a recorded request (grants from older builds), the first update uses the old capability rule.
+- **Catalog**:
+  - `previous_request` and `previous_declarations` (`update_pending` only).
+  - `declarations.hooks` and `declarations.exec_env` (new fields).
+- **Consent**:
+  - `lan` and TLD-wide host patterns start unticked at a first consent, with warnings `consent-broad-lan`, `consent-broad-host-suffix` and `consent-broad-ssh-suffix`. `lan`, once granted, carries over.
+  - An update starts from the previous decision item by item.
+  - The description sits below the capabilities in a labelled box, cleaned and clamped to 300 characters.
+  - `tidyGrant(g, {sandbox})` drops `allow_unsandboxed` on sandboxed systems.
+  - `grantKey` includes `concurrency` and `allow_unsandboxed`.
+  - An undecidable explicit request is dropped.
+  - Escape and backdrop clicks are ignored while a decision is in flight.
+- **Bridge (L3)**: `PluginFullPage` / `PluginPanelModal` answer a message only when its source is the frame's window and its origin is `'null'`, and only until the frame loads a second document (`web/src/utils/pluginFrameGuard.ts`). A plugin page that reloads itself loses the bridge until Peckboard opens it again (documented in `docs/plugin-authors.md`).
+- **CI (M6)**: `.github/workflows/plugin-smoke-real.yml` runs on push to `main` and `feat/plugin-runtime` and on dispatch. **It fails at the download step until `registry-v2-staging.json` is published on `PeckBoard/plugins@staging`**; the coordinator switches the default to `registry-v2.json` at release (two marked places). Scenarios used: `notifier`, `api`, `chicken-coop` and `session-control`; the registry versions must match them.
+
+### Commands (Compile and Format Only)
+
+```sh
+# server: on an export of HEAD + A12's files (the shared tree held A15's half-edited files), shared target, under the lock
+cargo check --lib --tests     # ok, only the pre-existing settings.rs:702 warning
+cargo clippy --lib --tests    # 98 lib warnings (pre-existing count), 0 in update_rule.rs / manager.rs / manager/tests.rs / plugin_grants.rs
+rustfmt --edition 2024 --check <touched .rs>   # clean
+# web
+npx tsc -b; npx eslint <touched files>; npx prettier --check <touched files and docs>   # clean
+node --check scripts/plugin-smoke-registry.mjs scripts/plugin-smoke-registry.test.mjs  # ok
+bash .scratch/a12a/verify-changed-test.sh   # classifier only:
+#   peckboard-plugin-runtime/src/guard.rs → SCOPE=rust RUST_CHANGED=1 PLUGIN_RUNTIME_CHANGED=1
+#   peckboard-plugin-runtime/tests/load.rs → SCOPE=rust PLUGIN_RUNTIME_CHANGED=1; SDK README / docs → SCOPE=none
+node .scratch/a12/browser/run.mjs .tooling/bin/peckboard-89333cb3   # browser checks (not a test suite), report .scratch/a12/browser/report.json
+```
+
+### Tests for C1b
+
+- **Server lib, new:**
+  - `plugin::update_rule::tests::{identical_requests_add_nothing, every_parameter_addition_is_reported, declarations_and_limits_are_additions, dropping_the_network_program_list_is_an_addition, a_hooks_only_capability_becoming_callable_is_an_addition, narrow_to_keeps_the_operators_choices, tld_and_public_suffix_patterns_are_broad}`
+  - `plugin::manager::tests::{updates_compare_the_new_request_with_the_previous_request, an_upgrade_that_adds_a_parameter_waits_for_the_operator}`
+- **Server lib, changed:** `plugin::manager::tests::{boot_and_reinstall_follow_the_stored_grant (narrowed grant now carries over: approved), boot_status_rules (new `reviewed`argument), broad_grants_do_not_carry_over (carry_over,`\*.com`)}`.
+- **Integration, changed:** `tests/plugin_grants.rs::an_update_that_adds_a_capability_is_disabled_until_accepted` (`previous_request`, `previous_declarations`); comment in `plugin_ws_ticket_only_for_approved_plugins`.
+- **e2e `plugin-consent.spec.ts`:**
+  - New:
+    - "an update keeps what the operator left out unticked and marks only new items"
+    - "an update that asks for nothing new says so and keeps the narrowing"
+    - "an update that adds routes, schedules, limits or widens program network lists them"
+    - "a host pattern covering a whole top-level domain starts unticked with a warning"
+    - "the plugin's own description is clamped, cleaned and shown below the permissions"
+    - "the pages row says what a page can still do"
+    - "reopening never re-sends a hidden unsandboxed flag, and fewer calls at once is less"
+    - "an undecidable consent request does not block the automatic prompt"
+    - "escape while a decision is in flight keeps the dialog and shows the refusal"
+  - Changed: the first test now expects `lan` unticked and posted `false`.
+- **Other e2e:** `plugin-frame-bridge-guard.spec.ts` (new); `provider-registry-release.spec.ts` (waits for `GET /api/models` after install and rollback).
+- **Script:** `node --test scripts/plugin-smoke-registry.test.mjs` (6 cases).
+- **May fail:**
+  - e2e or smoke steps that expected `lan` pre-ticked at a first consent: `global-setup.ts` grants real components through the API, so that is unaffected, but UI-driven grants of print-farm or homekit now leave `lan` off.
+  - Any server test that upgraded a narrowed, non-broad echo grant and expected `update_pending` (it now carries over).
+  - `plugin-consent.spec.ts` "reopening an approved plugin starts from the grant in force" uses `broadPlugin` (no sandbox), so it is unaffected by L5; check if `broadPlugin`'s enforcement says otherwise.
+
+### For C1b
+
+- Browser: the H2 view against a live upgrade on a server with this card's code was not done (no server binary built). The UI was checked with a mocked catalog, and the rule is covered by the server tests.
+- Production check: does the app's CSP `frame-src` stop a plugin frame from navigating itself to an external site? Under the Vite dev server (no CSP) it does navigate; the bridge refuses it either way.
+- `usePluginDataForward` still posts `plugin-data` notices (plugin id and collection only) into a navigated frame. It could use the same guard.
+- A page script that posts before its new document's `load` is still answered. Closing that fully needs a per-load nonce echoed by the SDK bridge client (SDK change).
+- `web/e2e/impact-map.json` does not know `plugin-frame-bridge-guard.spec.ts` or `pluginFrameGuard.ts`. An unmapped source runs every spec, so nothing is skipped, but the map should be regenerated. Also still open from A12a: the `e2e-impacted.mjs` fallback when the map names a missing spec.
+- The public-suffix test is a heuristic list (`PUBLIC_SECOND_LEVEL`, identical in Rust and TypeScript), not the public suffix list.
+
+### Disk
+
+Compile checks only: server `check` and `clippy` into the shared `target` (export tree removed afterwards); `rm -rf .wt-plugin-runtime/target/debug` done under the lock. `target` 9.9G, `target-plugins` 11G, `.scratch/a12` 15M. `df -h /`: 51 GB free.
