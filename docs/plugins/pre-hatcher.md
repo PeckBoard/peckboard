@@ -15,8 +15,10 @@ The research session runs on the provider's cheapest priced model unless you pic
 Only plain text messages in chat sessions are intercepted. Worker and expert sessions, messages with attachments, and the plugin's own research sessions always pass through untouched. Its one MCP tool, `pre_hatch_result`, is the research session's hand-off back to the plugin — not something other sessions call.
 
 <details markdown="1">
-<summary>Hooks</summary>
+<summary>Hooks and capabilities</summary>
 
 Hooks: `session.message.before`, `session.prehatch.answer`, `session.prehatch.cancel`, `mcp.tool.invoke`. It needs at least one provider with a priced model catalog for the cheapest-model auto-pick.
+
+At install it asks for its own store, to read sessions (the message and transcript), to create and start sessions and deliver messages, to stop its research session, to ask you questions (the opt-in, approval, and clarifying cards), and to act as the signed-in user, which it needs to take a turn at all. Granted without questions, every message passes through unchanged.
 
 </details>

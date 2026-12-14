@@ -13,8 +13,8 @@ Chicken Coop draws every live session as a bird in a 3D chicken run: a hen per a
 Each project gets a fenced pen, done cards lay eggs onto a daily stats board, and the run keeps a real-clock day and night cycle with optional procedural sound. Hover a bird for its name tag, click it for its session details, scatter feed to gather the flock, and switch camera modes to follow the action. Everything is three.js with no external assets, and rendering pauses when the tab is hidden.
 
 <details markdown="1">
-<summary>Hooks</summary>
+<summary>Hooks and capabilities</summary>
 
-Hooks: `http.request.before`, `http.request.authed`. It reads a per-session brief (kind, phase, activity) from core and touches nothing else — no MCP tools, no settings.
+Hooks: `http.request.before`, `http.request.authed`. No MCP tools, no settings. At install it asks to read cards, projects, and sessions (to build the flock), to read and answer questions (the alert badge and the question modal), and to act as the signed-in user on its page. Granted without questions, the flock still builds but answering fails; granted without cards, projects, or sessions, the page has no data.
 
 </details>

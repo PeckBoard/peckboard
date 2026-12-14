@@ -10,16 +10,26 @@ when changing this repo.
   Built assets in `web/dist/` are embedded into the release binary at
   compile time via `rust-embed`.
 - **Agents**: pluggable via the `AgentProvider` trait in
-  `src/provider/agent.rs`. First-party backends are trusted crate plugins
-  (`peck-plugins/{claude,grok,cursor,kimi,codex,ollama,mock}`): each crate
-  builds natively (rlib) and as WASM (cdylib), and boot registers a native
-  `CrateAgentProvider` (`src/plugin/crates.rs` +
-  `src/provider/crate_provider.rs`) around the crate's hooks. Third-party
-  providers load as WASM plugins and register via `provider.register`.
-  Sessions pick a backend through the `provider:model` prefix on the model
-  id — e.g. `claude:claude-opus-4-7`, `mock:happy-path`. Tests that only
-  need a catalog entry may register `src/provider/test_double.rs`
+  `src/provider/agent.rs`. The ten first-party providers are trusted native
+  crates (`peck-plugins/{antigravity,claude,codex,cursor,gemini,grok,kimi,mock,ollama,openai-compat}`):
+  boot registers a native `CrateAgentProvider` (`src/plugin/crates.rs` +
+  `src/provider/crate_provider.rs`) around the crate's hooks or around a
+  signed native package of it; their host calls pass a per-provider allow
+  table in `dispatch_crate_host`. There are no WebAssembly or third-party
+  providers. Sessions pick a backend through the `provider:model` prefix on
+  the model id — e.g. `claude:claude-opus-4-7`, `mock:happy-path`. Tests
+  that only need a catalog entry may register `src/provider/test_double.rs`
   (`NoopProvider`); never at boot.
+- **Plugins**: WebAssembly components (WIT world `peckboard:plugin`,
+  `peckboard-plugin-sdk/wit/`) on an embedded Wasmtime, run by
+  `peckboard-plugin-runtime/` behind `PluginManager`
+  (`src/plugin/manager.rs`). A plugin gets only the capabilities its
+  manifest requests and the operator granted (`plugin_grants`); every
+  import passes the capability guard, denials are audited
+  (`plugin_audit`). Host operations live in `src/plugin/api/`. Plugins live
+  in their own repositories and are built with `peckboard-plugin-sdk/`
+  (`peck-plugin` tool); only `session-control` is embedded
+  (`peck-plugins-components/`). See `docs/architecture/plugins.md`.
 
 ## Commands
 
@@ -46,7 +56,7 @@ Run from the repo root unless noted.
 | Playwright install (one-time)   | `cd web && npm run e2e:install`                |
 
 First-party providers prefer live CLI/HTTP model discovery at runtime
-(`provider.models`). When discovery fails they serve a last-good catalog
+(the crate's `refresh_models` hook). When discovery fails they serve a last-good catalog
 cached in the plugin data store, then the compile-time `seed_models()`
 fallback. After a provider ships new models, refresh checked-in seeds on a
 machine with that CLI authenticated:
@@ -662,12 +672,19 @@ and is required to be idempotent.
   strings default to `claude:` for backward compat with stored
   sessions/cards.
 - Use the shared `crate::provider::agent::emit_event` helper from the
-  host when a plugin-emitted event is persisted.
-- First-party providers are trusted crate plugins under
+  host when a provider-emitted event is persisted.
+- First-party providers are trusted native crates under
   `peck-plugins/<id>/`, wired into boot via `CrateHooks` in
-  `src/plugin/crates.rs`. Third-party providers are WASM plugins that
-  register through the `provider.register` hook. Do not hand-roll an
-  `AgentProvider` in `src/provider/` — implement it in a plugin crate.
+  `src/plugin/crates.rs`. A new host call a provider needs goes into its
+  allow table in `src/provider/crate_provider.rs`. Do not hand-roll an
+  `AgentProvider` in `src/provider/` — implement it in a provider crate.
+- A new plugin capability, hook or import starts in
+  `peckboard-plugin-sdk/` (WIT, manifest crate: `hooks.rs`,
+  `capability.rs`, `imports.rs`), then the runtime's guard, then
+  `ServerHost` in `src/plugin/api/server_host.rs`, and its consent words in
+  `CAPABILITY_TEXT` (`web/src/utils/pluginCapabilities.ts`). No host
+  operation may dispatch a hook into plugins synchronously (see
+  `server_host.rs`).
 - **Markdown headings use Title Case** (AP-leaning). Capitalize
   principal words; always capitalize the first and last word. Keep
   articles, coordinating conjunctions, and short prepositions

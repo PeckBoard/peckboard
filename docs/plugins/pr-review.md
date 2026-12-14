@@ -25,9 +25,9 @@ Once a review is done, each finding can be **ignored** (moved to a collapsed Ign
 Two more tools (`pr_review_step`, `pr_review_submit`) are the private channel between a review session and the page, and `pr_review_publish_result` is the publish session's: steps and provider status flow through the first, the second validates the final result and returns readable errors until it is well-formed, and the third records whether the GitHub review was posted. Those sessions can use only their own tools — never start or manage other reviews. A watchdog nudges a review run that ends without submitting twice (a publish run once), then fails it with an explicit message.
 
 <details markdown="1">
-<summary>Hooks, permissions, and prerequisites</summary>
+<summary>Hooks, capabilities, and prerequisites</summary>
 
-Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`, `session.agent.ended`. Permissions: `provide_mcp_tools`, `contribute_sidebar`, `data_store`, `models_read`, `session_write`, `session_read`, `session_dispatch`, `session_orchestrate`, `user_authority`.
+Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`, `session.agent.ended`. At install it asks for its own store, to list folders and models, to read, create, and start sessions, to orchestrate the review sessions that tools start (and the watchdog's nudges), and to act as the signed-in user on its page.
 
 It needs at least one thinking-capable model for the review session, and Claude, Codex and Grok accounts for the full three-reviewer fan-out. The target folder must hold a git repo containing the branch. Publishing needs `gh` installed and authenticated for the repo, and an open PR for the branch. Requires Peckboard 0.1.90 or newer.
 

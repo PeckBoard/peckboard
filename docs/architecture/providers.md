@@ -74,7 +74,7 @@ Providers parse their native output format and emit a unified stream of `Provide
 
 ### Provider Registry
 
-The registry holds every active AI provider. First-party providers (claude, grok, gemini, cursor, kimi, codex, ollama, mock) register native `CrateAgentProvider`s from `src/plugin/crates.rs`; installing or removing one toggles that compiled-in provider without downloading code. Third-party plugins register through the `provider.register` hook.
+The registry holds every active AI provider. The ten first-party providers (antigravity, claude, codex, cursor, gemini, grok, kimi, mock, ollama, openai-compat) register native `CrateAgentProvider`s from `src/plugin/crates.rs`, either around the compiled-in crate or around a signed native package of it; installing or removing one toggles that provider. There are no third-party or WebAssembly providers: plugin components cannot register a provider.
 
 **Registry operations:**
 
@@ -154,120 +154,15 @@ Lives in `peck-plugins/gemini`; provider ID and model prefix: `gemini`.
 - Uses Gemini's `.gemini/settings.json` MCP configuration for Peckboard and user-defined servers.
 - Google sign-in uses Gemini CLI's supported `NO_BROWSER=true` manual authorization flow. Core bridges the vendor URL and authorization code through a PTY; readiness requires a successful ACP `session/new` response with a nonempty session id, without sending a model prompt. Direct Gemini API keys are not a Peckboard provider transport.
 
-## Plugin Providers
+## Provider Host Calls
 
-A WASM plugin can register an AI provider. HTTP-API providers drive a turn
-with `peckboard_http_request` inside `provider.send`. CLI providers spawn a
-host-owned child via `peckboard_provider_spawn` / `_read_line` / `_write_stdin`
-/ `_kill` (cwd pinned to the session folder). MCP tools: schemas via
-`peckboard_provider_get_mcp_config`, dispatch via `peckboard_provider_invoke_mcp`.
-Core wraps either in an `AgentProvider` and registers it in the `ProviderRegistry`,
-so the `SessionManager` dispatch path, `/api/models`, the MCP `list_models`
-tool, and provider-visibility filtering all work unchanged.
+Provider crates reach core through one native entry point, `dispatch_crate_host` (`src/provider/crate_provider.rs`), using the host-function names of the old plugin ABI (`peckboard_register_provider`, `peckboard_emit_provider_event`, `peckboard_provider_spawn`, …). The implementations live in `PluginProviderRuntime` (`src/provider/plugin_provider.rs`): registration and validation (`ProviderRegistration`), event emission through the shared `emit_event`, cooperative stop polling, host-owned CLI children (spawn, read a line, write stdin, kill; cwd pinned to the session folder), per-session MCP config paths, mid-stream message hand-off, account environment and probes.
 
-A provider plugin:
+Providers are **trusted native code**: they run outside the plugin capability model (no consent, no capability guard, no plugin audit log, not the plugin exec profile). As defence in depth for the host-call surface only, `dispatch_crate_host` checks a per-provider allow table: `BASE_HOST_CALLS` (register, emit an event, poll the stop flag, MCP config, own settings, `store_put` / `store_get`) plus `extra_host_calls(provider_id)` for that provider (for example claude's CLI-child and account calls, antigravity's permission-request calls). Any other call, and any call from an id outside the ten, is refused with `{"error":"host function X is not allowed for provider Y"}` and a `warn` log. Each provider's table is pinned by a test (`provider::crate_provider::tests::*_host_call_table`).
 
-1. Declares the `provider.register` + `provider.send` hooks and the
-   `register_provider` permission (all three required, enforced at load).
-   Optionally also `provider.models` and/or `provider.interrupt` (each
-   requires `provider.register`, also enforced at load).
-2. On `provider.register`, calls the `peckboard_register_provider` host
-   function with `{id, display_name, models, effort_levels?, pricing?}`.
-   Core validates (id `[a-z0-9_-]`, no collision with an existing provider)
-   and registers the adapter; `pricing` backs `model_price` for cost ranking.
-3. On `provider.send`, runs ONE full agent turn: the hook payload carries
-   `{session_id, provider_id, spawn_config, message: {text, attachments},
-conversation_id}`. The call runs on a dedicated blocking thread with the
-   provider-send budget (default 300s, `--provider-send-timeout-secs` /
-   `PECKBOARD_PROVIDER_SEND_TIMEOUT_SECS`) — deliberately above the normal
-   15 s default hook budget.
-4. While the call is in flight, streams `ProviderEvent`s via
-   `peckboard_emit_provider_event` and polls `peckboard_provider_should_stop`
-   between chunks for cooperative interrupts.
-5. Returns after emitting `Completed` (carrying the `conversation_id` to
-   resume with next turn) or `Crashed`. On a trap, timeout, or a return with
-   no terminal event, the adapter emits `Crashed` itself — the session never
-   wedges.
+A signed native package (`peckboard-provider-<id>`, see `src/plugin/provider_packages.rs` and `src/provider/packaged_provider.rs`) runs the same crate as a separate runner process speaking `peck-provider-protocol`; the runner's host calls come back over that protocol and are answered by the same host-call path. The per-turn send budget `--provider-send-timeout-secs` / `PECKBOARD_PROVIDER_SEND_TIMEOUT_SECS` is still accepted but has no effect.
 
-### Plugin Provider Lifecycle
-
-```
-1. Plugin approved/loaded → core dispatches the provider.register hook
-2. Plugin calls peckboard_register_provider { id, display_name, models, ... }
-3. Registry adds the provider; its models appear in /api/models
-4. User selects a model from the new provider
-5. On message send (one provider.send dispatch per turn):
-   a. Core dispatches provider.send with the resolved SpawnConfig + message
-   b. Plugin drives its HTTP API inside the call
-   c. Plugin emits ProviderEvent values via peckboard_emit_provider_event
-   d. Core persists each event (event log, usage_events, conversation_id)
-      and broadcasts it over WS — the same emit path every provider uses
-6. On interrupt/cancel: core sets a host-side stop flag; the plugin's next
-   peckboard_provider_should_stop poll returns true; the per-call WASM
-   timeout guarantees termination regardless. On interrupt specifically, core
-   ALSO dispatches provider.interrupt if the plugin declares it — a cleanup
-   signal, not a preemption (see Hooks below)
-7. On a catalog read (/api/models, MCP list_models): core dispatches
-   provider.models if the plugin declares it, and serves the returned list
-   instead of the one captured at registration
-8. On plugin deny/uninstall/replace: core unregisters the provider and flags
-   its in-flight turns to stop
-```
-
-`write_stdin` (control responses) is unsupported: a plugin turn has no input
-channel. Mid-stream injection is opt-in — a registration carrying
-`supports_mid_stream_injection: true` promises its turn drains
-`peckboard_provider_take_message`, and core then hands a mid-turn message to
-`write_stdin` delivers control responses two ways: if the plugin spawned a
-CLI child, bytes go to that child's stdin; otherwise they queue on the turn
-and the plugin drains them with `peckboard_provider_read_stdin` (mock ask).
-Mid-stream injection is opt-in — a registration carrying
-`supports_mid_stream_injection: true` promises its turn drains
-`peckboard_provider_take_message`, and core then hands a mid-turn message to
-the live turn instead of persisting it in `queued_messages`. Registrations
-without the flag (every plugin written before it existed) keep the durable
-queue.
-`docs/architecture/plugins.md` for full request/response shapes.
-
-| Function                          | Description                                                                                                                                                                  |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| peckboard_register_provider       | Register the provider (id, display_name, models, effort_levels, pricing) during a provider.register dispatch                                                                 |
-| peckboard_emit_provider_event     | Emit a ProviderEvent (Started, Text, ToolStart, ToolEnd, Todo, Usage, Completed, Crashed, …) into the session whose turn this plugin is executing                            |
-| peckboard_provider_should_stop    | Poll the cooperative-interrupt flag for the current turn                                                                                                                     |
-| peckboard_provider_take_message   | Pop a user message core handed to the live turn mid-flight, or `{"message": null}`. Only ever non-empty for a provider registered with `supports_mid_stream_injection: true` |
-| peckboard_provider_get_session    | Get trusted session context (ID, folder path, card, project, is_worker)                                                                                                      |
-| peckboard_provider_get_mcp_config | Get the per-session MCP config path (`worker-mcp/<session_id>.json`)                                                                                                         |
-| peckboard_provider_spawn          | Spawn a host-owned CLI child for this turn (`command`, `args`, `env`, `cwd` must equal the session folder)                                                                   |
-| peckboard_provider_read_line      | One stdout line, or `{eof, exit_code, stderr}` / `{timeout}` / `{stopped}`                                                                                                   |
-| peckboard_provider_write_stdin    | Write text to the CLI child's stdin                                                                                                                                          |
-| peckboard_provider_read_stdin     | Pop text queued by core `write_stdin` when there is no CLI child                                                                                                             |
-| peckboard_provider_kill           | Kill the CLI child for this turn                                                                                                                                             |
-
-Implemented provider hooks (dispatched per declaring plugin):
-
-| Hook               | When                                                                     | Payload                                                         | Can cancel           | Can modify                                             |
-| ------------------ | ------------------------------------------------------------------------ | --------------------------------------------------------------- | -------------------- | ------------------------------------------------------ |
-| provider.register  | Plugin set loads/changes — core asks the plugin to register its provider | `{}`                                                            | No                   | No                                                     |
-| provider.send      | One agent turn on the plugin's provider                                  | session ID, provider id, spawn config, message, conversation_id | Yes (fails the turn) | No                                                     |
-| provider.models    | A catalog read (`/api/models`, MCP `list_models`) — optional             | `{provider_id}`                                                 | No                   | Yes (`Allow {models}` replaces the registered catalog) |
-| provider.interrupt | The user interrupted a turn on this provider — optional                  | `{session_id, provider_id}`                                     | No                   | No (verdict ignored)                                   |
-
-`provider.models` is dispatched with a `try_lock` on the plugin instance, so a
-catalog read never stalls behind an in-flight `provider.send` turn; a busy
-plugin simply serves its registered catalog. An empty or invalid list is
-ignored the same way.
-
-`provider.interrupt` does **not** stop the turn. Core sets the cooperative
-stop flag first (that is what ends the turn, with the per-call WASM timeout as
-the hard backstop), then fires this hook. Because extism gives a plugin ONE
-instance, the dispatch queues on the same per-plugin mutex the in-flight
-`provider.send` call holds and therefore lands once that call has returned:
-use it to release what the turn owned OUTSIDE the wasm (an upstream request, a
-remote session), not to abort it.
-
-The hooks from earlier drafts — `provider.register.before/after/failed`,
-`provider.spawn.*`, `provider.send.before/after`, `provider.event`,
-`provider.kill.*`, `provider.cleanup.after` — are **not implemented**.
+There are no `provider.*` plugin hooks: provider turns are not dispatched through the plugin system.
 
 ## Model Resolution (Updated)
 

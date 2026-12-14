@@ -10,12 +10,12 @@ Print Farm runs a fleet of 3D printers from PeckBoard and slices models with the
 
 ![The Print Farm page: printer cards with state, progress, temperatures, and webcam snapshots]({{ "/assets/screenshots/plugins/print-farm.png" | relative_url }})
 
-Supported printers: **Klipper** (Moonraker), **OctoPrint**, **Prusa** (PrusaLink), and **Bambu Lab** in LAN mode through the [print-bridge](https://github.com/PeckBoard/print-bridge) helper. Bambu speaks MQTT and FTPS over TLS, which a WASM plugin cannot reach, so print-bridge — a small native daemon on `127.0.0.1:7781`, not a registry plugin — translates them to plain HTTP. Newer Bambu firmware only allows third-party LAN control with **LAN-only mode and Developer Mode** enabled on the printer.
+Supported printers: **Klipper** (Moonraker), **OctoPrint**, **Prusa** (PrusaLink), and **Bambu Lab** in LAN mode through the [print-bridge](https://github.com/PeckBoard/print-bridge) helper. Bambu speaks MQTT and FTPS over TLS, which a WebAssembly plugin cannot reach, so print-bridge — a small native daemon on `127.0.0.1:7781`, not a registry plugin — translates them to plain HTTP. Newer Bambu firmware only allows third-party LAN control with **LAN-only mode and Developer Mode** enabled on the printer.
 
-Setup is automatic. With nothing to fill in, Print Farm:
+Print Farm does not install anything itself. When OrcaSlicer or print-bridge is missing, the setup banner says what is missing and links to [App Manager]({{ "/plugins/app-manager.html" | relative_url }}) (apps `orca-slicer` and `print-bridge`) with **Check again**, and tools tell the agent that you must install it. Its storage directory must exist too: create it once with `mkdir -p ~/.local/share/peckboard-print-farm`; until then the page and tools report that storage is unavailable. With those in place and nothing to fill in, Print Farm:
 
-- installs OrcaSlicer itself if none is found: it extracts the AppImage into `~/.local/share/orca-slicer` without root, and fetches libraries the host lacks (for example `libGLU`). On a host with no display it wraps the slicer in `xvfb-run` when that is installed.
-- installs or upgrades print-bridge as a systemd user service once a Bambu printer exists, and reads its token from `~/.config/print-bridge/token`.
+- runs OrcaSlicer as `orca-slicer` from PeckBoard's `PATH` — App Manager's wrapper in `~/.local/bin` works when that directory is on PeckBoard's `PATH`. The slicer runs headless; `xvfb-run` is not used.
+- reads print-bridge's token from `~/.config/print-bridge/token`.
 - picks the printer's own OrcaSlicer machine preset, and that preset's default process and filament.
 - corrects a mistyped Bambu serial from the printer's certificate.
 
@@ -81,22 +81,33 @@ Camera tools return the image itself, so a vision-capable model can look at the 
 Every slice tells OrcaSlicer which **build plate** is installed (`curr_bed_type`), so the filament preset's bed temperature for that plate applies — without it Orca assumes Cool Plate, which gives PLA a 35 °C bed. The plate and every other slicing default resolve in this order: the slice itself, then the printer's settings, then the farm settings, then the preset.
 
 - **Settings tab** (farm-wide): plate type (default Textured PEI), default material and quality, brim (off / auto / fixed width), auto-arrange and auto-orient, an optional bed temperature override for every filament, confirm-before-start, and monitoring — camera snapshot interval, Bambu HMS codes to ignore, and auto-pause on a failure.
-- **Printers → Slicing** (per printer): the installed plate, nozzle size, and default printer / process / filament presets picked from searchable lists, with the values currently in effect.
+- **Profiles tab**: browse printer, filament, and process presets by vendor, including your **User** presets. Duplicate a system preset into a User preset and edit it with typed fields — nozzle temperatures, bed temperature **per plate** (first and other layers), cooling, flow, max volumetric speed, layer height, walls, infill, brim, supports, speeds — or as raw JSON. User presets are written to OrcaSlicer's own user folder (`~/.config/OrcaSlicer/user/default/`), so the OrcaSlicer app sees them too; `~/.config/OrcaSlicer` must already exist, so run OrcaSlicer once first.
 - **Profiles tab**: browse printer, filament, and process presets by vendor, including your **User** presets. Duplicate a system preset into a User preset and edit it with typed fields — nozzle temperatures, bed temperature **per plate** (first and other layers), cooling, flow, max volumetric speed, layer height, walls, infill, brim, supports, speeds — or as raw JSON. User presets are written to OrcaSlicer's own user folder (`~/.config/OrcaSlicer/user/default/`), so the OrcaSlicer app sees them too.
+  `slice_model` takes `bed_type`, `brim_width`, `bed_temp`, and an `overrides` map, and `slice_status` reports the **effective** plate and the bed and nozzle temperatures read back from the produced G-code. The slice panel shows the same and warns when the bed is below 45 °C on a PEI, engineering, or high-temperature plate.
 
+Slices run in the background, one at a time: `slice_model` and the Slice tab queue a job, and a schedule picks up the oldest queued job every 5 seconds. One slice may run for up to 560 seconds. A slice job still running when you upgrade from Print Farm 0.x is failed with "interrupted by the Print Farm 1.0 upgrade".
 `slice_model` takes `bed_type`, `brim_width`, `bed_temp`, and an `overrides` map, and `slice_status` reports the **effective** plate and the bed and nozzle temperatures read back from the produced G-code. The slice panel shows the same and warns when the bed is below 45 °C on a PEI, engineering, or high-temperature plate.
 
 PrusaLink has no API for heater control, so temperature changes on Prusa printers are reported as unsupported. A print start that times out keeps its confirmation, so retrying with the same token works and never starts the print twice.
 
 If the agent cannot ask you (no live chat), the print waits on the page with a **Start print** button.
 
-<details markdown="1">
-<summary>Hooks, permissions, settings, and storage</summary>
+<summary>Hooks, capabilities, settings, and storage</summary>
 
-Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`. Permissions: `http_request`, `process_exec_any`, `data_store`, `ask_user`, `provide_mcp_tools`, `user_authority`, `contribute_sidebar`.
+Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`, and `schedule.fire` for the `slice-jobs` schedule.
 
-`process_exec_any` runs `curl` (binary uploads, multipart forms, self-signed printer TLS), `orca-slicer`, and file housekeeping. While a `curl` request runs, the printer's API key or password is visible on its command line to other processes of the same user.
+At install it asks for:
 
-Settings: `bridge_url` (default `http://127.0.0.1:7781`), `bridge_token`, `orca_path` (default `orca-slicer`), `orca_profiles_dir` (auto-detected), `orca_headless` (`auto` wraps the slicer in `xvfb-run -a` when there is no display), and `storage_dir` (default `~/.local/share/peckboard-print-farm`). Models, G-code, and snapshots are stored on disk there; printer records and job metadata live in the plugin data store.
+- its own store and settings, and the `bridge_token` secret.
+- outbound HTTP to any host, LAN and loopback included, because printers are added at run time with any address. You can narrow this on the consent screen to host patterns such as `192.168.1.50`, `*.lan`, or `printer.local:7125`; a printer outside them is refused and shows in the plugin's audit log.
+- to run these programs by name, and no others: `curl`, `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv`, `python3` (optional: strips Bambu Studio project 3MFs), and `sleep`. There is no shell.
+- network access for those programs, for `curl` to reach printers (binary uploads, multipart forms, self-signed printer TLS). While granted, every one of its programs — `python3` included — can reach any host, whatever the HTTP grant says.
+- read access to your whole home directory for those programs (except `~/.ssh`), which App Manager's `orca-slicer` wrapper needs.
+- read and write access to its storage directory and `~/.config/OrcaSlicer` (User presets), and read access to `~/.config/print-bridge` (the token file) and OrcaSlicer's install and profile directories.
+- to ask you questions (the "Start print" confirmation), and to act as the signed-in user on its page.
+
+While a `curl` request runs, the printer's API key or password is visible on its command line to other processes of the same user.
+
+Settings: `bridge_url` (default `http://127.0.0.1:7781`), `bridge_token` (a secret; empty or not granted uses `~/.config/print-bridge/token`), `orca_path` (the OrcaSlicer program name on PeckBoard's `PATH`, default `orca-slicer`; an absolute path or another name is refused), `orca_profiles_dir` (auto-detected; a directory outside the granted paths is skipped), `orca_headless` (kept for compatibility: `auto` and `never` work, `always` makes a slice fail because `xvfb-run` cannot start in the sandbox), and `storage_dir` (default `~/.local/share/peckboard-print-farm`; another directory must lie inside a granted path). Models, G-code, and snapshots are stored on disk there; printer records and job metadata live in the plugin data store.
 
 </details>

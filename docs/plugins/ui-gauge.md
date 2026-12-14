@@ -23,9 +23,11 @@ The scoring loop: upload screenshots of UI you consider good (or bad) and rank t
 | `ui_gauge_submit_baseline` | The generation session's hand-in: one self-contained HTML page plus its style directive |
 
 <details markdown="1">
-<summary>Hooks, permissions, and prerequisites</summary>
+<summary>Hooks, capabilities, and prerequisites</summary>
 
-Hooks: `mcp.tool.invoke`, `timer.tick` (WASM has no clock — evaluations are stamped with the last tick), `session.agent.ended`, `http.request.before`, `http.request.authed`. Permissions: `provide_mcp_tools`, `data_store`, `user_authority`, `contribute_sidebar`, `session_write`, `session_dispatch`, `models_read`.
+Hooks: `mcp.tool.invoke`, `timer.tick` (the plugin reads no wall clock — records are stamped with the last tick), `session.agent.ended`, `session.message.before`, `http.request.before`, `http.request.authed`. At install it asks for its own store, to read sessions, to create and start sessions and set their system prompt, to list folders and models for the page's pickers, and to act as the signed-in user on its page.
+
+Generated pages render under PeckBoard's security policy for plugin pages, so an external image, font, or stylesheet in a generated page does not load; inline CSS and `data:` images do.
 
 Generation needs a configured AI account; scoring needs a vision-capable model. No settings — categories, bars, and baselines are all page state.
 

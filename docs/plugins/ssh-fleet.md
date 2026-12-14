@@ -27,13 +27,13 @@ Each host carries a hostname, port, username, a friendly label, tags, an optiona
 | `ssh_write_file`  | Creates or overwrites a remote file over SFTP                                                  |
 | `ssh_edit_file`   | Edits a remote file: full replacement or literal find/replace with an expected-count check     |
 
-Hosts are referenced by id, label, or hostname, case-insensitively. The one setting, `connect_timeout_secs` (default 15), bounds the TCP connect and auth handshake.
+Hosts are referenced by id, label, or hostname, case-insensitively. The one setting, `connect_timeout_secs` (default 15), bounds the TCP connect and auth handshake. Up to four tool calls run at once, so a long `ssh_run` does not block the dashboard, the terminal picker, or other agents. `ssh_run_many` runs its hosts one after another and must finish within the plugin's 610-second limit: a host that could push it past that is not started and comes back `skipped: true`, so split a large fleet by tag.
 
 <details markdown="1">
-<summary>Hooks, permissions, and upgrade notes</summary>
+<summary>Hooks, capabilities, and upgrade notes</summary>
 
-Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`. Permissions: `provide_mcp_tools`, `ssh`, `ssh_keys`, `data_store`, `user_authority`, `contribute_sidebar`.
+Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`, `terminal.hosts.list`, `terminal.host.resolve`. At install it asks for its own store and settings, SSH to any host, SSH keys from the vault, and acting as the signed-in user on its page; it runs no local programs and makes no HTTP calls. SSH to any host is asked for because you register hosts at run time; you can narrow it to host patterns on the consent screen. A host outside them is refused: the agent gets `denied: …`, the host's status shows the error, and the refusal appears in the activity feed and the plugin's audit log. Without the vault-key grant, inline-key and password hosts keep working and vault-key hosts are refused.
 
-Upgrading from 0.2.x re-triggers the approval prompt once — 0.3.0 added the `ssh_keys` permission for the vault integration. Existing inline hosts are not migrated automatically (plugins have no vault write access); re-create a host with a vault key to move it.
+Existing inline hosts are not migrated automatically (plugins have no vault write access); re-create a host with a vault key to move it.
 
 </details>

@@ -16,8 +16,10 @@ GitHub Bridge syncs GitHub issues with PeckBoard kanban cards: import issues as 
 | `gh_status`        | Reports the bridge's connection and configuration status |
 
 <details markdown="1">
-<summary>Hooks</summary>
+<summary>Hooks and capabilities</summary>
 
-Hooks: `mcp.tool.invoke` and `card.step.after` — the latter is what closes the linked issue when a card lands on a terminal step. Document review's own [GitHub PR import]({{ "/review.html" | relative_url }}) is separate core functionality; this plugin covers the issues-to-cards direction.
+Hooks: `mcp.tool.invoke`, `card.step.after` — the latter is what closes the linked issue when a card lands on a terminal step — and `http.request.authed` for the dashboard's PRs & CI feed. Document review's own [GitHub PR import]({{ "/review.html" | relative_url }}) is separate core functionality; this plugin covers the issues-to-cards direction.
+
+At install it asks for its own store and settings, the `github_token` secret, cards (to import, update, and list them), acting as the signed-in user for the PRs & CI feed, and outbound HTTP. HTTP reaches only `api.github.com` and the origin set in `github_api_base` (for GitHub Enterprise Server, including LAN and loopback addresses), so the token cannot be sent anywhere else. If you do not grant the secret, the tools and `gh_status` report that the token cannot be read instead of failing. A call the grant does not cover is refused and shows in the plugin's audit log.
 
 </details>

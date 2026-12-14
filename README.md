@@ -10,7 +10,7 @@ Ships as a **single executable binary** — frontend assets, database migrations
 
 ## What's in the Box
 
-- **Pluggable agent providers** — sessions are driven by any registered `AgentProvider`; first-party backends (claude, grok, cursor, kimi, codex, ollama, mock) are WASM plugins, not compiled into core
+- **Pluggable agent providers** — sessions are driven by any registered `AgentProvider`; the ten first-party backends (antigravity, claude, codex, cursor, gemini, grok, kimi, mock, ollama, openai-compat) are trusted native crates, bundled or installed as signed native packages
 - **Sessions** — spawn agent subprocesses with streaming JSON output; resume, interrupt, replay
 - **Kanban board** — cards flow through workflow steps, each step driven by a dedicated worker session (one session per card for life, via `--resume`)
 - **Real-time UI** — Axum WebSocket server streams events; clients reconnect with `resume-from-seq`
@@ -18,7 +18,7 @@ Ships as a **single executable binary** — frontend assets, database migrations
 - **Push notifications** — VAPID/web-push on session and worker events
 - **TLS** — self-signed ECDSA cert auto-generated and rotated; user-provided certs supported
 - **mDNS** — advertise as `<name>.local` for LAN discovery
-- **Plugins** — Extism WASM sandbox with `*.before` / `*.after` / `*.failed` hooks on every operation
+- **Plugins** — WebAssembly components on an embedded Wasmtime: many calls at once, per-call deadlines, and only the capabilities the operator granted on a consent screen; every refused call is audited
 - **MCP server** — per-worker stdio subprocess exposing `complete_step`, `create_card`, `finish_card`, `ask_user`, `write_report`, etc.
 
 See `docs/architecture/overview.md` for the full design.
@@ -137,16 +137,18 @@ src/
     agent.rs        AgentProvider trait + shared event-emit helper
     manager.rs      provider-agnostic dispatcher (picks backend by model prefix)
     registry.rs     registry of registered providers + model metadata
-    plugin_provider.rs WASM adapter (register / send / models / interrupt)
+    plugin_provider.rs host-call operations for provider crates (spawn, events, stop flag, MCP config)
     test_double.rs  NoopProvider for tests only
   worker/           kanban worker orchestrator, watchdog
   service/          push, TLS, mDNS, wake-lock, MCP server
-  plugin/           Extism plugin manager + hook dispatcher
+  plugin/           plugin manager (component runtime facade), host operations (api/), grants, audit, registry
   frontend.rs       rust-embed of web/dist/
 
 web/                React + Vite + Zustand SPA
-peck-plugins/      first-party WASM plugins (claude, grok, cursor, kimi, codex, ollama, mock, …)
-peck-plugins-wasm/ embedded .wasm copies extracted at boot
+peck-plugins/      first-party provider crates (antigravity, claude, codex, cursor, gemini, grok, kimi, mock, ollama, openai-compat)
+peck-plugins-components/ the embedded session-control plugin component
+peckboard-plugin-runtime/ plugin runtime crate (Wasmtime, instance pool, capability guard)
+peckboard-plugin-sdk/     plugin contract (WIT), manifest crate, Rust and TypeScript SDKs, peck-plugin tool
 
 migrations/         Diesel migrations (embedded into binary)
 
@@ -168,7 +170,7 @@ Everything Peckboard writes lives under `--data-dir` (default `~/.peckboard/`):
   worker-mcp/         per-session MCP config JSON consumed by the Claude CLI
   reports/            markdown reports + attachments organized by date
   attachments/        per-session uploads
-  plugins/            drop .wasm plugin files here
+  plugins/            installed plugin components, compiled cache, legacy/ for old-format plugins
 ```
 
 ## Tests, Lint, Format
@@ -191,7 +193,7 @@ npm run e2e:install                     # one-time: install Playwright browsers
 npm run e2e                             # Playwright suite — boots the release binary
 ```
 
-The Playwright `webServer` block boots `target/release/peckboard` against a fresh `mktemp -d` data dir, and the suite uses `mock:*` model ids so it doesn't depend on the real Claude CLI or an LLM bill. Diesel CRUD tests use in-memory SQLite; plugin tests bring up a real Extism sandbox.
+The Playwright `webServer` block boots `target/release/peckboard` against a fresh `mktemp -d` data dir, and the suite uses `mock:*` model ids so it doesn't depend on the real Claude CLI or an LLM bill. Diesel CRUD tests use in-memory SQLite; plugin tests run real components (the echo fixture in `peckboard-plugin-runtime/fixtures/`) on the plugin runtime.
 
 See [`AGENTS.md`](./AGENTS.md) for the full "definition of done" cycle and the expectations around tests for new features.
 
@@ -202,7 +204,8 @@ See [`AGENTS.md`](./AGENTS.md) for the full "definition of done" cycle and the e
 - `docs/architecture/auth-security.md` — auth model and JWT lifecycle
 - `docs/architecture/event-log.md` — append-only event log (source of truth)
 - `docs/architecture/worker-lifecycle.md` — kanban worker orchestration
-- `docs/architecture/plugins.md` — WASM plugin contract and hook points
+- `docs/architecture/plugins.md` — plugin runtime, capabilities, contract and hooks
+- `docs/plugin-authors.md` — writing a plugin
 - `docs/architecture/mcp-tools.md` — MCP tools available to workers
 
 ## License

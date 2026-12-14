@@ -33,12 +33,20 @@ Other plugins can hand off to the dashboard with a deep link (`?install=python3,
 ![The App Manager request bar: another plugin asked for python3, pip, and graphifyy, each with its state and an Install button]({{ "/assets/screenshots/plugins/app-manager-request.png" | relative_url }})
 
 <details markdown="1">
-<summary>Hooks, permissions, and remote targets</summary>
+<summary>Hooks, capabilities, sandbox, and remote targets</summary>
 
-Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`. Permissions: `provide_mcp_tools`, `data_store`, `process_exec_any`, `ssh`, `ssh_keys`, `user_authority`, `contribute_sidebar`, `models_read`, `session_write`, `session_dispatch`, `session_read`.
+Hooks: `mcp.tool.invoke`, `http.request.before`, `http.request.authed`.
 
-`process_exec_any` deserves attention at approval time: it allows the plugin to run any executable on the host's PATH as the PeckBoard user. The plugin restricts itself in code to the catalog's static recipes plus a manual app's user-authored command, but the grant itself is not narrower.
+At install it asks for its own store, to run any program on the PeckBoard host, to let those programs read your home directory (except `~/.ssh`) and the package databases under `/var/lib` and `/var/cache/apt`, SSH to any host with keys from the vault, to create, start, and read sessions, to list models, and to act as the signed-in user on its page. Running any program deserves attention at consent time: every local step is a `sh -c` script — the catalog's probes and removal recipes, plus a manual app's user-authored remove command — so a narrower program list cannot express it. SSH to any host is asked for because targets are added at run time; you can narrow it to host patterns on the consent screen.
 
-Remote targets store only `{hostname, port, username, key_id}` — a vault key reference, never a password or private key. Adding or removing a target, and adding or forgetting a manual app, are dashboard-only actions; no MCP tool can do either. Upgrading from 0.4.0 or earlier re-triggers approval (the session and model permissions were added later). The plugin was called `linux-app-manager` through 0.2.0; stored data migrates automatically, but a stale `linux-app-manager.wasm` in the plugins directory must be deleted or the duplicate tool names collide.
+Local programs run in the plugin sandbox: a cleared environment, no network, no `sudo`, writes only to the caller's folder and a private temporary directory, and every program ends with its call. That has visible costs on the local host:
+
+- A local removal runs inside its call (up to 240 seconds, during which the page waits) and usually fails at once, because `sudo` cannot work and vendor removals cannot write under `~/.local`. The job log then says to run it by hand, or to allow App Manager to run programs unsandboxed in Settings → Plugins → App Manager. Unsandboxed, removals work as before (passwordless `sudo` only).
+- Steps that need Docker or `systemctl --user` fail locally, so VoiceStudio reads **Not installed** and the VoiceStudio, print-bridge, and homekit-bridge removal recipes fail.
+- From a session whose folder is your home directory, `/`, or an ancestor of home, or on a system without a sandbox, local checks are refused with a message saying to run them from a project folder or the App Manager page.
+
+Local installs and upgrades are unaffected: they run in an AI session with the agent's own tools, and remote installs and removals run over SSH on the target.
+
+Remote targets store only `{hostname, port, username, key_id}` — a vault key reference, never a password or private key. Adding or removing a target, and adding or forgetting a manual app, are dashboard-only actions; no MCP tool can do either. The plugin was called `linux-app-manager` through 0.2.0; stored data migrates automatically.
 
 </details>

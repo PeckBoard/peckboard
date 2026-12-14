@@ -24,7 +24,7 @@ peckboard --port 8080 --https-port 8443 --data-dir /var/lib/peckboard
 | `--reset-password`             | —              | Generate a new password for a user, print it, and exit; add `--user <name>` when more than one user exists                                                                    |
 | `--mdns`                       | off            | Advertise the server on the local network via mDNS; also `PECKBOARD_MDNS=1`                                                                                                   |
 | `--keep-alive-hours`           | `1`            | Hours between provider login keep-alive pings, which exercise each saved login so tokens don't go stale; `0` disables; also `PECKBOARD_KEEPALIVE_HOURS`                       |
-| `--provider-send-timeout-secs` | `300`          | Time budget in seconds for one full agent turn of a plugin-provided provider; also `PECKBOARD_PROVIDER_SEND_TIMEOUT_SECS`                                                     |
+| `--provider-send-timeout-secs` | `300`          | Accepted for compatibility and ignored (providers no longer run as plugins); also `PECKBOARD_PROVIDER_SEND_TIMEOUT_SECS`                                                      |
 | `--restore-from <FILE>`        | —              | Restore a backup archive into the data directory and exit; refuses to overwrite an existing database unless `--force` is also given                                           |
 | `--force`                      | —              | Allow `--restore-from` to overwrite an existing database                                                                                                                      |
 | `--desktop`                    | off            | Open a native window on `http://127.0.0.1:<port>` after the server binds; also `PECKBOARD_DESKTOP=1`. Headless `peckboard` is unchanged. Linux desktop builds need WebKitGTK. |
@@ -115,15 +115,15 @@ All state lives in the data directory — `~/.peckboard` unless `--data-dir` or 
 <details markdown="1">
 <summary>What else is in the data directory</summary>
 
-| Path              | Contents                                                  |
-| ----------------- | --------------------------------------------------------- |
-| `peckboard.db`    | The SQLite database                                       |
-| `jwt_secret`      | Signing secret for login tokens, generated on first start |
-| `certs/`          | Self-signed TLS certificate and key                       |
-| `vapid_keys.json` | Keys for web push notifications                           |
-| `attachments/`    | Files uploaded to sessions                                |
-| `reports/`        | Markdown reports written by agents                        |
-| `worker-mcp/`     | Per-session configuration consumed by the Claude CLI      |
-| `plugins/`        | Drop-in directory for WASM plugins, empty by default      |
+| Path              | Contents                                                                                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `peckboard.db`    | The SQLite database                                                                                                                                                |
+| `jwt_secret`      | Signing secret for login tokens, generated on first start                                                                                                          |
+| `certs/`          | Self-signed TLS certificate and key                                                                                                                                |
+| `vapid_keys.json` | Keys for web push notifications                                                                                                                                    |
+| `attachments/`    | Files uploaded to sessions                                                                                                                                         |
+| `reports/`        | Markdown reports written by agents                                                                                                                                 |
+| `worker-mcp/`     | Per-session configuration consumed by the Claude CLI                                                                                                               |
+| `plugins/`        | Installed plugins (`components/`), their compiled cache (`cache/`) and old-format plugins moved aside (`legacy/`); install plugins from Settings → Plugin Registry |
 
 </details>

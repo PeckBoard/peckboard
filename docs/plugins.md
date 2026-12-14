@@ -6,62 +6,174 @@ has_children: true
 
 # Plugins
 
-A _plugin_ is a WebAssembly module PeckBoard loads to add tools, pages, and behaviors without changing the core binary — for example a diff viewer on every project, or SSH tools for a fleet of servers. Plugins install in a couple of clicks from a built-in registry, and none of a plugin's code runs until you approve exactly the capabilities it asked for. This page covers installing plugins and lists every plugin in the official registry; each one has its own page with a screenshot, its MCP tools, and its settings. [Session Hooks]({{ "/session-hooks.html" | relative_url }}) maps the points where a plugin can hook into a running session, and the [MCP Server Catalog]({{ "/mcp-servers.html" | relative_url }}) lists the external tool servers the registry can configure alongside plugins.
+A _plugin_ is a WebAssembly component PeckBoard loads to add tools, pages, and behaviors without changing the core binary — for example a diff viewer on every project, or SSH tools for a fleet of servers. Plugins install in a couple of clicks from a built-in registry, and none of a plugin's code runs until you grant it access on a consent screen. A plugin can then do only what it asked for and you allowed; everything else is refused and written to its audit log. This page covers installing plugins, what each permission means, and the plugins in the official registry; each one has its own page with a screenshot, its MCP tools, and its settings. [Session Hooks]({{ "/session-hooks.html" | relative_url }}) maps the points where a plugin can hook into a running session, the [Plugin Author Guide]({{ "/plugin-authors.html" | relative_url }}) explains how to write one, and the [MCP Server Catalog]({{ "/mcp-servers.html" | relative_url }}) lists the external tool servers the registry can configure alongside plugins.
 
 ## Installing and Updating
 
-Open Settings → Plugin Registry to browse the registry. Installing downloads the plugin into the data directory, verifies its checksum and that your PeckBoard version is new enough, and loads it _inert_: it cannot act yet. An approval dialog then lists the exact hooks and permissions the plugin requests — approve to activate it, deny to keep it dormant. Updating an installed plugin follows the same flow, and an agent session can install or update one for you with the `upgrade_plugin` tool.
+Open Settings → Plugin Registry to browse the registry. Installing downloads the plugin into the data directory, verifies its checksum and that your PeckBoard version is new enough, and checks the plugin without running it: what it asks for is read from the file itself, and a plugin whose code could reach more than it asks for is refused. The consent screen then opens. Allow it (all or part of what it asks for) to switch it on, or deny it to keep it installed and switched off. You can come back later through Settings → Plugins → the plugin → **Review access…** (or **Change access…** once it runs). An agent session owned by an admin can install or update a plugin with the `upgrade_plugin` tool; the consent rules below still apply.
 
 ![The plugin registry's Browse tab listing installable plugins and MCP server templates, with search, kind, and category filters]({{ "/assets/screenshots/plugins/registry.png" | relative_url }})
 
 ```mermaid
 graph LR
-  R[Registry] -->|download + verify| I[Installed, inert]
-  I -->|you approve its hooks| A[Active]
-  I -->|you deny| D[Dormant]
+  R[Registry] -->|download + verify + check| P[Installed, waiting for consent]
+  P -->|you allow all or part| A[Running]
+  P -->|you deny| D[Switched off]
+  A -->|update asks for more| U[Switched off until you accept]
+  U -->|you accept| A
 ```
 
-<details markdown="1">
-<summary>Where plugins live and how approval is tracked</summary>
+Only admins see the consent screen. It appears by itself, once per page load, for each plugin that waits for a decision; **Later** puts it off.
 
-Installed plugins are single `.wasm` files in `<data-dir>/plugins/`, loaded at startup into a sandbox with no filesystem or network of its own — every capability a plugin uses is a host function gated by a permission it declared. Approval is recorded against the plugin's exact hook and permission set, so an update that asks for _different_ capabilities drops back to pending and asks again; an update with unchanged capabilities stays approved. Uninstalling deletes the `.wasm` and clears the plugin's stored approval and settings, so a reinstall starts clean.
+## The Consent Screen
 
-Plugins that need configuration declare settings fields in their manifest; PeckBoard renders a form for them on Settings → Plugins — click the plugin's row — and stores values per plugin. The same values can be provided in `config.json` under `plugins.<id>.config`, which wins over the UI on every start. Field types are `string`, `url`, `integer`, `boolean`, `enum`, `model` (a searchable picker over the live model catalog, for settings that hold a model id), `key_value_list`, and `string_list`; the [plugin architecture reference](https://github.com/PeckBoard/peckboard/blob/main/docs/architecture/plugins.md#settings-field-types) lists each type's options.
+The screen lists everything the plugin asks for in plain words, each with a tick box. Ticked is what the plugin gets.
+
+| On the screen                                | Capability             | What it allows                                                                                                              |
+| -------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Keep its own data                            | `store`                | Save and read its own records in PeckBoard                                                                                  |
+| Read its settings                            | `settings`             | Read its own settings; change only those its manifest marks as its own (never a secret or an address it connects to)        |
+| Read secret settings                         | `secrets`              | Read the listed secret settings (API keys, passwords). Needs "Read its settings"                                            |
+| Connect to the internet                      | `http`                 | Send web requests through PeckBoard to the listed places only (below)                                                       |
+| Run programs                                 | `exec`                 | Run the listed programs on this computer, confined as described in [Programs a Plugin Runs](#programs-a-plugin-runs)        |
+| Run any program                              | `exec.any`             | Run any program on this computer, confined the same way                                                                     |
+| Let its programs use the network             | `exec-network`         | Programs it runs may open any network connection. Needs a program permission                                                |
+| Let its programs read your home folder       | `exec-home-read`       | Programs may read your whole home folder (not `~/.ssh` or the PeckBoard and Tailscale settings). Needs a program permission |
+| Give its programs your environment variables | `exec-user-env`        | Programs get the custom variables set in PeckBoard, which can hold keys. Needs a program permission                         |
+| Read project files                           | `files-read`           | Read files in the folder of the session that uses it                                                                        |
+| Change project files                         | `files-write`          | Write files in the folder of the session that uses it                                                                       |
+| Use files outside projects                   | `paths`                | Read, write or list the listed paths, each with a mode                                                                      |
+| Connect over SSH                             | `ssh`                  | Open SSH connections to the listed hosts                                                                                    |
+| Use your SSH keys                            | `ssh-keys`             | Sign in to SSH hosts with keys from the PeckBoard vault; the key itself never reaches the plugin. Needs "Connect over SSH"  |
+| Read sessions                                | `sessions-read`        | Read sessions, their messages and events, **in all folders**                                                                |
+| Create and change sessions                   | `sessions-write`       | Create sessions, change their instructions and send them work                                                               |
+| Control sessions                             | `sessions-control`     | Interrupt, stop, clear, change the model of and message sessions. Its MCP tools are never offered to worker sessions        |
+| Run worker sessions                          | `sessions-orchestrate` | Start and steer worker sessions with nobody watching                                                                        |
+| Ask and answer questions                     | `questions`            | Ask you questions and answer the questions sessions ask                                                                     |
+| Read and change cards                        | `cards`                | List, create and update project cards                                                                                       |
+| See projects and folders                     | `projects`             | List your projects and folders                                                                                              |
+| See the model list                           | `models`               | Read which AI models are available (no credentials)                                                                         |
+| Read browser runs                            | `browser-runs`         | Read the recorded browser test runs                                                                                         |
+| Act as the signed-in user                    | `user-authority`       | On its own pages, act with the rights of whoever is signed in. Its signed-in pages are not served without it                |
+
+Parameters appear as tick boxes under their permission: each internet host (`*` reads "any host", `*.example.com` "any host under example.com"), "the address in its setting `base_url`" (the plugin may reach only the address you type into that setting), "this computer" (loopback) and "your local network" (LAN), each program, each path (with a choice of read and write, read only, or write only), each SSH host, each secret setting.
+
+Under **What It Adds** the screen also shows what the plugin brings rather than what it may do: its agent tools, public routes ("anyone who can reach this server, without signing in"), signed-in routes, pages (and whether they may open pop-up windows), other sites its pages may contact, schedules ("`sync` every 5 min"), the events it listens to, how many calls it may run at once (a **Calls at once** menu you can lower), and its memory and time limits.
+
+TypeScript plugins can technically reach every function of a permission they hold, so read each line as "can", not "does".
+
+### Narrowing a Grant
+
+Untick anything you do not want to give: a whole permission, a host, a program, a path, an SSH host or a secret, or lower the mode of a path. The screen notes that the selection is narrower than the request. The plugin runs with what you ticked; a call that needs something else fails, and the refusal appears in its audit log. A permission that only refines another one (for example "Use your SSH keys") is greyed out while its parent is unticked. If the server refuses a selection, the error shows in the dialog and nothing changes.
+
+To change a grant later, open Settings → Plugins → the plugin → **Change access…**. **Deny** (or **Revoke**) switches the plugin off; it stays installed.
+
+### Updates That Ask for More
+
+When an installed plugin updates (from the registry, the `upgrade_plugin` tool, or **Update** on the Plugins screen):
+
+- An update that asks for nothing beyond your grant keeps running with the same grant.
+- An update that asks for something new is **switched off until you accept**. The consent screen is titled "Update to … asks for more access"; **New in This Version** lists only the difference, and the same items carry a "New" tag in the full list. **Accept update** switches it back on.
+- A plugin file changed on disk by anything other than an install from PeckBoard is treated as a new plugin and waits for consent.
+
+## The Audit Log
+
+Every refused call of a plugin, and every network, program, SSH, file-path and session-control call it was allowed to make, is recorded. Open Settings → Plugins → the plugin → **Audit log**: newest first, 50 per page (**Load older** for more), filtered by **Everything**, **Refused only** or **Allowed only**. Each row shows Refused or Allowed, the permission in plain words, the time, what was asked (for example the host or program), and the plugin function and event it came from. Changes an admin makes to a plugin's address settings or secret settings are recorded too (secret values are not).
+
+Entries are deleted after 30 days by default: Settings → Retention → **Plugin audit log — max age (days)** (0 keeps them forever).
+
+## Programs a Plugin Runs
+
+A plugin itself runs inside WebAssembly and cannot touch files, the network or programs except through PeckBoard. A program it is allowed to start (`exec`, `exec.any`) is a real process, so PeckBoard confines it with the operating system's sandbox. On Linux, a plugin's program:
+
+- reads only system locations (`/usr`, `/etc`, `/opt`, …), its own executable, the folder of the session that used the plugin, and granted paths; your home folder only with "read your home folder", and even then not `~/.ssh` or the PeckBoard and Tailscale settings;
+- writes only to a private temporary directory (deleted after the call), the session's folder and granted write paths; never to PeckBoard's data directory;
+- gets a clean environment: no values from PeckBoard's own environment, only what the plugin passes explicitly (names that change how programs load or connect, such as `LD_*`, `PATH`, proxies, `GIT_*`, `SSH_*`, are refused) and your custom variables only with "your environment variables";
+- has no network unless you allowed "Let its programs use the network";
+- cannot detach from the call: everything it starts is stopped when the call ends or runs out of time;
+- cannot use device controls (`ioctl`) on devices it opens.
+
+A plugin cannot run programs for a session whose folder is your home directory or `/` (or when a granted write path is one of those), because shell start-up files would become writable.
+
+The consent screen's **Its Programs on This System** section shows, for a plugin that asks to run programs, the sandbox in use, the platform, and two lists:
+
+- **Not enforced on this system**: parts of the list above that this computer cannot enforce. They are still asked for, but a program could do these things.
+- **Always true**: limits that stay open by design: programs can see the list of running processes and their command lines (including any password written on a command line), and with "read your home folder" they can read saved logins in your home folder.
+
+### What "Not Enforced on This System" Means per Platform
+
+| System                                   | Programs a plugin runs                                                                                                                                                                                                                                                            |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux with Landlock, x86-64 or AArch64   | Sandboxed. File rules need Landlock ABI 1 (kernel 5.13); "cannot truncate read-only files" ABI 3 (6.2); "cannot signal other processes" ABI 6 (6.12). Network and process-group rules come from a seccomp filter and are enforced at every ABI. Device controls need ABI 5 (6.10) |
+| Linux with Landlock, other architectures | Sandboxed for files. No seccomp filter: TCP needs ABI 4 (6.7), abstract Unix sockets ABI 6, path-named Unix sockets ABI 9, UDP ABI 10; other socket kinds and "cannot detach from the call" are listed as not enforced                                                            |
+| Linux without Landlock (or disabled)     | No sandbox: programs are refused unless you allow unsandboxed                                                                                                                                                                                                                     |
+| macOS                                    | No sandbox: programs are refused unless you allow unsandboxed                                                                                                                                                                                                                     |
+| Windows                                  | No sandbox: programs are refused unless you allow unsandboxed                                                                                                                                                                                                                     |
+
+Whether Landlock is available depends on the kernel and its configuration (the active security modules must include `landlock`); the consent screen shows the ABI it found.
+
+### Allow Unsandboxed
+
+Where no sandbox exists, the consent screen shows one more tick box: **Allow unsandboxed: full access**. Ticked, the plugin's programs run as PeckBoard's own user with everything that user can reach: every file, the network, PeckBoard's data directory and SSH keys. Tick it only for a plugin you would trust with your account. Without it, the plugin's program calls fail and the refusal is in its audit log; the rest of the plugin works.
+
+## Plugin Settings
+
+Plugins that need configuration declare settings; PeckBoard renders a form for them on Settings → Plugins — click the plugin's row — and stores values per plugin. Secret settings (API keys, passwords) show as password fields and are never shown again. Settings that hold an address the plugin connects to, and secret settings, can be changed only here, by an admin: the plugin cannot change them itself, so it cannot point itself at another server. A new address takes effect with the plugin's next request.
+
 Registries are static JSON files. This release reads `registry-v2.json` (`schema_version` 2): the default `PeckBoard/plugins` repository points there, an `owner/repo` entered on the Repositories tab resolves to `https://raw.githubusercontent.com/<owner>/<repo>/main/registry-v2.json`, and the `PECKBOARD_PLUGIN_REGISTRY_URL` environment variable must name a v2 file too. A repository that only serves the old `registry.json` is listed as "Old format" and offers nothing to install.
 
-The AI providers (Claude, Codex, Cursor, Grok, Kimi, Ollama, OpenAI-Compatible, Mock) are also plugins — first-party ones compiled into the binary, activated from the same registry page. The [Providers]({{ "/providers.html" | relative_url }}) page covers them. One historical note: the standard worker tools (file reading and editing, search, git, web fetch, `run_command`, `run_tests`, `math`) were once a plugin called `common-tools` but are now part of core — every session has them with nothing to install.
+<details markdown="1">
+<summary>Where plugins live</summary>
+
+Installed plugins are single `.wasm` files in `<data-dir>/plugins/components/`; compiled copies are cached in `<data-dir>/plugins/cache/`. Your decision is stored with the checksum of the exact file you approved. Uninstalling deletes the file, the decision and the plugin's settings, so a reinstall starts clean. `session-control` is built into the binary and always has the access it asks for; it is switched on and off from the registry like the bundled providers.
+
+One historical note: the standard worker tools (file reading and editing, search, git, web fetch, `run_command`, `run_tests`, `math`) were once a plugin called `common-tools` but are now part of core — every session has them with nothing to install.
 
 </details>
+
+## Upgrading from the Old Plugin System
+
+PeckBoard 0.2.0 replaced the plugin system. Plugins built for earlier versions do not load any more.
+
+- **Legacy plugins.** On the first start, old plugin files move from `<data-dir>/plugins/` to `<data-dir>/plugins/legacy/`. Settings → Plugins lists each one as **Needs update** with an **Update** button: it installs the new version from the registry and opens the consent screen. So each plugin needs one update and one consent. **Remove** deletes the old file.
+- **Settings and data are kept.** Values in Settings → Plugins, everything plugins stored, and session data they attached survive the upgrade unchanged and are used by the new version.
+- **`config.json` plugin blocks are no longer read.** Values under `plugins.<id>.config` in `config.json` are ignored; enter them in Settings → Plugins once.
+- **The `*_configure` tools are replaced by Settings.** `npm_configure` (Nginx Proxy Manager), `kaiad_configure` (Kaiad) and `opensearch_configure` (OpenSearch) still exist but change nothing; they tell the agent to configure the plugin in Settings, where an admin sets the address and credentials.
+- **Downgrading is unsupported.** An older PeckBoard cannot load the new plugins. Back up the data directory before upgrading. If you must go back anyway: stop PeckBoard, move the files from `<data-dir>/plugins/legacy/` back to `<data-dir>/plugins/`, then start the older version. Plugins installed with the new version are not seen by the old one.
+
+## Providers Are Not Sandboxed
+
+The AI providers (Claude, Codex, Cursor, Gemini, Grok, Kimi, Antigravity, Ollama, OpenAI-Compatible, Mock) appear on the same screens but are not WebAssembly plugins: they are trusted native code, compiled into PeckBoard or installed as signed native packages, and run outside the permission model above. Settings → Plugins marks them **Trusted native code, not sandboxed**. The [Providers]({{ "/providers.html" | relative_url }}) page covers them.
 
 ## What Each Plugin Adds
 
 Every plugin in the official registry. The name links to the plugin's page, which lists its MCP tools, settings, permissions, and prerequisites.
 
-| Plugin                                                        | What it adds     | MCP tools                                                                                           |
-| ------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------- | --- |
-| [App Manager]({{ "/plugins/app-manager.html"                  | relative_url }}) | Install and remove developer apps on the host and SSH targets, with a dashboard                     | 7   |
-| [Chicken Coop]({{ "/plugins/chicken-coop.html"                | relative_url }}) | A 3D chicken run visualizing every live session as a bird                                           | —   |
-| [Diff Viewer]({{ "/plugins/diff-viewer.html"                  | relative_url }}) | A side-by-side diff and editor for every repo in the folder, on projects and sessions               | —   |
-| [GitHub Bridge]({{ "/plugins/github-bridge.html"              | relative_url }}) | GitHub issues synced with kanban cards, PR links, auto-close on done                                | 4   |
-| [Graphify]({{ "/plugins/graphify.html"                        | relative_url }}) | A queryable code knowledge graph per repo, with a visualizer page                                   | 3   |
-| [HomeKit]({{ "/plugins/homekit.html"                          | relative_url }}) | HomeKit Wi-Fi/Ethernet accessories and Philips Hue lights, rooms and scenes, from a page and agents | 13  |
-| [Kaiad]({{ "/plugins/kaiad.html"                              | relative_url }}) | Kaiad control-plane access from any session                                                         | 4   |
-| [Nginx Proxy Manager]({{ "/plugins/nginx-proxy-manager.html"  | relative_url }}) | Nginx Proxy Manager control from any session                                                        | 4   |
-| [Notifier]({{ "/plugins/notifier.html"                        | relative_url }}) | Lifecycle events forwarded to ntfy, Telegram, Discord, and webhooks                                 | —   |
-| [OpenAI-Compatible Provider]({{ "/plugins/openai-compat.html" | relative_url }}) | Any `/v1/chat/completions` endpoint as an AI provider                                               | —   |
-| [OpenSearch]({{ "/plugins/opensearch.html"                    | relative_url }}) | Query and manage an OpenSearch or Elasticsearch-compatible cluster                                  | 8   |
-| [PR Review]({{ "/plugins/pr-review.html"                      | relative_url }}) | Parallel multi-model branch reviews, triaged and posted to the GitHub PR with your decision         | 14  |
-| [Print Farm]({{ "/plugins/print-farm.html"                    | relative_url }}) | 3D printer fleet control (Klipper, OctoPrint, Prusa, Bambu) with OrcaSlicer slicing and 3D preview  | 9   |
-| [Playwright Tests]({{ "/plugins/playwright-tests.html"        | relative_url }}) | Replay of recorded browser test runs, with MP4 export                                               | —   |
-| [Pre-hatcher]({{ "/plugins/pre-hatcher.html"                  | relative_url }}) | Opt-in enrichment of chat messages with repository context before the main model sees them          | 1   |
-| [Project Planner]({{ "/plugins/project-planner.html"          | relative_url }}) | A project definition built by interview, one question per slide                                     | 4   |
-| [Public API]({{ "/plugins/api.html"                           | relative_url }}) | A public REST API with scoped API keys                                                              | —   |
-| [Session Control]({{ "/plugins/session-control.html"          | relative_url }}) | Tools for controlling other sessions, plus goal-driven orchestrators                                | 14  |
-| [SSH Fleet]({{ "/plugins/ssh-fleet.html"                      | relative_url }}) | A registry of SSH hosts, remote command and file tools, and a live dashboard                        | 10  |
-| [UI Gauge]({{ "/plugins/ui-gauge.html"                        | relative_url }}) | UI design scoring against user-ranked baselines, with a learned style prompt                        | 5   |
+| Plugin                                                   | What it adds                                                                                        | MCP tools |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------- |
+| [App Manager](plugins/app-manager.html)                  | Install and remove developer apps on the host and SSH targets, with a dashboard                     | 7         |
+| [Chicken Coop](plugins/chicken-coop.html)                | A 3D chicken run visualizing every live session as a bird                                           | —         |
+| [Diff Viewer](plugins/diff-viewer.html)                  | A side-by-side diff and editor for every repo in the folder, on projects and sessions               | —         |
+| [GitHub Bridge](plugins/github-bridge.html)              | GitHub issues synced with kanban cards, PR links, auto-close on done                                | 4         |
+| [Graphify](plugins/graphify.html)                        | A queryable code knowledge graph per repo, with a visualizer page                                   | 3         |
+| [HomeKit](plugins/homekit.html)                          | HomeKit Wi-Fi/Ethernet accessories and Philips Hue lights, rooms and scenes, from a page and agents | 13        |
+| [Kaiad](plugins/kaiad.html)                              | Kaiad control-plane access from any session                                                         | 4         |
+| [Nginx Proxy Manager](plugins/nginx-proxy-manager.html)  | Nginx Proxy Manager control from any session                                                        | 4         |
+| [Notifier](plugins/notifier.html)                        | Lifecycle events forwarded to ntfy, Telegram, Discord, and webhooks                                 | —         |
+| [OpenAI-Compatible Provider](plugins/openai-compat.html) | A provider, not a plugin: any `/v1/chat/completions` endpoint as an AI provider                     | —         |
+| [OpenSearch](plugins/opensearch.html)                    | Query and manage an OpenSearch or Elasticsearch-compatible cluster                                  | 8         |
+| [PR Review](plugins/pr-review.html)                      | Parallel multi-model branch reviews, triaged and posted to the GitHub PR with your decision         | 14        |
+| [Print Farm](plugins/print-farm.html)                    | 3D printer fleet control (Klipper, OctoPrint, Prusa, Bambu) with OrcaSlicer slicing and 3D preview  | 9         |
+| [Playwright Tests](plugins/playwright-tests.html)        | Replay of recorded browser test runs, with MP4 export                                               | —         |
+| [Pre-hatcher](plugins/pre-hatcher.html)                  | Opt-in enrichment of chat messages with repository context before the main model sees them          | 1         |
+| [Project Planner](plugins/project-planner.html)          | A project definition built by interview, one question per slide                                     | 5         |
+| [Public API](plugins/api.html)                           | A public REST API with scoped API keys                                                              | —         |
+| [Session Control](plugins/session-control.html)          | Built in: tools for controlling other sessions, plus goal-driven orchestrators                      | 14        |
+| [SSH Fleet](plugins/ssh-fleet.html)                      | A registry of SSH hosts, remote command and file tools, and a live dashboard                        | 10        |
+| [UI Gauge](plugins/ui-gauge.html)                        | UI design scoring against user-ranked baselines, with a learned style prompt                        | 4         |
 
 ## MCP Server Catalog
 
-Besides WASM plugins, the registry lists ready-made MCP server entries — over a hundred external tool servers such as Playwright, GitHub, Postgres, and Figma that sessions can talk to directly. Adding one from the registry configures it without hand-writing the server command or URL. The full list, grouped by category, is on the [MCP Server Catalog]({{ "/mcp-servers.html" | relative_url }}) page.
+Besides plugins, the registry lists ready-made MCP server entries — over a hundred external tool servers such as Playwright, GitHub, Postgres, and Figma that sessions can talk to directly. Adding one from the registry configures it without hand-writing the server command or URL. The full list, grouped by category, is on the [MCP Server Catalog]({{ "/mcp-servers.html" | relative_url }}) page.
 
 To use MCP servers outside PeckBoard — from scripts or a chat bot — install [mcpx]({{ "/mcpx.html" | relative_url }}) from App Manager. It is a command-line MCP client and local gateway that reads the `mcp.json` format used by Claude, Cursor, and VS Code (not the servers configured in PeckBoard) and handles OAuth. It can also call PeckBoard's own tools through an External Access client.

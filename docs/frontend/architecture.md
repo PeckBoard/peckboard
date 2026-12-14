@@ -155,8 +155,8 @@ report tab's `item_id`.
 
 `App.tsx` renders `div.shell`:
 
-- `PluginApprovalPrompt` — prompts for any WASM plugin awaiting hook
-  approval.
+- `PluginConsentHost` (`PluginConsentDialog.tsx`) — the consent screen for
+  plugins waiting for a grant or an update decision (admins only).
 - `nav.rail` (`aria-label="Primary"`) — the navigation rail; the shell
   stacks and the rail becomes a horizontal top bar under 768px
   (`useMediaQuery` in `App.tsx`, layout in `styles/mobile.css`). Contains the brand

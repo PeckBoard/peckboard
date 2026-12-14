@@ -5,7 +5,9 @@ nav_order: 6
 
 # Providers
 
-A _provider_ is the backend that runs a session's agent — usually by driving a coding CLI installed on the host, sometimes over HTTP. PeckBoard ships eight first-party providers as built-in plugins, and the WASM provider API for anything else. Every model id carries its provider as a prefix, `provider:model` — `claude:claude-opus-5`, `ollama:qwen2.5-coder` — and a bare id defaults to `claude:`.
+A _provider_ is the backend that runs a session's agent — usually by driving a coding CLI installed on the host, sometimes over HTTP. PeckBoard ships its first-party providers itself; the main ones are below. Every model id carries its provider as a prefix, `provider:model` — `claude:claude-opus-5`, `ollama:qwen2.5-coder` — and a bare id defaults to `claude:`.
+
+Providers are trusted native code, not WebAssembly plugins: each one is either compiled into the PeckBoard binary or installed as a signed native provider package. The WebAssembly plugin runtime, its consent screen, and its capability grants do not apply to them.
 
 | Provider          | Drives                                                                   | Sign-in                                               |
 | ----------------- | ------------------------------------------------------------------------ | ----------------------------------------------------- |
@@ -48,10 +50,8 @@ Settings → Providers & Accounts holds each provider's accounts. Claude, Codex,
 
 Each CLI provider has a `cli_path` setting (default: the bare command name, with common install directories like `~/.local/bin` and the Grok and Kimi installers' `~/.grok/bin` and `~/.kimi-code/bin` probed as fallbacks), a `discover_models` toggle (default on — the live CLI catalog replaces the built-in seed), and an `additional_models` list for ids the discovery misses. The [App Manager]({{ "/plugins/app-manager.html" | relative_url }}) plugin can also install Claude Code, cursor-agent, and Ollama.
 
-A provider turn runs under its own budget — default 300 seconds, raised with `--provider-send-timeout-secs` — rather than the short general plugin-call timeout.
-
 </details>
 
 ## Adding a Provider PeckBoard Does Not Ship
 
-Any server that speaks the OpenAI Chat Completions API is covered by the built-in [OpenAI-Compatible]({{ "/plugins/openai-compat.html" | relative_url }}) provider: point it at the `/v1/chat/completions` endpoint (vLLM, llama.cpp, LM Studio, LocalAI, TGI, SGLang, OpenRouter) and its models join the picker. For anything else, a WASM plugin can register a full provider through the `provider.register` and `provider.send` hooks — it owns entire agent turns, streams the same events first-party providers do, and can drive either HTTP or a host-managed CLI process. The internal architecture notes in the repository (`docs/architecture/providers.md`) document the hook contract.
+Any server that speaks the OpenAI Chat Completions API is covered by the built-in [OpenAI-Compatible]({{ "/plugins/openai-compat.html" | relative_url }}) provider: point it at the `/v1/chat/completions` endpoint (vLLM, llama.cpp, LM Studio, LocalAI, TGI, SGLang, OpenRouter) and its models join the picker. Plugins cannot add providers: there is no provider API for WebAssembly plugins. A new backend is a native provider crate in the PeckBoard repository (`peck-plugins/<id>/`), shipped with the binary or as a signed provider package.

@@ -10,7 +10,7 @@ HomeKit lets PeckBoard pair with HomeKit accessories on your network and control
 
 ![The HomeKit page: a paired lamp with a power switch, a brightness slider, and a temperature reading]({{ "/assets/screenshots/plugins/homekit.png" | relative_url }})
 
-PeckBoard acts as a HomeKit **controller**, speaking the HomeKit Accessory Protocol (HAP) to the accessory itself — no Apple device, no Home hub, no Homebridge. HAP needs mDNS, long-lived encrypted TCP sessions, and push events, which a WASM plugin cannot do, so the plugin talks to [homekit-bridge](https://github.com/PeckBoard/homekit-bridge): a small Node.js daemon on `127.0.0.1:7782`, not a registry plugin.
+PeckBoard acts as a HomeKit **controller**, speaking the HomeKit Accessory Protocol (HAP) to the accessory itself — no Apple device, no Home hub, no Homebridge. HAP needs mDNS, long-lived encrypted TCP sessions, and push events, which a WebAssembly plugin cannot do, so the plugin talks to [homekit-bridge](https://github.com/PeckBoard/homekit-bridge): a small Node.js daemon on `127.0.0.1:7782`, not a registry plugin.
 
 ## Before You Pair: Apple Home
 
@@ -22,7 +22,7 @@ Only **IP accessories** work — Wi-Fi or Ethernet devices. Bluetooth-only and T
 
 ## Setup
 
-Setup is automatic. When the page or a tool first needs the bridge, the plugin installs homekit-bridge as a systemd user service with no root (App Manager has the same `homekit-bridge` entry):
+The plugin does not install homekit-bridge itself. When the bridge is not running, the page says **homekit-bridge isn't running** and offers **Install with App Manager** and **Retry**; an outdated bridge offers **Update with App Manager**, and tools add the same hint when the bridge is unreachable. App Manager's `homekit-bridge` entry installs it as a systemd user service with no root:
 
 - the latest release bundle, sha256-checked, into `~/.local/lib/homekit-bridge`
 - Node.js: the system `node` when it is 20 or newer; otherwise a private official Node 22 build next to the bundle (distro Node often lags — Ubuntu 24.04 ships 18)
@@ -49,11 +49,13 @@ Open **Discover**, pick the accessory, and enter the 8-digit setup code from its
 
 `homekit_set` checks the value against the characteristic's range, step, and allowed values before sending it, accepts labels such as `heat` or `locked` for enum values, and asks for a service when a device has more than one match.
 
-Settings: `bridge_url` (default `http://127.0.0.1:7782`) and `bridge_token` (default: read from `~/.config/homekit-bridge/token`). A bridge at a custom address is never auto-installed.
+Settings: `bridge_url` (default `http://127.0.0.1:7782`) and `bridge_token` (a secret; when unset or not granted, the token is read from `~/.config/homekit-bridge/token` — a custom `XDG_CONFIG_HOME` therefore needs the setting).
+
+At install the plugin asks for its own settings, the `bridge_token` secret, read access to `~/.config/homekit-bridge`, acting as the signed-in user on its page, and outbound HTTP to `127.0.0.1:7782` and the `bridge_url` origin, loopback included. It does not ask for LAN access, so a `bridge_url` on a private-network address is refused and the setup banner says **Peckboard does not allow this bridge address**.
 
 ### Running the Bridge on Another Machine
 
-The bridge has to be on the same network as the devices. When PeckBoard runs elsewhere (a server, a VPS), install homekit-bridge on an always-on machine at home — App Manager can do it on any SSH host — and point `bridge_url` / `bridge_token` at it. Keep the bridge off the open internet: bind it to a private address such as its Tailscale IP (`--bind 100.x.y.z:7782`), or put it behind a TLS proxy.
+The bridge has to be on the same network as the devices. When PeckBoard runs elsewhere (a server, a VPS), install homekit-bridge on an always-on machine at home — App Manager can do it on any SSH host — and point `bridge_url` / `bridge_token` at it. Because the plugin cannot reach private-network addresses (LAN, or Tailscale's `100.64.0.0/10` range), that `bridge_url` has to be a public address, such as a TLS proxy in front of the bridge. Keep the bridge itself off the open internet.
 
 ## Philips Hue
 

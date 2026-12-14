@@ -1,6 +1,8 @@
 # First-Party Provider Builds and Releases
 
-Each first-party agent provider is a standalone native Rust package. The same crate supplies its native runner (the signed `peckboard-provider-<id>` executable, built with the `provider-executable` feature) and its bundled fallback compiled into Peckboard. Peckboard calls the native runner over a versioned JSON Lines protocol and supervises agent sessions and CLI processes.
+This directory holds the ten first-party agent providers (`antigravity`, `claude`, `codex`, `cursor`, `gemini`, `grok`, `kimi`, `mock`, `ollama`, `openai-compat`) and their shared crates (`native-host`, `provider-protocol`, `provider-runner`). Providers are trusted native code: they are not WebAssembly plugins and are not covered by the plugin permission model.
+
+Each first-party agent provider is a standalone native Rust package. The same crate supplies its native runner (the signed `peckboard-provider-<id>` executable, built with the `provider-executable` feature) and its bundled fallback compiled into Peckboard. Peckboard calls the native runner over a versioned JSON Lines protocol and supervises agent sessions and CLI processes. A provider reaches core only through the host calls its allow table in `src/provider/crate_provider.rs` lists.
 
 ## Build a Provider
 
@@ -33,3 +35,7 @@ The starter demo requires the Mock package on a core-only build. A cached Mock p
 4. In Settings → Plugins, upgrade an installed provider. Check the installed provider version and run a turn in an existing session. Roll back and verify the previous version works.
 
 Provider tags leave the server's latest-release channel independent. Installed package versions, provider settings, accounts, and session IDs persist across server restarts. A running turn holds its current implementation until it finishes.
+
+## WebAssembly Plugins
+
+WebAssembly plugins (notifier, ssh-fleet, print-farm, …) are not tracked here. Each lives in its own repository (`https://github.com/PeckBoard/<id>`; `api` is `api-plugin`) and is built against the plugin SDK in `peckboard-plugin-sdk/`. For development they may be cloned into `peck-plugins/<id>/`, which `.gitignore` excludes. The one plugin Peckboard ships inside the binary, `session-control`, is committed as a built component in `peck-plugins-components/` (`scripts/check-plugin-blobs.sh` checks its version). See `docs/plugin-authors.md` for building one and `docs/architecture/plugins.md` for how they run.
