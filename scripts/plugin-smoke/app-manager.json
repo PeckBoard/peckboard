@@ -1,0 +1,416 @@
+{
+  "description": "app-manager (B6): the sidebar page with core CSP; the tools listed; app_targets from the store; app_status runs real read-only probes through exec.any (sh -c 'command -v git' / 'git --version') in the sandbox in the smoke folder, audited as allowed; the page's targets / apps routes (user-authority) probe every catalog app; the dependency refresh reads the package database (dpkg-query, apt-cache) through the /var/lib path grants; the key picker (ssh-keys) lists the fixture's vault key; a remote target on the fixture sshd (127.0.0.1) answers app_status over ssh_exec with the vault key (ssh, ssh-keys); the install picker (models) offers mock models; a hand-added app's research session on mock:mcp (sessions-write: create_session + dispatch_capture), polled through the event tail (sessions-read). Core refuses a local program while the caller's folder is / and the plugin answers with what to do (refusal audited). Then the operator narrows SSH to another host: the remote probe is DENIED; then drops exec.any: the local probe is DENIED; both denials audited.",
+  "component": "peck-plugins/app-manager/dist/app-manager.wasm",
+  "plugin": "app-manager",
+  "fixture": "scripts/plugin-smoke/fixtures/sshd.mjs",
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/app-manager",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": { "$regex": "text/html" },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": { "$regex": "<title>App Manager</title>" }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": { "method": "tools/list" },
+      "expect": {
+        "tools": { "$contains": { "name": "app_record_details" } }
+      }
+    },
+    {
+      "name": "app_targets (store)",
+      "mcp": { "tool": "app_targets", "arguments": {} },
+      "expect": {
+        "json": { "targets": [{ "id": "local", "kind": "local" }] }
+      }
+    },
+    {
+      "name": "app_status git: read-only probes through exec.any in the sandbox",
+      "mcp": {
+        "tool": "app_status",
+        "arguments": { "app": "git", "target": "local" }
+      },
+      "expect": {
+        "json": {
+          "app": "git",
+          "target": "local",
+          "installed": true,
+          "version": { "$regex": "^git version " },
+          "probe_error": { "$exists": false }
+        }
+      }
+    },
+    {
+      "name": "the probe is audited as an allowed exec.any run",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": { "$regex": "exec" },
+            "detail": { "$regex": "command -v git" }
+          }
+        }
+      }
+    },
+    {
+      "name": "page: target picker (user-authority)",
+      "http": { "method": "GET", "path": "/api/plugin-ui/app-manager/targets" },
+      "expect": {
+        "status": 200,
+        "body": {
+          "targets": [{ "id": "local", "detail": "this Peckboard host" }]
+        }
+      }
+    },
+    {
+      "name": "page: app grid probes every catalog app on the local host",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/app-manager/apps?target=local"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "distro": { "supported": true, "package_manager": "apt" },
+          "apps": {
+            "$contains": {
+              "id": "git",
+              "installed": true,
+              "version": { "$regex": "^git version " }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "page: dependency refresh reads the package database through the /var/lib path grants (paths)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/app-manager/deps-refresh",
+        "body": { "target": "local", "depth": 1 }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "target": "local",
+          "graph": { "pm": "apt", "node_count": { "$exists": true } },
+          "apps": {
+            "$contains": {
+              "id": "git",
+              "tracked": true,
+              "tree": { "$contains": { "name": "git", "kind": "app" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "app_deps answers from the cached graph",
+      "mcp": { "tool": "app_deps", "arguments": { "target": "local" } },
+      "expect": {
+        "json": {
+          "graph": { "pm": "apt" },
+          "apps": { "$contains": { "id": "git", "tracked": true } }
+        }
+      }
+    },
+    {
+      "name": "setup: import the fixture's client key into core's vault",
+      "http": {
+        "method": "POST",
+        "path": "/api/ssh-keys",
+        "body": { "name": "smoke-key", "private_key": "${SSHD_KEY}" }
+      },
+      "expect": { "status": 200 },
+      "save": { "KEY_ID": "body.id" }
+    },
+    {
+      "name": "page: key picker (ssh-keys, metadata only)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/app-manager/ssh-keys"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "keys": { "$contains": { "id": "${KEY_ID}", "name": "smoke-key" } }
+        }
+      }
+    },
+    {
+      "name": "page: register the fixture sshd as a remote target (store)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/app-manager/targets",
+        "body": {
+          "label": "loop",
+          "hostname": "${SSHD_HOST}",
+          "port": "${SSHD_PORT}",
+          "username": "${SSHD_USER}",
+          "key_id": "${KEY_ID}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "target": { "kind": "remote", "label": "loop" } }
+      },
+      "save": { "REMOTE": "body.target.id" }
+    },
+    {
+      "name": "app_status git on the remote target over ssh_exec with the vault key (ssh, ssh-keys)",
+      "mcp": {
+        "tool": "app_status",
+        "arguments": { "app": "git", "target": "${REMOTE}" }
+      },
+      "expect": {
+        "json": {
+          "target": "${REMOTE}",
+          "installed": true,
+          "version": { "$regex": "^git version " }
+        }
+      }
+    },
+    {
+      "name": "setup: switch on the bundled mock provider",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/registry/install",
+        "body": { "id": "mock" }
+      },
+      "expect": { "status": 200 }
+    },
+    {
+      "name": "page: install picker offers thinking models (models)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/app-manager/install-options"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "models": { "$contains": { "id": "mock:mcp", "thinking": true } }
+        }
+      }
+    },
+    {
+      "name": "page: add an app by hand (store)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/app-manager/apps-custom",
+        "body": { "name": "Smoke Tool" }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "app": { "name": "Smoke Tool" } }
+      },
+      "save": { "CUSTOM": "body.app.id" }
+    },
+    {
+      "name": "page: research session on mock:mcp fills the blanks (sessions-write: create_session, dispatch_capture)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/app-manager/apps-custom-research",
+        "body": { "id": "${CUSTOM}", "model": "mock:mcp" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "app": {
+            "id": "${CUSTOM}",
+            "research": { "session_id": { "$regex": "." } }
+          }
+        }
+      }
+    },
+    {
+      "name": "page: the research run settles from the session's event tail (sessions-read)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/app-manager/apps-custom"
+      },
+      "until": { "timeout_ms": 20000 },
+      "expect": {
+        "status": 200,
+        "body": {
+          "apps": {
+            "$contains": {
+              "id": "${CUSTOM}",
+              "research": { "status": { "$regex": "^(done|failed)$" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: a folder at /home, which contains the home directory (core refuses programs there; core refuses / itself as a folder)",
+      "http": {
+        "method": "POST",
+        "path": "/api/folders",
+        "body": { "name": "home-parent", "path": "/home" }
+      },
+      "expect": { "status": 201 },
+      "save": { "HOME_FOLDER": "body.id" }
+    },
+    {
+      "name": "page from folder /home: the refused program comes back as what happened and what to do",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/app-manager/apps?target=local",
+        "headers": { "x-peckboard-folder-id": "${HOME_FOLDER}" }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "distro": {
+            "supported": false,
+            "refusal": {
+              "$regex": "^App Manager could not run its check on the local host: .*Run this from a session in a project folder.*Settings → Plugins → App Manager"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the refusal is audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "detail": { "$regex": "contains your home directory" }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator narrows SSH to another host",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/app-manager/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "exec.any",
+              "exec-home-read",
+              "paths",
+              "ssh",
+              "ssh-keys",
+              "sessions-read",
+              "sessions-write",
+              "models",
+              "user-authority"
+            ],
+            "paths": [
+              { "prefix": "/var/lib/dpkg", "mode": "read" },
+              { "prefix": "/var/lib/apt", "mode": "read" },
+              { "prefix": "/var/cache/apt", "mode": "read" },
+              { "prefix": "/var/lib/rpm", "mode": "read" },
+              { "prefix": "/var/lib/pacman", "mode": "read" },
+              { "prefix": "/var/lib/flatpak", "mode": "read" }
+            ],
+            "ssh_hosts": ["192.0.2.10"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "remote probe DENIED: 127.0.0.1 is outside the granted host patterns",
+      "mcp": {
+        "tool": "app_status",
+        "arguments": { "app": "git", "target": "${REMOTE}" }
+      },
+      "expect": {
+        "json": {
+          "installed": false,
+          "probe_error": { "$regex": "^denied: " }
+        }
+      }
+    },
+    {
+      "name": "ssh denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "ssh",
+            "detail": { "$regex": "outside the granted host patterns" }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops exec.any",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/app-manager/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "ssh",
+              "ssh-keys",
+              "sessions-read",
+              "sessions-write",
+              "models",
+              "user-authority"
+            ],
+            "ssh_hosts": ["*"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "local probe DENIED: exec.any is not granted",
+      "mcp": {
+        "tool": "app_status",
+        "arguments": { "app": "git", "target": "local" }
+      },
+      "expect": {
+        "json": {
+          "installed": false,
+          "probe_error": { "$regex": "^denied: " }
+        }
+      }
+    },
+    {
+      "name": "exec.any denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "exec.any"
+          }
+        }
+      }
+    },
+    {
+      "name": "the store still answers without exec.any",
+      "mcp": { "tool": "app_targets", "arguments": {} },
+      "expect": {
+        "json": { "targets": { "$contains": { "id": "${REMOTE}" } } }
+      }
+    }
+  ]
+}
