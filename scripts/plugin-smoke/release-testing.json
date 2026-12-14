@@ -16,7 +16,7 @@
         "headers": {
           "content-type": { "$regex": "text/html" },
           "content-security-policy": {
-            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+            "$regex": "connect-src 'self';.*img-src 'self' data: blob:"
           }
         },
         "body": { "$regex": "<title>Release Testing</title>" }

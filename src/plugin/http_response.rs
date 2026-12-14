@@ -5,10 +5,15 @@
 //! only an allow-list ([`filter_headers`]): the content and caching headers a
 //! page or API needs, the plugin's own `content-security-policy` (core's
 //! policy is a separate header, so the two intersect), a sanitised
-//! `content-disposition`, and a `location` that stays on the serving plugin's
-//! own routes. Everything else is dropped — notably `set-cookie`,
-//! `service-worker-allowed`, `clear-site-data`, `access-control-*`, `refresh`,
-//! `link`, `x-frame-options` and `strict-transport-security`.
+//! `content-disposition`, a `location` that stays on the serving plugin's
+//! own routes, CORS headers without credentials (Peckboard authenticates by
+//! bearer token, never by cookie, so a cross-origin read carries no ambient
+//! authority) and a `www-authenticate` challenge of the `Bearer` scheme only
+//! (Basic, Digest or Negotiate would make the browser prompt for a password
+//! on Peckboard's origin). Everything else is dropped — notably
+//! `set-cookie`, `service-worker-allowed`, `clear-site-data`,
+//! `access-control-allow-credentials`, `refresh`, `link`, `x-frame-options`
+//! and `strict-transport-security`.
 //! `x-content-type-options: nosniff` is always set.
 //!
 //! Statuses outside 200-599 (1xx, 101 and anything not a final HTTP status)
@@ -33,6 +38,13 @@ const PASS_THROUGH: &[&str] = &[
     "vary",
     "retry-after",
     "content-security-policy",
+    // CORS without credentials (`access-control-allow-credentials` is
+    // dropped): a public API plugin answers browsers on other origins.
+    "access-control-allow-origin",
+    "access-control-allow-methods",
+    "access-control-allow-headers",
+    "access-control-expose-headers",
+    "access-control-max-age",
 ];
 
 /// Headers that may appear more than once (each only narrows).
@@ -93,6 +105,7 @@ pub(crate) fn filter_headers(
                 }
                 "content-disposition" => content_disposition(&value),
                 "location" => is_own_location(&value, manifest).then_some(value),
+                "www-authenticate" => is_bearer_challenge(&value).then_some(value),
                 _ => None,
             }
         };
@@ -109,6 +122,20 @@ pub(crate) fn filter_headers(
 /// A control character (CR, LF, NUL, DEL, …) other than tab.
 fn has_control(v: &str) -> bool {
     v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// A `www-authenticate` value whose every challenge uses the `Bearer`
+/// scheme. Any other scheme (Basic, Digest, Negotiate, …) makes the browser
+/// open a password prompt on Peckboard's origin, so it is dropped.
+fn is_bearer_challenge(value: &str) -> bool {
+    let v = value.trim();
+    let scheme = v.split([' ', ',']).next().unwrap_or("");
+    scheme.eq_ignore_ascii_case("bearer")
+        && !v.to_ascii_lowercase().split(',').any(|part| {
+            let first = part.trim().split(' ').next().unwrap_or("");
+            // A further challenge starts with a scheme token (no `=`).
+            !first.contains('=') && !first.is_empty() && first != "bearer"
+        })
 }
 
 /// `attachment` or `inline`, with the `filename` parameter (if any) reduced
@@ -282,7 +309,7 @@ mod tests {
                 ("set-cookie2", "a=b"),
                 ("Service-Worker-Allowed", "/"),
                 ("Clear-Site-Data", "\"*\""),
-                ("Access-Control-Allow-Origin", "*"),
+                ("WWW-Authenticate", "Basic realm=\"peckboard\""),
                 ("Access-Control-Allow-Credentials", "true"),
                 ("Refresh", "0; url=https://evil.example"),
                 ("Link", "</sw.js>; rel=serviceworker"),
@@ -297,6 +324,52 @@ mod tests {
         );
         assert_eq!(f.headers, h(&[("x-content-type-options", "nosniff")]));
         assert_eq!(f.dropped.len(), 13);
+    }
+
+    /// CORS without credentials passes (a public API plugin answers browsers
+    /// on other origins); `access-control-allow-credentials` never does. A
+    /// `www-authenticate` challenge passes only for the `Bearer` scheme: any
+    /// other scheme would open the browser's password prompt on Peckboard's
+    /// origin.
+    #[test]
+    fn cors_without_credentials_and_bearer_challenges_pass() {
+        let f = filter_headers(
+            h(&[
+                ("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Methods", "GET, POST"),
+                (
+                    "Access-Control-Allow-Headers",
+                    "authorization, content-type",
+                ),
+                ("Access-Control-Expose-Headers", "etag"),
+                ("Access-Control-Max-Age", "600"),
+                ("Access-Control-Allow-Credentials", "true"),
+                (
+                    "WWW-Authenticate",
+                    "Bearer realm=\"api\", error=\"invalid_token\"",
+                ),
+            ]),
+            0,
+            &manifest(),
+        );
+        assert_eq!(get(&f, "access-control-allow-origin"), ["*"]);
+        assert_eq!(get(&f, "access-control-max-age"), ["600"]);
+        assert_eq!(
+            get(&f, "www-authenticate"),
+            ["Bearer realm=\"api\", error=\"invalid_token\""]
+        );
+        assert_eq!(f.dropped, ["access-control-allow-credentials"]);
+        for refused in [
+            "Basic realm=\"x\"",
+            "Digest realm=\"x\", nonce=\"n\"",
+            "Negotiate",
+            "Bearer realm=\"a\", Basic realm=\"b\"",
+            "",
+        ] {
+            assert!(!is_bearer_challenge(refused), "{refused}");
+        }
+        assert!(is_bearer_challenge("Bearer"));
+        assert!(is_bearer_challenge("bearer realm=\"api\""));
     }
 
     #[test]

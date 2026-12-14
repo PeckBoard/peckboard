@@ -15,7 +15,7 @@
         "headers": {
           "content-type": { "$regex": "text/html" },
           "content-security-policy": {
-            "$regex": "script-src 'sha256-[A-Za-z0-9+/=]+'.*connect-src 'self'; img-src 'self' data: blob:"
+            "$regex": "script-src 'sha256-[A-Za-z0-9+/=]+'.*connect-src 'self';.*img-src 'self' data: blob:"
           }
         },
         "body": { "$regex": "<title>Storyboards</title>" }

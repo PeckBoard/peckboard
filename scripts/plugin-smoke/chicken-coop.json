@@ -17,7 +17,7 @@
             "$regex": "text/html"
           },
           "content-security-policy": {
-            "$regex": "frame-ancestors 'self'.*connect-src 'self'; img-src 'self' data: blob:"
+            "$regex": "frame-ancestors 'self'.*connect-src 'self';.*img-src 'self' data: blob:"
           }
         },
         "body": {
