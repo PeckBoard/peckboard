@@ -1417,3 +1417,78 @@ Re-ran for both plugins: `npm ci`, `vitest` (ssh-fleet 66 → 67 after the fix, 
 Fix (ssh-fleet `component-port` `e7b0113`): `ssh_run_many` ran every host before auditing any and had no deadline guard, so a slow or unreachable fleet past 610 s lost every result and the audit of commands that had already run. Each host is now audited as soon as it returns, and a host whose worst case (connect + command timeout) would cross a 600 s budget comes back `skipped: true`. New unit test; smoke re-run green (component 6,255,532 B).
 
 Accepted deviations: app-manager without `exec-network` (no plugin program downloads; costs recorded in its port notes); ssh-fleet `concurrency` 4 with store leases (allowed by the card's rule). No gap cards.
+
+## B7: Ports of `homekit` and `print-farm` (2026-12-14)
+
+Not pushed, no tag. Both TypeScript on QuickJS, SDK tag `plugin-sdk-v1.0.0-rc.2` (`package.json`, committed `package-lock.json` resolving the rc.2 tarball, `release.yml` calling `build-plugin.yml@plugin-sdk-v1.0.0-rc.2` on `component-port` pushes, `v*` tags and `workflow_dispatch`). **No SDK fix, no core edit, no server build.** In print-farm, `src/profiles.ts` / `src/userpresets.ts` and `src/setup.ts` / `src/captures.ts` / `ui/setup.ts` were rewritten by two subagents (Opus 5.5, brief `.scratch/b7/BRIEF.md`); the parent reviewed their diffs and re-ran everything below.
+
+### Per Plugin
+
+| Plugin       | Commit (`component-port`) | Version       | Capabilities (broad ones and why)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Concurrency / deadline | Smoke (`.tooling/bin/peckboard-1ccd1d7b`)                                                                                                                | Component (rc.2 / branch SDK) | Tests |
+| ------------ | ------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- | ----- |
+| `homekit`    | `0b4ec86`                 | 0.2.0 → 1.0.0 | `settings`, `secrets` (`bridge_token`), `http` (origin `bridge_url`, host `127.0.0.1:7782`, `loopback`), `paths` read `~/.config/homekit-bridge` (token file), `user-authority`. No broad grant; no `store`, no `exec`                                                                                                                                                                                                                                                                                                                                                | 4 / 120 s              | ok, 15 steps (token from the secret, then from the token file via `paths`; DENIED: grant narrowed to `127.0.0.1:7782` → fixture origin refused, audited) | 6,362,307 / 2,346,186 B       | 41    |
+| `print-farm` | `a83c8a8`                 | 0.3.0 → 1.0.0 | `store`, `settings`, `secrets`, `http` with **`*` + `lan` + `loopback`** (printers are added at run time; a setting-defined origin list is not expressible, core gap), `exec` by name (`curl`, `orca-slicer`, `unzip`, `grep`, `head`, `tail`, `dd`, `rm`, `cp`, `mv`, **`python3`** (3MF strip, optional), `sleep`), **`exec-network`** (curl to printers), **`exec-home-read`** (App Manager's orca wrapper uses `$HOME`), `paths` (storage rw, token r, Orca profile / preset dirs), `questions`, `user-authority`; schedule `slice-jobs`. No `exec.any`, no shell | 4 / 600 s              | ok, 26 steps (lease: two overlapping starts of one print, one wins; DENIED: `*` dropped → printer refused, audited); 1 step blocked by core              | 10,189,061 / 7,175,784 B      | 208   |
+
+Every broad grant has its reason in `port-notes/<id>.md`. 10.2 MB is above 8 MB: about 4 MB is rc.2's always-bundled `URL` shim (gone with the tag carrying `e83b6a50`, measured 7.2 MB with the local override, lockfiles restored) and the 708 KB page bundle string costs about four times its size in the QuickJS snapshot.
+
+`feat/plugin-runtime` commits (`HUSKY=0`, no Rust): `8619031a` (homekit scenario, fixture `scripts/plugin-smoke/fixtures/homekit-bridge.mjs`, port notes, screenshot), `434faff8` (print-farm scenario, fixture `scripts/plugin-smoke/fixtures/print-farm.mjs`, port notes, `experiments/b7-print-farm-programs.md`, screenshot, homekit size line), then this section.
+
+### Decisions
+
+- **Self-installs removed from both** (homekit-bridge; OrcaSlicer and print-bridge). Detached `nohup` jobs die with their call, a missing granted prefix cannot be created, PATH dirs are read-only, and a systemd user unit written by a plugin would run outside the sandbox. The pages and tools point to App Manager (whose local installs are agent sessions, B6). No `exec.any` / `exec-network` for an install path is requested at all.
+- **Slicing is a queued job run by `schedule.fire`** (schedule `slice-jobs`, 5 s, one at a time, CLI timeout 560 s inside the 600 s deadline). Demonstrated in the experiment: the OrcaSlicer CLI slices headless in the exec profile with `exec-home-read`; Xvfb / `xvfb-run` cannot start (no writable `/tmp`), so `xvfb-run` is not requested.
+- **No shell in print-farm**: storage through `write-path` / `read-path` / `list-path`, ranged reads with `dd`, delete / copy / move with `rm` / `cp` / `mv`, curl bodies via a storage tmp file, profile fields with `grep`, `.gcode.3mf` with `unzip`.
+- **New lease** `print_start_locks/<print>`: the page's Start and an agent's confirmed `print_start` cannot both send a start (smoke step proves one wins). Slice runs hold `slice_run/<job>`; `slice_settle` and the id claims are kept.
+- Tokens read through `paths` (`~/.config/homekit-bridge/token`, `~/.config/print-bridge/token`); an ungranted secret reads as unset. Digest cnonces and confirmation tokens from `crypto.getRandomValues`.
+- homekit keeps `stability: experimental` only in the registry entry / README: the component manifest has no such field (core gap).
+
+### Commands (All Green on the Build Box)
+
+```sh
+T=/home/infra/peckboard/.wt-plugin-runtime/target-plugins/debug
+P=.wt-plugin-runtime/peck-plugins/<id>      # homekit | print-farm
+env -C $P npm ci                                    # prepare bundles the page
+env -C $P npm test                                  # 41 / 208 (+2 skipped)
+env -C $P npm run typecheck                         # clean
+env -C $P PECK_PLUGIN=$T/peck-plugin npm run build  # dist/<id>.wasm
+$T/peck-plugin check --repo $P $P/dist/<id>.wasm     # ok: <id> 1.0.0
+$T/examples/load $P/dist/<id>.wasm                   # loaded
+$T/examples/call $P/dist/<id>.wasm <hook> '<payload>'   # page, an authed route, a tool, schedule.fire: ok
+env -C .wt-plugin-runtime node scripts/plugin-smoke.mjs .tooling/bin/peckboard-1ccd1d7b peck-plugins/<id>/dist/<id>.wasm scripts/plugin-smoke/<id>.json   # plugin smoke: ok
+env -C .wt-plugin-runtime node .scratch/b7/browser-check.mjs <id>   # browser check: ok
+```
+
+Browser (headless Chromium, scratch server from the smoke binary with the plugin's smoke fixture, random port, `PECKBOARD_NO_RESUME=1`, killed by PID; script `.scratch/b7/browser-check.mjs`, not committed): homekit device page with the fixture lamp; print-farm farm view with the fixture printer and its camera image as a `data:` URL from the plugin route. Each: core CSP header, **0 console messages, 0 CSP violations**, outside `fetch` blocked by `connect-src 'self'`. Screenshots `design/plugin-runtime/screens/{homekit,print-farm}.png`.
+
+### Facts the Next Cards Need
+
+- **Plugin schedules never fire on a `PECKBOARD_NO_RESUME` server** (`src/server.rs` `start_plugin_schedules`), so no smoke or scratch browser check can run `schedule.fire`. print-farm's slice step is recorded under `blocked_by_core` in its scenario.
+- A smoke fixture may set `process.env.HOME` / `PATH` in `start()` (restored in `close()`): the server inherits them, so granted `~/…` paths and programs resolve to scratch fakes (homekit, print-farm). The core reads `HOME` for `~` in path grants and for the exec profile.
+- Core passes an authed route's query string in `payload.query`, not inside `payload.path`.
+- An image tool result (`_image_base64`) reaches MCP as an `image` content block first: match `{"content": {"$contains": {"mimeType": "image/jpeg"}}}`, not `json`.
+- `test/realHost.ts` (print-farm) is a reusable test host: SDK host functions on node fs / child_process with the manifest's programs and path prefixes enforced.
+
+### Core Gaps (for C1 / Owner)
+
+1. Origin grants from a list setting (`string_list`): printers need `*`.
+2. Plugin schedules cannot run under `PECKBOARD_NO_RESUME` (smoke / scratch).
+3. `read-path` has no offset and stops at 1 MiB; no delete / copy / move path function.
+4. Brokered HTTP has no binary bodies and no self-signed trust (curl + `exec-network` instead).
+5. `exec` resolves only bare names on the server's PATH (no AppImage path; `~/.local/bin` must be on Peckboard's PATH for App Manager's orca wrapper).
+6. `exec-network` is per plugin, not per program.
+7. A granted prefix that does not exist cannot be created by the plugin.
+8. No `stability` field in the component manifest; installed components always report `Stable`.
+
+### Only Fixture-Tested (for the Test Machine)
+
+homekit: a real homekit-bridge (installed with App Manager), HomeKit pairing / unpairing / identify / writes, mDNS discovery, Philips Hue link button, rooms, scenes. print-farm: real OctoPrint / Moonraker / PrusaLink (Digest with client nonce) / Bambu through print-bridge, real cameras, real OrcaSlicer slicing through the schedule (the real 2.4.2 CLI only ran by hand in the sandbox probe), real vendor profile trees, user preset save / delete, project-3MF strip (`python3`), self-signed HTTPS printers, the App Manager links. Lists in the port notes.
+
+### Not Done in B7
+
+- `build-plugin.yml` has not run on GitHub for either repository (coordinator pushes `component-port`); nothing needs a newer SDK tag (sizes shrink with the next one).
+- The slice run through `schedule.fire` on a real server (blocked by core gap 2; covered by the plugin's real-host test).
+- Core docs `docs/plugins/print-farm.md` and the core tests that stage the 0.x plugins: C1 / C2.
+
+### Disk
+
+No server build. `du -sh .wt-plugin-runtime/target` 6.7G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `node_modules` of both plugins are git-ignored. `df -h /`: 53 GB free.
