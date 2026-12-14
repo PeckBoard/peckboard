@@ -18,7 +18,7 @@ on:
         description: "registry-v2 index the components are downloaded from"
         required: false
         # Coordinator: switch to registry-v2.json at release
-        default: https://raw.githubusercontent.com/PeckBoard/plugins/staging/registry-v2-staging.json
+        default: https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.4-staging/registry-v2.json
 
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
       PLUGIN_SMOKE_KEEP: "1"
       # A push has no inputs: fall back to the dispatch default.
       # Coordinator: switch to registry-v2.json at release
-      REGISTRY_URL: ${{ inputs.registry_url || 'https://raw.githubusercontent.com/PeckBoard/plugins/staging/registry-v2-staging.json' }}
+      REGISTRY_URL: ${{ inputs.registry_url || 'https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.4-staging/registry-v2.json' }}
       BIN: target/release/peckboard
       COMPONENTS_DIR: .scratch/registry-components
 
