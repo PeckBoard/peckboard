@@ -45,7 +45,10 @@ jobs:
             cache_key: linux-x86_64-desktop
             webkit: true
           - asset: peckboard-macos-arm64
-            os: macos-15
+            # The owner's Mac mini (self-hosted runner "MacMini"). GitHub's
+            # hosted macOS runners left this job queued until it was
+            # cancelled on three releases in one day (0.2.1, 0.2.3, 0.2.4).
+            os: [self-hosted, macOS, ARM64, peck-mac]
             target: aarch64-apple-darwin
             cargo_flags: ""
             cache_key: macos-arm64
