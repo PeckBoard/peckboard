@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use peckboard_plugin_manifest::{Capability, Grant, HostPattern, Import, Manifest};
 use serde_json::Value;
 
-use crate::audit::{AuditEvent, AuditSink, Outcome, audit_url, input_summary};
+use crate::audit::{AuditEvent, AuditSink, Outcome, audit_url, input_summary, scrub_detail};
 use crate::broker::HttpBroker;
 use crate::cancel::CancelToken;
 use crate::host_api::{CallInfo, HostApi, HostCx, HostResult, dispatch};
@@ -63,6 +63,22 @@ impl DenialLimiter {
 enum DenialAction {
     Record,
     Counted,
+}
+
+/// A summary record of a denial window: `event` (text form) stands for
+/// `count` further occurrences of the denial whose detail is `base`.
+struct Summary {
+    event: AuditEvent,
+    base: String,
+    count: u64,
+}
+
+/// The base detail of the record counting denials beyond
+/// [`DENIALS_PER_WINDOW`] in a window.
+fn suppressed_base() -> String {
+    format!(
+        "further denials suppressed (more than {DENIALS_PER_WINDOW} distinct denials in one window)"
+    )
 }
 
 /// Size limits on data crossing the host-call boundary.
@@ -231,7 +247,7 @@ impl Guard {
             import: import.to_string(),
             capability: import.capability().map(|c| c.as_str().to_string()),
             outcome,
-            detail,
+            detail: scrub_detail(&detail),
             at_ms: AuditEvent::now_ms(),
         }
     }
@@ -270,10 +286,13 @@ impl Guard {
     }
 
     fn deny(&self, call: &CallInfo, import: Import, reason: String) -> HostResult {
+        // The record never holds a URL's query or user information, even
+        // when a refusal reason quotes one; the plugin gets its own text.
+        let recorded = scrub_detail(&reason);
         let action = {
             let mut l = self.denials.lock().unwrap_or_else(|e| e.into_inner());
             let summaries = self.roll_window(&mut l, false);
-            let key = (import, reason.clone());
+            let key = (import, recorded.clone());
             let action = if let Some(n) = l.seen.get_mut(&key) {
                 *n += 1;
                 DenialAction::Counted
@@ -285,22 +304,26 @@ impl Guard {
                 DenialAction::Record
             };
             drop(l);
-            for e in summaries {
-                self.audit.record(e);
-            }
+            self.write_summaries(summaries);
             action
         };
         if let DenialAction::Record = action {
             self.audit
-                .record(self.event(call, import, Outcome::Denied, reason.clone()));
+                .record(self.event(call, import, Outcome::Denied, recorded));
         }
         Err(format!("denied: {reason}"))
+    }
+
+    fn write_summaries(&self, summaries: Vec<Summary>) {
+        for s in summaries {
+            self.audit.record_repeated(s.event, &s.base, s.count);
+        }
     }
 
     /// End the denial window when it is over (or `force`): the summary
     /// records of repeated and suppressed denials, to be written by the
     /// caller after the lock is released.
-    fn roll_window(&self, l: &mut DenialLimiter, force: bool) -> Vec<AuditEvent> {
+    fn roll_window(&self, l: &mut DenialLimiter, force: bool) -> Vec<Summary> {
         let now = Instant::now();
         if !force && now.duration_since(l.window_start) < DENIAL_WINDOW {
             return Vec::new();
@@ -311,35 +334,43 @@ impl Guard {
         seen.sort_by(|a, b| a.0.1.cmp(&b.0.1));
         for ((import, reason), n) in seen {
             if n > 0 {
-                out.push(AuditEvent {
-                    plugin_id: self.plugin_id.to_string(),
-                    call_id: 0,
-                    hook: String::new(),
-                    import: import.to_string(),
-                    capability: import.capability().map(|c| c.as_str().to_string()),
-                    outcome: Outcome::Denied,
-                    detail: format!(
-                        "{reason} (repeated {n} more time{} within {secs:.1} s)",
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    at_ms: AuditEvent::now_ms(),
+                out.push(Summary {
+                    event: AuditEvent {
+                        plugin_id: self.plugin_id.to_string(),
+                        call_id: 0,
+                        hook: String::new(),
+                        import: import.to_string(),
+                        capability: import.capability().map(|c| c.as_str().to_string()),
+                        outcome: Outcome::Denied,
+                        detail: format!(
+                            "{reason} (repeated {n} more time{} within {secs:.1} s)",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        at_ms: AuditEvent::now_ms(),
+                    },
+                    base: reason,
+                    count: n,
                 });
             }
         }
         if l.suppressed > 0 {
-            out.push(AuditEvent {
-                plugin_id: self.plugin_id.to_string(),
-                call_id: 0,
-                hook: String::new(),
-                import: "denials".into(),
-                capability: None,
-                outcome: Outcome::Denied,
-                detail: format!(
-                    "{} further denial{} suppressed within {secs:.1} s (more than {DENIALS_PER_WINDOW} distinct denials)",
-                    l.suppressed,
-                    if l.suppressed == 1 { "" } else { "s" }
-                ),
-                at_ms: AuditEvent::now_ms(),
+            out.push(Summary {
+                event: AuditEvent {
+                    plugin_id: self.plugin_id.to_string(),
+                    call_id: 0,
+                    hook: String::new(),
+                    import: "denials".into(),
+                    capability: None,
+                    outcome: Outcome::Denied,
+                    detail: format!(
+                        "{} further denial{} suppressed within {secs:.1} s (more than {DENIALS_PER_WINDOW} distinct denials)",
+                        l.suppressed,
+                        if l.suppressed == 1 { "" } else { "s" }
+                    ),
+                    at_ms: AuditEvent::now_ms(),
+                },
+                base: suppressed_base(),
+                count: l.suppressed,
             });
         }
         l.suppressed = 0;
@@ -363,9 +394,7 @@ impl Guard {
             let mut l = self.denials.lock().unwrap_or_else(|e| e.into_inner());
             self.roll_window(&mut l, force)
         };
-        for e in summaries {
-            self.audit.record(e);
-        }
+        self.write_summaries(summaries);
     }
 
     /// Record that `hook` was not delivered because `cap` is not granted

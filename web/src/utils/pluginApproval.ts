@@ -39,6 +39,11 @@ export interface WasmPlugin {
   name: string
   description: string
   version: string
+  /**
+   * SHA-256 of the installed component. A decision posts it back: the
+   * server refuses (409) a decision for bytes other than the ones shown.
+   */
+  sha256: string
   repository: string
   hooks: string[]
   /** Capability ids the manifest requests. */

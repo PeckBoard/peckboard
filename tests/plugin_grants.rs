@@ -164,7 +164,9 @@ async fn grants_404_for_unknown_plugin() {
         .uri("/api/plugins/ghost/grants")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "decision": "grant" }).to_string()))
+        .body(Body::from(
+            json!({ "decision": "grant", "sha256": "00".repeat(32) }).to_string(),
+        ))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
@@ -181,7 +183,10 @@ async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) 
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-fn post_grants(token: &str, body: Value) -> Request<Body> {
+/// `POST /api/plugins/{echo}/grants` with `body`, bound to the reviewed
+/// component `sha256`.
+fn post_grants(token: &str, sha256: &str, mut body: Value) -> Request<Body> {
+    body["sha256"] = json!(sha256);
     Request::builder()
         .method("POST")
         .uri(format!("/api/plugins/{}/grants", echo_fixture::ECHO_ID))
@@ -236,7 +241,12 @@ async fn installed_plugin_is_pending_until_granted_through_the_route() {
     );
 
     // Everything requested.
-    let (status, json) = send(&state, post_grants(&token, json!({ "decision": "grant" }))).await;
+    let sha = info.sha256.clone();
+    let (status, json) = send(
+        &state,
+        post_grants(&token, &sha, json!({ "decision": "grant" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["plugin"]["status"], "approved");
     assert_eq!(json["plugin"]["granted"], json["plugin"]["permissions"]);
@@ -258,6 +268,7 @@ async fn installed_plugin_is_pending_until_granted_through_the_route() {
         &state,
         post_grants(
             &token,
+            &sha,
             json!({ "decision": "grant", "grant": { "capabilities": ["exec"], "exec_programs": ["rm"] } }),
         ),
     )
@@ -281,7 +292,11 @@ async fn installed_plugin_is_pending_until_granted_through_the_route() {
     assert!(stats.get("wasm_bytes").is_none(), "{stats}");
 
     // Deny stops it.
-    let (status, json) = send(&state, post_grants(&token, json!({ "decision": "deny" }))).await;
+    let (status, json) = send(
+        &state,
+        post_grants(&token, &sha, json!({ "decision": "deny" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["plugin"]["status"], "denied");
     assert!(invoke_echo(&state.plugins).await.is_none());
@@ -294,6 +309,52 @@ async fn installed_plugin_is_pending_until_granted_through_the_route() {
     assert_eq!(row.status, "denied");
 }
 
+/// H2: the route binds a decision to the reviewed component: no `sha256`
+/// is a 400, another component's is a 409 that names the installed one,
+/// and neither changes anything.
+#[tokio::test]
+async fn grant_route_is_bound_to_the_reviewed_component() {
+    let (state, token) = build_state().await;
+    let info = echo_fixture::install(&state.plugins, &echo_fixture::echo_bytes()).await;
+
+    let mut no_sha = post_grants(&token, "", json!({ "decision": "grant" }));
+    *no_sha.body_mut() = Body::from(json!({ "decision": "grant" }).to_string());
+    let (status, json) = send(&state, no_sha).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(json["error"].as_str().unwrap().contains("sha256"), "{json}");
+
+    let (status, json) = send(
+        &state,
+        post_grants(&token, &"ab".repeat(32), json!({ "decision": "grant" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(json["changed"], true);
+    assert_eq!(json["sha256"], info.sha256);
+    assert_eq!(json["version"], info.version);
+    assert_eq!(catalog_entry(&state, &token).await["status"], "pending");
+    assert!(
+        state
+            .db
+            .get_plugin_grant(echo_fixture::ECHO_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The catalog's `sha256` is the one to send.
+    let shown = catalog_entry(&state, &token).await["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, json) = send(
+        &state,
+        post_grants(&token, &shown, json!({ "decision": "grant" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["plugin"]["status"], "approved");
+}
 #[tokio::test]
 async fn uninstall_removes_component_grant_and_settings() {
     let (state, token) = build_state().await;
@@ -770,10 +831,17 @@ async fn an_update_that_adds_a_capability_is_disabled_until_accepted() {
     assert!(info.granted.contains(&"user-authority".to_string()));
     assert!(info.previous_grant.is_none());
 
-    // A later version within the grant keeps running.
+    // A later version within the grant does not keep running silently here:
+    // the grant holds broad items (`exec.any`, everything the fixture asks
+    // for), which are never carried over to new bytes (L6).
     let v3 = echo_fixture::echo_with(|m| m.version = "0.3.0".into());
     let info = restarted.install(echo_fixture::ECHO_ID, &v3).await.unwrap();
-    assert_eq!(info.status, "approved");
+    assert_eq!(info.status, "update_pending");
+    assert!(
+        info.previous_grant
+            .as_ref()
+            .is_some_and(|g| g.has(Capability::ExecAny))
+    );
     restarted.shutdown().await;
 
     // Bytes changed outside an operator install: pending, whatever the grant.

@@ -6,13 +6,16 @@ import type { WasmPlugin } from '../utils/pluginApproval'
 import {
   BROAD_WARNING,
   CAPABILITY_PARENTS,
+  ComponentChangedError,
   HOOKS_ONLY_NOTE,
   PATH_MODE_TEXT,
+  broadItemsText,
   capabilityText,
   consentDefaults,
   everyText,
   grantDifference,
   grantKey,
+  hookDelivery,
   hostText,
   isBroadCapability,
   isBroadPath,
@@ -23,6 +26,7 @@ import {
   recordGrant,
   sortCapabilities,
   tidyGrant,
+  type BlockedRoute,
   type Grant,
   type PathMode,
 } from '../utils/pluginCapabilities'
@@ -43,6 +47,9 @@ export default function PluginConsentHost() {
   const dismissed = usePluginConsentStore((s) => s.dismissed)
   const close = usePluginConsentStore((s) => s.close)
   const [plugins, setPlugins] = useState<WasmPlugin[]>([])
+  // Set when a decision was refused because the component changed while
+  // the dialog was open; shown above the reloaded request.
+  const [changed, setChanged] = useState<{ plugin: string; message: string } | null>(null)
 
   const refresh = useCallback(() => {
     authedFetch('/api/plugins')
@@ -81,18 +88,28 @@ export default function PluginConsentHost() {
   const others = waiting.filter((p) => p.name !== plugin.name).length
   return (
     <PluginConsentDialog
-      key={`${plugin.name}:${plugin.status}:${plugin.version}`}
+      // A new component (sha256) remounts the dialog with its own request.
+      key={`${plugin.name}:${plugin.status}:${plugin.version}:${plugin.sha256}`}
       plugin={plugin}
       prompted={!explicit}
       more={explicit ? 0 : others}
+      notice={changed?.plugin === plugin.name ? changed.message : null}
       // Any dismissal puts it off for this page load, or the automatic
       // prompt would reopen a pending plugin the operator just closed.
-      onClose={() => close(plugin.name, true)}
+      onClose={() => {
+        setChanged(null)
+        close(plugin.name, true)
+      }}
+      onChanged={(message) => {
+        setChanged({ plugin: plugin.name, message })
+        refresh()
+      }}
       onDecided={(decision) => {
         // Settle it locally at once so the automatic prompt does not show
         // the same plugin again while the catalog refetches.
         const status = decision === 'deny' ? 'denied' : 'approved'
         setPlugins((prev) => prev.map((p) => (p.name === plugin.name ? { ...p, status } : p)))
+        setChanged(null)
         close(plugin.name)
         refresh()
       }}
@@ -102,15 +119,12 @@ export default function PluginConsentHost() {
 
 /**
  * The selection a dialog opens with: the grant in force when reopened for an
- * approved plugin; otherwise the request without its broad items, keeping
- * on an update those the previous grant already held.
+ * approved plugin; otherwise the request without its broad items (on an
+ * update too: a broad item is never carried over, it needs a fresh tick).
  */
 function initialGrant(p: WasmPlugin): Grant {
   const request = normalizeGrant(p.request)
   if (p.status === 'approved' && p.grant) return normalizeGrant(p.grant)
-  if (p.status === 'update_pending') {
-    return consentDefaults(request, normalizeGrant(p.previous_grant))
-  }
   return consentDefaults(request)
 }
 
@@ -140,15 +154,24 @@ export function PluginConsentDialog({
   plugin,
   prompted,
   more = 0,
+  notice = null,
   onClose,
   onDecided,
+  onChanged,
 }: {
   plugin: WasmPlugin
   /** Opened by the automatic prompt (offers "Later") rather than a request. */
   prompted: boolean
   more?: number
+  /** Why the dialog was reloaded (the component changed while open). */
+  notice?: string | null
   onClose: (later: boolean) => void
   onDecided: (decision: 'grant' | 'deny') => void
+  /**
+   * The server refused the decision because the installed component is no
+   * longer the one shown; the host reloads the plugin and its request.
+   */
+  onChanged?: (message: string) => void
 }) {
   const request = useMemo(() => normalizeGrant(plugin.request), [plugin.request])
   const isUpdate = plugin.status === 'update_pending'
@@ -182,10 +205,21 @@ export function PluginConsentDialog({
     setBusy(true)
     setError(null)
     try {
-      await recordGrant(plugin.name, decision, decision === 'grant' ? tidyGrant(draft) : undefined)
+      await recordGrant(
+        plugin.name,
+        decision,
+        { sha256: plugin.sha256, version: plugin.version },
+        decision === 'grant' ? tidyGrant(draft) : undefined,
+      )
       onDecided(decision)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'network error')
+      if (e instanceof ComponentChangedError && onChanged) {
+        onChanged(
+          'This plugin changed while this screen was open. Nothing was saved: below is what the new version asks for.',
+        )
+      } else {
+        setError(e instanceof Error ? e.message : 'network error')
+      }
     } finally {
       setBusy(false)
     }
@@ -453,11 +487,18 @@ export function PluginConsentDialog({
   }
 
   const caps = sortCapabilities(request.capabilities)
+  // Broad items the previous version held: never carried over, ticked anew.
+  const rebroad = isUpdate ? broadItemsText(normalizeGrant(plugin.previous_grant), request) : []
   const [before, after] = isUpdate
-    ? ['Update to “', '” asks for more access']
+    ? diff && isGrantEmpty(diff)
+      ? ['Update to “', '” needs your review']
+      : ['Update to “', '” asks for more access']
     : plugin.status === 'approved'
       ? ['Change what “', '” may do']
       : ['Allow “', '” to run?']
+  const blocked = decl?.routes_blocked ?? []
+  const blockedOf = (surface: BlockedRoute['surface']) =>
+    blocked.filter((b) => b.surface === surface)
 
   return (
     <Modal
@@ -476,7 +517,12 @@ export function PluginConsentDialog({
           {plugin.version && <span className="consent-version">v{plugin.version}</span>}
           {plugin.description}
         </p>
-        {isUpdate && diff && <DifferenceView diff={diff} />}
+        {notice && (
+          <p className="consent-changed" role="status" data-testid="plugin-consent-changed">
+            {notice}
+          </p>
+        )}
+        {isUpdate && diff && <DifferenceView diff={diff} rebroad={rebroad} />}
         {!isUpdate && plugin.status !== 'approved' && (
           <p className="plugin-approval-intro">
             It is installed but runs nothing until you allow it. Untick anything you do not want it
@@ -603,11 +649,13 @@ export function PluginConsentDialog({
                   hint="Anyone who can reach this server, without signing in"
                 >
                   <CodeList items={decl.public_routes} testId="consent-public-routes" />
+                  <BlockedRoutes routes={blockedOf('public')} />
                 </DeclRow>
               )}
               {decl.authed_routes.length > 0 && (
                 <DeclRow label="Signed-in web addresses">
                   <CodeList items={decl.authed_routes} />
+                  <BlockedRoutes routes={blockedOf('authed')} />
                 </DeclRow>
               )}
               {decl.ui_items > 0 && (
@@ -634,7 +682,30 @@ export function PluginConsentDialog({
               )}
               {plugin.hooks.length > 0 && (
                 <DeclRow label="Reacts to">
-                  <CodeList items={plugin.hooks} />
+                  <ul className="consent-code-list" data-testid="consent-hooks">
+                    {plugin.hooks.map((hook) => {
+                      const d = hookDelivery(hook, decl, draft)
+                      return (
+                        <li key={hook} data-hook={hook} data-delivery={d.mode}>
+                          <code>{hook}</code>
+                          {d.mode === 'off' && d.needs && (
+                            <span className="consent-hook-note">
+                              {' '}
+                              Will not be delivered: needs “{capabilityText(d.needs).title}”, which
+                              is unticked.
+                            </span>
+                          )}
+                          {d.mode === 'read' && d.needs && (
+                            <span className="consent-hook-note">
+                              {' '}
+                              Delivered to read only: it cannot change or take your messages without
+                              “{capabilityText(d.needs).title}”.
+                            </span>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
                 </DeclRow>
               )}
               <DeclRow label="Calls at once">
@@ -718,7 +789,7 @@ export function PluginConsentDialog({
 }
 
 /** "What is new in this version": the update difference in plain words. */
-function DifferenceView({ diff }: { diff: Grant }) {
+function DifferenceView({ diff, rebroad }: { diff: Grant; rebroad: string[] }) {
   const items: { key: string; text: ReactNode }[] = [
     ...sortCapabilities(diff.capabilities).map((c) => ({
       key: `cap:${c}`,
@@ -816,10 +887,37 @@ function DifferenceView({ diff }: { diff: Grant }) {
           </ul>
         </>
       )}
+      {rebroad.length > 0 && (
+        <div className="consent-rebroad" data-testid="consent-rebroad">
+          <p className="consent-note">
+            Broad access you allowed the previous version is not carried over to a new version. It
+            starts unticked below; tick it again only if this version should keep it:
+          </p>
+          <ul>
+            {rebroad.map((t) => (
+              <li key={t}>{t}</li>
+            ))}
+          </ul>
+        </div>
+      )}
     </section>
   )
 }
 
+/** Declared routes another plugin owns: listed as not served. */
+function BlockedRoutes({ routes }: { routes: BlockedRoute[] }) {
+  if (routes.length === 0) return null
+  return (
+    <ul className="consent-blocked-routes" data-testid="consent-routes-blocked">
+      {routes.map((b) => (
+        <li key={`${b.surface}:${b.route}`} data-route={b.route}>
+          <code>{b.route}</code> will not be served: plugin “{b.owner}”, installed earlier, already
+          serves <code>{b.owner_route}</code>.
+        </li>
+      ))}
+    </ul>
+  )
+}
 function DeclRow({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
     <div className="consent-decl-row">

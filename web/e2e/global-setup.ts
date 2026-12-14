@@ -53,11 +53,21 @@ export default async function globalSetup() {
         continue
       }
       // No `grant` = everything the manifest requests; a spec that needs a
-      // narrower grant posts its own.
+      // narrower grant posts its own. The decision names the component
+      // reviewed (its sha256), as the consent screen does.
+      const auth = { Authorization: `Bearer ${token}` }
+      const list = (await (await fetch(`${baseURL}/api/plugins`, { headers: auth })).json()) as {
+        wasm_plugins?: { name: string; sha256?: string; version?: string }[]
+      }
+      const installed = list.wasm_plugins?.find((p) => p.name === plugin)
       const res = await fetch(`${baseURL}/api/plugins/${plugin}/grants`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ decision: 'grant' }),
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({
+          decision: 'grant',
+          sha256: installed?.sha256 ?? '',
+          version: installed?.version,
+        }),
       })
       // A component left pending puts its consent dialog over every page.
       if (!res.ok) {

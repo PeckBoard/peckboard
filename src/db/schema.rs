@@ -386,6 +386,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    plugin_session_consents (plugin_id, kind, caller_session_id, target_session_id) {
+        plugin_id -> Text,
+        kind -> Text,
+        caller_session_id -> Text,
+        target_session_id -> Text,
+        created_at -> Text,
+    }
+}
+
+diesel::table! {
     plugin_approvals (plugin_id) {
         plugin_id -> Text,
         hooks -> Text,
@@ -415,6 +425,8 @@ diesel::table! {
         outcome -> Text,
         detail -> Text,
         at_ms -> BigInt,
+        count -> Integer,
+        last_at_ms -> Nullable<BigInt>,
     }
 }
 

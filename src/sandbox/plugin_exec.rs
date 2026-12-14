@@ -103,8 +103,14 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// Names the base environment copies from the server's when set.
 const PASS_THROUGH_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME"];
 
-/// Names only the profile sets; caller-supplied values are ignored.
-const RESERVED_ENV: &[&str] = &["TMPDIR", "TMP", "TEMP", SANDBOX_ENV];
+/// Names only the profile sets; caller-supplied values are ignored
+/// (compared without regard to case).
+const RESERVED_ENV: &[&str] = &["TMPDIR", "TMP", "TEMP", "PATH", "HOME", SANDBOX_ENV];
+
+/// Whether `name` is one of [`RESERVED_ENV`], in any case.
+fn reserved_env(name: &str) -> bool {
+    RESERVED_ENV.iter().any(|r| r.eq_ignore_ascii_case(name))
+}
 
 /// Environment names a plugin may never pass to its programs (compared
 /// without regard to case): the base set, and variables that make a
@@ -121,16 +127,53 @@ const DENIED_ENV: &[&str] = &[
     "TEMP",
     "ENV",
     "IFS",
+    // Interpreter start-up code and library paths.
     "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
     "RUBYOPT",
+    "RUBYLIB",
     "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "CLASSPATH",
+    "PHPRC",
+    "TCLLIBPATH",
+    "R_PROFILE_USER",
+    // Shell start-up and tracing hooks (`BASH_` does not match these).
+    "PS4",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "PROMPT_COMMAND",
+    // C library loaders: character-set modules, locales, messages, hosts.
+    "GCONV_PATH",
+    "LOCPATH",
+    "NLSPATH",
+    "HOSTALIASES",
+    // Programs other programs start.
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "MANPAGER",
+    "BROWSER",
+    "RSYNC_RSH",
+    "CVS_RSH",
+    // Where connections go and which certificates they trust.
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
+    "FTP_PROXY",
+    "RSYNC_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
 ];
 
-/// Prefixes of [`DENIED_ENV`] (compared without regard to case).
+/// Prefixes of [`DENIED_ENV`] (compared without regard to case). `GIT_`
+/// covers `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_CONFIG*` and
+/// `GIT_PROXY_COMMAND`; `LUA_INIT` covers the versioned `LUA_INIT_5_4`.
 const DENIED_ENV_PREFIXES: &[&str] = &[
     "LD_",
     "DYLD_",
@@ -142,6 +185,13 @@ const DENIED_ENV_PREFIXES: &[&str] = &[
     "BASH_",
     "XDG_",
     "PECKBOARD_",
+    "LUA_INIT",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "GEM_",
+    "MALLOC_",
+    "RESOLV_",
+    "TERMINFO",
 ];
 
 /// Why a plugin may not pass `name` to its programs, or `None` when it may.
@@ -695,6 +745,21 @@ pub fn check_writable_roots_with_home(
     Ok(())
 }
 
+/// The program's environment: the base environment with `extra_env`
+/// layered over it. Reserved names ([`RESERVED_ENV`], in any case: the temp
+/// names, `PATH`, `HOME`, the sandbox marker) keep the profile's value.
+fn layered_env(profile: &ExecProfile, extra_env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = base_env(profile);
+    for (k, v) in extra_env {
+        if reserved_env(k) {
+            continue;
+        }
+        env.retain(|(name, _)| name != k);
+        env.push((k.clone(), v.clone()));
+    }
+    env
+}
+
 /// Build the command for `program` (a bare name, found on the base `PATH`)
 /// under `profile`, with `extra_env` layered over the base environment
 /// (reserved names ignored). Refused where no sandbox exists, and for a
@@ -707,14 +772,7 @@ pub fn command(
     extra_env: &[(String, String)],
     allow_unsandboxed: bool,
 ) -> Result<(tokio::process::Command, Confinement), String> {
-    let mut env = base_env(profile);
-    for (k, v) in extra_env {
-        if RESERVED_ENV.contains(&k.as_str()) {
-            continue;
-        }
-        env.retain(|(name, _)| name != k);
-        env.push((k.clone(), v.clone()));
-    }
+    let env = layered_env(profile, extra_env);
     // Resolved on the base `PATH` (the server's), never on a `PATH` the
     // plugin passes: otherwise a plugin granted `exec` for one program
     // could point `PATH` at a directory it writes and run anything under
@@ -1129,6 +1187,145 @@ mod tests {
         assert_eq!(get("TEMP"), Some("/x/tmp"));
         assert_eq!(get("HOME"), Some("/x/tmp"));
         assert!(get("PATH").is_some());
+    }
+
+    /// Review L3: `PATH`, `HOME` and the temp names keep the profile's
+    /// values whatever the case of a user-environment name.
+    #[test]
+    fn reserved_names_keep_the_profile_value_in_any_case() {
+        let profile = ExecProfile {
+            tmp_dir: PathBuf::from("/x/tmp"),
+            ..Default::default()
+        };
+        let base = base_env(&profile);
+        let extra: Vec<(String, String)> = [
+            ("PATH", "/evil/bin"),
+            ("HOME", "/evil/home"),
+            ("Path", "/evil/bin"),
+            ("home", "/evil/home"),
+            ("tmpdir", "/evil/tmp"),
+            ("Peckboard_Plugin_Sandbox", "none"),
+            ("PECK_OK", "yes"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let env = layered_env(&profile, &extra);
+        assert!(
+            env.iter()
+                .all(|(_, v)| !v.starts_with("/evil") && v != "none"),
+            "{env:?}"
+        );
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("HOME").as_deref(), Some("/x/tmp"));
+        assert_eq!(
+            get("PATH"),
+            base.iter()
+                .find(|(n, _)| n == "PATH")
+                .map(|(_, v)| v.clone())
+        );
+        assert_eq!(get("PECK_OK").as_deref(), Some("yes"));
+    }
+
+    /// Review L3: names that load or run code, start other programs or
+    /// redirect connections, one class at a time.
+    #[test]
+    fn code_loading_and_redirecting_names_are_refused() {
+        let classes: &[(&str, &[&str])] = &[
+            (
+                "interpreters",
+                &[
+                    "PERL5LIB",
+                    "PERLLIB",
+                    "PERL5OPT",
+                    "RUBYLIB",
+                    "RUBYOPT",
+                    "GEM_HOME",
+                    "GEM_PATH",
+                    "LUA_INIT",
+                    "LUA_INIT_5_4",
+                    "LUA_PATH",
+                    "LUA_PATH_5_4",
+                    "LUA_CPATH",
+                    "PHPRC",
+                    "TCLLIBPATH",
+                    "R_PROFILE_USER",
+                ],
+            ),
+            (
+                "java",
+                &[
+                    "_JAVA_OPTIONS",
+                    "JDK_JAVA_OPTIONS",
+                    "JAVA_TOOL_OPTIONS",
+                    "CLASSPATH",
+                ],
+            ),
+            (
+                "shell",
+                &["PS4", "BASHOPTS", "SHELLOPTS", "PROMPT_COMMAND", "ENV"],
+            ),
+            (
+                "libc",
+                &[
+                    "GCONV_PATH",
+                    "LOCPATH",
+                    "NLSPATH",
+                    "HOSTALIASES",
+                    "MALLOC_CHECK_",
+                    "MALLOC_ARENA_MAX",
+                    "RESOLV_HOST_CONF",
+                    "TERMINFO",
+                    "TERMINFO_DIRS",
+                ],
+            ),
+            (
+                "programs started by programs",
+                &[
+                    "EDITOR",
+                    "VISUAL",
+                    "PAGER",
+                    "MANPAGER",
+                    "BROWSER",
+                    "RSYNC_RSH",
+                    "CVS_RSH",
+                    "GIT_SSH",
+                    "GIT_SSH_COMMAND",
+                    "GIT_EXEC_PATH",
+                    "GIT_CONFIG_GLOBAL",
+                    "GIT_PROXY_COMMAND",
+                ],
+            ),
+            (
+                "connections",
+                &[
+                    "FTP_PROXY",
+                    "ftp_proxy",
+                    "RSYNC_PROXY",
+                    "SSL_CERT_FILE",
+                    "SSL_CERT_DIR",
+                    "CURL_CA_BUNDLE",
+                    "REQUESTS_CA_BUNDLE",
+                ],
+            ),
+        ];
+        for (class, names) in classes {
+            for name in *names {
+                assert!(
+                    env_name_refused(name).is_some(),
+                    "{class}: {name} must be refused"
+                );
+                let lower = name.to_ascii_lowercase();
+                assert!(
+                    env_name_refused(&lower).is_some(),
+                    "{class}: {lower} must be refused"
+                );
+            }
+        }
+        // Names that only share a beginning with a refused one stay allowed.
+        for name in ["LUA_SCRIPT_DIR", "PAGER_TITLE", "TERM", "GEMINI_KEY"] {
+            assert_eq!(env_name_refused(name), None, "{name} is allowed");
+        }
     }
 
     #[test]

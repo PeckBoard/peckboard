@@ -10,6 +10,10 @@
 //! it in its manifest `ui_routes` (+ the `http.request.authed` hook and the
 //! `user_authority` permission). Core stays generic — it knows nothing about
 //! any specific endpoint.
+//!
+//! As on `/plugin-api/*`, a path with a `..` segment or an encoded separator
+//! is refused with 400 before dispatch, and the plugin's status and headers
+//! pass core's response rules ([`crate::plugin::http_response`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -47,6 +51,9 @@ async fn serve(
     body: Bytes,
 ) -> Response {
     let path = uri.path().to_string();
+    if let Some(refused) = crate::plugin::http_response::path_refusal(&path) {
+        return refused;
+    }
     let query = uri.query().unwrap_or("").to_string();
 
     let mut header_map: BTreeMap<String, String> = BTreeMap::new();
@@ -81,15 +88,19 @@ async fn serve(
             headers,
             body,
             connect,
+            popups,
         } => {
             let mut response = Response::new(axum::body::Body::from(body));
             // Core's plugin-page CSP (`security::security_headers`) adds
-            // the plugin's `ui.connect` origins to `connect-src`.
+            // the plugin's `ui.connect` origins to `connect-src` and its
+            // `ui.popups` to the `sandbox` directive.
             response
                 .extensions_mut()
-                .insert(crate::security::PluginConnect(connect));
-            *response.status_mut() =
-                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                .insert(crate::security::PluginConnect {
+                    origins: connect,
+                    popups,
+                });
+            *response.status_mut() = crate::plugin::http_response::response_status(status);
             let out_headers = response.headers_mut();
             for (name, value) in headers {
                 if let (Ok(name), Ok(value)) = (

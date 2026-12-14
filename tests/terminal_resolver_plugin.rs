@@ -57,13 +57,15 @@ async fn ssh_keys_decides_whether_a_resolved_host_may_use_a_vault_key() {
     assert_eq!(hosts[0].plugin_id, echo_fixture::ECHO_ID);
     assert_eq!(hosts[0].id, "fixture-host");
 
-    // `ssh` without `ssh-keys`: still resolves, but no vault key by id.
+    // `ssh` without `ssh-keys`: a connection naming a vault key is refused
+    // (branch review 2, M1); listing hosts still works.
     grant_without(&plugins, Capability::SshKeys).await;
-    let host = resolver
+    let err = resolver
         .resolve(echo_fixture::ECHO_ID, "vault-key-1")
         .await
-        .expect("ssh alone still resolves");
-    assert!(!host.key_ref_allowed, "ssh-keys not granted");
+        .err()
+        .expect("a vault key needs ssh-keys");
+    assert!(err.contains("ssh-keys"), "{err}");
     assert_eq!(resolver.list_hosts().await.len(), 1);
 }
 

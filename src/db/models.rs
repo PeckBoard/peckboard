@@ -865,7 +865,10 @@ pub struct PluginGrantRow {
 /// One plugin audit record (table `plugin_audit`): a denial, or an allowed
 /// network, program, SSH, path or session-control call, or an operator
 /// change the audit log must show (an origin setting written through the
-/// admin API). `outcome` is `"allowed"` or `"denied"`.
+/// admin API). `outcome` is `"allowed"` or `"denied"`. `count` is how many
+/// identical denials the row stands for (repeats within the audit writer's
+/// coalescing window are folded into the first row); `last_at_ms` is when
+/// the last of them happened (`None` while `count` is 1).
 #[derive(Queryable, Selectable, Serialize, Debug, Clone, PartialEq, Eq)]
 #[diesel(table_name = plugin_audit)]
 pub struct PluginAuditRow {
@@ -878,6 +881,8 @@ pub struct PluginAuditRow {
     pub outcome: String,
     pub detail: String,
     pub at_ms: i64,
+    pub count: i32,
+    pub last_at_ms: Option<i64>,
 }
 
 /// A new `plugin_audit` row (the id is assigned by SQLite).

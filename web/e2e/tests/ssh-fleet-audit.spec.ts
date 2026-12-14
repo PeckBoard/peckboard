@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext } from '../harness'
 import { componentMissing, componentPath } from '../plugin-components'
+import { postGrant } from './plugin-grant'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import {
   copyFileSync,
@@ -175,10 +176,7 @@ test('an agent ssh_run shows on the SSH Fleet page with its reason and a session
     const token = await login(request, server.base)
     const auth = { Authorization: `Bearer ${token}` }
     // No `grant` body = everything the manifest requests (any SSH host).
-    const granted = await request.post(`${server.base}/api/plugins/ssh-fleet/grants`, {
-      headers: auth,
-      data: { decision: 'grant' },
-    })
+    const granted = await postGrant(request, server.base, 'ssh-fleet', auth)
     expect(granted.ok(), `grant failed: ${await granted.text()}`).toBeTruthy()
     await request.post(`${server.base}/api/settings/setup/complete`, { headers: auth })
 

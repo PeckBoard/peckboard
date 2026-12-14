@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expectScreen, spawnSshd, which } from '../tests/ssh-harness'
 import { openVoicePanel } from '../tests/voice-harness'
+import { postGrant } from '../tests/plugin-grant'
 
 /**
  * Docs screenshot capture — NOT a test of app behaviour.
@@ -1646,10 +1647,7 @@ test('capture ssh terminal screenshot @screenshot', async ({ request, page }) =>
   const opened: string[] = []
   try {
     // addFleetHost's flow, with a host label that reads like a real box.
-    await request.post('/api/plugins/ssh-fleet/grants', {
-      headers: authHeader,
-      data: { decision: 'grant' },
-    })
+    await postGrant(request, '', 'ssh-fleet', authHeader)
     const label = 'build-01'
     const added = await request.post('/api/plugin-ui/ssh-fleet/hosts', {
       headers: authHeader,

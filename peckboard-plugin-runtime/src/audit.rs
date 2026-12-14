@@ -10,7 +10,9 @@
 //!
 //! Audit detail never holds request contents: [`audit_url`] keeps only
 //! `scheme://host:port/path` of a URL, and [`input_summary`] only a target
-//! id and the input's length.
+//! id and the input's length. [`scrub_detail`] reduces any URL left in a
+//! detail (a refusal reason, a server-side record) to that form; the guard,
+//! [`LogAudit`] and the server's writer apply it to every detail.
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +74,16 @@ pub trait AuditSink: Send + Sync + 'static {
         self.record(event);
         Ok(())
     }
+
+    /// Record a summary of denials the guard collapsed: `event` (its detail
+    /// says how often, for sinks that keep text only) stands for `count`
+    /// further occurrences of the denial whose own detail is `base_detail`.
+    /// A sink that stores counts (the server's audit writer) folds them into
+    /// that denial's record. Never blocks. The default records `event`.
+    fn record_repeated(&self, event: AuditEvent, base_detail: &str, count: u64) {
+        let _ = (base_detail, count);
+        self.record(event);
+    }
 }
 
 /// The audit form of a request URL: `scheme://host:port/path`. User
@@ -88,6 +100,53 @@ pub fn audit_url(url: &Url) -> String {
         .map(|p| format!(":{p}"))
         .unwrap_or_default();
     format!("{}://{host}{port}{}", url.scheme(), url.path())
+}
+
+/// `detail` with every URL in it (`scheme://`, up to the next whitespace,
+/// quote or angle bracket) reduced to its [`audit_url`] form, or to
+/// `scheme://path` without a host. A URL that does not parse becomes
+/// `scheme://[unparsed URL]`. User information, query strings and fragments
+/// therefore never reach an audit record or the log, whoever wrote the
+/// detail.
+pub fn scrub_detail(detail: &str) -> String {
+    if !detail.contains("://") {
+        return detail.to_string();
+    }
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    while let Some(pos) = rest.find("://") {
+        let head = &rest[..pos];
+        // The scheme: the run of scheme characters before `://`, starting
+        // at a letter.
+        let mut start = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .last()
+            .map_or(pos, |(i, _)| i);
+        while start < pos && !head.as_bytes()[start].is_ascii_alphabetic() {
+            start += 1;
+        }
+        let scheme = &head[start..];
+        let after = &rest[pos + 3..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '`'))
+            .unwrap_or(after.len());
+        out.push_str(&head[..start]);
+        match Url::parse(&rest[start..pos + 3 + end]) {
+            Ok(u) if !scheme.is_empty() && u.host().is_some() => out.push_str(&audit_url(&u)),
+            Ok(u) if !scheme.is_empty() => {
+                out.push_str(&format!("{}://{}", u.scheme(), u.path()));
+            }
+            _ => {
+                out.push_str(scheme);
+                out.push_str("://[unparsed URL]");
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The audit form of a host-call input: the target id (`session_id`) when
@@ -158,14 +217,15 @@ pub struct LogAudit;
 
 impl AuditSink for LogAudit {
     fn record(&self, e: AuditEvent) {
+        let detail = scrub_detail(&e.detail);
         match e.outcome {
             Outcome::Allowed => tracing::info!(
                 target: "peckboard::plugin::audit",
-                plugin = %e.plugin_id, import = %e.import, detail = %e.detail, "allowed"
+                plugin = %e.plugin_id, import = %e.import, detail = %detail, "allowed"
             ),
             Outcome::Denied => tracing::warn!(
                 target: "peckboard::plugin::audit",
-                plugin = %e.plugin_id, import = %e.import, detail = %e.detail, "denied"
+                plugin = %e.plugin_id, import = %e.import, detail = %detail, "denied"
             ),
         }
     }
@@ -189,5 +249,49 @@ mod tests {
         let s = input_summary(r#"{"session_id":"a b\"; x","text":"t"}"#);
         assert!(s.starts_with("input of"), "{s}");
         assert_eq!(input_summary("not json"), "input of 8 bytes");
+    }
+
+    /// M3 (branch review 2): whatever wrote a detail, no URL in it keeps
+    /// user information, a query string or a fragment.
+    #[test]
+    fn scrub_detail_strips_query_and_userinfo_from_every_url() {
+        assert_eq!(
+            scrub_detail(
+                "origin setting 'base' set to https://u:p@h.example:8443/x?key=S#f by operator a"
+            ),
+            "origin setting 'base' set to https://h.example:8443/x by operator a"
+        );
+        assert_eq!(
+            scrub_detail("redirect to 'http://a.example/?t=S' and ssh://root:pw@[::1]:2222/x?y=S"),
+            "redirect to 'http://a.example:80/' and ssh://[::1]:2222/x"
+        );
+        assert_eq!(
+            scrub_detail("(see:https://h.example/a,b?token=S)"),
+            "(see:https://h.example:443/a,b"
+        );
+        // Already in audit form: unchanged.
+        let clean = "POST https://api.example.com:443/v1/x";
+        assert_eq!(scrub_detail(clean), clean);
+        assert_eq!(
+            scrub_detail("program 'git', 3 arguments"),
+            "program 'git', 3 arguments"
+        );
+        // Unparseable or scheme-less: the rest of the token is dropped.
+        assert_eq!(
+            scrub_detail("x http://[bad?key=S y"),
+            "x http://[unparsed URL] y"
+        );
+        assert_eq!(
+            scrub_detail("at ://h?key=S end"),
+            "at ://[unparsed URL] end"
+        );
+        assert_eq!(scrub_detail("file:///etc/x?q=S"), "file:///etc/x");
+        for s in [
+            "https://u:p@h.example/x?key=S",
+            "a ws://h.example/?key=S b",
+            "9https://h.example/?key=S",
+        ] {
+            assert!(!scrub_detail(s).contains('S'), "{s} -> {}", scrub_detail(s));
+        }
     }
 }

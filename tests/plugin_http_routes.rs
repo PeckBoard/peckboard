@@ -299,6 +299,17 @@ async fn granted_plugin_serves_its_public_route() {
         send(&state, get("/plugin-api/v1/echo/a/b", None)).await.0,
         StatusCode::NOT_FOUND
     );
+    // `..` segments and their encoded forms never reach the plugin (L7).
+    for bad in [
+        "/plugin-api/v1/echo/%2e%2e",
+        "/plugin-api/v1/echo/.%2E",
+        "/plugin-api/v1/echo/%252e%252e",
+        "/plugin-api/v1/echo/a%2fb",
+        "/plugin-api/v1/echo/a%5cb",
+    ] {
+        let (status, body) = send(&state, get(bad, None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
 
     // Denied: gone again.
     state

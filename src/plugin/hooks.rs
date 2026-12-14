@@ -343,6 +343,9 @@ pub enum PluginHttpOutcome {
         /// The serving plugin's `ui.connect` origins: the route layer adds
         /// them to core's `connect-src` (`security::plugin_page_csp`).
         connect: Vec<String>,
+        /// The serving plugin's manifest asks for `ui.popups`: core's
+        /// `sandbox` directive keeps `allow-popups`.
+        popups: bool,
     },
     /// No loaded plugin claims a route matching this request.
     NoRoute,

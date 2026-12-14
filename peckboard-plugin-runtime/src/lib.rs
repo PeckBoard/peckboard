@@ -29,6 +29,7 @@ mod store;
 
 pub use audit::{
     AuditEvent, AuditSink, FullAudit, LogAudit, MemoryAudit, Outcome, audit_url, input_summary,
+    scrub_detail,
 };
 pub use cancel::{Cancel, CancelToken};
 pub use engine::{clear_memory_cache, compiled_in_memory};

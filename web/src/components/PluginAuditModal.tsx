@@ -139,6 +139,19 @@ export default function PluginAuditModal({
                 <time className="plugin-audit-time" dateTime={new Date(e.at_ms).toISOString()}>
                   {new Date(e.at_ms).toLocaleString()}
                 </time>
+                {e.count > 1 && (
+                  <span className="plugin-audit-repeat" data-testid="plugin-audit-repeat">
+                    ×{e.count}
+                    {e.last_at_ms != null && (
+                      <>
+                        , last{' '}
+                        <time dateTime={new Date(e.last_at_ms).toISOString()}>
+                          {new Date(e.last_at_ms).toLocaleString()}
+                        </time>
+                      </>
+                    )}
+                  </span>
+                )}
               </div>
               {e.detail && <div className="plugin-audit-detail">{e.detail}</div>}
               <div className="plugin-audit-meta">

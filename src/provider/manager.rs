@@ -180,10 +180,10 @@ pub struct SessionManager {
     completion_tx: mpsc::Sender<ProcessCompletion>,
     completion_rx: Arc<Mutex<Option<mpsc::Receiver<ProcessCompletion>>>>,
     session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    /// Plugin host handed to each provider via `SendMessageContext` so a
-    /// non-Claude provider can drive todo lifecycle tracking through a plugin.
-    /// Defaults to an empty (no-op) manager; the real one is wired in main via
-    /// `with_plugins`.
+    /// Plugin host handed to each provider via `SendMessageContext` (crate
+    /// providers run MCP tools during a turn through it, and its plugin MCP
+    /// tool names are pre-approved at dispatch). Defaults to an empty
+    /// (no-op) manager; the real one is wired in main via `with_plugins`.
     plugins: Arc<PluginManager>,
     /// Sudo-askpass wiring (helper script path, endpoint URL, token
     /// registry). `None` (tests, or the helper failed to write) means
@@ -289,9 +289,8 @@ impl SessionManager {
     }
 
     /// Attach the application's plugin host so providers dispatched by this
-    /// manager can run their output through `todo`-hook plugins. Without this,
-    /// `SendMessageContext::plugins` is an empty manager and plugin todo
-    /// dispatch is a no-op.
+    /// manager can run plugin MCP tools during a turn. Without this,
+    /// `SendMessageContext::plugins` is an empty manager with no plugins.
     pub fn with_plugins(mut self, plugins: Arc<PluginManager>) -> Self {
         self.plugins = plugins;
         self

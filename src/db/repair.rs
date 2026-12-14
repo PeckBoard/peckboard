@@ -105,6 +105,7 @@ pub fn ensure_schema(conn: &mut SqliteConnection) -> anyhow::Result<()> {
     ensure_skill_source_team_column(conn)?;
     ensure_assistant_origin_columns(conn)?;
     ensure_skills_enabled_column(conn)?;
+    ensure_plugin_audit_count_columns(conn)?;
     Ok(())
 }
 
@@ -672,6 +673,36 @@ fn ensure_skills_enabled_column(conn: &mut SqliteConnection) -> anyhow::Result<(
         tracing::info!("Repairing schema: adding skills.enabled");
         sql_query("ALTER TABLE skills ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1")
             .execute(conn)?;
+    }
+    Ok(())
+}
+
+/// Heal DBs that missed `1797234364_plugin_audit_counts_and_indexes`, whose
+/// `ALTER TABLE … ADD COLUMN`s can't be made idempotent. Every existing row
+/// stands for one event, as in the migration. Skipped when the
+/// `plugin_audit` table itself is missing.
+fn ensure_plugin_audit_count_columns(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let rows: Vec<PragmaColumn> = sql_query("PRAGMA table_info(plugin_audit)").load(conn)?;
+    let existing: Vec<String> = rows.into_iter().map(|r| r.name).collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    if !existing.iter().any(|c| c == "count") {
+        tracing::info!("Repairing schema: adding plugin_audit.count");
+        sql_query("ALTER TABLE plugin_audit ADD COLUMN count INTEGER NOT NULL DEFAULT 1")
+            .execute(conn)?;
+    }
+    if !existing.iter().any(|c| c == "last_at_ms") {
+        tracing::info!("Repairing schema: adding plugin_audit.last_at_ms");
+        sql_query("ALTER TABLE plugin_audit ADD COLUMN last_at_ms BIGINT").execute(conn)?;
+    }
+    for sql in [
+        "CREATE INDEX IF NOT EXISTS idx_plugin_audit_plugin_id ON plugin_audit (plugin_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_plugin_audit_plugin_outcome_id \
+         ON plugin_audit (plugin_id, outcome, id)",
+        "CREATE INDEX IF NOT EXISTS idx_plugin_audit_at ON plugin_audit (at_ms)",
+    ] {
+        sql_query(sql).execute(conn)?;
     }
     Ok(())
 }
@@ -3950,6 +3981,47 @@ mod tests {
         assert_eq!(n.n, 1);
     }
 
+    /// A `plugin_audit` table that missed
+    /// `1797234364_plugin_audit_counts_and_indexes` gets `count` (existing
+    /// rows: 1) and `last_at_ms` back, plus the indexes.
+    #[test]
+    fn ensure_schema_adds_plugin_audit_count_columns() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        sql_query("CREATE TABLE projects (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
+            .execute(&mut conn)
+            .unwrap();
+        sql_query(
+            "CREATE TABLE plugin_audit (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, \
+             plugin_id TEXT NOT NULL, call_id BIGINT NOT NULL, hook TEXT NOT NULL, \
+             import TEXT NOT NULL, capability TEXT, outcome TEXT NOT NULL, \
+             detail TEXT NOT NULL, at_ms BIGINT NOT NULL)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        sql_query(
+            "INSERT INTO plugin_audit (plugin_id, call_id, hook, import, outcome, detail, at_ms) \
+             VALUES ('echo', 1, 'h', 'i', 'denied', 'd', 5)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+
+        ensure_schema(&mut conn).unwrap();
+        ensure_schema(&mut conn).unwrap();
+
+        let n: CountRow = sql_query(
+            "SELECT count(*) AS n FROM plugin_audit WHERE count = 1 AND last_at_ms IS NULL",
+        )
+        .get_result(&mut conn)
+        .unwrap();
+        assert_eq!(n.n, 1);
+        let n: CountRow = sql_query(
+            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name IN \
+             ('idx_plugin_audit_plugin_id', 'idx_plugin_audit_plugin_outcome_id', 'idx_plugin_audit_at')",
+        )
+        .get_result(&mut conn)
+        .unwrap();
+        assert_eq!(n.n, 3);
+    }
     /// A DB that missed `1796170000_assistant_versions` gets its four tables
     /// and both indexes back (the Versions tab, update and delete read them).
     #[test]

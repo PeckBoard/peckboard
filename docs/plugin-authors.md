@@ -422,7 +422,7 @@ A hook is delivered only while the grant holds every capability its payload need
 
 Host patterns are checked first, then **every** address the name resolves to: public addresses always pass, loopback only with `loopback`, private ones only with `lan`. Unspecified, multicast, broadcast, documentation, benchmarking, reserved and cloud-metadata addresses never pass. IPv6 forms that embed an IPv4 address (mapped, NAT64, 6to4) are judged by that address. `lan` and `loopback` therefore open only the hosts and origins you also list.
 
-**`exec`**: `programs` are bare program names (letters, digits, `-`, `_`, `.`, `+`; no path), looked up on PeckBoard's `PATH`. `env` lists environment variable names your plugin may pass to programs (see [Programs](#programs)). `network_programs` (needs `exec-network`; omitted when empty) names the programs from `programs` that may open network connections; the others run with the network closed. Empty means every program may, as before, and the consent screen then warns the operator that this is broad; the operator may narrow the list (`Grant.exec_network_programs`). Example: `{"programs": ["curl", "orca-slicer"], "network_programs": ["curl"]}`.
+**`exec`**: `programs` are bare program names (letters, digits, `-`, `_`, `.`, `+`; no path), looked up on PeckBoard's `PATH`. `env` lists environment variable names your plugin may pass to programs (see [Programs](#programs)). `network_programs` (needs `exec-network`; omitted when empty) names the programs from `programs` that may open network connections; the others run with the network closed. Empty means every program may, as before, and the consent screen then warns the operator that this is broad; the operator may narrow the list (`Grant.exec_network_programs`). Example: `{"programs": ["curl", "orca-slicer"], "network_programs": ["curl"]}`. The decision is made for the program your plugin starts, and its child programs inherit it: a networked program that can run others (a `git` alias such as `git -c alias.x='!sh …'`, `ssh -o ProxyCommand=…`, `make`, a shell) gives the network to anything it starts. Where you can, list only programs whose arguments cannot make them start others. The consent screen tells the operator this ("and any program they start").
 
 **`paths`**: `[{prefix, mode}]`. `prefix` is absolute (`/srv/data`, `C:\data`) or under the home directory (`~/…`), with no `.` or `..` components. `mode` is `read` (`read-path`, `list-path`), `write` (`write-path`) or `read-write`. Symlinks cannot lead out of a prefix. A prefix that does not exist cannot be created by the plugin.
 
@@ -463,7 +463,7 @@ A hook is a point where PeckBoard calls your `handle(hook, payload)`. [Session H
 { "verdict": "skip" }
 ```
 
-An HTTP response payload is `{status, headers, body}`: `status` defaults to 200, a string `body` is sent as is, any other JSON `body` is serialized with `content-type: application/json` unless you set one. Request `headers` keys are lowercase, `body` is the request body as UTF-8 text, `query` is the query string, and `params` holds the [path pattern](#routes-and-ui) captures. Several plugins may subscribe to `session.message.before`; they run in load order, a changed payload feeds the next one, and the first `cancel` ends the chain.
+An HTTP response payload is `{status, headers, body}`: `status` defaults to 200 and must be 200-599 (anything else is answered 502), a string `body` is sent as is, any other JSON `body` is serialized with `content-type: application/json` unless you set one. Only these response headers reach the browser: `content-type`, `content-length` (when it matches the body), `cache-control`, `etag`, `last-modified`, `content-disposition` (`attachment` / `inline`, filename sanitised), `content-language`, `vary`, `retry-after`, your own `content-security-policy`, and `location` when it is a relative path to one of your own routes; `x-content-type-options: nosniff` is always added and every other header (cookies, CORS, service-worker scope, `refresh`, `link`, …) is dropped. Request `headers` keys are lowercase, `body` is the request body as UTF-8 text, `query` is the query string, and `params` holds the [path pattern](#routes-and-ui) captures; a path with a `..` segment (also percent-encoded) never reaches you (400). A route that overlaps a route of a plugin installed earlier is not served for your plugin (consent lists it as "will not be served"), so use paths of your own. A hook is delivered only when the operator **granted** the capability its payload needs; unticking it at consent means you never receive that hook. Several plugins may subscribe to `session.message.before`; they run in load order, a changed payload feeds the next one, and the first `cancel` ends the chain. Changing the message or cancelling the turn takes effect only with `sessions-write` granted; with `sessions-read` alone your answer is ignored and the attempt is audited as denied.
 
 ## What the Guard Enforces
 
@@ -576,16 +576,19 @@ A large string embedded in a QuickJS component costs about four times its length
 
 ## What a Plugin Page May Load
 
-A page your plugin serves is shown in a sandboxed iframe: `sandbox="allow-scripts allow-forms allow-downloads"`, plus `allow-popups` only with `ui.popups`. Without `allow-same-origin` the page has an opaque origin and no access to PeckBoard's storage or login.
+A page your plugin serves is shown in a sandboxed iframe: `sandbox="allow-scripts allow-forms allow-downloads"`, plus `allow-popups` only with `ui.popups`. Without `allow-same-origin` the page has an opaque origin and no access to PeckBoard's storage or login. The same sandbox comes with every response as a CSP directive, so a page opened directly in a browser tab is just as isolated.
 
 PeckBoard appends this Content-Security-Policy to every `/plugin-api/*` and `/api/plugin-ui/*` response, including error responses:
 
 ```text
-connect-src 'self' <ui.connect origins>; img-src 'self' data: blob:; media-src 'self' data: blob:;
-font-src 'self' data:; frame-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'
+connect-src 'self' <ui.connect origins>; default-src 'self' data: blob:;
+script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; frame-src 'self';
+form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self';
+sandbox allow-scripts allow-forms allow-downloads[ allow-popups]
 ```
 
-Scripts and styles are governed by your page's own policy, if it sends one; browsers enforce both. Images, fonts and media come from your own routes or `data:` / `blob:` URLs, and `fetch` reaches only PeckBoard and the `ui.connect` origins.
+Inline scripts and styles work; scripts, styles, fonts and anything else from another origin (a CDN) do not, and neither does `eval` / `new Function` (WebAssembly compiles). Ship what your page needs from your own routes. Your page's own policy, if it sends one, applies too; browsers enforce both. Images, fonts and media come from your own routes or `data:` / `blob:` URLs, and `fetch` reaches only PeckBoard and the `ui.connect` origins.
 
 To read the user's data, the page asks the host frame over `postMessage` instead of holding a token:
 

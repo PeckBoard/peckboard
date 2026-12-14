@@ -618,6 +618,28 @@ class Harness {
   async request(method, p, { body, auth = true, headers = {} } = {}) {
     const h = { ...headers };
     if (auth && this.token) h.authorization = `Bearer ${this.token}`;
+    // A grant decision is bound to the component reviewed: the server
+    // wants its `sha256` (and `version`). Steps and setup post decisions
+    // without them; add the installed component's here.
+    const grantFor = /^\/api\/plugins\/([^/?]+)\/grants$/.exec(p);
+    if (
+      method === "POST" &&
+      grantFor &&
+      body &&
+      typeof body === "object" &&
+      body.sha256 === undefined
+    ) {
+      const list = await this.request("GET", "/api/plugins", { auth, headers });
+      const id = decodeURIComponent(grantFor[1]);
+      const installed = (list.body?.wasm_plugins ?? []).find(
+        (x) => x.name === id,
+      );
+      body = {
+        ...body,
+        sha256: installed?.sha256 ?? "",
+        version: installed?.version,
+      };
+    }
     let payload;
     if (body !== undefined) {
       h["content-type"] ??= "application/json";

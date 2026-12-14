@@ -10,13 +10,21 @@
 //! rate-limits denials). An allowed operation is queued through
 //! [`AuditSink::try_record_required`] before it runs; when its plugin's
 //! allowed queue is full that returns the event and the guard refuses the
-//! operation. Operator records are never dropped.
+//! operation.
+//!
+//! Operator records (grant decisions, setting changes) are never dropped and
+//! never count against a cap: [`AuditWriter::record_operator_now`] returns
+//! once the row is written (after everything queued before it).
 //!
 //! A dedicated thread drains the queue and writes `plugin_audit` rows in
 //! batches: as soon as [`BATCH_SIZE`] events are queued, or
-//! [`FLUSH_INTERVAL`] after the first event of a batch. The thread ends when
-//! the last handle to the writer (the manager and every loaded plugin) is
-//! dropped, after writing what is still queued.
+//! [`FLUSH_INTERVAL`] after the first event of a batch. Repeated identical
+//! denials of a plugin are folded into one counted row and each plugin's
+//! rows are capped (`Db::write_plugin_audit_blocking`). Every detail is
+//! passed through [`scrub_detail`] (no URL query or user information) before
+//! it is written or logged. The thread ends when the last handle to the
+//! writer (the manager and every loaded plugin) is dropped, after writing
+//! what is still queued.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,9 +32,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use peckboard_plugin_runtime::{AuditEvent, AuditSink, LogAudit, Outcome};
+use peckboard_plugin_runtime::{AuditEvent, AuditSink, LogAudit, Outcome, scrub_detail};
 
 use crate::db::Db;
+use crate::db::crud::{CountedAudit, PLUGIN_AUDIT_OPERATOR_HOOK, RecentDenials};
 use crate::db::models::NewPluginAudit;
 
 /// Events written per transaction at most.
@@ -40,7 +49,7 @@ pub const PER_PLUGIN_DENIED: usize = 1024;
 
 /// The `hook` of an audit row recorded for an operator action (not a
 /// plugin call).
-pub const OPERATOR_HOOK: &str = "operator";
+pub const OPERATOR_HOOK: &str = PLUGIN_AUDIT_OPERATOR_HOOK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -50,8 +59,14 @@ enum Kind {
     Operator,
 }
 
+type OperatorReply = tokio::sync::oneshot::Sender<anyhow::Result<()>>;
+
 enum Msg {
-    Event(AuditEvent, Kind),
+    /// An event and how many identical events it stands for.
+    Event(AuditEvent, Kind, u64),
+    /// An operator record: write everything queued so far and the record,
+    /// then answer.
+    Operator(AuditEvent, OperatorReply),
     /// Write everything queued so far, then answer.
     Flush(std::sync::mpsc::Sender<()>),
 }
@@ -70,12 +85,33 @@ pub struct AuditWriter {
     tx: Sender<Msg>,
     queued: Queued,
     dropped: AtomicU64,
+    /// Writes an operator record itself when the thread is gone.
+    db: Option<Db>,
+}
+
+fn operator_event(plugin_id: &str, import: &str, detail: String) -> AuditEvent {
+    AuditEvent {
+        plugin_id: plugin_id.to_string(),
+        call_id: 0,
+        hook: OPERATOR_HOOK.into(),
+        import: import.into(),
+        capability: None,
+        outcome: Outcome::Allowed,
+        detail,
+        at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+    }
 }
 
 impl AuditWriter {
     /// Start the writer thread for `db`.
     pub fn start(db: Db) -> Arc<AuditWriter> {
-        let (writer, rx) = AuditWriter::unstarted();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = Arc::new(AuditWriter {
+            tx,
+            queued: Arc::default(),
+            dropped: AtomicU64::new(0),
+            db: Some(db.clone()),
+        });
         let queued = writer.queued.clone();
         let spawned = std::thread::Builder::new()
             .name("plugin-audit".into())
@@ -87,6 +123,7 @@ impl AuditWriter {
     }
 
     /// A writer and its queue, without the thread draining it.
+    #[cfg(test)]
     fn unstarted() -> (Arc<AuditWriter>, Receiver<Msg>) {
         let (tx, rx) = std::sync::mpsc::channel();
         (
@@ -94,6 +131,7 @@ impl AuditWriter {
                 tx,
                 queued: Arc::default(),
                 dropped: AtomicU64::new(0),
+                db: None,
             }),
             rx,
         )
@@ -118,21 +156,40 @@ impl AuditWriter {
         .await;
     }
 
-    /// Record an operator action on a plugin (an origin or secret setting
-    /// written through the admin settings API). Never dropped.
-    pub fn record_operator(&self, plugin_id: &str, import: &str, detail: String) {
-        let event = AuditEvent {
-            plugin_id: plugin_id.to_string(),
-            call_id: 0,
-            hook: OPERATOR_HOOK.into(),
-            import: import.into(),
-            capability: None,
-            outcome: Outcome::Allowed,
-            detail,
-            at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
-        };
+    /// Record an operator action on a plugin (a grant decision, an origin or
+    /// secret setting written through the admin settings API) and wait until
+    /// its row is written, after every event queued before it. Never dropped,
+    /// never counted against a queue or row cap. `Err` when the row could
+    /// not be written.
+    pub async fn record_operator_now(
+        &self,
+        plugin_id: &str,
+        import: &str,
+        detail: String,
+    ) -> anyhow::Result<()> {
+        let event = operator_event(plugin_id, import, detail);
         LogAudit.record(event.clone());
-        if self.tx.send(Msg::Event(event, Kind::Operator)).is_err() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if self.tx.send(Msg::Operator(event.clone(), reply)).is_ok()
+            && let Ok(written) = answer.await
+        {
+            return written;
+        }
+        // The writer thread is gone: write the row here.
+        let Some(db) = self.db.clone() else {
+            anyhow::bail!("plugin audit writer is gone: operator record not written");
+        };
+        let r = row(event, 1).row;
+        tokio::task::spawn_blocking(move || db.insert_plugin_audit_operator_blocking(&r)).await?
+    }
+
+    /// Queue an operator record without waiting for it. Never dropped.
+    /// Prefer [`Self::record_operator_now`], which returns once it is
+    /// written.
+    pub fn record_operator(&self, plugin_id: &str, import: &str, detail: String) {
+        let event = operator_event(plugin_id, import, detail);
+        LogAudit.record(event.clone());
+        if self.tx.send(Msg::Event(event, Kind::Operator, 1)).is_err() {
             tracing::error!("plugin audit writer is gone: operator record not written");
         }
     }
@@ -153,19 +210,32 @@ impl AuditWriter {
         true
     }
 
-    fn enqueue(&self, event: AuditEvent, kind: Kind) -> Result<(), Box<AuditEvent>> {
+    fn enqueue(&self, event: AuditEvent, kind: Kind, count: u64) -> Result<(), Box<AuditEvent>> {
         if !self.reserve(&event.plugin_id, kind) {
             return Err(Box::new(event));
         }
         let plugin = event.plugin_id.clone();
-        match self.tx.send(Msg::Event(event, kind)) {
+        match self.tx.send(Msg::Event(event, kind, count)) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::SendError(msg)) => {
                 release(&self.queued, &plugin, kind);
                 match msg {
-                    Msg::Event(e, _) => Err(Box::new(e)),
+                    Msg::Event(e, _, _) | Msg::Operator(e, _) => Err(Box::new(e)),
                     Msg::Flush(_) => unreachable!("an event was sent"),
                 }
+            }
+        }
+    }
+
+    fn enqueue_best_effort(&self, event: AuditEvent, count: u64) {
+        let kind = match event.outcome {
+            Outcome::Allowed => Kind::Allowed,
+            Outcome::Denied => Kind::Denied,
+        };
+        if self.enqueue(event, kind, count).is_err() {
+            let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!("plugin audit queue full: {n} event(s) dropped so far");
             }
         }
     }
@@ -187,50 +257,55 @@ fn release(queued: &Queued, plugin: &str, kind: Kind) {
 
 impl AuditSink for AuditWriter {
     fn record(&self, event: AuditEvent) {
-        // Keep the log line the runtime always wrote.
+        // Keep the log line the runtime always wrote (detail scrubbed).
         LogAudit.record(event.clone());
-        let kind = match event.outcome {
-            Outcome::Allowed => Kind::Allowed,
-            Outcome::Denied => Kind::Denied,
-        };
-        if self.enqueue(event, kind).is_err() {
-            let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::warn!("plugin audit queue full: {n} event(s) dropped so far");
-            }
-        }
+        self.enqueue_best_effort(event, 1);
     }
 
     fn try_record_required(&self, event: AuditEvent) -> Result<(), Box<AuditEvent>> {
         let logged = event.clone();
-        self.enqueue(event, Kind::Allowed)?;
+        self.enqueue(event, Kind::Allowed, 1)?;
         LogAudit.record(logged);
         Ok(())
     }
-}
 
-fn row(e: AuditEvent) -> NewPluginAudit {
-    NewPluginAudit {
-        plugin_id: e.plugin_id,
-        call_id: e.call_id.min(i64::MAX as u64) as i64,
-        hook: e.hook,
-        import: e.import,
-        capability: e.capability,
-        outcome: match e.outcome {
-            Outcome::Allowed => "allowed",
-            Outcome::Denied => "denied",
-        }
-        .into(),
-        detail: e.detail,
-        at_ms: e.at_ms.min(i64::MAX as u64) as i64,
+    /// A collapsed denial: logged in its text form, stored as the denial's
+    /// own detail with its count, so the writer folds it into that row.
+    fn record_repeated(&self, event: AuditEvent, base_detail: &str, count: u64) {
+        LogAudit.record(event.clone());
+        let event = AuditEvent {
+            detail: base_detail.to_string(),
+            ..event
+        };
+        self.enqueue_best_effort(event, count);
     }
 }
 
-fn write(db: &Db, batch: &mut Vec<NewPluginAudit>) {
+fn row(e: AuditEvent, count: u64) -> CountedAudit {
+    CountedAudit {
+        row: NewPluginAudit {
+            plugin_id: e.plugin_id,
+            call_id: e.call_id.min(i64::MAX as u64) as i64,
+            hook: e.hook,
+            import: e.import,
+            capability: e.capability,
+            outcome: match e.outcome {
+                Outcome::Allowed => "allowed",
+                Outcome::Denied => "denied",
+            }
+            .into(),
+            detail: scrub_detail(&e.detail),
+            at_ms: e.at_ms.min(i64::MAX as u64) as i64,
+        },
+        count: count.clamp(1, i32::MAX as u64) as i32,
+    }
+}
+
+fn write(db: &Db, batch: &mut Vec<CountedAudit>, recent: &mut RecentDenials) {
     if batch.is_empty() {
         return;
     }
-    if let Err(e) = db.insert_plugin_audit_blocking(batch) {
+    if let Err(e) = db.write_plugin_audit_blocking(batch, recent) {
         tracing::warn!("writing {} plugin audit row(s) failed: {e}", batch.len());
     }
     batch.clear();
@@ -240,7 +315,8 @@ fn write(db: &Db, batch: &mut Vec<NewPluginAudit>) {
 /// batch is full or [`FLUSH_INTERVAL`] has passed, and write. An event's
 /// place in its plugin's queue is given back when it leaves the queue.
 fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
-    let mut batch: Vec<NewPluginAudit> = Vec::with_capacity(BATCH_SIZE);
+    let mut batch: Vec<CountedAudit> = Vec::with_capacity(BATCH_SIZE);
+    let mut recent = RecentDenials::default();
     loop {
         let first = match rx.recv() {
             Ok(m) => m,
@@ -251,17 +327,22 @@ fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
         let mut closed = false;
         while let Some(msg) = next.take() {
             match msg {
-                Msg::Event(e, kind) => {
+                Msg::Event(e, kind, count) => {
                     release(&queued, &e.plugin_id, kind);
-                    batch.push(row(e));
+                    batch.push(row(e, count));
+                }
+                Msg::Operator(e, reply) => {
+                    write(&db, &mut batch, &mut recent);
+                    let r = row(e, 1);
+                    let _ = reply.send(db.insert_plugin_audit_operator_blocking(&r.row));
                 }
                 Msg::Flush(done) => {
-                    write(&db, &mut batch);
+                    write(&db, &mut batch, &mut recent);
                     let _ = done.send(());
                 }
             }
             if batch.len() >= BATCH_SIZE {
-                write(&db, &mut batch);
+                write(&db, &mut batch, &mut recent);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if batch.is_empty() && left.is_zero() {
@@ -273,7 +354,7 @@ fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
                 Err(RecvTimeoutError::Disconnected) => closed = true,
             }
         }
-        write(&db, &mut batch);
+        write(&db, &mut batch, &mut recent);
         if closed {
             return;
         }
@@ -387,6 +468,109 @@ mod tests {
             .unwrap();
         assert_eq!(rest.len(), 101);
         assert_eq!(w.dropped(), 0);
+    }
+
+    /// M4 (c): an operator record is written when `record_operator_now`
+    /// returns (no flush), after the events queued before it, and gets in
+    /// while the plugin's denied queue is full.
+    #[tokio::test]
+    async fn an_operator_record_is_written_before_record_operator_now_returns() {
+        let db = Db::in_memory().unwrap();
+        let w = AuditWriter::start(db.clone());
+        for n in 0..(PER_PLUGIN_DENIED as u64 * 3) {
+            w.record(event("flood", Outcome::Denied, n));
+        }
+        w.record_operator_now("flood", "grants#decide", "granted by operator admin".into())
+            .await
+            .unwrap();
+        let rows = db.list_plugin_audit("flood", None, None, 1).await.unwrap();
+        assert_eq!(rows[0].hook, OPERATOR_HOOK);
+        assert_eq!(rows[0].detail, "granted by operator admin");
+        // Every event queued before it is already written.
+        let all = db
+            .list_plugin_audit("flood", None, None, 500)
+            .await
+            .unwrap();
+        assert!(all.iter().skip(1).all(|r| r.hook != OPERATOR_HOOK));
+        assert!(all.len() > 1);
+
+        // With the thread gone the record is still written.
+        let (gone, rx) = AuditWriter::unstarted();
+        drop(rx);
+        assert!(
+            gone.record_operator_now("p", "settings#admin-write", "x".into())
+                .await
+                .is_err(),
+            "no database to fall back on"
+        );
+        let fallback = AuditWriter {
+            db: Some(db.clone()),
+            ..Arc::into_inner(AuditWriter::unstarted().0).unwrap()
+        };
+        fallback
+            .record_operator_now("p", "settings#admin-write", "fallback".into())
+            .await
+            .unwrap();
+        let rows = db.list_plugin_audit("p", None, None, 10).await.unwrap();
+        assert_eq!(rows[0].detail, "fallback");
+    }
+
+    /// M4 (a): a denial the guard collapsed (`record_repeated`) is folded
+    /// into the row of its first occurrence: one row, counted.
+    #[tokio::test]
+    async fn a_collapsed_denial_is_folded_into_one_counted_row() {
+        let db = Db::in_memory().unwrap();
+        let w = AuditWriter::start(db.clone());
+        let first = AuditEvent {
+            detail: "capability 'exec' is not granted".into(),
+            ..event("loop", Outcome::Denied, 1)
+        };
+        w.record(first.clone());
+        for _ in 0..3 {
+            w.record_repeated(
+                AuditEvent {
+                    detail: format!("{} (repeated 99 more times within 1.0 s)", first.detail),
+                    hook: String::new(),
+                    call_id: 0,
+                    ..first.clone()
+                },
+                &first.detail,
+                99,
+            );
+        }
+        w.flush().await;
+        let rows = db.list_plugin_audit("loop", None, None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].count, 1 + 3 * 99);
+        assert_eq!(rows[0].detail, first.detail);
+        assert!(rows[0].last_at_ms.is_some());
+    }
+
+    /// M3: whatever wrote it, a stored detail keeps no URL query string or
+    /// user information.
+    #[tokio::test]
+    async fn stored_details_hold_no_url_query_or_userinfo() {
+        let db = Db::in_memory().unwrap();
+        let w = AuditWriter::start(db.clone());
+        w.record(AuditEvent {
+            detail: "resolved to https://u:SECRET@h.example:8443/p?key=SECRET".into(),
+            ..event("echo", Outcome::Denied, 1)
+        });
+        w.record_operator_now(
+            "echo",
+            "settings#admin-write",
+            "origin setting 'base' set to https://h.example/?token=SECRET by operator a".into(),
+        )
+        .await
+        .unwrap();
+        w.flush().await;
+        let rows = db.list_plugin_audit("echo", None, None, 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].detail,
+            "origin setting 'base' set to https://h.example:443/ by operator a"
+        );
+        assert_eq!(rows[1].detail, "resolved to https://h.example:8443/p");
     }
 
     /// How long the polls below wait for the writer thread before giving up:

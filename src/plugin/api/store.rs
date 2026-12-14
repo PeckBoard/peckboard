@@ -6,6 +6,7 @@ use serde::Deserialize;
 use super::context::LiveHost;
 use super::{decode_doc, encode_doc, error_json, validate_id};
 use crate::db::Db;
+use crate::plugin::session_control_auth as consents;
 
 #[derive(Deserialize)]
 struct StorePutRequest {
@@ -61,6 +62,13 @@ pub(crate) fn store_put_impl(
         Ok(d) => d,
         Err(e) => return error_json(e),
     };
+    // The embedded session-control's consent records go to core's table.
+    if let Some(k) = consents::redirected(plugin_id, req.collection.trim(), req.key.trim()) {
+        return match consents::put_redirected(db, plugin_id, &k, &req.data) {
+            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+            Err(e) => error_json(e),
+        };
+    }
     match db.plugin_store_put_blocking(plugin_id, req.collection.trim(), req.key.trim(), &data) {
         Ok(()) => {
             notify_store_changed(live, plugin_id, req.collection.trim());
@@ -115,6 +123,14 @@ pub(crate) fn store_get_impl(db: &Db, plugin_id: &str, input: &str) -> String {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
     };
+    if let Some(k) = consents::redirected(plugin_id, req.collection.trim(), req.key.trim()) {
+        return match consents::get_redirected(db, plugin_id, &k) {
+            Ok(v) => {
+                serde_json::json!({ "value": v.unwrap_or(serde_json::Value::Null) }).to_string()
+            }
+            Err(e) => error_json(e),
+        };
+    }
     match db.plugin_store_get_blocking(plugin_id, req.collection.trim(), req.key.trim()) {
         Ok(raw) => serde_json::json!({ "value": decode_doc(raw) }).to_string(),
         Err(e) => error_json(e),
@@ -126,6 +142,18 @@ pub(crate) fn store_list_impl(db: &Db, plugin_id: &str, input: &str) -> String {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
     };
+    if let Some(kind) = consents::redirected_collection(plugin_id, req.collection.trim()) {
+        return match consents::list_redirected(db, plugin_id, kind) {
+            Ok(rows) => {
+                let items: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|(key, value)| serde_json::json!({ "key": key, "value": value }))
+                    .collect();
+                serde_json::json!({ "items": items }).to_string()
+            }
+            Err(e) => error_json(e),
+        };
+    }
     match db.plugin_store_list_blocking(plugin_id, req.collection.trim()) {
         Ok(rows) => {
             let items: Vec<serde_json::Value> = rows
@@ -148,6 +176,12 @@ pub(crate) fn store_delete_impl(
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
     };
+    if let Some(k) = consents::redirected(plugin_id, req.collection.trim(), req.key.trim()) {
+        return match consents::delete_redirected(db, plugin_id, &k) {
+            Ok(deleted) => serde_json::json!({ "deleted": deleted }).to_string(),
+            Err(e) => error_json(e),
+        };
+    }
     match db.plugin_store_delete_blocking(plugin_id, req.collection.trim(), req.key.trim()) {
         Ok(deleted) => {
             if deleted {

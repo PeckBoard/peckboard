@@ -749,7 +749,6 @@ fn dispatch_crate_host(
         "peckboard_provider_permission_status" => runtime.permission_status_json(plugin_id, input),
         "peckboard_provider_cancel_permission" => runtime.cancel_permission_json(plugin_id, input),
         "peckboard_provider_take_message" => runtime.take_message_json(plugin_id, input),
-        "peckboard_provider_get_session" => runtime.get_session_json(plugin_id, input),
         "peckboard_provider_get_mcp_config" => runtime.get_mcp_config_json(plugin_id, input),
         "peckboard_provider_account_env" => runtime.account_env_json(plugin_id, input),
         "peckboard_provider_write_file" => runtime.write_file_json(plugin_id, input),
@@ -764,8 +763,9 @@ fn dispatch_crate_host(
         "peckboard_provider_invoke_mcp" => runtime.invoke_mcp_json(plugin_id, input),
         "peckboard_get_plugin_setting" => get_plugin_setting_impl(db, plugin_id, input),
         // Trusted first-party crates get the full ollama-on-CPU window
-        // (an in-flight chat completion can legitimately run for an hour);
-        // untrusted WASM plugins keep the tighter 300 s cap in `host.rs`.
+        // (an in-flight chat completion can legitimately run for an hour).
+        // Component plugins never reach this path: their requests go
+        // through the runtime's guarded `http` import, bounded by the call.
         "peckboard_http_request" => http_request_impl(input, 3600),
         "peckboard_store_put" => {
             store_put_impl(db, plugin_id, input, plugins.live_host().as_deref())
@@ -910,6 +910,137 @@ mod tests {
             "mock",
             "peckboard_provider_read_stdin",
             "peckboard_provider_account_env",
+        );
+    }
+
+    /// Every host call name the dispatcher knows, plus the removed
+    /// `peckboard_provider_get_session`.
+    const KNOWN_HOST_CALLS: &[&str] = &[
+        "peckboard_register_provider",
+        "peckboard_emit_provider_event",
+        "peckboard_provider_should_stop",
+        "peckboard_provider_request_permission",
+        "peckboard_provider_permission_status",
+        "peckboard_provider_cancel_permission",
+        "peckboard_provider_take_message",
+        "peckboard_provider_get_session",
+        "peckboard_provider_get_mcp_config",
+        "peckboard_provider_account_env",
+        "peckboard_provider_write_file",
+        "peckboard_provider_read_file",
+        "peckboard_provider_spawn",
+        "peckboard_provider_read_line",
+        "peckboard_provider_write_stdin",
+        "peckboard_provider_read_stdin",
+        "peckboard_provider_kill",
+        "peckboard_provider_probe",
+        "peckboard_provider_list_accounts",
+        "peckboard_provider_invoke_mcp",
+        "peckboard_provider_antigravity_probe_cache_get",
+        "peckboard_provider_antigravity_probe_cache_put",
+        "peckboard_get_plugin_setting",
+        "peckboard_http_request",
+        "peckboard_store_put",
+        "peckboard_store_get",
+        "peckboard_store_list",
+        "peckboard_store_delete",
+        "peckboard_exec",
+    ];
+
+    /// Pin `provider`'s whole row: exactly `used` (the host calls its crate
+    /// makes, from its `HostFn` / `call_json` call sites) is allowed, every
+    /// other known call is refused.
+    fn assert_row(provider: &str, used: &[&str]) {
+        for name in KNOWN_HOST_CALLS {
+            assert_eq!(
+                host_call_allowed(provider, name),
+                used.contains(name),
+                "{provider}: {name}"
+            );
+        }
+        for name in used {
+            assert!(KNOWN_HOST_CALLS.contains(name), "{provider}: {name}");
+        }
+    }
+
+    /// `peck-plugins/claude/src` (`send.rs`, `settings.rs`,
+    /// `catalog_cache.rs`): no `read_file`, `read_stdin`, `invoke_mcp`,
+    /// `http_request` or `store_list` / `store_delete`.
+    #[test]
+    fn claude_row_matches_the_crate() {
+        assert_row(
+            "claude",
+            &[
+                "peckboard_register_provider",
+                "peckboard_emit_provider_event",
+                "peckboard_provider_should_stop",
+                "peckboard_provider_get_mcp_config",
+                "peckboard_get_plugin_setting",
+                "peckboard_store_put",
+                "peckboard_store_get",
+                "peckboard_provider_spawn",
+                "peckboard_provider_read_line",
+                "peckboard_provider_kill",
+                "peckboard_provider_write_stdin",
+                "peckboard_provider_take_message",
+                "peckboard_provider_write_file",
+                "peckboard_provider_account_env",
+                "peckboard_provider_list_accounts",
+                "peckboard_provider_probe",
+            ],
+        );
+    }
+
+    /// `peck-plugins/codex/src` (`send.rs`, `settings.rs`,
+    /// `catalog_cache.rs`): like Claude without `write_stdin` and
+    /// `take_message` (one `codex exec` per turn).
+    #[test]
+    fn codex_row_matches_the_crate() {
+        assert_row(
+            "codex",
+            &[
+                "peckboard_register_provider",
+                "peckboard_emit_provider_event",
+                "peckboard_provider_should_stop",
+                "peckboard_provider_get_mcp_config",
+                "peckboard_get_plugin_setting",
+                "peckboard_store_put",
+                "peckboard_store_get",
+                "peckboard_provider_spawn",
+                "peckboard_provider_read_line",
+                "peckboard_provider_kill",
+                "peckboard_provider_write_file",
+                "peckboard_provider_account_env",
+                "peckboard_provider_list_accounts",
+                "peckboard_provider_probe",
+            ],
+        );
+    }
+
+    /// `peck-plugins/antigravity/src` (`host.rs` macro, `protocol.rs`
+    /// permission calls, `lib.rs` probe cache): no accounts, probe or files.
+    #[test]
+    fn antigravity_row_matches_the_crate() {
+        assert_row(
+            "antigravity",
+            &[
+                "peckboard_register_provider",
+                "peckboard_emit_provider_event",
+                "peckboard_provider_should_stop",
+                "peckboard_provider_get_mcp_config",
+                "peckboard_get_plugin_setting",
+                "peckboard_store_put",
+                "peckboard_store_get",
+                "peckboard_provider_spawn",
+                "peckboard_provider_read_line",
+                "peckboard_provider_kill",
+                "peckboard_provider_write_stdin",
+                "peckboard_provider_request_permission",
+                "peckboard_provider_permission_status",
+                "peckboard_provider_cancel_permission",
+                "peckboard_provider_antigravity_probe_cache_get",
+                "peckboard_provider_antigravity_probe_cache_put",
+            ],
         );
     }
 

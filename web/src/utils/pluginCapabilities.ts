@@ -73,6 +73,53 @@ export interface Declarations {
    * ever reachable. Absent in old payloads.
    */
   paths_clipped?: string[]
+  /**
+   * Declared routes another plugin, installed earlier, owns (an
+   * overlapping route): never served for this plugin. Absent in old
+   * payloads.
+   */
+  routes_blocked?: BlockedRoute[]
+  /**
+   * Per subscribed hook, the capabilities that must be granted for the hook
+   * to be delivered at all. Absent in old payloads.
+   */
+  hook_capabilities?: Record<string, string[]>
+  /**
+   * Per subscribed hook whose answer may change or take the event, the
+   * further capability that needs (`session.message.before` →
+   * `sessions-write`); without it the answer is ignored.
+   */
+  hook_steer?: Record<string, string>
+}
+
+/** A declared route of a plugin that another plugin owns. */
+export interface BlockedRoute {
+  surface: 'public' | 'authed'
+  /** `"<METHOD> <path>"` as this plugin declares it. */
+  route: string
+  /** The plugin that owns an overlapping route. */
+  owner: string
+  owner_route: string
+}
+
+/**
+ * How a subscribed hook reaches the plugin under `grant`: `off` when a
+ * capability its payload needs is not granted (never delivered), `read`
+ * when it is delivered but its answer cannot change the event, `full`
+ * otherwise. `needs` names the missing capability.
+ */
+export function hookDelivery(
+  hook: string,
+  decl: Declarations | null | undefined,
+  grant: Grant,
+): { mode: 'off' | 'read' | 'full'; needs?: string } {
+  const missing = (decl?.hook_capabilities?.[hook] ?? []).find(
+    (c) => !grant.capabilities.includes(c),
+  )
+  if (missing) return { mode: 'off', needs: missing }
+  const steer = decl?.hook_steer?.[hook]
+  if (steer && !grant.capabilities.includes(steer)) return { mode: 'read', needs: steer }
+  return { mode: 'full' }
 }
 
 /** What this system enforces for a plugin's programs. */
@@ -96,6 +143,10 @@ export interface AuditEntry {
   outcome: 'allowed' | 'denied' | string
   detail: string
   at_ms: number
+  /** Identical denials this row stands for (repeats within a minute are folded into one row). */
+  count: number
+  /** When the last of them happened; null while `count` is 1. */
+  last_at_ms: number | null
 }
 
 export interface AuditPage {
@@ -131,7 +182,8 @@ export const CAPABILITY_TEXT: Record<string, CapabilityText> = {
   },
   'exec-network': {
     title: 'Let its programs use the network',
-    description: 'Programs it runs may open any network connection.',
+    description:
+      'Programs it runs may open any network connection, and so may any program they start (for example a git alias, ssh -o ProxyCommand or make).',
   },
   'exec-home-read': {
     title: 'Let its programs read your home folder',
@@ -474,30 +526,44 @@ export function isBroadPath(prefix: string): boolean {
  * The selection a consent opens with: everything requested except the broad
  * items (network host `*`, `exec.any`, `exec-home-read`, `exec-network`
  * without named programs, a path at or above the home directory, SSH host
- * `*`, unsandboxed). With `previous` (an update), broad items the previous
- * grant already held stay ticked; only new ones start unticked.
+ * `*`, unsandboxed). On an update too: broad items are never carried over,
+ * the operator ticks each one again (the server never carries a broad grant
+ * over to new bytes either).
  */
-export function consentDefaults(request: Grant, previous?: Grant | null): Grant {
-  const held = previous ?? emptyGrant()
-  const keepStar = (list: string[], had: string[]) =>
-    list.filter((h) => h !== '*' || had.includes(h))
+export function consentDefaults(request: Grant): Grant {
   return {
     ...request,
-    capabilities: request.capabilities.filter(
-      (c) => !isBroadCapability(c, request) || held.capabilities.includes(c),
-    ),
-    network: { ...request.network, hosts: keepStar(request.network.hosts, held.network.hosts) },
-    paths: request.paths.filter(
-      (p) => !isBroadPath(p.prefix) || held.paths.some((h) => h.prefix === p.prefix),
-    ),
-    ssh_hosts: keepStar(request.ssh_hosts, held.ssh_hosts),
-    allow_unsandboxed: held.allow_unsandboxed,
+    capabilities: request.capabilities.filter((c) => !isBroadCapability(c, request)),
+    network: { ...request.network, hosts: request.network.hosts.filter((h) => h !== '*') },
+    paths: request.paths.filter((p) => !isBroadPath(p.prefix)),
+    ssh_hosts: request.ssh_hosts.filter((h) => h !== '*'),
+    allow_unsandboxed: false,
   }
 }
 
-/** "Programs that may connect: curl, git" (empty list: none named). */
+/**
+ * The broad items `grant` holds, in plain words (empty: none). `request`
+ * decides whether `exec-network` is broad (no named programs).
+ */
+export function broadItemsText(grant: Grant, request: Grant): string[] {
+  return [
+    ...grant.capabilities
+      .filter((c) => isBroadCapability(c, request))
+      .map((c) => capabilityText(c).title),
+    ...(grant.network.hosts.includes('*') ? ['Internet: any address'] : []),
+    ...grant.paths.filter((p) => isBroadPath(p.prefix)).map((p) => `Path: ${p.prefix}`),
+    ...(grant.ssh_hosts.includes('*') ? ['SSH: any host'] : []),
+    ...(grant.allow_unsandboxed ? ['Unsandboxed: full access'] : []),
+  ]
+}
+
+/**
+ * "Programs that may connect: curl, git (and any program they start)"
+ * (empty list: none named). The network passes to child programs: a git
+ * alias, `ssh -o ProxyCommand` or `make` can start one that connects.
+ */
 export function networkProgramsText(programs: string[]): string {
-  return `Programs that may connect: ${programs.join(', ')}`
+  return `Programs that may connect: ${programs.join(', ')} (and any program they start)`
 }
 
 /** Each item of a grant (or difference) as one plain-words line. */
@@ -540,21 +606,50 @@ async function failure(res: Response): Promise<Error> {
   return new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`)
 }
 
+/** The component a decision is for, as the consent screen showed it. */
+export interface Reviewed {
+  sha256: string
+  version: string
+}
+
+/**
+ * The installed component changed while the consent screen was open (an
+ * upgrade or reinstall landed): the server refused the decision (409). The
+ * caller reloads the plugin and shows its new request.
+ */
+export class ComponentChangedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ComponentChangedError'
+  }
+}
+
 /**
  * Record the operator's decision: `grant` with the (possibly narrowed)
- * grant, or `deny`. The plugin starts or stops at once.
+ * grant, or `deny`, for the component the operator `reviewed` (its SHA-256
+ * and version bind the decision to those bytes). The plugin starts or stops
+ * at once. Throws [`ComponentChangedError`] when the component changed.
  */
 export async function recordGrant(
   pluginId: string,
   decision: 'grant' | 'deny',
+  reviewed: Reviewed,
   grant?: Grant,
 ): Promise<void> {
   const res = await authedFetch(`/api/plugins/${encodeURIComponent(pluginId)}/grants`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(decision === 'grant' && grant ? { decision, grant } : { decision }),
+    body: JSON.stringify({
+      decision,
+      sha256: reviewed.sha256,
+      version: reviewed.version,
+      ...(decision === 'grant' && grant ? { grant } : {}),
+    }),
   })
-  if (!res.ok) throw await failure(res)
+  if (res.status === 409) {
+    const err = await failure(res)
+    throw new ComponentChangedError(err.message)
+  }
 }
 
 /** One page of a plugin's audit log, newest first. */

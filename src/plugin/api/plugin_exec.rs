@@ -26,7 +26,9 @@
 //!   cwd is the request's `cwd` (inside a granted path, checked by the guard
 //!   and again here; `/`, the home directory and its ancestors refused),
 //!   else the Peckboard folder named by `folder_id` (capability
-//!   `exec-folders`; added to the read set, not writable; same refusals),
+//!   `exec-folders`; added to the read set, not writable; same refusals;
+//!   only a folder the call's user or calling session's owner may access,
+//!   and never on a call without a caller: `check_folder_caller`),
 //!   else the caller's folder, else the temp directory;
 //! - the network is open only with `exec-network` and, when the manifest
 //!   lists `exec.network_programs`, only for the listed programs the grant
@@ -439,6 +441,83 @@ fn named_folder_blocking(db: &Db, id: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Who a call that names a Peckboard folder (`folder_id`) acts for.
+#[derive(Debug, PartialEq, Eq)]
+enum FolderActor {
+    /// An authenticated user's request (`authority`: an authed route or
+    /// page of a plugin granted `user-authority`); `require_auth` verified
+    /// the user before the call. The user id does not reach the exec call.
+    User,
+    /// An MCP tool invocation from this session (its verified token).
+    Session(String),
+    /// The plugin's own identity only: schedules, timers, notifications,
+    /// setup, public routes, or a user request without `user-authority`.
+    PluginOnly,
+}
+
+fn folder_actor(caller: Option<&InvocationContext>) -> FolderActor {
+    match caller {
+        Some(c) if c.authority => FolderActor::User,
+        Some(InvocationContext {
+            session_id: Some(s),
+            ..
+        }) if !s.trim().is_empty() => FolderActor::Session(s.clone()),
+        _ => FolderActor::PluginOnly,
+    }
+}
+
+/// Whether `user` may access Peckboard folder `folder_id`. Folders are not
+/// per-user today (`src/auth/access.rs`: any logged-in user may access any
+/// folder; only sessions are per-user), so every existing user may. The one
+/// place a per-user folder rule plugs in.
+fn user_may_access_folder(_user: &crate::db::models::User, _folder_id: &str) -> bool {
+    true
+}
+
+/// Refuse a `folder_id` the call's context may not access. A user request
+/// may name a folder the user may access; an MCP invocation a folder the
+/// calling session's owner may access (the session and its owner must still
+/// exist; a session without an owner, a legacy row, is not narrowed by
+/// user). A call with only the plugin's identity may not name a folder at
+/// all: the grant lists no folders.
+async fn check_folder_caller(
+    db: &Db,
+    caller: Option<&InvocationContext>,
+    folder_id: &str,
+) -> Result<(), String> {
+    let session_id = match folder_actor(caller) {
+        FolderActor::User => return Ok(()),
+        FolderActor::Session(s) => s,
+        FolderActor::PluginOnly => {
+            return Err(format!(
+                "folder_id '{folder_id}' needs a calling user or session; this call (a schedule, timer, notification or other call without a caller) may not name a Peckboard folder"
+            ));
+        }
+    };
+    let session = match db.get_session(&session_id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(format!(
+                "folder_id '{folder_id}': the calling session '{session_id}' does not exist"
+            ));
+        }
+        Err(e) => return Err(format!("folder_id '{folder_id}': {e}")),
+    };
+    let Some(owner) = session.user_id.as_deref() else {
+        return Ok(());
+    };
+    match db.get_user(owner).await {
+        Ok(Some(user)) if user_may_access_folder(&user, folder_id) => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "folder_id '{folder_id}' names a folder the calling session's owner may not access"
+        )),
+        Ok(None) => Err(format!(
+            "folder_id '{folder_id}': the calling session's owner no longer exists"
+        )),
+        Err(e) => Err(format!("folder_id '{folder_id}': {e}")),
+    }
+}
+
 fn prepare_blocking(
     db: &Db,
     caller: Option<&InvocationContext>,
@@ -520,7 +599,8 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
     };
     // A Peckboard folder the call names (`exec-folders`): the working
     // directory, readable but not writable. The guard checked the
-    // capability and the id; check both again here.
+    // capability and the id; check both again here, and that the call's
+    // user (or calling session's owner) may access the folder.
     let named_folder = match req.folder_id.as_deref() {
         None => None,
         Some(id) => {
@@ -531,6 +611,9 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             }
             if work_dir.is_some() {
                 return call.refuse("pass either cwd or folder_id, not both".into());
+            }
+            if let Err(reason) = check_folder_caller(&call.db, call.caller.as_ref(), id).await {
+                return call.refuse(reason);
             }
             let (db, id) = (call.db.clone(), id.to_string());
             match tokio::task::spawn_blocking(move || named_folder_blocking(&db, &id)).await {
@@ -777,5 +860,50 @@ mod file_tests {
             missing[0].starts_with("not granted: exec-network"),
             "{missing:?}"
         );
+    }
+
+    #[test]
+    fn the_folder_actor_follows_the_call_scope() {
+        let user = InvocationContext {
+            session_id: Some("s1".into()),
+            authority: true,
+            ..Default::default()
+        };
+        assert_eq!(folder_actor(Some(&user)), FolderActor::User);
+        let session = InvocationContext {
+            session_id: Some("s1".into()),
+            folder_id: Some("f".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            folder_actor(Some(&session)),
+            FolderActor::Session("s1".into())
+        );
+        let no_session = InvocationContext {
+            folder_id: Some("f".into()),
+            ..Default::default()
+        };
+        assert_eq!(folder_actor(Some(&no_session)), FolderActor::PluginOnly);
+        assert_eq!(folder_actor(None), FolderActor::PluginOnly);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_caller_may_not_name_a_folder() {
+        let db = Db::in_memory().unwrap();
+        let err = check_folder_caller(&db, None, "f1").await.unwrap_err();
+        assert!(err.contains("without a caller"), "{err}");
+        let unknown = InvocationContext {
+            session_id: Some("gone".into()),
+            ..Default::default()
+        };
+        let err = check_folder_caller(&db, Some(&unknown), "f1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("'gone' does not exist"), "{err}");
+        let user = InvocationContext {
+            authority: true,
+            ..Default::default()
+        };
+        assert!(check_folder_caller(&db, Some(&user), "f1").await.is_ok());
     }
 }

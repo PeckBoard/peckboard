@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext, type Page } from '../harness'
 import { componentMissing } from '../plugin-components'
+import { postGrant } from './plugin-grant'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -48,10 +49,7 @@ async function ensurePluginActive(
   expect(plugin, 'chicken-coop component built but not loaded — see the server log').toBeTruthy()
   if (!plugin) return
   if (plugin.status !== 'approved') {
-    const grant = await request.post('/api/plugins/chicken-coop/grants', {
-      headers: auth,
-      data: { decision: 'grant' },
-    })
+    const grant = await postGrant(request, '', 'chicken-coop', auth)
     expect(grant.ok(), `grant failed: ${await grant.text()}`).toBeTruthy()
   }
 }

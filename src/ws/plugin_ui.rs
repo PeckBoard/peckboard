@@ -262,6 +262,40 @@ mod tests {
         assert!(store.redeem(&stale).is_none());
     }
 
+    /// A ticket carries exactly the plugin and auth session it was minted
+    /// for: the redeemer cannot pick another plugin (the query has only the
+    /// ticket), another plugin's ticket never yields this one's scope, tokens
+    /// are unguessable and distinct, and the outstanding cap holds (expired
+    /// tickets do not count against it).
+    #[test]
+    fn tickets_bind_one_plugin_and_auth_session() {
+        let store = PluginWsTickets::new();
+        let a = store.issue("plugin-a", "auth-1").unwrap();
+        let b = store.issue("plugin-b", "auth-2").unwrap();
+        assert_ne!(a, b);
+        for t in [&a, &b] {
+            assert_eq!(t.len(), 64);
+            assert!(t.bytes().all(|c| c.is_ascii_hexdigit()));
+        }
+        // Whitespace or case variants of a ticket are other tickets.
+        assert!(store.redeem(&a.to_uppercase()).is_none());
+        assert!(store.redeem("").is_none());
+        assert_eq!(store.redeem(&b), Some(("plugin-b".into(), "auth-2".into())));
+        assert_eq!(store.redeem(&a), Some(("plugin-a".into(), "auth-1".into())));
+
+        // The cap: live tickets fill it; expired ones are purged first.
+        let store = PluginWsTickets::new();
+        for _ in 0..MAX_OUTSTANDING {
+            store
+                .issue_with_ttl("plugin-a", "auth-1", Duration::ZERO)
+                .unwrap();
+        }
+        assert!(store.issue("plugin-a", "auth-1").is_some());
+        for _ in 1..MAX_OUTSTANDING {
+            store.issue("plugin-a", "auth-1").unwrap();
+        }
+        assert!(store.issue("plugin-a", "auth-1").is_none());
+    }
     #[test]
     fn frames_are_scoped_to_the_tickets_plugin_and_carry_no_values() {
         let event = WsEvent {

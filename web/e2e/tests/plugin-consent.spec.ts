@@ -103,6 +103,7 @@ function plugin(over: Json): Json {
     name: 'demo',
     description: 'Searches your notes and syncs them.',
     version: '1.2.0',
+    sha256: 'a'.repeat(64),
     repository: '',
     hooks: ['mcp.tool.invoke', 'schedule.fire'],
     permissions: (richRequest().capabilities as string[]).slice(),
@@ -208,8 +209,11 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   await dialog.getByTestId('plugin-consent-allow').click()
   await expect(dialog).toHaveCount(0)
   expect(posts).toHaveLength(1)
-  const body = posts[0] as { decision: string; grant: Json }
+  const body = posts[0] as { decision: string; grant: Json; sha256: string; version: string }
   expect(body.decision).toBe('grant')
+  // The decision is bound to the component the dialog showed (H2).
+  expect(body.sha256).toBe('a'.repeat(64))
+  expect(body.version).toBe('1.2.0')
   const g = body.grant as {
     capabilities: string[]
     network: { hosts: string[]; lan: boolean; origin_settings: string[] }
@@ -297,20 +301,151 @@ test('an update that asks for more shows the difference', async ({ request, page
   // The same items carry a "New" tag in the full list.
   await expect(dialog.locator('[data-capability="ssh"] .consent-new').first()).toBeVisible()
   await expect(dialog.locator('[data-capability="http"] > label .consent-new')).toHaveCount(0)
-  // A broad item new in this version starts unticked; one the previous grant
-  // already held stays ticked.
+  // Broad items start unticked on an update too, even one the previous
+  // grant held (L6: a broad item is never carried over silently); the
+  // difference names it for a fresh tick.
   const all = dialog.getByTestId('consent-capabilities')
   await expect(all.locator('[data-param="ssh:*"] input')).not.toBeChecked()
   await expect(all.getByTestId('consent-broad-ssh')).toBeVisible()
-  await expect(dialog.getByTestId('consent-cap-exec-network')).toBeChecked()
+  await expect(dialog.getByTestId('consent-cap-exec-network')).not.toBeChecked()
+  await expect(diff.getByTestId('consent-rebroad')).toContainText('not carried over')
   await page.screenshot({ path: 'e2e/test-results/plugin-consent-update.png' })
 
   await dialog.getByTestId('plugin-consent-allow').click()
   await expect.poll(() => posts.length).toBe(1)
   const g = posts[0].grant as { capabilities: string[]; ssh_hosts: string[] }
   expect(g.capabilities).toContain('ssh')
-  expect(g.capabilities).toContain('exec-network')
+  expect(g.capabilities).not.toContain('exec-network')
   expect(g.ssh_hosts).toEqual([])
+})
+
+test('a decision for a component that changed meanwhile reloads the new request', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  // The dialog opens on v1.2.0; an upgrade to v1.3.0 (other bytes, one more
+  // capability) lands before the operator clicks Allow.
+  let current = plugin({})
+  const posts: Json[] = []
+  await page.route('**/api/plugins', async (route) => {
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ plugins: [], ui_panels: [], wasm_plugins: [current] }),
+    })
+  })
+  await page.route('**/api/plugins/demo/grants', async (route) => {
+    const body = route.request().postDataJSON() as Json
+    posts.push(body)
+    if (body.sha256 !== current.sha256) {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: 'the component changed',
+          changed: true,
+          sha256: current.sha256,
+          version: current.version,
+        }),
+      })
+      return
+    }
+    current = { ...current, status: 'approved' }
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ plugin: { name: 'demo', status: 'approved' } }),
+    })
+  })
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await expect(dialog.locator('[data-capability="cards"]')).toHaveCount(0)
+
+  const request2 = richRequest() as { capabilities: string[] }
+  request2.capabilities = [...request2.capabilities, 'cards']
+  current = plugin({
+    version: '1.3.0',
+    sha256: 'b'.repeat(64),
+    request: request2,
+    permissions: request2.capabilities,
+  })
+  await dialog.getByTestId('plugin-consent-allow').click()
+  // Refused: nothing saved, the new version's request is shown with a note.
+  await expect(dialog.getByTestId('plugin-consent-changed')).toContainText('changed')
+  await expect(dialog.locator('[data-capability="cards"]')).toBeVisible()
+  await expect(dialog.locator('.consent-version')).toHaveText('v1.3.0')
+  expect(posts).toHaveLength(1)
+  expect(posts[0].sha256).toBe('a'.repeat(64))
+
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect(dialog).toHaveCount(0)
+  expect(posts).toHaveLength(2)
+  expect(posts[1].sha256).toBe('b'.repeat(64))
+  expect(posts[1].version).toBe('1.3.0')
+})
+
+test('hooks whose capability is unticked say they will not be delivered', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  await mockCatalog(page, () => [
+    plugin({
+      hooks: ['mcp.tool.invoke', 'session.message.before'],
+      declarations: {
+        ...richDeclarations(),
+        hook_capabilities: {
+          'mcp.tool.invoke': [],
+          'session.message.before': ['sessions-read'],
+        },
+        hook_steer: { 'session.message.before': 'sessions-write' },
+      },
+    }),
+  ])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const hooks = dialog.getByTestId('consent-hooks')
+  const before = hooks.locator('[data-hook="session.message.before"]')
+  // `sessions-read` ticked, `sessions-write` not requested: read-only.
+  await expect(before).toHaveAttribute('data-delivery', 'read')
+  await expect(before).toContainText('cannot change or take your messages')
+  await expect(hooks.locator('[data-hook="mcp.tool.invoke"]')).toHaveAttribute(
+    'data-delivery',
+    'full',
+  )
+  // Untick `sessions-read`: the hook is not delivered at all.
+  await dialog.getByTestId('consent-cap-sessions-read').uncheck()
+  await expect(before).toHaveAttribute('data-delivery', 'off')
+  await expect(before).toContainText('Will not be delivered')
+  await page.screenshot({ path: 'e2e/test-results/plugin-consent-hooks.png' })
+})
+
+test('a route another plugin already serves is listed as not served', async ({ request, page }) => {
+  const token = await authenticate(request)
+  await mockCatalog(page, () => [
+    plugin({
+      declarations: {
+        ...richDeclarations(),
+        public_routes: ['POST /plugin-api/hook', '* /plugin-api/*'],
+        routes_blocked: [
+          {
+            surface: 'public',
+            route: '* /plugin-api/*',
+            owner: 'api',
+            owner_route: 'GET /plugin-api/api/v1/:x',
+          },
+        ],
+      },
+    }),
+  ])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const blocked = dialog.getByTestId('consent-routes-blocked')
+  await expect(blocked).toContainText('will not be served')
+  await expect(blocked.locator('[data-route="* /plugin-api/*"]')).toContainText('“api”')
+  await expect(blocked.locator('[data-route="POST /plugin-api/hook"]')).toHaveCount(0)
 })
 
 test('without a sandbox, programs need the full-access tick box', async ({ request, page }) => {

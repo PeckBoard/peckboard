@@ -1292,25 +1292,6 @@ impl PluginProviderRuntime {
         }
     }
 
-    pub fn get_session_json(&self, plugin_id: &str, input: &str) -> String {
-        let req: SessionIdRequest = match serde_json::from_str(input) {
-            Ok(r) => r,
-            Err(e) => return error_json(format!("invalid request: {e}")),
-        };
-        match self.owned_turn(plugin_id, &req.session_id) {
-            Ok(turn) => serde_json::json!({
-                "session_id": req.session_id,
-                "folder_path": turn.snapshot.folder_path,
-                "folder_id": turn.snapshot.folder_id,
-                "card_id": turn.snapshot.card_id,
-                "project_id": turn.snapshot.project_id,
-                "is_worker": turn.snapshot.is_worker,
-            })
-            .to_string(),
-            Err(e) => error_json(e),
-        }
-    }
-
     /// `peckboard_provider_get_mcp_config {session_id}` — path of the
     /// per-session MCP config core already writes (`worker-mcp/<sid>.json`),
     /// as resolved on the dispatch's `SpawnConfig`. `null` when the session
@@ -2323,20 +2304,14 @@ mod tests {
         );
         assert!(foreign.contains("another plugin"), "got: {foreign}");
 
-        // Owned session snapshot round-trips; foreign/missing sessions refuse.
-        let snap: serde_json::Value =
-            serde_json::from_str(&runtime.get_session_json("p1", r#"{"session_id":"s1"}"#))
-                .unwrap();
-        assert_eq!(snap["folder_path"], dir.path().to_str().unwrap());
-        assert_eq!(snap["card_id"], "c1");
-        assert_eq!(snap["is_worker"], true);
+        // Owned session: its MCP config path; foreign sessions refuse.
         let mcp: serde_json::Value =
             serde_json::from_str(&runtime.get_mcp_config_json("p1", r#"{"session_id":"s1"}"#))
                 .unwrap();
         assert_eq!(mcp["path"], "/tmp/mcp.json");
         assert!(
             runtime
-                .get_session_json("p2", r#"{"session_id":"s1"}"#)
+                .get_mcp_config_json("p2", r#"{"session_id":"s1"}"#)
                 .contains("error")
         );
 

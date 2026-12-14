@@ -266,8 +266,13 @@ function WasmPluginList({
     setError(null)
     openConsent(pluginId)
   }
-  const deny = (pluginId: string) => {
-    void run(pluginId, () => recordGrant(pluginId, 'deny'), 'deny', true)
+  const deny = (p: WasmPlugin) => {
+    void run(
+      p.name,
+      () => recordGrant(p.name, 'deny', { sha256: p.sha256, version: p.version }),
+      'deny',
+      true,
+    )
   }
   const remove = (pluginId: string) => {
     setConfirmRemove(null)
@@ -448,7 +453,7 @@ function WasmPluginList({
                   className="plugin-approval-deny"
                   data-testid={`wasm-plugin-deny-${detailsFor.name}`}
                   disabled={busy === detailsFor.name}
-                  onClick={() => deny(detailsFor.name)}
+                  onClick={() => deny(detailsFor)}
                 >
                   {detailsFor.status === 'approved' ? 'Revoke' : 'Deny'}
                 </button>

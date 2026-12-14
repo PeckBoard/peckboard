@@ -3,6 +3,7 @@ pub mod audit;
 pub mod builtin;
 pub mod crates;
 pub mod hooks;
+pub(crate) mod http_response;
 pub mod manager;
 pub mod notify;
 pub(crate) mod permissions;

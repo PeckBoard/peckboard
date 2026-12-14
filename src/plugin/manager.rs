@@ -38,9 +38,12 @@ use std::time::{Duration, Instant};
 
 use peckboard_plugin_runtime::manifest::hooks::HOOKS;
 use peckboard_plugin_runtime::manifest::manifest::SettingDef;
-use peckboard_plugin_runtime::manifest::{Capability, Grant, Manifest, read_manifest};
+use peckboard_plugin_runtime::manifest::{
+    Capability, Grant, HookDelivery, Manifest, read_manifest,
+};
 use peckboard_plugin_runtime::{
-    AuditSink, CallOptions, LoadSpec, LogAudit, Plugin, PluginHost, ScheduleHandle,
+    AuditEvent, AuditSink, CallOptions, LoadSpec, LogAudit, Outcome as AuditOutcome, Plugin,
+    PluginHost, ScheduleHandle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -49,9 +52,9 @@ use tracing::{info, warn};
 use super::api::server_host::{CallScope, LiveSlot, ProviderRegistrySlot, ServerHost};
 use super::audit::AuditWriter;
 use super::hooks::{
-    HTTP_AUTHED_HOOK, HTTP_REQUEST_HOOK, HookResult, MCP_TOOL_INVOKE_HOOK, PluginHttpOutcome,
-    PluginHttpResponse, PluginMcpToolEntry, PluginStability, SidebarItemEntry, UiPanelEntry,
-    Verdict,
+    HTTP_AUTHED_HOOK, HTTP_REQUEST_HOOK, HookResult, MCP_TOOL_INVOKE_HOOK, MESSAGE_BEFORE_HOOK,
+    PluginHttpOutcome, PluginHttpResponse, PluginMcpToolEntry, PluginStability, SidebarItemEntry,
+    UiPanelEntry, Verdict,
 };
 use super::permissions;
 use crate::db::Db;
@@ -130,6 +133,40 @@ pub enum GrantDecision {
     Deny,
 }
 
+/// What the consent screen showed the operator: the component (SHA-256)
+/// and manifest version a decision was made for. A decision for other
+/// bytes is refused with [`ComponentChanged`] (HTTP 409).
+#[derive(Clone, Debug, Default)]
+pub struct Reviewed {
+    pub sha256: String,
+    /// The manifest version shown (checked when given).
+    pub version: Option<String>,
+}
+
+/// The installed component is not the one the operator reviewed: it was
+/// upgraded or replaced while the consent screen was open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentChanged {
+    pub plugin: String,
+    /// SHA-256 of the component installed now.
+    pub sha256: String,
+    /// Its manifest version.
+    pub version: String,
+}
+
+impl std::fmt::Display for ComponentChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the component of '{}' changed since it was reviewed (now version {}); \
+             review its request again",
+            self.plugin, self.version
+        )
+    }
+}
+
+impl std::error::Error for ComponentChanged {}
+
 /// Per-plugin call counters for the catalog. Updated around every call and
 /// read without locks.
 #[derive(Default)]
@@ -187,6 +224,9 @@ pub struct WasmPluginInfo {
     pub name: String,
     pub description: String,
     pub version: String,
+    /// SHA-256 of the installed component: the consent screen sends it
+    /// back with the decision, which binds the grant to these bytes.
+    pub sha256: String,
     /// Source repository (components carry none; empty).
     pub repository: String,
     /// Hooks the plugin subscribes to.
@@ -245,6 +285,29 @@ pub struct Declarations {
     /// data directory. Such a grant is clipped: nothing inside the data
     /// directory is ever reachable (consent says so).
     pub paths_clipped: Vec<String>,
+    /// Declared routes that overlap a route of a plugin installed earlier:
+    /// they are never served for this plugin (see [`route_blocks`]).
+    pub routes_blocked: Vec<BlockedRoute>,
+    /// Per subscribed hook, the capabilities that must be GRANTED for it to
+    /// be delivered (consent shows an unticked one as "not delivered").
+    pub hook_capabilities: BTreeMap<String, Vec<Capability>>,
+    /// Per subscribed hook whose verdict may rewrite or take the event, the
+    /// further capability that needs (`session.message.before` →
+    /// `sessions-write`); without it the verdict is ignored.
+    pub hook_steer: BTreeMap<String, Capability>,
+}
+
+/// A declared route of a plugin that another plugin owns.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BlockedRoute {
+    /// `"public"` (`/plugin-api/*`) or `"authed"` (`/api/plugin-ui/*`).
+    pub surface: &'static str,
+    /// The blocked declaration, `"<METHOD> <path>"`.
+    pub route: String,
+    /// The plugin that owns an overlapping route.
+    pub owner: String,
+    /// The owner's overlapping declaration.
+    pub owner_route: String,
 }
 
 impl Declarations {
@@ -256,6 +319,21 @@ impl Declarations {
             peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
         Declarations {
             mcp_tools: m.mcp_tools.iter().map(|t| t.name.clone()).collect(),
+            hook_capabilities: m
+                .hooks
+                .iter()
+                .map(|h| {
+                    let caps = peckboard_plugin_runtime::manifest::hooks::hook_capabilities(h)
+                        .unwrap_or_default()
+                        .to_vec();
+                    (h.clone(), caps)
+                })
+                .collect(),
+            hook_steer: m
+                .hooks
+                .iter()
+                .filter_map(|h| verdict_capability(h).map(|c| (h.clone(), c)))
+                .collect(),
             public_routes: m.routes.public.iter().map(route).collect(),
             authed_routes: m.routes.authed.iter().map(route).collect(),
             ui_items: m.ui.items.len(),
@@ -278,6 +356,7 @@ impl Declarations {
                 })
                 .map(|p| p.prefix.clone())
                 .collect(),
+            routes_blocked: Vec::new(),
         }
     }
 }
@@ -391,6 +470,18 @@ impl Entry {
         self.manifest.hooks.iter().any(|h| h == hook)
     }
 
+    /// Whether `hook` is delivered to this plugin: it is active, subscribes
+    /// to the hook, and its GRANT (not merely its request) holds every
+    /// capability the hook's payload needs ([`Grant::hook_delivery`], the
+    /// same decision the runtime makes before a call).
+    fn delivers(&self, hook: &str) -> bool {
+        self.active().is_some()
+            && self
+                .grant
+                .as_ref()
+                .is_some_and(|g| g.hook_delivery(&self.manifest, hook) == HookDelivery::Deliver)
+    }
+
     fn granted(&self, cap: Capability) -> bool {
         self.grant.as_ref().is_some_and(|g| g.has(cap))
     }
@@ -403,6 +494,7 @@ impl Entry {
             name: self.id.clone(),
             description: self.manifest.description.clone(),
             version: self.manifest.version.clone(),
+            sha256: self.sha256.clone(),
             repository: String::new(),
             hooks: self.manifest.hooks.clone(),
             permissions: self
@@ -467,6 +559,105 @@ fn hook_bit(hook: &str) -> Option<u32> {
         .map(|i| 1u32 << i)
 }
 
+/// The capability a plugin needs, beyond the one that delivers the hook,
+/// for its verdict to rewrite the payload or cancel a chain hook:
+/// `session.message.before` is delivered with `sessions-read`, but taking or
+/// rewriting the user's turn needs `sessions-write`.
+fn verdict_capability(hook: &str) -> Option<Capability> {
+    (hook == MESSAGE_BEFORE_HOOK).then_some(Capability::SessionsWrite)
+}
+
+/// The route surface a hook serves: `authed` (`/api/plugin-ui/*`) or
+/// `public` (`/plugin-api/*`).
+fn route_surface(hook: &str) -> &'static str {
+    if hook == HTTP_AUTHED_HOOK {
+        "authed"
+    } else {
+        "public"
+    }
+}
+
+/// Whether some request matches both route declarations (method `*` or
+/// equal; path patterns as [`match_http_route`] reads them: `:param` is one
+/// segment, a `*` / `*name` segment matches the rest, zero segments
+/// included).
+fn routes_overlap(a: &str, b: &str) -> bool {
+    fn split(decl: &str) -> (&str, Vec<&str>) {
+        let decl = decl.trim();
+        let mut it = decl.splitn(2, char::is_whitespace);
+        let first = it.next().unwrap_or("").trim();
+        let (method, path) = match it.next() {
+            Some(rest) => (first, rest.trim()),
+            None => ("*", first),
+        };
+        (method, path.split('/').filter(|s| !s.is_empty()).collect())
+    }
+    fn segs(a: &[&str], b: &[&str]) -> bool {
+        match (a.first(), b.first()) {
+            (Some(x), _) if x.starts_with('*') => true,
+            (_, Some(y)) if y.starts_with('*') => true,
+            (None, None) => true,
+            (None, _) | (_, None) => false,
+            (Some(x), Some(y)) => {
+                (x.starts_with(':') || y.starts_with(':') || x == y) && segs(&a[1..], &b[1..])
+            }
+        }
+    }
+    let ((ma, pa), (mb, pb)) = (split(a), split(b));
+    (ma == "*" || mb == "*" || ma.eq_ignore_ascii_case(mb)) && segs(&pa, &pb)
+}
+
+/// Route ownership: plugins are taken in install order (embedded plugins
+/// first, then by first-install time from `order`, then by id); a declared
+/// route that overlaps a route an earlier plugin owns is blocked for the
+/// later plugin, otherwise the plugin owns it. Every installed plugin
+/// counts whatever its status, so ownership does not move when an earlier
+/// plugin is paused or denied (only its uninstall frees its routes) and
+/// never depends on load order.
+fn route_blocks(
+    list: &[Arc<Entry>],
+    order: &HashMap<String, i64>,
+) -> HashMap<String, Vec<BlockedRoute>> {
+    let mut sorted: Vec<&Arc<Entry>> = list.iter().collect();
+    sorted.sort_by_key(|e| {
+        (
+            !e.embedded,
+            order.get(&e.id).copied().unwrap_or(i64::MAX),
+            e.id.clone(),
+        )
+    });
+    // (surface, declaration, owner)
+    let mut owned: Vec<(&'static str, String, String)> = Vec::new();
+    let mut blocks: HashMap<String, Vec<BlockedRoute>> = HashMap::new();
+    for e in sorted {
+        let mut mine = Vec::new();
+        for (surface, decls) in [
+            ("public", &e.manifest.routes.public),
+            ("authed", &e.manifest.routes.authed),
+        ] {
+            for r in decls {
+                let decl = format!("{} {}", r.method, r.path);
+                match owned
+                    .iter()
+                    .find(|(s, d, _)| *s == surface && routes_overlap(d, &decl))
+                {
+                    Some((_, owner_route, owner)) => {
+                        blocks.entry(e.id.clone()).or_default().push(BlockedRoute {
+                            surface,
+                            route: decl,
+                            owner: owner.clone(),
+                            owner_route: owner_route.clone(),
+                        })
+                    }
+                    None => mine.push((surface, decl, e.id.clone())),
+                }
+            }
+        }
+        owned.extend(mine);
+    }
+    blocks
+}
+
 /// Process-global plugin manager for fire-and-forget notification hooks.
 static NOTIFY_GLOBAL: OnceLock<Arc<PluginManager>> = OnceLock::new();
 
@@ -508,10 +699,18 @@ pub struct PluginManager {
     /// Embedded plugins the crate catalog switched off.
     embedded_off: RwLock<Vec<String>>,
     /// Test override of every schedule's period.
-    /// Test override of every schedule's period.
     schedule_period: RwLock<Option<Duration>>,
     /// Batched `plugin_audit` writer (none for an `empty()` manager).
     audit: Option<Arc<AuditWriter>>,
+    /// When each installed plugin was first installed (ms; the route
+    /// ownership order). Embedded plugins are not listed: they come first.
+    install_order: RwLock<HashMap<String, i64>>,
+    /// Per plugin id, its declared routes that an earlier-installed plugin
+    /// owns (recomputed on every [`Self::publish`]).
+    route_blocks: RwLock<Arc<HashMap<String, Vec<BlockedRoute>>>>,
+    /// Tests: the next [`Self::start`] fails.
+    #[cfg(test)]
+    fail_next_start: AtomicBool,
 }
 
 impl PluginManager {
@@ -544,6 +743,10 @@ impl PluginManager {
             embedded_off: RwLock::new(Vec::new()),
             schedule_period: RwLock::new(None),
             audit: None,
+            install_order: RwLock::new(HashMap::new()),
+            route_blocks: RwLock::new(Arc::new(HashMap::new())),
+            #[cfg(test)]
+            fail_next_start: AtomicBool::new(false),
         }
     }
 
@@ -655,44 +858,67 @@ impl PluginManager {
     /// Audit the operator's writes to plugin `id`'s settings through the
     /// admin settings API. An origin setting (one a network grant names)
     /// takes effect for the plugin's next `http.request` at once (the guard
-    /// reads it on every request) and is recorded with its new value; a
-    /// secret setting is recorded without its value. Other settings are not
-    /// audited.
-    pub fn audit_settings_update(
+    /// reads it on every request) and is recorded with its new value as
+    /// `scheme://host:port/path`; a secret setting is recorded without its
+    /// value. Other settings are not audited. Returns once every record is
+    /// written (`Err`: one could not be).
+    pub async fn audit_settings_update(
         &self,
         id: &str,
         user: &str,
         updates: &serde_json::Map<String, serde_json::Value>,
-    ) {
-        let (Some(w), Some(e)) = (&self.audit, self.find(id)) else {
-            return;
+    ) -> anyhow::Result<()> {
+        let (Some(w), Some(e)) = (self.audit.clone(), self.find(id)) else {
+            return Ok(());
         };
-        for (key, value) in updates {
-            let shown = match value {
-                serde_json::Value::Null => "cleared".to_string(),
-                serde_json::Value::String(s) if s.trim().is_empty() => "cleared".to_string(),
-                serde_json::Value::String(s) => format!("set to {s}"),
-                other => format!("set to {other}"),
-            };
-            if e.manifest.is_origin_setting(key) {
-                w.record_operator(
-                    id,
-                    "settings#admin-write",
-                    format!("origin setting '{key}' {shown} by operator {user}"),
-                );
-            } else if e.manifest.setting(key).is_some_and(|d| d.secret) {
-                let what = if shown == "cleared" {
-                    "cleared"
-                } else {
-                    "changed"
-                };
-                w.record_operator(
-                    id,
-                    "settings#admin-write",
-                    format!("secret setting '{key}' {what} by operator {user}"),
-                );
+        // An origin is recorded as `scheme://host:port/path` (no query or
+        // user information); a value that is not a URL by its length only.
+        fn origin_form(s: &str) -> String {
+            match reqwest::Url::parse(s.trim()) {
+                Ok(u) if u.host().is_some() => peckboard_plugin_runtime::audit_url(&u),
+                _ => format!("a value that is not a URL ({} bytes)", s.len()),
             }
         }
+        let mut first_err = None;
+        for (key, value) in updates {
+            let cleared = match value {
+                serde_json::Value::Null => true,
+                serde_json::Value::String(s) => s.trim().is_empty(),
+                serde_json::Value::Array(a) => a.is_empty(),
+                _ => false,
+            };
+            let detail = if e.manifest.is_origin_setting(key) {
+                let shown = match value {
+                    _ if cleared => "cleared".to_string(),
+                    serde_json::Value::String(s) => format!("set to {}", origin_form(s)),
+                    serde_json::Value::Array(a) => {
+                        let items: Vec<String> = a
+                            .iter()
+                            .map(|v| match v.as_str() {
+                                Some(s) => origin_form(s),
+                                None => "a value that is not a URL".to_string(),
+                            })
+                            .collect();
+                        format!("set to [{}]", items.join(", "))
+                    }
+                    _ => "set to a value that is not a URL".to_string(),
+                };
+                format!("origin setting '{key}' {shown} by operator {user}")
+            } else if e.manifest.setting(key).is_some_and(|d| d.secret) {
+                let what = if cleared { "cleared" } else { "changed" };
+                format!("secret setting '{key}' {what} by operator {user}")
+            } else {
+                continue;
+            };
+            if let Err(err) = w
+                .record_operator_now(id, "settings#admin-write", detail)
+                .await
+            {
+                tracing::error!("plugin {id}: settings audit record not written: {err}");
+                first_err.get_or_insert(err);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     fn snapshot(&self) -> Arc<Vec<Arc<Entry>>> {
@@ -705,10 +931,24 @@ impl PluginManager {
     /// Replace the snapshot and recompute the listener mask.
     fn publish(&self, list: Vec<Arc<Entry>>) {
         let mut mask = 0u32;
-        for e in list.iter().filter(|e| e.active().is_some()) {
-            for h in &e.manifest.hooks {
+        for e in list.iter() {
+            for h in e.manifest.hooks.iter().filter(|h| e.delivers(h)) {
                 mask |= hook_bit(h).unwrap_or(0);
             }
+        }
+        // Route ownership first, so a request never sees a new plugin
+        // without its blocks.
+        let blocks = {
+            let order = self
+                .install_order
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            route_blocks(&list, &order)
+        };
+        match self.route_blocks.write() {
+            Ok(mut g) => *g = Arc::new(blocks),
+            Err(e) => *e.into_inner() = Arc::new(blocks),
         }
         match self.entries.write() {
             Ok(mut g) => *g = Arc::new(list),
@@ -717,14 +957,59 @@ impl PluginManager {
         self.listeners.store(mask, Ordering::Release);
     }
 
-    /// Replace (or add) one entry.
-    fn put(&self, entry: Entry) {
+    /// The declared routes of `id` that another plugin owns.
+    fn blocked_routes(&self, id: &str) -> Vec<BlockedRoute> {
+        self.route_blocks
+            .read()
+            .ok()
+            .and_then(|g| g.get(id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Remember when `id` was first installed (recorded now when it never
+    /// was; `seq` orders plugins recorded in the same millisecond).
+    async fn note_installed_seq(&self, db: &Db, id: &str, seq: i64) -> anyhow::Result<()> {
+        // Strictly after every plugin known so far, so two installs in the
+        // same millisecond still keep their order.
+        let latest = self
+            .install_order
+            .read()
+            .ok()
+            .and_then(|g| g.values().copied().max())
+            .unwrap_or(i64::MIN);
+        let now = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(seq)
+            .max(latest.saturating_add(1));
+        let at = installed_at_or(db, id, now).await?;
+        if let Ok(mut g) = self.install_order.write() {
+            g.insert(id.to_string(), at);
+        }
+        Ok(())
+    }
+
+    async fn note_installed(&self, db: &Db, id: &str) -> anyhow::Result<()> {
+        self.note_installed_seq(db, id, 0).await
+    }
+
+    /// `info` of `e` with the routes another plugin owns filled in.
+    fn info_of(&self, e: &Entry) -> WasmPluginInfo {
+        let mut info = e.info(&self.data_dir());
+        info.declarations.routes_blocked = self.blocked_routes(&e.id);
+        info
+    }
+
+    /// Replace (or add) one entry; its info as published (route blocks
+    /// included).
+    fn put(&self, entry: Entry) -> WasmPluginInfo {
+        let entry = Arc::new(entry);
         let mut list: Vec<Arc<Entry>> = self.snapshot().as_ref().clone();
         match list.iter().position(|e| e.id == entry.id) {
-            Some(i) => list[i] = Arc::new(entry),
-            None => list.push(Arc::new(entry)),
+            Some(i) => list[i] = entry.clone(),
+            None => list.push(entry.clone()),
         }
         self.publish(list);
+        self.info_of(&entry)
     }
 
     fn remove(&self, id: &str) -> Option<Arc<Entry>> {
@@ -739,10 +1024,12 @@ impl PluginManager {
         self.snapshot().iter().find(|e| e.id == id).cloned()
     }
 
+    /// The plugins `hook` is delivered to, in load order: active, subscribed
+    /// and granted the capability the hook's payload needs.
     fn targets(&self, hook: &str) -> Vec<Target> {
         self.snapshot()
             .iter()
-            .filter(|e| e.subscribes(hook))
+            .filter(|e| e.delivers(hook))
             .filter_map(|e| {
                 e.active().map(|p| Target {
                     id: e.id.clone(),
@@ -760,6 +1047,10 @@ impl PluginManager {
         bytes: Vec<u8>,
         grant: Grant,
     ) -> Result<(Arc<Plugin>, Option<String>), String> {
+        #[cfg(test)]
+        if self.fail_next_start.swap(false, Ordering::AcqRel) {
+            return Err("start failure injected by a test".into());
+        }
         let Some(db) = self.db.clone() else {
             return Err("this plugin manager cannot run plugins".into());
         };
@@ -916,6 +1207,15 @@ impl PluginManager {
             }
         }
         info!("Loaded {} plugin(s)", list.len());
+        // Route ownership follows first-install time; a plugin installed
+        // before that time was recorded gets one now, in id order.
+        if let Some(db) = self.db.clone() {
+            for (seq, e) in list.iter().filter(|e| !e.embedded).enumerate() {
+                if let Err(err) = self.note_installed_seq(&db, &e.id, seq as i64).await {
+                    warn!("Plugin '{}': install time not recorded: {err}", e.id);
+                }
+            }
+        }
         self.publish(list);
         Ok(())
     }
@@ -1005,18 +1305,20 @@ impl PluginManager {
         }
         if entry.status == PluginStatus::Approved {
             let grant = stored.unwrap_or_default();
-            if !same_bytes
-                && let Some(db) = &self.db
-                && let Ok(json) = serde_json::to_string(&grant)
-            {
-                // An operator install within the old grant whose row was
-                // not moved yet (the server stopped in between).
-                db.set_plugin_grant(id, &sha, GRANT_GRANTED, &json)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
             match self.start(id, bytes, grant.clone()).await {
                 Ok((plugin, error)) => {
+                    if !same_bytes
+                        && let Some(db) = &self.db
+                        && let Ok(json) = serde_json::to_string(&grant)
+                    {
+                        // An operator install within the old grant whose
+                        // row was not moved yet (the server stopped in
+                        // between); moved once the new bytes run.
+                        if let Err(e) = db.set_plugin_grant(id, &sha, GRANT_GRANTED, &json).await {
+                            plugin.unload().await;
+                            return Err(e.to_string());
+                        }
+                    }
                     entry.schedules = self.schedules_for(&plugin);
                     entry.grant = Some(grant);
                     entry.plugin = Some(plugin);
@@ -1054,7 +1356,9 @@ impl PluginManager {
             old.unload().await;
         }
         match self.load_embedded(id).await {
-            Ok(e) => self.put(e),
+            Ok(e) => {
+                self.put(e);
+            }
             Err(e) => warn!("First-party plugin '{id}' did not load: {e}"),
         }
     }
@@ -1085,15 +1389,28 @@ impl PluginManager {
         scope: Option<CallScope>,
     ) -> HookResult {
         let mut current = payload;
+        let steer = verdict_capability(hook);
         for t in self.targets(hook) {
+            // A plugin that may read the payload but not steer the hook
+            // (`session.message.before` without `sessions-write`) has its
+            // rewrite or cancel ignored, and the attempt audited as denied.
+            let may_steer = steer.is_none_or(|c| t.plugin.grant().has(c));
             match self.call(&t, hook, &current, scope.clone()).await {
                 Ok(out) => match serde_json::from_str::<Verdict>(&out) {
                     Ok(Verdict::Allow { payload }) => {
                         if let Some(modified) = payload {
-                            current = modified;
+                            if may_steer {
+                                current = modified;
+                            } else {
+                                self.deny_steer(&t.id, hook, "rewrite", steer);
+                            }
                         }
                     }
                     Ok(Verdict::Cancel { reason, data }) => {
+                        if !may_steer {
+                            self.deny_steer(&t.id, hook, "cancel", steer);
+                            continue;
+                        }
                         info!("Plugin '{}' cancelled hook '{hook}': {reason}", t.id);
                         return HookResult::Cancelled {
                             plugin: t.id,
@@ -1113,6 +1430,23 @@ impl PluginManager {
             }
         }
         HookResult::Allowed(current)
+    }
+
+    /// Record (and log) a rewrite or cancel that a plugin's grant does not
+    /// allow on a chain hook; the verdict is treated as skip.
+    fn deny_steer(&self, id: &str, hook: &str, what: &str, needs: Option<Capability>) {
+        let needs = needs.map(|c| c.as_str()).unwrap_or("");
+        warn!("Plugin '{id}' tried to {what} hook '{hook}' without '{needs}'; ignored");
+        self.audit_sink().record(AuditEvent {
+            plugin_id: id.to_string(),
+            call_id: 0,
+            hook: hook.to_string(),
+            import: format!("verdict#{what}"),
+            capability: Some(needs.to_string()),
+            outcome: AuditOutcome::Denied,
+            detail: format!("{what} of '{hook}' ignored: capability '{needs}' not granted"),
+            at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        });
     }
 
     /// Dispatch a chain hook to every subscribed plugin, sequentially in load
@@ -1202,8 +1536,14 @@ impl PluginManager {
         let Some(plugin) = e.active().cloned() else {
             return Err(format!("plugin '{plugin_id}' is not active"));
         };
-        if !e.subscribes(hook) {
-            return Err(format!("plugin '{plugin_id}' does not handle {hook}"));
+        match e.grant.as_ref().map(|g| g.hook_delivery(&e.manifest, hook)) {
+            Some(HookDelivery::Deliver) => {}
+            Some(HookDelivery::NotGranted(cap)) => {
+                return Err(format!(
+                    "plugin '{plugin_id}' was not granted '{cap}', which {hook} needs"
+                ));
+            }
+            _ => return Err(format!("plugin '{plugin_id}' does not handle {hook}")),
         }
         if !e.granted(required) {
             return Err(format!(
@@ -1240,7 +1580,7 @@ impl PluginManager {
         let ids: Vec<String> = self
             .snapshot()
             .iter()
-            .filter(|e| e.active().is_some() && e.subscribes(hook) && e.granted(required))
+            .filter(|e| e.delivers(hook) && e.granted(required))
             .map(|e| e.id.clone())
             .collect();
         let mut out = Vec::new();
@@ -1313,7 +1653,15 @@ impl PluginManager {
             "method": method, "path": path, "query": query, "headers": headers, "body": body,
             "user": { "id": user_id },
         });
-        let scope = self.resolve_authed_scope(headers).await;
+        let scope = match self.resolve_authed_scope(user_id, headers).await {
+            Ok(scope) => scope,
+            Err(refused) => {
+                warn!(
+                    "Authed plugin route '{method} {path}' refused for user {user_id}: {refused}"
+                );
+                return error_outcome(403, &refused);
+            }
+        };
         let scope = CallScope::User {
             user_id: user_id.to_string(),
             folder_id: scope.folder_id,
@@ -1331,6 +1679,10 @@ impl PluginManager {
         .await
     }
 
+    /// The plugin that serves `method path`: active, granted `required`,
+    /// and declaring a matching route that no earlier-installed plugin owns
+    /// ([`route_blocks`]). Ownership is exclusive, so at most one plugin
+    /// matches and the answer never depends on load order.
     fn route_targets(
         &self,
         hook: &str,
@@ -1339,13 +1691,26 @@ impl PluginManager {
         routes: impl Fn(&Manifest) -> &Vec<peckboard_plugin_runtime::manifest::manifest::RouteDecl>,
         required: Option<Capability>,
     ) -> Vec<(Target, BTreeMap<String, String>)> {
+        let surface = route_surface(hook);
+        let blocks = self
+            .route_blocks
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         self.snapshot()
             .iter()
-            .filter(|e| e.subscribes(hook) && required.is_none_or(|c| e.granted(c)))
+            .filter(|e| e.delivers(hook) && required.is_none_or(|c| e.granted(c)))
             .filter_map(|e| {
                 let plugin = e.active()?.clone();
+                let blocked = blocks.get(&e.id);
                 let params = routes(&e.manifest).iter().find_map(|r| {
-                    match_http_route(&format!("{} {}", r.method, r.path), method, path)
+                    let decl = format!("{} {}", r.method, r.path);
+                    if blocked
+                        .is_some_and(|b| b.iter().any(|x| x.surface == surface && x.route == decl))
+                    {
+                        return None;
+                    }
+                    match_http_route(&decl, method, path)
                 })?;
                 Some((
                     Target {
@@ -1376,7 +1741,8 @@ impl PluginManager {
                     Ok(Verdict::Allow { payload }) => {
                         return with_connect(
                             verdict_to_outcome(payload.unwrap_or_default(), &t.id),
-                            &t.plugin.manifest().ui.connect,
+                            &t.id,
+                            t.plugin.manifest(),
                         );
                     }
                     Ok(Verdict::Cancel { reason, .. }) => {
@@ -1386,7 +1752,8 @@ impl PluginManager {
                         );
                         return with_connect(
                             error_outcome(500, &reason),
-                            &t.plugin.manifest().ui.connect,
+                            &t.id,
+                            t.plugin.manifest(),
                         );
                     }
                     Ok(Verdict::Skip) => {}
@@ -1406,9 +1773,19 @@ impl PluginManager {
     /// `x-peckboard-project-id`, then `x-peckboard-folder-id`. The folder is
     /// taken from the looked-up row, never from the header; an unknown id
     /// yields an empty scope.
-    async fn resolve_authed_scope(&self, headers: &BTreeMap<String, String>) -> AuthedScope {
+    /// Each id the client names is checked against what the logged-in user
+    /// may access: a session through [`crate::auth::access::may_access_session`]
+    /// (a session the user may not open refuses the request, `Err`, rather
+    /// than falling back to a wider scope); projects and folders are shared
+    /// by every logged-in user in Peckboard (`src/auth/access.rs`), so they
+    /// need only exist.
+    async fn resolve_authed_scope(
+        &self,
+        user_id: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<AuthedScope, String> {
         let Some(db) = self.db.as_ref() else {
-            return AuthedScope::default();
+            return Ok(AuthedScope::default());
         };
         let header = |name: &str| {
             headers
@@ -1420,31 +1797,43 @@ impl PluginManager {
         if let Some(sid) = header("x-peckboard-session-id")
             && let Ok(Some(session)) = db.get_session(&sid).await
         {
-            return AuthedScope {
+            let is_admin = matches!(
+                db.get_user(user_id).await,
+                Ok(Some(u)) if u.role == "admin"
+            );
+            if !crate::auth::access::may_access_session(
+                is_admin,
+                user_id,
+                session.user_id.as_deref(),
+                session.project_id.as_deref(),
+            ) {
+                return Err("the session named by x-peckboard-session-id is not yours".into());
+            }
+            return Ok(AuthedScope {
                 folder_id: Some(session.folder_id),
                 project_id: session.project_id,
                 session_id: Some(session.id),
-            };
+            });
         }
         if let Some(pid) = header("x-peckboard-project-id")
             && let Ok(Some(project)) = db.get_project(&pid).await
         {
-            return AuthedScope {
+            return Ok(AuthedScope {
                 folder_id: Some(project.folder_id),
                 project_id: Some(project.id),
                 session_id: None,
-            };
+            });
         }
         if let Some(fid) = header("x-peckboard-folder-id")
             && let Ok(Some(folder)) = db.get_folder(&fid).await
         {
-            return AuthedScope {
+            return Ok(AuthedScope {
                 folder_id: Some(folder.id),
                 project_id: None,
                 session_id: None,
-            };
+            });
         }
-        AuthedScope::default()
+        Ok(AuthedScope::default())
     }
 
     fn has_listeners_now(&self, hook: &str) -> bool {
@@ -1461,9 +1850,8 @@ impl PluginManager {
 
     /// Every installed plugin and every legacy file, for `/api/plugins`.
     pub async fn wasm_plugins(&self) -> Vec<WasmPluginInfo> {
-        let data_dir = self.data_dir();
         let mut out: Vec<WasmPluginInfo> =
-            self.snapshot().iter().map(|e| e.info(&data_dir)).collect();
+            self.snapshot().iter().map(|e| self.info_of(e)).collect();
         // The component carries no stability: the registry entry it was
         // installed from does (recorded at install).
         if let Some(db) = &self.db {
@@ -1483,6 +1871,7 @@ impl PluginManager {
                 name: id,
                 description: "Built for the old plugin runtime; install the new version.".into(),
                 version: String::new(),
+                sha256: String::new(),
                 repository: String::new(),
                 hooks: Vec::new(),
                 permissions: Vec::new(),
@@ -1752,33 +2141,73 @@ impl PluginManager {
             .map_err(|e| anyhow::anyhow!("component refused: {e}"))?;
 
         let _w = self.write.lock().await;
-        let dir = self.components_dir();
-        std::fs::create_dir_all(&dir)?;
-        let dest = dir.join(format!("{id}.wasm"));
-        let tmp = dir.join(format!(".{id}.wasm.tmp"));
-        std::fs::write(&tmp, wasm)?;
-        std::fs::rename(&tmp, &dest)?;
         let sha = sha256_hex(wasm);
-        // These bytes came from an operator install: at boot, a component
-        // whose bytes differ from its grant follows the update rules only
-        // when they match this record; otherwise it loads pending.
-        record_operator_install(&db, id, &sha).await?;
-        // Stability comes from the registry entry, not the component: an
-        // install of bare bytes forgets it ([`Self::record_stability`] sets
-        // it again for a registry install).
-        store_stability(&db, id, PluginStability::Stable).await?;
-
-        if let Some(old) = self.find(id).and_then(|e| e.plugin.clone()) {
-            old.unload().await;
-        }
         let previous: Option<Grant> = db
             .get_plugin_grant(id)
             .await?
             .filter(|r| r.status == GRANT_GRANTED)
             .and_then(|r| serde_json::from_str(&r.grant_json).ok());
+        let manifest = Arc::new(manifest);
+        // An operator install within the old grant carries it over to the
+        // new bytes. The new version is started FIRST, while the previous
+        // one keeps running; only a successful start replaces the file, the
+        // grant row and the running instance. A failed start leaves
+        // everything as it was and is reported.
+        let carried = match previous.as_ref() {
+            Some(grant) if grant_covers(grant, &manifest) => {
+                let started = self
+                    .start(id, wasm.to_vec(), grant.clone())
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "the new version of '{id}' did not start ({e}); \
+                             the installed version is unchanged"
+                        )
+                    })?;
+                Some((grant.clone(), started))
+            }
+            _ => None,
+        };
+
+        let dir = self.components_dir();
+        let dest = dir.join(format!("{id}.wasm"));
+        let tmp = dir.join(format!(".{id}.wasm.tmp"));
+        let stored = async {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&tmp, wasm)?;
+            // These bytes came from an operator install: at boot, a
+            // component whose bytes differ from its grant follows the
+            // update rules only when they match this record; otherwise it
+            // loads pending.
+            record_operator_install(&db, id, &sha).await?;
+            std::fs::rename(&tmp, &dest)?;
+            // Stability comes from the registry entry, not the component:
+            // an install of bare bytes forgets it
+            // ([`Self::record_stability`] sets it again for a registry
+            // install).
+            store_stability(&db, id, PluginStability::Stable).await?;
+            if let Some((grant, _)) = &carried {
+                db.set_plugin_grant(id, &sha, GRANT_GRANTED, &serde_json::to_string(grant)?)
+                    .await?;
+            }
+            self.note_installed(&db, id).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(e) = stored {
+            let _ = std::fs::remove_file(&tmp);
+            if let Some((_, (plugin, _))) = carried {
+                plugin.unload().await;
+            }
+            return Err(e);
+        }
+
+        if let Some(old) = self.find(id).and_then(|e| e.plugin.clone()) {
+            old.unload().await;
+        }
         let mut entry = Entry {
             id: id.to_string(),
-            manifest: Arc::new(manifest),
+            manifest,
             sha256: sha.clone(),
             source: Source::File(dest),
             size: wasm.len() as u64,
@@ -1791,29 +2220,21 @@ impl PluginManager {
             stats: Arc::default(),
             schedules: Vec::new(),
         };
-        if let Some(grant) = previous {
-            if grant_covers(&grant, &entry.manifest) {
-                // An operator install within the old grant: it carries over
-                // to the new bytes.
-                db.set_plugin_grant(id, &sha, GRANT_GRANTED, &serde_json::to_string(&grant)?)
-                    .await?;
-                match self.start(id, wasm.to_vec(), grant.clone()).await {
-                    Ok((plugin, error)) => {
-                        entry.schedules = self.schedules_for(&plugin);
-                        entry.status = PluginStatus::Approved;
-                        entry.grant = Some(grant);
-                        entry.plugin = Some(plugin);
-                        entry.error = error;
-                    }
-                    Err(e) => entry.error = Some(e),
-                }
-            } else {
+        match (carried, previous) {
+            (Some((grant, (plugin, error))), _) => {
+                entry.schedules = self.schedules_for(&plugin);
+                entry.status = PluginStatus::Approved;
+                entry.grant = Some(grant);
+                entry.plugin = Some(plugin);
+                entry.error = error;
+            }
+            (None, Some(grant)) => {
                 entry.status = PluginStatus::UpdatePending;
                 entry.previous_grant = Some(grant);
             }
+            (None, None) => {}
         }
-        let info = entry.info(&self.data_dir());
-        self.put(entry);
+        let info = self.put(entry);
         info!("Installed plugin '{id}' ({})", info.status);
         Ok(info)
     }
@@ -1828,12 +2249,49 @@ impl PluginManager {
         id: &str,
         decision: GrantDecision,
     ) -> anyhow::Result<Option<WasmPluginInfo>> {
+        self.decide(id, decision, None).await
+    }
+
+    /// [`Self::grant`] bound to what the consent screen showed: refused
+    /// with [`ComponentChanged`] (HTTP 409) when the installed component is
+    /// not the reviewed one (an upgrade or reinstall landed while the
+    /// screen was open), so a decision never applies to bytes, or a
+    /// request, the operator did not see.
+    pub async fn grant_reviewed(
+        &self,
+        id: &str,
+        decision: GrantDecision,
+        reviewed: &Reviewed,
+    ) -> anyhow::Result<Option<WasmPluginInfo>> {
+        self.decide(id, decision, Some(reviewed)).await
+    }
+
+    async fn decide(
+        &self,
+        id: &str,
+        decision: GrantDecision,
+        reviewed: Option<&Reviewed>,
+    ) -> anyhow::Result<Option<WasmPluginInfo>> {
         let _w = self.write.lock().await;
         let Some(e) = self.find(id) else {
             return Ok(None);
         };
         if e.embedded {
             anyhow::bail!("'{id}' is a built-in plugin with a built-in grant");
+        }
+        if let Some(r) = reviewed {
+            let version_differs = r
+                .version
+                .as_deref()
+                .is_some_and(|v| v != e.manifest.version);
+            if !r.sha256.eq_ignore_ascii_case(&e.sha256) || version_differs {
+                return Err(ComponentChanged {
+                    plugin: id.to_string(),
+                    sha256: e.sha256.clone(),
+                    version: e.manifest.version.clone(),
+                }
+                .into());
+            }
         }
         let Some(db) = self.db.clone() else {
             anyhow::bail!("this plugin manager cannot grant plugins");
@@ -1877,36 +2335,77 @@ impl PluginManager {
             if let Some(old) = e.plugin.clone() {
                 old.unload().await;
             }
-            let info = entry.info(&self.data_dir());
-            self.put(entry);
-            return Ok(Some(info));
+            self.audit_decision(
+                id,
+                format!(
+                    "denied by the operator for version {} (component {})",
+                    e.manifest.version,
+                    short_sha(&e.sha256)
+                ),
+            )
+            .await;
+            return Ok(Some(self.put(entry)));
         };
-        db.set_plugin_grant(
-            id,
-            &e.sha256,
-            GRANT_GRANTED,
-            &serde_json::to_string(&grant)?,
-        )
-        .await?;
+        // Start under the new grant FIRST (the previous instance, if any,
+        // keeps running): the grant row is written only once the plugin
+        // runs. A failed start leaves the previous state (status, grant
+        // row, running instance) and reports the failure.
+        let (plugin, error) = match self.start(id, bytes, grant.clone()).await {
+            Ok(started) => started,
+            Err(err) => {
+                warn!("Plugin '{id}' did not start under the new grant: {err}");
+                let mut same = Entry::clone(&e);
+                same.error = Some(format!("did not start under the new grant: {err}"));
+                return Ok(Some(self.put(same)));
+            }
+        };
+        if let Err(err) = db
+            .set_plugin_grant(
+                id,
+                &e.sha256,
+                GRANT_GRANTED,
+                &serde_json::to_string(&grant)?,
+            )
+            .await
+        {
+            plugin.unload().await;
+            return Err(err);
+        }
         if let Some(old) = e.plugin.clone() {
             old.unload().await;
         }
-        match self.start(id, bytes, grant.clone()).await {
-            Ok((plugin, error)) => {
-                entry.schedules = self.schedules_for(&plugin);
-                entry.status = PluginStatus::Approved;
-                entry.grant = Some(grant);
-                entry.plugin = Some(plugin);
-                entry.error = error;
-            }
-            Err(err) => {
-                entry.status = PluginStatus::Pending;
-                entry.error = Some(err);
-            }
+        let mut caps: Vec<&str> = grant.capabilities.iter().map(|c| c.as_str()).collect();
+        caps.sort_unstable();
+        self.audit_decision(
+            id,
+            format!(
+                "granted by the operator for version {} (component {}): {}",
+                e.manifest.version,
+                short_sha(&e.sha256),
+                if caps.is_empty() {
+                    "no capabilities".to_string()
+                } else {
+                    caps.join(", ")
+                }
+            ),
+        )
+        .await;
+        entry.schedules = self.schedules_for(&plugin);
+        entry.status = PluginStatus::Approved;
+        entry.grant = Some(grant);
+        entry.plugin = Some(plugin);
+        entry.error = error;
+        Ok(Some(self.put(entry)))
+    }
+
+    /// Write the operator record of a grant decision and wait for it (an
+    /// operator record is never dropped; a write failure is logged).
+    async fn audit_decision(&self, id: &str, detail: String) {
+        if let Some(w) = &self.audit
+            && let Err(e) = w.record_operator_now(id, "grants#decision", detail).await
+        {
+            tracing::error!("Plugin '{id}': grant decision not audited: {e}");
         }
-        let info = entry.info(&self.data_dir());
-        self.put(entry);
-        Ok(Some(info))
     }
 
     /// Resolve `id` in the configured registries, download and check its
@@ -1995,6 +2494,9 @@ impl PluginManager {
         if FIRST_PARTY_PLUGIN_IDS.contains(&id) {
             return Ok(false);
         }
+        if let Ok(mut g) = self.install_order.write() {
+            g.remove(id);
+        }
         let removed = match self.remove(id) {
             Some(old) => {
                 if let Some(p) = old.plugin.clone() {
@@ -2063,6 +2565,24 @@ impl PluginManager {
     pub(crate) fn status_of(&self, id: &str) -> Option<PluginStatus> {
         self.find(id).map(|e| e.status)
     }
+
+    /// The SSH host patterns granted to active plugin `id` and whether it
+    /// holds `ssh-keys` (the terminal resolver holds a resolved connection
+    /// to them). `None` when the plugin is not active or has no grant.
+    pub(crate) fn terminal_ssh_grant(&self, id: &str) -> Option<(Vec<String>, bool)> {
+        let e = self.find(id)?;
+        e.active()?;
+        let g = e.grant.as_ref()?;
+        Some((
+            g.ssh_hosts.clone(),
+            g.has(super::permissions::TERMINAL_KEYS),
+        ))
+    }
+
+    /// Record one audit event outside a plugin call (terminal resolver).
+    pub(crate) fn record_audit(&self, event: peckboard_plugin_runtime::AuditEvent) {
+        self.audit_sink().record(event);
+    }
 }
 
 /// The status an installed component loads in, from its stored decision
@@ -2123,10 +2643,40 @@ async fn operator_install_sha(db: &Db, id: &str) -> Option<String> {
 async fn forget_operator_install(db: &Db, id: &str) -> anyhow::Result<()> {
     let (db, id) = (db.clone(), id.to_string());
     tokio::task::spawn_blocking(move || {
-        db.plugin_store_delete_blocking(INSTALLS_NS, INSTALLS_COLLECTION, &id)
+        db.plugin_store_delete_blocking(INSTALLS_NS, INSTALLS_COLLECTION, &id)?;
+        db.plugin_store_delete_blocking(INSTALLS_NS, INSTALLED_AT_COLLECTION, &id)
     })
     .await??;
     Ok(())
+}
+
+/// Store collection of each installed plugin's first-install time (ms):
+/// the route ownership order ([`route_blocks`]). Kept across upgrades,
+/// forgotten at uninstall.
+const INSTALLED_AT_COLLECTION: &str = "installed-at";
+
+/// The first-install time of `id`, recording `now_ms` when none is stored
+/// yet (a first install, or a plugin installed before the record existed).
+async fn installed_at_or(db: &Db, id: &str, now_ms: i64) -> anyhow::Result<i64> {
+    let (db, id) = (db.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        let stored = db
+            .plugin_store_get_blocking(INSTALLS_NS, INSTALLED_AT_COLLECTION, &id)?
+            .and_then(|raw| serde_json::from_str::<i64>(&raw).ok());
+        match stored {
+            Some(at) => Ok(at),
+            None => {
+                db.plugin_store_put_blocking(
+                    INSTALLS_NS,
+                    INSTALLED_AT_COLLECTION,
+                    &id,
+                    &now_ms.to_string(),
+                )?;
+                Ok(now_ms)
+            }
+        }
+    })
+    .await?
 }
 
 /// Store collection of the registry `stability` of installed plugins (only
@@ -2169,12 +2719,61 @@ async fn experimental_ids(db: &Db) -> Vec<String> {
 }
 /// Whether `grant` still fits `manifest` and covers every capability it
 /// requests (an upgrade that keeps running under the old grant).
+/// Whether a stored grant carries over to new bytes without the operator:
+/// it must cover every capability they request and hold no broad item
+/// ([`grant_is_broad`]). A broad grant never carries over silently: the
+/// upgrade is `update_pending` and the update consent asks for a fresh
+/// tick of each broad item.
 fn grant_covers(grant: &Grant, manifest: &Manifest) -> bool {
-    grant.check_within(manifest).is_ok() && manifest.capabilities.iter().all(|c| grant.has(*c))
+    grant.check_within(manifest).is_ok()
+        && manifest.capabilities.iter().all(|c| grant.has(*c))
+        && !grant_is_broad(grant, manifest)
+}
+
+/// Whether `grant` holds an item consent treats as broad (it starts
+/// unticked there): full access without a sandbox, `exec.any`,
+/// `exec-home-read`, `exec-network` for every program, network host `*`,
+/// SSH host `*`, or a path prefix at or above the home directory. Mirrors
+/// `isBroadCapability` / `isBroadPath` in `web/src/utils/pluginCapabilities.ts`.
+fn grant_is_broad(grant: &Grant, manifest: &Manifest) -> bool {
+    let star = |list: &[String]| list.iter().any(|h| h.trim() == "*");
+    grant.allow_unsandboxed
+        || grant.has(Capability::ExecAny)
+        || grant.has(Capability::ExecHomeRead)
+        || (grant.has(Capability::ExecNetwork) && manifest.exec.network_programs.is_empty())
+        || star(&grant.network.hosts)
+        || star(&grant.ssh_hosts)
+        || grant.paths.iter().any(|p| is_broad_path(&p.prefix))
+}
+
+/// A path prefix at or above the home directory: `~`, `/`, the
+/// directories that hold home directories (`/home`, `/Users`, `/root`), or
+/// this server's home directory and its ancestors.
+fn is_broad_path(prefix: &str) -> bool {
+    let p = prefix.trim();
+    if p == "~" || (p.starts_with('~') && p.trim_start_matches('~').chars().all(|c| c == '/')) {
+        return true;
+    }
+    if !p.starts_with('/') {
+        return false;
+    }
+    let bare = p.trim_end_matches('/');
+    let bare = if bare.is_empty() { "/" } else { bare };
+    if ["/", "/home", "/Users", "/root"].contains(&bare) {
+        return true;
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .is_some_and(|home| home.starts_with(bare))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The first 12 hex digits of a SHA-256 (audit details).
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
 }
 
 fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
@@ -2390,7 +2989,11 @@ fn is_valid_panel_path(path: &str) -> bool {
 /// Match a route declaration `"<METHOD> <PATH_PATTERN>"` (method `*` for
 /// any; `:param` segments; a trailing `*` / `*name` catch-all) against a
 /// request; the captured params on a match.
-fn match_http_route(decl: &str, method: &str, path: &str) -> Option<BTreeMap<String, String>> {
+pub(super) fn match_http_route(
+    decl: &str,
+    method: &str,
+    path: &str,
+) -> Option<BTreeMap<String, String>> {
     let decl = decl.trim();
     let mut it = decl.splitn(2, char::is_whitespace);
     let first = it.next()?.trim();
@@ -2431,8 +3034,9 @@ fn match_http_route(decl: &str, method: &str, path: &str) -> Option<BTreeMap<Str
 /// Turn a plugin's `Allow` payload into an HTTP outcome (a
 /// [`PluginHttpResponse`]): a string body verbatim; any other JSON value
 /// serialised with `content-type: application/json` unless the plugin set
-/// one; a malformed payload is a 500.
-fn verdict_to_outcome(payload: serde_json::Value, plugin: &str) -> PluginHttpOutcome {
+/// one; a malformed payload is a 500. Status and headers are the plugin's
+/// as given: [`with_connect`] applies core's response rules.
+pub(super) fn verdict_to_outcome(payload: serde_json::Value, plugin: &str) -> PluginHttpOutcome {
     let resp: PluginHttpResponse = match serde_json::from_value(payload) {
         Ok(r) => r,
         Err(e) => {
@@ -2461,36 +3065,70 @@ fn verdict_to_outcome(payload: serde_json::Value, plugin: &str) -> PluginHttpOut
         headers,
         body,
         connect: Vec::new(),
+        popups: false,
     }
 }
 
-/// A JSON `{"error": ...}` HTTP outcome.
+/// A JSON `{"error": ...}` HTTP outcome (with `nosniff`, like every
+/// plugin-route response).
 fn error_outcome(status: u16, message: &str) -> PluginHttpOutcome {
     PluginHttpOutcome::Served {
         status,
-        headers: vec![("content-type".to_string(), "application/json".to_string())],
+        headers: vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-content-type-options".to_string(), "nosniff".to_string()),
+        ],
         body: serde_json::json!({ "error": message })
             .to_string()
             .into_bytes(),
         connect: Vec::new(),
+        popups: false,
     }
 }
 
-/// `outcome` carrying the serving plugin's `ui.connect` origins.
-fn with_connect(outcome: PluginHttpOutcome, origins: &[String]) -> PluginHttpOutcome {
-    match outcome {
-        PluginHttpOutcome::Served {
-            status,
-            headers,
-            body,
-            ..
-        } => PluginHttpOutcome::Served {
-            status,
-            headers,
-            body,
-            connect: origins.to_vec(),
-        },
-        other => other,
+/// `outcome` as core sends it for the plugin `plugin` whose `manifest`
+/// served it: a status outside 200-599 becomes a 502, the headers pass the
+/// allow-list ([`super::http_response::filter_headers`]), and the page
+/// policy inputs (`ui.connect`, `ui.popups`) are attached for core's CSP.
+pub(super) fn with_connect(
+    outcome: PluginHttpOutcome,
+    plugin: &str,
+    manifest: &Manifest,
+) -> PluginHttpOutcome {
+    let PluginHttpOutcome::Served {
+        status,
+        headers,
+        body,
+        ..
+    } = outcome
+    else {
+        return outcome;
+    };
+    let (status, headers, body) = if super::http_response::status_allowed(status) {
+        (status, headers, body)
+    } else {
+        warn!("Plugin '{plugin}' returned HTTP status {status}; answering 502");
+        warn!("Plugin '{plugin}' returned HTTP status {status}; answering 502");
+        let body = serde_json::json!({ "error": "plugin returned an invalid HTTP status" });
+        (
+            502,
+            vec![("content-type".to_string(), "application/json".to_string())],
+            body.to_string().into_bytes(),
+        )
+    };
+    let filtered = super::http_response::filter_headers(headers, body.len(), manifest);
+    if !filtered.dropped.is_empty() {
+        tracing::debug!(
+            "Plugin '{plugin}' response headers dropped: {}",
+            filtered.dropped.join(", ")
+        );
+    }
+    PluginHttpOutcome::Served {
+        status,
+        headers: filtered.headers,
+        body,
+        connect: manifest.ui.connect.clone(),
+        popups: manifest.ui.popups,
     }
 }
 

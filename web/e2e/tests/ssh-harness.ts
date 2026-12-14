@@ -1,5 +1,6 @@
 import { expect, type APIRequestContext, type Page } from '../harness'
 import { componentPath } from '../plugin-components'
+import { postGrant } from './plugin-grant'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import {
   copyFileSync,
@@ -185,14 +186,7 @@ export async function addFleetHost(
   sshd: Sshd,
 ): Promise<string> {
   const auth = { Authorization: `Bearer ${token}` }
-  expect(
-    (
-      await request.post(`${base}/api/plugins/ssh-fleet/grants`, {
-        headers: auth,
-        data: { decision: 'grant' },
-      })
-    ).ok(),
-  ).toBeTruthy()
+  expect((await postGrant(request, base, 'ssh-fleet', auth)).ok()).toBeTruthy()
   await request.post(`${base}/api/settings/setup/complete`, { headers: auth })
   const label = `term-host-${Date.now()}`
   const added = await request.post(`${base}/api/plugin-ui/ssh-fleet/hosts`, {

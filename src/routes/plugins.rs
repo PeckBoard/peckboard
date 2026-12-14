@@ -171,17 +171,28 @@ struct GrantsBody {
     /// The grant to record; omitted means everything the manifest requests.
     #[serde(default)]
     grant: Option<peckboard_plugin_runtime::manifest::Grant>,
+    /// SHA-256 of the component the consent screen showed (`sha256` of the
+    /// plugin in `GET /api/plugins`). Required: the decision applies to
+    /// those bytes only.
+    #[serde(default)]
+    sha256: Option<String>,
+    /// Manifest version the consent screen showed (checked when given).
+    #[serde(default)]
+    version: Option<String>,
 }
 
 /// POST /api/plugins/{id}/grants (admin) — record the operator's capability
 /// grant (or denial) for an installed plugin; the plugin starts (or stops)
-/// at once. 400 for a grant beyond what the manifest requests.
+/// at once. 400 for a grant beyond what the manifest requests or without
+/// the reviewed `sha256`; 409 when the installed component is no longer
+/// the reviewed one (the body then names the current `sha256` and
+/// `version`, and the client shows the new request).
 async fn record_grants(
     State(state): State<Arc<AppState>>,
     Path(plugin_id): Path<String>,
     Json(body): Json<GrantsBody>,
 ) -> impl IntoResponse {
-    use crate::plugin::manager::GrantDecision;
+    use crate::plugin::manager::{ComponentChanged, GrantDecision, Reviewed};
     let decision = match (body.decision.as_str(), body.grant) {
         ("grant" | "approve", Some(g)) => GrantDecision::Grant(Box::new(g)),
         ("grant" | "approve", None) => GrantDecision::All,
@@ -193,7 +204,27 @@ async fn record_grants(
             ));
         }
     };
-    match state.plugins.grant(&plugin_id, decision).await {
+    let Some(sha256) = body
+        .sha256
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "sha256 of the reviewed component is required"
+            })),
+        ));
+    };
+    let reviewed = Reviewed {
+        sha256,
+        version: body.version,
+    };
+    match state
+        .plugins
+        .grant_reviewed(&plugin_id, decision, &reviewed)
+        .await
+    {
         Ok(Some(info)) => {
             // Tell every connected client so open prompts and lists update.
             state
@@ -209,13 +240,23 @@ async fn record_grants(
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "unknown plugin" })),
         )),
-        Err(e) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )),
+        Err(e) => match e.downcast_ref::<ComponentChanged>() {
+            Some(changed) => Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": changed.to_string(),
+                    "changed": true,
+                    "sha256": changed.sha256,
+                    "version": changed.version,
+                })),
+            )),
+            None => Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )),
+        },
     }
 }
-
 /// Query of `GET /api/plugins/{id}/audit`.
 #[derive(serde::Deserialize)]
 struct AuditQuery {
@@ -441,10 +482,20 @@ async fn update_settings(
         }
     };
     // An origin setting takes effect for the plugin's next request at once;
-    // the change (and any secret write) goes to the plugin's audit log.
-    state
+    // the change (and any secret write) goes to the plugin's audit log
+    // before the request is answered.
+    if let Err(e) = state
         .plugins
-        .audit_settings_update(&plugin_id, &auth_user.user_id, &updates);
+        .audit_settings_update(&plugin_id, &auth_user.user_id, &updates)
+        .await
+    {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("settings saved, but the audit record could not be written: {e}"),
+            })),
+        ));
+    }
 
     let wire = redact_for_wire(&schema, &stored);
     Ok(Json(serde_json::json!({

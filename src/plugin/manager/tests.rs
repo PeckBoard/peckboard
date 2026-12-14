@@ -223,13 +223,15 @@ async fn boot_and_reinstall_follow_the_stored_grant() {
     assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Pending));
 
     // An operator install of those bytes within the old grant keeps it.
+    // An operator install of those bytes does NOT carry the old grant over
+    // silently: the fixture requests (and was granted) broad items such as
+    // `exec.any`, which need a fresh tick on the update consent (L6).
     let info = mgr.install(ECHO_ID, &changed).await.unwrap();
-    assert_eq!(info.status, "approved");
+    assert_eq!(info.status, "update_pending");
     assert_eq!(
         db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap().sha256,
-        sha256_hex(&changed)
+        sha256_hex(ECHO)
     );
-
     // A narrower grant, then an upgrade: the request exceeds it.
     let mut narrow = Grant::default();
     narrow.capabilities.insert(Capability::Store);
@@ -279,10 +281,12 @@ fn boot_status_rules() {
             PluginStatus::Pending
         );
     }
-    // Other bytes from an operator install: the update rules.
+    // Other bytes from an operator install: the update rules. The fixture's
+    // full grant holds broad items (`exec.any`, …): never carried over (L6);
+    // the non-broad case is in `broad_grants_do_not_carry_over`.
     assert_eq!(
         boot_status(GRANT_GRANTED, false, true, Some(&full), &m),
-        PluginStatus::Approved
+        PluginStatus::UpdatePending
     );
     assert_eq!(
         boot_status(GRANT_GRANTED, false, true, Some(&narrow), &m),
@@ -818,48 +822,394 @@ async fn resolve_authed_scope_maps_session_header_to_folder() {
         folder_id: "f1".into(),
         created_at: ts.clone(),
         last_activity: ts.clone(),
+        user_id: Some("u1".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Another user's private chat session.
+    db.create_session(NewSession {
+        id: "s2".into(),
+        name: "Private".into(),
+        folder_id: "f1".into(),
+        created_at: ts.clone(),
+        last_activity: ts.clone(),
+        user_id: Some("u2".into()),
         ..Default::default()
     })
     .await
     .unwrap();
     let mgr = PluginManager::new(tmp.path(), db);
+    let resolve = |h: BTreeMap<String, String>| {
+        let mgr = &mgr;
+        async move { mgr.resolve_authed_scope("u1", &h).await.unwrap() }
+    };
 
     let mut h = BTreeMap::new();
     h.insert("x-peckboard-session-id".to_string(), "s1".to_string());
-    let scope = mgr.resolve_authed_scope(&h).await;
+    let scope = resolve(h).await;
     assert_eq!(scope.folder_id.as_deref(), Some("f1"));
     assert_eq!(scope.session_id.as_deref(), Some("s1"));
 
+    // M6: a session the logged-in user may not open is refused, not used.
+    let mut theirs = BTreeMap::new();
+    theirs.insert("x-peckboard-session-id".to_string(), "s2".to_string());
+    assert!(mgr.resolve_authed_scope("u1", &theirs).await.is_err());
+    assert_eq!(
+        mgr.resolve_authed_scope("u2", &theirs)
+            .await
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("s2")
+    );
+
     let mut bad = BTreeMap::new();
     bad.insert("x-peckboard-session-id".to_string(), "nope".to_string());
-    assert!(mgr.resolve_authed_scope(&bad).await.folder_id.is_none());
-    let none = mgr.resolve_authed_scope(&BTreeMap::new()).await;
+    assert!(resolve(bad).await.folder_id.is_none());
+    let none = resolve(BTreeMap::new()).await;
     assert!(none.folder_id.is_none() && none.session_id.is_none());
 
     let mut fh = BTreeMap::new();
     fh.insert("x-peckboard-folder-id".to_string(), "f1".to_string());
-    let fscope = mgr.resolve_authed_scope(&fh).await;
+    let fscope = resolve(fh).await;
     assert_eq!(fscope.folder_id.as_deref(), Some("f1"));
     assert!(fscope.project_id.is_none() && fscope.session_id.is_none());
 
     let mut bad_folder = BTreeMap::new();
     bad_folder.insert("x-peckboard-folder-id".to_string(), "nope".to_string());
-    assert!(
-        mgr.resolve_authed_scope(&bad_folder)
-            .await
-            .folder_id
-            .is_none()
-    );
+    assert!(resolve(bad_folder).await.folder_id.is_none());
 
     let mut both = BTreeMap::new();
     both.insert("x-peckboard-session-id".to_string(), "s1".to_string());
     both.insert("x-peckboard-folder-id".to_string(), "f1".to_string());
-    assert_eq!(
-        mgr.resolve_authed_scope(&both).await.session_id.as_deref(),
-        Some("s1")
-    );
+    assert_eq!(resolve(both).await.session_id.as_deref(), Some("s1"));
 }
 
+// ── Branch review 2 (A11) ───────────────────────────────────────────────────
+
+/// The echo fixture with its manifest edited by `f`.
+fn echo_with(f: impl FnOnce(&mut Manifest)) -> Vec<u8> {
+    let mut m = read_manifest(ECHO).unwrap();
+    f(&mut m);
+    peckboard_plugin_runtime::manifest::write_manifest(ECHO, &m).unwrap()
+}
+
+/// Everything `bytes` requests except `caps`.
+fn full_without(bytes: &[u8], caps: &[Capability]) -> Grant {
+    let mut g = Grant::full(&read_manifest(bytes).unwrap());
+    for c in caps {
+        g.capabilities.remove(c);
+    }
+    g
+}
+
+fn allowed(r: HookResult) -> serde_json::Value {
+    match r {
+        HookResult::Allowed(p) => p,
+        _ => panic!("hook was not allowed"),
+    }
+}
+
+/// H1: a hook is delivered only when the capability its payload needs is
+/// GRANTED; `session.message.before` with `sessions-read` only is delivered
+/// but its rewrite is ignored and audited as denied; `sessions-write` lets
+/// it rewrite.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_before_follows_the_grant_and_rewriting_needs_sessions_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, _db) = manager(tmp.path());
+    let bytes = echo_with(|m| m.hooks.push(MESSAGE_BEFORE_HOOK.into()));
+    mgr.install(ECHO_ID, &bytes).await.unwrap();
+    let payload = serde_json::json!({ "text": "hello" });
+
+    // Requested, not granted: never delivered.
+    let g = full_without(
+        &bytes,
+        &[Capability::SessionsRead, Capability::SessionsWrite],
+    );
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(g)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Approved));
+    assert!(!mgr.has_listeners(MESSAGE_BEFORE_HOOK).await);
+    assert!(mgr.targets(MESSAGE_BEFORE_HOOK).is_empty());
+    assert_eq!(
+        allowed(mgr.dispatch(MESSAGE_BEFORE_HOOK, payload.clone()).await),
+        payload
+    );
+
+    // `sessions-read` only: delivered, the rewrite is ignored.
+    let g = full_without(&bytes, &[Capability::SessionsWrite]);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(g)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mgr.has_listeners(MESSAGE_BEFORE_HOOK).await);
+    assert_eq!(mgr.targets(MESSAGE_BEFORE_HOOK).len(), 1);
+    assert_eq!(
+        allowed(mgr.dispatch(MESSAGE_BEFORE_HOOK, payload.clone()).await),
+        payload
+    );
+    let denied = mgr
+        .audit_log(ECHO_ID, None, Some("denied"), 50)
+        .await
+        .unwrap();
+    assert!(
+        denied
+            .iter()
+            .any(|r| r.import == "verdict#rewrite"
+                && r.capability.as_deref() == Some("sessions-write")),
+        "{denied:?}"
+    );
+
+    // `sessions-write` too: the rewrite applies.
+    mgr.grant(ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    let out = allowed(mgr.dispatch(MESSAGE_BEFORE_HOOK, payload.clone()).await);
+    assert_eq!(out["fixture"], MESSAGE_BEFORE_HOOK, "{out}");
+    mgr.shutdown().await;
+}
+
+/// H2: a decision is bound to the reviewed component; another SHA-256 or
+/// manifest version is refused with `ComponentChanged` and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_is_bound_to_the_reviewed_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+    let info = mgr.install(ECHO_ID, ECHO).await.unwrap();
+    assert_eq!(info.sha256, sha256_hex(ECHO));
+
+    let stale = Reviewed {
+        sha256: "00".repeat(32),
+        version: None,
+    };
+    let err = mgr
+        .grant_reviewed(ECHO_ID, GrantDecision::All, &stale)
+        .await
+        .unwrap_err();
+    let changed = err
+        .downcast_ref::<ComponentChanged>()
+        .expect("ComponentChanged");
+    assert_eq!(changed.sha256, info.sha256);
+    assert_eq!(changed.version, info.version);
+    assert_eq!(mgr.status_of(ECHO_ID), Some(PluginStatus::Pending));
+    assert!(db.get_plugin_grant(ECHO_ID).await.unwrap().is_none());
+
+    let wrong_version = Reviewed {
+        sha256: info.sha256.clone(),
+        version: Some("0.0.0-other".into()),
+    };
+    assert!(
+        mgr.grant_reviewed(ECHO_ID, GrantDecision::All, &wrong_version)
+            .await
+            .unwrap_err()
+            .is::<ComponentChanged>()
+    );
+
+    let ok = Reviewed {
+        sha256: info.sha256.to_uppercase(),
+        version: Some(info.version.clone()),
+    };
+    let granted = mgr
+        .grant_reviewed(ECHO_ID, GrantDecision::All, &ok)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(granted.status, "approved");
+    // The decision is an operator record, written before the call returns;
+    // the refused attempts wrote none.
+    let decisions: Vec<_> = db
+        .list_plugin_audit(ECHO_ID, None, None, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.import == "grants#decision")
+        .collect();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert!(
+        decisions[0].detail.starts_with("granted by the operator"),
+        "{decisions:?}"
+    );
+    mgr.shutdown().await;
+}
+
+/// L5: a grant whose start fails leaves the previous state: no grant row
+/// for the new decision, the previous status and running instance kept,
+/// and the failure reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_start_leaves_the_previous_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mgr, db) = manager(tmp.path());
+    mgr.install(ECHO_ID, ECHO).await.unwrap();
+
+    // First grant fails to start: still pending, no row.
+    mgr.fail_next_start.store(true, Ordering::Release);
+    let info = mgr
+        .grant(ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "pending");
+    assert!(
+        info.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("did not start")
+    );
+    assert!(db.get_plugin_grant(ECHO_ID).await.unwrap().is_none());
+
+    // Approved under a narrow grant; a wider grant that fails to start
+    // keeps the narrow one stored and running.
+    let mut narrow = Grant::default();
+    narrow.capabilities.insert(Capability::Store);
+    mgr.grant(ECHO_ID, GrantDecision::Grant(Box::new(narrow.clone())))
+        .await
+        .unwrap()
+        .unwrap();
+    mgr.fail_next_start.store(true, Ordering::Release);
+    let info = mgr
+        .grant(ECHO_ID, GrantDecision::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.status, "approved");
+    assert_eq!(info.grant.as_ref(), Some(&narrow));
+    let row = db.get_plugin_grant(ECHO_ID).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Grant>(&row.grant_json).unwrap(),
+        narrow
+    );
+    mgr.call_raw(
+        ECHO_ID,
+        MCP_TOOL_INVOKE_HOOK,
+        serde_json::json!({ "op": "echo" }),
+        None,
+    )
+    .await
+    .unwrap();
+    mgr.shutdown().await;
+}
+
+/// L6: a stored grant with a broad item never carries over to new bytes
+/// silently; a non-broad covering grant does.
+#[test]
+fn broad_grants_do_not_carry_over() {
+    let mut m = read_manifest(ECHO).unwrap();
+    m.capabilities = [Capability::Store, Capability::Http, Capability::Ssh]
+        .into_iter()
+        .collect();
+    m.network.hosts = vec!["api.example.com".into(), "*".into()];
+    m.ssh.hosts = vec!["*.lan".into(), "*".into()];
+    m.paths.clear();
+    m.exec.programs.clear();
+    m.exec.network_programs.clear();
+    m.secrets.clear();
+    let mut narrow = Grant::full(&m);
+    narrow.network.hosts = vec!["api.example.com".into()];
+    narrow.ssh_hosts = vec!["*.lan".into()];
+    assert!(grant_covers(&narrow, &m));
+
+    let mut star_host = narrow.clone();
+    star_host.network.hosts.push("*".into());
+    assert!(!grant_covers(&star_host, &m));
+    let mut star_ssh = narrow.clone();
+    star_ssh.ssh_hosts.push("*".into());
+    assert!(!grant_covers(&star_ssh, &m));
+
+    // Boot follows the same rule.
+    for (g, want) in [
+        (&narrow, PluginStatus::Approved),
+        (&star_host, PluginStatus::UpdatePending),
+    ] {
+        assert_eq!(boot_status(GRANT_GRANTED, false, true, Some(g), &m), want);
+    }
+
+    assert!(is_broad_path("~") && is_broad_path("~/") && is_broad_path("/"));
+    assert!(is_broad_path("/home") && is_broad_path("/home/") && is_broad_path("/Users"));
+    assert!(!is_broad_path("~/work") && !is_broad_path("/srv/data"));
+    let full = Grant::full(&read_manifest(ECHO).unwrap());
+    assert!(grant_is_broad(&full, &read_manifest(ECHO).unwrap()));
+}
+
+/// M2: overlapping routes of a later-installed plugin are not served for
+/// it, whatever the load order, and its info says who owns them.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_routes_go_to_the_first_installed_plugin() {
+    use peckboard_plugin_runtime::manifest::manifest::RouteDecl;
+    let route = |m: &str, p: &str| RouteDecl {
+        method: m.into(),
+        path: p.into(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::in_memory().unwrap();
+    // `zzz` is installed first; `aaa` sorts (and loads) first.
+    let zzz = echo_with(|m| {
+        m.id = "zzz".into();
+        m.hooks.push(HTTP_REQUEST_HOOK.into());
+        m.routes.public = vec![route("GET", "/plugin-api/shared/:x")];
+    });
+    let aaa = echo_with(|m| {
+        m.id = "aaa".into();
+        m.hooks.push(HTTP_REQUEST_HOOK.into());
+        m.routes.public = vec![
+            route("*", "/plugin-api/*"),
+            route("GET", "/plugin-api/shared/:y"),
+            route("GET", "/plugin-api/aaa/own"),
+        ];
+    });
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.install("zzz", &zzz).await.unwrap();
+    let info = mgr.install("aaa", &aaa).await.unwrap();
+    // `aaa`'s catch-all and its `/shared/:y` overlap `zzz`'s route and are
+    // blocked; its literal `/plugin-api/aaa/own` overlaps nothing of `zzz`,
+    // so `aaa` owns it.
+    let blocked = &info.declarations.routes_blocked;
+    assert_eq!(blocked.len(), 2, "{info:?}");
+    assert!(blocked.iter().all(|b| b.owner == "zzz"), "{blocked:?}");
+    assert_eq!(blocked[0].route, "* /plugin-api/*");
+    assert_eq!(blocked[1].route, "GET /plugin-api/shared/:y");
+    assert_eq!(info.declarations.routes_blocked[0].route, "* /plugin-api/*");
+    for id in ["zzz", "aaa"] {
+        mgr.grant(id, GrantDecision::All).await.unwrap().unwrap();
+    }
+    let owner = |mgr: &PluginManager, path: &str| -> Vec<String> {
+        mgr.route_targets(HTTP_REQUEST_HOOK, "GET", path, |m| &m.routes.public, None)
+            .into_iter()
+            .map(|(t, _)| t.id)
+            .collect()
+    };
+    assert_eq!(owner(&mgr, "/plugin-api/shared/1"), vec!["zzz"]);
+    assert_eq!(owner(&mgr, "/plugin-api/aaa/own"), vec!["aaa"]);
+    // The blocked catch-all serves nothing for `aaa`.
+    assert!(owner(&mgr, "/plugin-api/other").is_empty());
+    mgr.shutdown().await;
+
+    // After a restart (load order: `aaa` first) ownership is unchanged.
+    let mgr = PluginManager::new(tmp.path(), db.clone());
+    mgr.load_all().await.unwrap();
+    assert_eq!(owner(&mgr, "/plugin-api/shared/1"), vec!["zzz"]);
+    assert_eq!(owner(&mgr, "/plugin-api/aaa/own"), vec!["aaa"]);
+    // Uninstalling the owner frees the route.
+    mgr.uninstall("zzz").await.unwrap();
+    assert_eq!(owner(&mgr, "/plugin-api/shared/1"), vec!["aaa"]);
+    mgr.shutdown().await;
+}
+
+#[test]
+fn route_overlap_rules() {
+    assert!(routes_overlap("GET /a/:x", "GET /a/b"));
+    assert!(routes_overlap("* /a/b", "POST /a/b"));
+    assert!(!routes_overlap("GET /a/b", "POST /a/b"));
+    assert!(routes_overlap("GET /a/*", "GET /a"));
+    assert!(routes_overlap("GET /a/*rest", "get /a/b/c"));
+    assert!(!routes_overlap("GET /a/b", "GET /a/c"));
+    assert!(!routes_overlap("GET /a/:x", "GET /a/b/c"));
+    assert!(routes_overlap("/a/:x/c", "GET /a/b/:y"));
+}
 #[test]
 fn route_matches_literal_and_method() {
     let p = match_http_route("GET /plugin-api/health", "GET", "/plugin-api/health").unwrap();

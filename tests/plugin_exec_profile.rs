@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use peckboard::db::Db;
-use peckboard::db::models::{NewEnvVar, NewFolder};
+use peckboard::db::models::{NewEnvVar, NewFolder, NewSession, NewUser};
 use peckboard::plugin::manager::{GrantDecision, PluginManager};
 use peckboard::sandbox::plugin_exec::{Part, enforcement};
 use peckboard_plugin_runtime::manifest::{
@@ -136,14 +136,62 @@ fn no_network(g: &mut Grant) {
 
 /// Call one import through the fixture's `echo` tool in the folder's scope.
 async fn call(env: &Env, iface: &str, func: &str, input: Value) -> anyhow::Result<Value> {
+    call_in(env, json!({ "folderId": FOLDER_ID }), iface, func, input).await
+}
+
+/// Call one import through the fixture's `echo` tool with MCP context `ctx`.
+async fn call_in(
+    env: &Env,
+    ctx: Value,
+    iface: &str,
+    func: &str,
+    input: Value,
+) -> anyhow::Result<Value> {
     env.plugins
         .invoke_mcp_tool(
             "echo",
             json!({ "op": "call", "iface": iface, "func": func, "input": input.to_string() }),
-            json!({ "folderId": FOLDER_ID }),
+            ctx,
         )
         .await
         .expect("fixture serves tool 'echo'")
+}
+
+/// A chat session `id` in the test folder owned by `owner`; the owner's
+/// user row is created only when `with_user`.
+async fn seed_session(env: &Env, id: &str, owner: &str, with_user: bool) {
+    let ts = chrono::Utc::now().to_rfc3339();
+    if with_user {
+        env.db
+            .create_user(NewUser {
+                id: owner.into(),
+                username: owner.into(),
+                email: None,
+                password_hash: "h".into(),
+                role: "user".into(),
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    env.db
+        .create_session(NewSession {
+            id: id.into(),
+            name: id.into(),
+            folder_id: FOLDER_ID.into(),
+            created_at: ts.clone(),
+            last_activity: ts,
+            user_id: Some(owner.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+/// The MCP context of a call from session `id` (what `routes/mcp.rs` sends).
+fn session_ctx(id: &str) -> Value {
+    json!({ "sessionId": id, "folderId": FOLDER_ID })
 }
 
 async fn exec(env: &Env, command: &str, args: &[&str]) -> Value {
@@ -1668,6 +1716,10 @@ async fn a_program_runs_in_a_named_folder_only_with_exec_folders() {
         })
         .await
         .unwrap();
+    // Review L1: a folder is named from a session (its owner may access the
+    // folder), never from a call without a caller.
+    seed_session(&env, "c1-chat", "c1-user", true).await;
+    let from_session = || session_ctx("c1-chat");
     let script = r#"pwd; cat secret; echo; if echo x > here 2>/dev/null; then echo write=yes; else echo write=no; fi"#;
     let run =
         |folder: &str| json!({ "command": "sh", "args": ["-c", script], "folder_id": folder });
@@ -1689,7 +1741,7 @@ async fn a_program_runs_in_a_named_folder_only_with_exec_folders() {
         "{r}"
     );
 
-    let r = call(&env, "exec", "exec-any", run("c1-repo"))
+    let r = call_in(&env, from_session(), "exec", "exec-any", run("c1-repo"))
         .await
         .unwrap();
     assert_eq!(
@@ -1707,7 +1759,14 @@ async fn a_program_runs_in_a_named_folder_only_with_exec_folders() {
     );
 
     // An unknown id: an error, nothing runs.
-    let r = call(&env, "exec", "exec-any", run("no-such-folder")).await;
+    let r = call_in(
+        &env,
+        from_session(),
+        "exec",
+        "exec-any",
+        run("no-such-folder"),
+    )
+    .await;
     let msg = format!("{r:?}");
     assert!(msg.contains("unknown folder id 'no-such-folder'"), "{msg}");
 
@@ -1740,4 +1799,104 @@ async fn a_program_runs_in_a_named_folder_only_with_exec_folders() {
             .any(|d| d.detail.contains("exec-folders")),
         "the refusal must be audited"
     );
+}
+
+/// Review L1: `folder_id` names only a folder the call's context may
+/// access. A call without a caller (here: an MCP context without a session,
+/// as a schedule or notification has none) is refused and audited; so is a
+/// call from a session that does not exist or whose owner is gone. Refused
+/// before any program starts, so this needs no sandbox.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // `serial()` is held for the whole test on purpose
+async fn a_named_folder_needs_a_caller_that_may_access_it() {
+    let _serial = serial();
+    let env = setup(
+        |m| {
+            m.capabilities.insert(Capability::ExecFolders);
+        },
+        no_network,
+    )
+    .await;
+    env.db
+        .create_folder(NewFolder {
+            id: "l1-repo".into(),
+            name: "repo".into(),
+            path: env.outside.to_string_lossy().into_owned(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    seed_session(&env, "l1-orphan", "l1-gone", false).await;
+    let input = json!({ "command": "sh", "args": ["-c", "echo x > here"], "folder_id": "l1-repo" });
+    for (ctx, expected) in [
+        (json!({ "folderId": FOLDER_ID }), "without a caller"),
+        (json!({}), "without a caller"),
+        (session_ctx("l1-no-such-session"), "does not exist"),
+        (session_ctx("l1-orphan"), "owner no longer exists"),
+    ] {
+        let r = call_in(&env, ctx.clone(), "exec", "exec-any", input.clone()).await;
+        let msg = format!("{r:?}");
+        assert!(
+            msg.contains("folder_id 'l1-repo'") && msg.contains(expected),
+            "{ctx}: {msg}"
+        );
+        assert!(!env.outside.join("here").exists(), "{ctx}: a program ran");
+    }
+    let rows = denials(&env).await;
+    for expected in [
+        "without a caller",
+        "does not exist",
+        "owner no longer exists",
+    ] {
+        assert!(
+            rows.iter()
+                .any(|d| d.detail.contains("folder_id 'l1-repo'") && d.detail.contains(expected)),
+            "refusal '{expected}' must be audited: {rows:?}"
+        );
+    }
+}
+
+/// Branch review 2, not checked without running code: a symlink inside a
+/// granted path is resolved before it becomes the working directory. One
+/// that leads outside every granted path is refused; one that leads into a
+/// read-write granted path runs there, with that path's access.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // `serial()` is held for the whole test on purpose
+async fn a_symlink_in_a_granted_path_is_resolved_before_it_becomes_the_working_directory() {
+    let _serial = serial();
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    let work = env.granted.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::os::unix::fs::symlink(&env.outside, env.readable.join("to-outside")).unwrap();
+    std::os::unix::fs::symlink(&work, env.readable.join("to-work")).unwrap();
+    let script =
+        r#"pwd; if echo x > here 2>/dev/null; then echo write=yes; else echo write=no; fi"#;
+    let run = |cwd: &Path| json!({ "command": "sh", "args": ["-c", script], "cwd": cwd.to_string_lossy() });
+
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        run(&env.readable.join("to-outside")),
+    )
+    .await;
+    let msg = format!("{r:?}");
+    assert!(
+        r.is_err() && msg.contains("denied") && msg.contains("working directory"),
+        "{msg}"
+    );
+    assert!(!env.outside.join("here").exists());
+
+    let r = call(&env, "exec", "exec-any", run(&env.readable.join("to-work")))
+        .await
+        .unwrap();
+    assert_eq!(
+        r["stdout"],
+        format!("{}\nwrite=yes\n", work.display()),
+        "symlink into a read-write path: {r}"
+    );
+    assert!(work.join("here").exists());
 }

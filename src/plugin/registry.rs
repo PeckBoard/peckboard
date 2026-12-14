@@ -27,6 +27,10 @@ use sha2::{Digest, Sha256};
 /// the registry's own validator. Real plugins are well under a megabyte.
 const DOWNLOAD_CAP: u64 = 64 * 1024 * 1024;
 
+/// Refuse to buffer a registry index larger than this (the real index is
+/// tens of kilobytes).
+const INDEX_CAP: u64 = 4 * 1024 * 1024;
+
 pub(crate) const PROVIDER_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/PeckBoard/peckboard/provider-catalog/provider-index.json";
 
@@ -300,11 +304,32 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
     }
 }
 
-/// Fetch and parse the registry index from `url`.
+/// Fetch and parse the registry index from `url`. The body is read in
+/// chunks and refused as soon as it passes [`INDEX_CAP`].
 pub async fn fetch_index(client: &reqwest::Client, url: &str) -> anyhow::Result<RegistryIndex> {
     let resp = client.get(url).send().await?.error_for_status()?;
-    let index: RegistryIndex = resp.json().await?;
+    let body = read_capped(resp, INDEX_CAP, "registry index").await?;
+    let index: RegistryIndex = serde_json::from_slice(&body)?;
     Ok(index)
+}
+
+/// Read `resp`'s body chunk by chunk, failing as soon as the running total
+/// passes `cap` (an advertised `content-length` over `cap` fails before any
+/// of the body is read). A chunked body never gets buffered past the cap.
+async fn read_capped(mut resp: reqwest::Response, cap: u64, what: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > cap
+    {
+        anyhow::bail!("{what} is {len} bytes, over the {cap}-byte cap");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if (body.len() + chunk.len()) as u64 > cap {
+            anyhow::bail!("{what} is over the {cap}-byte cap");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -322,7 +347,8 @@ pub fn checksum_matches(bytes: &[u8], expected: &str) -> bool {
 }
 
 /// Download `url` and verify it against `expected_sha256`. Rejects a
-/// download whose advertised or actual size exceeds [`DOWNLOAD_CAP`], or
+/// download whose advertised or actual size exceeds [`DOWNLOAD_CAP`] (read
+/// with a running cap, so an oversized chunked body stops at the cap), or
 /// whose checksum doesn't match. Returns the verified bytes.
 pub async fn download_and_verify(
     client: &reqwest::Client,
@@ -330,27 +356,15 @@ pub async fn download_and_verify(
     expected_sha256: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let resp = client.get(url).send().await?.error_for_status()?;
-    if let Some(len) = resp.content_length()
-        && len > DOWNLOAD_CAP
-    {
-        anyhow::bail!("plugin download is {len} bytes, over the {DOWNLOAD_CAP}-byte cap");
-    }
-    let bytes = resp.bytes().await?;
-    if bytes.len() as u64 > DOWNLOAD_CAP {
-        anyhow::bail!(
-            "plugin download is {} bytes, over the {DOWNLOAD_CAP}-byte cap",
-            bytes.len()
-        );
-    }
+    let bytes = read_capped(resp, DOWNLOAD_CAP, "plugin download").await?;
     if !checksum_matches(&bytes, expected_sha256) {
         anyhow::bail!(
             "checksum mismatch: expected {expected_sha256}, got {}",
             sha256_hex(&bytes)
         );
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +634,113 @@ mod tests {
         let fetched = fetch_index(&client, &v2).await;
         assert!(fetched.is_err());
         assert!(old_format_reason(&v2, &fetched).is_none());
+    }
+
+    /// A server that answers every request with a chunked body that never
+    /// ends (64 KiB chunks until the client hangs up). Returns its address
+    /// and the number of body bytes it has written so far.
+    async fn endless_chunked_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = sent.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+                    if s.write_all(head).await.is_err() {
+                        return;
+                    }
+                    let chunk = vec![b' '; 64 * 1024];
+                    let frame =
+                        [format!("{:x}\r\n", chunk.len()).as_bytes(), &chunk, b"\r\n"].concat();
+                    while s.write_all(&frame).await.is_ok() {
+                        counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        (addr, sent)
+    }
+
+    /// An index served chunked without end is refused once it passes the
+    /// index cap, not buffered until memory runs out.
+    #[tokio::test]
+    async fn an_endless_chunked_index_stops_at_the_cap() {
+        let (addr, sent) = endless_chunked_server().await;
+        let client = crate::http_client::client();
+        let url = format!("http://{addr}/{REGISTRY_FILE}");
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_index(&client, &url),
+        )
+        .await
+        .expect("the index read did not stop at the cap");
+        let err = got.unwrap_err().to_string();
+        assert!(
+            err.contains("registry index") && err.contains("cap"),
+            "{err}"
+        );
+        // It stopped near the cap: far less than the server could send.
+        let n = sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(n < INDEX_CAP * 4, "{n} bytes were sent");
+    }
+
+    /// A component download served chunked without end (no
+    /// `content-length`) is refused once it passes [`DOWNLOAD_CAP`].
+    #[tokio::test]
+    async fn an_endless_chunked_download_stops_at_the_cap() {
+        let (addr, _) = endless_chunked_server().await;
+        let client = crate::http_client::client();
+        let url = format!("http://{addr}/plugin.wasm");
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            download_and_verify(&client, &url, &"0".repeat(64)),
+        )
+        .await
+        .expect("the download did not stop at the cap");
+        let err = got.unwrap_err().to_string();
+        assert!(
+            err.contains("plugin download") && err.contains("cap"),
+            "{err}"
+        );
+    }
+
+    /// A body within the cap still reads whole.
+    #[tokio::test]
+    async fn a_small_chunked_index_reads_whole() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = br#"{"schema_version":2,"plugins":[]}"#;
+                let msg = [
+                    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                        .as_slice(),
+                    format!("{:x}\r\n", body.len()).as_bytes(),
+                    body,
+                    b"\r\n0\r\n\r\n",
+                ]
+                .concat();
+                let _ = s.write_all(&msg).await;
+            }
+        });
+        let client = crate::http_client::client();
+        let index = fetch_index(&client, &format!("http://{addr}/{REGISTRY_FILE}"))
+            .await
+            .unwrap();
+        assert!(index.is_v2());
     }
 
     #[test]
