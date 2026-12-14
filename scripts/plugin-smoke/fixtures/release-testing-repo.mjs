@@ -1,5 +1,5 @@
 // Fixture for scripts/plugin-smoke/release-testing.json: a real git
-// repository the plugin's sandboxed `git` (and the `node` repository walk)
+// repository the plugin's sandboxed `git` (and the `find` repository walk)
 // can read, with history the New Run form needs. Not an HTTP server: the
 // plugin talks to no remote service, so `url` (${FIXTURE} in the scenario)
 // is the repository's absolute path; the scenario registers it as a second
@@ -10,12 +10,18 @@
 //   feature: B -> C "feature: refund twice is refused"
 //
 // The directory lives under `.scratch/plugin-smoke/` (git-ignored, inside the
-// home directory, which the plugin reads through `exec-home-read`) and is
-// removed by close().
+// home directory, which the plugin reads through its `paths` read grant `~`)
+// and is removed by close().
+//
+// Vars (B8): REPO_TILDE, the fixture's directory written as `~/…` (an
+// operator's narrower path grant); OUTSIDE_REPO, a second repository in the
+// system temp directory, outside the home directory and so outside the
+// grant (the plugin's `cwd` there is refused).
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,11 +42,12 @@ export async function start() {
   const repo = path.join(dir, "repo");
   fs.mkdirSync(repo, { recursive: true });
   let n = 0;
-  const git = (...args) => {
+  const git = (...args) => gitIn(repo, ...args);
+  const gitIn = (cwd, ...args) => {
     n += 1;
     const date = `2026-12-01T10:0${n % 10}:00Z`;
     return execFileSync("git", args, {
-      cwd: repo,
+      cwd,
       encoding: "utf8",
       env: {
         PATH: process.env.PATH,
@@ -78,9 +85,29 @@ export async function start() {
   git("add", "-A");
   git("commit", "-q", "-m", "feature: refund twice is refused");
   git("checkout", "-q", "main");
+
+  const home = os.homedir();
+  const rel = path.relative(home, dir);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(
+      `fixture dir ${dir} is not under the home directory ${home}`,
+    );
+  }
+  const tmpBase = os.tmpdir().startsWith(home + path.sep)
+    ? "/tmp"
+    : os.tmpdir();
+  const outsideDir = fs.mkdtempSync(path.join(tmpBase, "rt-outside-"));
+  const outside = path.join(outsideDir, "repo");
+  fs.mkdirSync(outside);
+  gitIn(outside, "init", "-q", "-b", "main");
+  gitIn(outside, "commit", "-q", "--allow-empty", "-m", "outside");
   return {
     url: repo,
     requests: [],
-    close: async () => fs.rmSync(dir, { recursive: true, force: true }),
+    vars: { REPO_TILDE: `~/${rel}`, OUTSIDE_REPO: outside },
+    close: async () => {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    },
   };
 }

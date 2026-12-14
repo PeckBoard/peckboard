@@ -97,3 +97,44 @@ None.
 - `build-plugin.yml` has not run on GitHub (the coordinator pushes `component-port`).
 - No real install, upgrade or removal was run (by design): the local removal path is unit-tested only; the AI-session install path was exercised up to session creation only through the research session (same `create_session` / `dispatch_capture` / event tail functions).
 - Unsandboxed behaviour (`allow_unsandboxed`) was not exercised.
+
+## B8: Narrowed Permissions (Version 1.0.1)
+
+Commits on `component-port`: `4cb801a` (narrowing, wrapper, lockfile) and `8720def` (the parent's `deeplink.ts` follow-up). Manifest-review finding 4 and the `deeplink.ts` nit.
+
+### What Was Narrowed
+
+- **`exec-home-read` → `exec-real-home` + exact `paths` reads.** `HOME` stays the real home (the probes address `$HOME/.local/...`), but programs read only these prefixes under it (all `read`): `~/.local/bin`, `~/.local/lib`, `~/.local/share/claude`, `~/.local/share/cursor-agent`, `~/.local/share/orca-slicer`, `~/.local/share/flatpak`, `~/.nvm`, `~/.npm-global` (plus the six `/var/lib` / `/var/cache/apt` package-database prefixes, unchanged). `~/.ssh`, `~/.aws`, `~/.config`, files at the home's top level and a listing of the home are no longer readable by any probe.
+- Why these prefixes (every program the plugin itself runs; installs and upgrades on the local host run as AI sessions, B6, so they do not count):
+  - Catalog detect / version probes (`src/catalog.ts`): `command -v` on the server's `PATH` plus `<binary> --version`, which must read the launcher and what it runs: `~/.local/bin` (Claude Code native launcher, cursor-agent, mcpx, print-bridge, homekit-bridge and OrcaSlicer wrappers), `~/.local/share/claude/versions/…` and `~/.local/share/cursor-agent/versions/…` (their targets), `~/.local/share/orca-slicer/VERSION` (OrcaSlicer version probe), `~/.local/lib/homekit-bridge` (the bundle and its private Node), `~/.nvm` / `~/.npm-global` (Claude Code and Node.js installed through nvm or a user npm prefix), `~/.local/share/flatpak` (`flatpak info` of a user install). `/var/lib/flatpak` covers system flatpaks.
+  - pip probes (`graphifyy` detect / version, `src/deps.ts` `pip list` / `pip show`): the user site `~/.local/lib/pythonX.Y/site-packages` (`~/.local/lib`; the Python version is not fixed, so the whole `~/.local/lib`).
+  - Dependency graph and snapshot bracket (`src/deps.ts`, `src/provenance.ts`, `src/jobs.ts`, `src/installSession.ts`): package databases only (`/var/lib/...`), nothing under the home directory.
+  - Local removals (`src/jobs.ts`, catalog `remove` recipes, a hand-added app's remove command): they write under `~/.local` or need sudo; neither works in the sandbox with either capability (read only), as in B6.
+  - Hand-added apps (`src/customApps.ts`): `command -v <binary>` / `<binary> --version`. A binary installed elsewhere under the home directory (e.g. `~/.cargo/bin`, `~/go/bin`) still reads "installed" (`command -v` only needs the `PATH` lookup) but its version probe cannot run. Accepted; listed under Open Items.
+  - No probe or installer the plugin runs needs the whole home, so `exec-home-read` is gone.
+- **OrcaSlicer wrapper** (`src/catalog.ts` `ORCA_HOME_CHECK`, `ORCA_WRAPPER_WRITE`): the generated `~/.local/bin/orca-slicer` now holds the expanded install dir (`D='/home/u/.local/share/orca-slicer'`), not `$HOME`, so print-farm's exact `paths` grant on `~/.local/share/orca-slicer` is enough to run it. Written with `printf '…D=%s…' "'$HOME/.local/share/orca-slicer'"`; the install refuses a home path containing a single quote before downloading anything ("OrcaSlicer: the home directory path (…) contains a single quote, which the ~/.local/bin/orca-slicer wrapper cannot hold; nothing was installed", exit 1). Existing wrappers written by 1.0.0 keep `$HOME` until OrcaSlicer is reinstalled.
+- **`src/deeplink.ts`** (`injectRequest`): the early return with a string replacement is gone and the formerly unreachable function replacement (`page.replace(REQUEST_TOKEN, () => literal)`) is what runs, so `$` sequences in the literal can never act as substitution patterns. Output unchanged for every request the sanitiser lets through (12 deeplink tests green).
+- **Lockfile**: `package-lock.json` named the rc.3 tarball URL but kept the rc.1/rc.2 integrity (`sha512-slb1…`), so `npm ci` installed the cached old SDK (no per-function imports). Fixed to the rc.3 tarball's integrity (`sha512-+h4y…`, SHA-256 `a07167…ef13`, the coordinator's value). release-testing's lockfile already had it.
+
+### Before / After
+
+|              | Before (1.0.0)                                                                                                                   | After (1.0.1)                                                                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Capabilities | `store`, `exec.any`, `exec-home-read`, `paths`, `ssh`, `ssh-keys`, `sessions-read`, `sessions-write`, `models`, `user-authority` | `store`, `exec.any`, `exec-real-home`, `paths`, `ssh`, `ssh-keys`, `sessions-read`, `sessions-write`, `models`, `user-authority` |
+| `paths`      | 6 package-database prefixes                                                                                                      | the same 6 plus the 8 home prefixes above (all read)                                                                             |
+| Component    | 7,049,948 B                                                                                                                      | 3,239,275 B (rc.3 SDK: per-function imports, no `URL` shim)                                                                      |
+| Component    | 7,049,948 B                                                                                                                      | 3,238,756 B (rc.3 SDK: per-function imports, no `URL` shim)                                                                      |
+
+No `hooks_only`: the plugin's hooks need no payload capability.
+
+### Checks
+
+- `npm test`: **304** (301 + 3): `test/catalog.test.ts` runs the wrapper fragment with `sh` against a temp HOME containing a space and `$` (exact wrapper text, no `HOME` in it, the wrapper started with another `HOME` runs `AppRun` from the absolute path with `extra-lib` on `LD_LIBRARY_PATH`), a single-quote HOME refused with nothing written, and the home check placed before the first `curl`; `test/manifest.test.ts` asserts `exec-real-home`, no `exec-home-read`, the exact home prefixes.
+- `peck-plugin check --repo`: `ok: app-manager 1.0.1`, `imports:` as above. `inspect`: capabilities as above. Runtime `load` example: `loaded`.
+- Smoke `scripts/plugin-smoke/app-manager.json` against `.tooling/bin/peckboard-a652ed82`, new fixture `scripts/plugin-smoke/fixtures/app-manager.mjs` (wraps `sshd.mjs`; scratch HOME with a 1.0.1-format OrcaSlicer wrapper, a `VERSION` file, `~/.ssh/id_smoke`, `~/.aws/credentials`, `~/.config/gh/hosts.yml`, `~/notes.txt`, and a `homeprobe` binary in `~/.local/bin`, which goes first on `PATH`): **31 steps green** (plus 7 setup). New: the catalog's OrcaSlicer probe reports `2.3.1-smoke` from the granted prefixes; **must be DENIED**: a hand-added app's probe prints `home=<scratch home> granted=2.3.1-smoke ssh=DENIED aws=DENIED gh=DENIED notes=DENIED listing=DENIED`. The exec audit detail is now A10's `program 'sh', N arguments` (the step matching `command -v git` was updated). The operator-narrowing step's grant lists `exec-real-home` and the home prefixes.
+
+### Open Items
+
+- A hand-added app installed under the home directory outside the granted prefixes shows "installed" without a version. Widening would need a prefix per install location; the operator cannot add prefixes the manifest does not request.
+- Consent (A10) leaves `exec.any` unticked by default: until the operator ticks it, every local probe is denied (README says so).
+- print-farm 1.0.1 (B8) dropped its own `exec-home-read` for `exec-real-home`: it still starts 1.0.0-format wrappers (`$HOME`), and with 1.0.1's wrapper its `paths` read of `~/.local/share/orca-slicer` alone would suffice.

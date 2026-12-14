@@ -1,8 +1,8 @@
 {
-  "description": "app-manager (B6): the sidebar page with core CSP; the tools listed; app_targets from the store; app_status runs real read-only probes through exec.any (sh -c 'command -v git' / 'git --version') in the sandbox in the smoke folder, audited as allowed; the page's targets / apps routes (user-authority) probe every catalog app; the dependency refresh reads the package database (dpkg-query, apt-cache) through the /var/lib path grants; the key picker (ssh-keys) lists the fixture's vault key; a remote target on the fixture sshd (127.0.0.1) answers app_status over ssh_exec with the vault key (ssh, ssh-keys); the install picker (models) offers mock models; a hand-added app's research session on mock:mcp (sessions-write: create_session + dispatch_capture), polled through the event tail (sessions-read). Core refuses a local program while the caller's folder is / and the plugin answers with what to do (refusal audited). Then the operator narrows SSH to another host: the remote probe is DENIED; then drops exec.any: the local probe is DENIED; both denials audited.",
+  "description": "app-manager (B6, narrowed in B8): the sidebar page with core CSP; the tools listed; app_targets from the store; app_status runs real read-only probes through exec.any (sh -c 'command -v git' / 'git --version') in the sandbox in the smoke folder, audited as allowed; B8: with exec-real-home + paths (no exec-home-read) and the fixture's scratch HOME, the catalog's OrcaSlicer probe reads ~/.local/bin and ~/.local/share/orca-slicer, while a hand-added app's probe sees HOME = the scratch home, can read the granted prefix and is DENIED ~/.ssh, ~/.aws, ~/.config/gh, a file at the home's top level and a listing of the home; the page's targets / apps routes (user-authority) probe every catalog app; the dependency refresh reads the package database (dpkg-query, apt-cache) through the /var/lib path grants; the key picker (ssh-keys) lists the fixture's vault key; a remote target on the fixture sshd (127.0.0.1) answers app_status over ssh_exec with the vault key (ssh, ssh-keys); the install picker (models) offers mock models; a hand-added app's research session on mock:mcp (sessions-write: create_session + dispatch_capture), polled through the event tail (sessions-read). Core refuses a local program while the caller's folder is / and the plugin answers with what to do (refusal audited). Then the operator narrows SSH to another host: the remote probe is DENIED; then drops exec.any: the local probe is DENIED; both denials audited.",
   "component": "peck-plugins/app-manager/dist/app-manager.wasm",
   "plugin": "app-manager",
-  "fixture": "scripts/plugin-smoke/fixtures/sshd.mjs",
+  "fixture": "scripts/plugin-smoke/fixtures/app-manager.mjs",
   "steps": [
     {
       "name": "page with core CSP (http.request.before)",
@@ -59,8 +59,45 @@
           "$contains": {
             "outcome": "allowed",
             "capability": { "$regex": "exec" },
-            "detail": { "$regex": "command -v git" }
+            "detail": { "$regex": "program 'sh'" }
           }
+        }
+      }
+    },
+    {
+      "name": "B8: the catalog's OrcaSlicer probe reads the granted ~/.local/bin and ~/.local/share/orca-slicer of the real (fixture) HOME",
+      "mcp": {
+        "tool": "app_status",
+        "arguments": { "app": "orca-slicer", "target": "local" }
+      },
+      "expect": {
+        "json": {
+          "installed": true,
+          "version": "2.3.1-smoke",
+          "probe_error": { "$exists": false }
+        }
+      }
+    },
+    {
+      "name": "B8 setup: hand-add the fixture's home probe",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/app-manager/apps-custom",
+        "body": { "name": "Home Probe", "binary": "homeprobe" }
+      },
+      "expect": { "status": 200, "body": { "app": { "binary": "homeprobe" } } },
+      "save": { "PROBE": "body.app.id" }
+    },
+    {
+      "name": "B8 must be DENIED: a probe has HOME = the real (fixture) home and reads the granted prefix, but ~/.ssh, ~/.aws, ~/.config/gh, ~/notes.txt and the home listing are DENIED",
+      "mcp": {
+        "tool": "app_status",
+        "arguments": { "app": "${PROBE}", "target": "local" }
+      },
+      "expect": {
+        "json": {
+          "installed": true,
+          "version": "homeprobe home=${AM_HOME} granted=2.3.1-smoke ssh=DENIED aws=DENIED gh=DENIED notes=DENIED listing=DENIED"
         }
       }
     },
@@ -304,7 +341,7 @@
             "capabilities": [
               "store",
               "exec.any",
-              "exec-home-read",
+              "exec-real-home",
               "paths",
               "ssh",
               "ssh-keys",
@@ -314,6 +351,14 @@
               "user-authority"
             ],
             "paths": [
+              { "prefix": "~/.local/bin", "mode": "read" },
+              { "prefix": "~/.local/lib", "mode": "read" },
+              { "prefix": "~/.local/share/claude", "mode": "read" },
+              { "prefix": "~/.local/share/cursor-agent", "mode": "read" },
+              { "prefix": "~/.local/share/orca-slicer", "mode": "read" },
+              { "prefix": "~/.local/share/flatpak", "mode": "read" },
+              { "prefix": "~/.nvm", "mode": "read" },
+              { "prefix": "~/.npm-global", "mode": "read" },
               { "prefix": "/var/lib/dpkg", "mode": "read" },
               { "prefix": "/var/lib/apt", "mode": "read" },
               { "prefix": "/var/cache/apt", "mode": "read" },

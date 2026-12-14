@@ -1,5 +1,5 @@
 {
-  "description": "release-testing (B4): the global page with core CSP; the 25 tools listed; a real git repository (fixture: main + feature branch) registered as a second folder; GET state (store, projects: list_folders, models); GET options runs node (repository walk) and git -C <absolute path> for real in the sandbox (exec, exec-home-read: the page is global, so the repository is not the caller's folder), the git run audited; GET projects (projects: list_projects); POST start on mock:mcp (sessions-orchestrate: create_session + send); the owner's POST message carries mcp blocks, so the plugin-created planner session calls the planner tools (mcp.tool.invoke) and records a route with a failing test and an issue; POST issue-card creates a card (cards); the any-session tools from the OAuth client; the planner's silent turns end, so session.agent.ended (sessions-read) runs the watchdog, which nudges (orchestrate_send inside the hook) and then fails the run; a second run cancelled at once (orchestrate_terminate). Then the operator narrows the grant (drops models, exec program node): the node walk is DENIED (tolerated: git fallback) and the model list is DENIED; both denials audited.",
+  "description": "release-testing (B4, narrowed in B8): the global page with core CSP; the 25 tools listed; a real git repository (fixture: main + feature branch) registered as a second folder; GET state (store, projects: list_folders, models); GET options runs find (repository walk, no node) and git -C <absolute path> for real in the sandbox with cwd = the repository inside the read path ~ (exec, paths; no exec-home-read), both runs audited with their working directory; B8 DENIED: a repository outside the home directory (fixture: system temp dir) is refused as a working directory, audited; GET projects (projects: list_projects); POST start on mock:mcp (sessions-orchestrate: create_session + send); the owner's POST message carries mcp blocks, so the plugin-created planner session calls the planner tools (mcp.tool.invoke) and records a route with a failing test and an issue; POST issue-card creates a card (cards); the any-session tools from the OAuth client; the planner's silent turns end, so session.agent.ended (sessions-read, hooks_only) runs the watchdog, which nudges (orchestrate_send inside the hook) and then fails the run; a second run cancelled at once (orchestrate_terminate). B8 DENIED: a grant naming node is refused (not requested). Then the operator narrows the grant (drops models and the program find, narrows the read path to the fixture directory): the find walk is DENIED (tolerated: git fallback inside the narrowed path) and the model list is DENIED; both denials audited.",
   "component": "peck-plugins/release-testing/dist/release-testing.wasm",
   "plugin": "release-testing",
   "fixture": "scripts/plugin-smoke/fixtures/release-testing-repo.mjs",
@@ -83,7 +83,7 @@
       }
     },
     {
-      "name": "options: node walk + git -C <abs path> in the sandbox (exec, exec-home-read)",
+      "name": "options: find walk + git -C <abs path> in the sandbox, cwd inside the granted read path ~ (exec, paths; no exec-home-read)",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/options?folder_id=${REPO_FOLDER}&ref=feature"
@@ -102,13 +102,58 @@
       }
     },
     {
-      "name": "git run audited as allowed",
+      "name": "git run audited as allowed, with its working directory",
       "audit": {
         "expect": {
           "$contains": {
             "outcome": "allowed",
             "capability": "exec",
-            "detail": { "$regex": "git" }
+            "detail": { "$regex": "program 'git'.*working directory" }
+          }
+        }
+      }
+    },
+    {
+      "name": "find walk audited as allowed (no node)",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "exec",
+            "detail": { "$regex": "program 'find'.*working directory" }
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: a second repository outside the home directory registered as a folder",
+      "http": {
+        "method": "POST",
+        "path": "/api/folders",
+        "body": { "name": "rt-outside", "path": "${OUTSIDE_REPO}" }
+      },
+      "expect": { "status": 201 },
+      "save": { "OUTSIDE_FOLDER": "body.id" }
+    },
+    {
+      "name": "B8 must be DENIED: options for a repository outside the granted read path (cwd refused by core)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/options?folder_id=${OUTSIDE_FOLDER}"
+      },
+      "expect": {
+        "status": 400,
+        "body": { "error": { "$regex": "^denied: .*working directory" } }
+      }
+    },
+    {
+      "name": "the refused working directory is audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "exec",
+            "detail": { "$regex": "working directory" }
           }
         }
       }
@@ -320,7 +365,25 @@
       }
     },
     {
-      "name": "operator drops models and the exec program node",
+      "name": "B8 must be DENIED: node is not runnable (a grant naming it is refused: not requested)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/release-testing/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["store", "exec"],
+            "exec_programs": ["git", "find", "node"]
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": { "error": { "$regex": "program 'node' is not requested" } }
+      }
+    },
+    {
+      "name": "operator drops models and the exec program find, and narrows the read path to the fixture's directory",
       "http": {
         "method": "POST",
         "path": "/api/plugins/release-testing/grants",
@@ -331,13 +394,14 @@
               "store",
               "projects",
               "exec",
-              "exec-home-read",
+              "paths",
               "sessions-orchestrate",
               "sessions-read",
               "cards",
               "user-authority"
             ],
-            "exec_programs": ["git"]
+            "exec_programs": ["git"],
+            "paths": [{ "prefix": "${REPO_TILDE}", "mode": "read" }]
           }
         }
       },
@@ -347,7 +411,7 @@
       }
     },
     {
-      "name": "options still answer: the node walk is DENIED, the git fallback finds the repository",
+      "name": "options still answer inside the narrowed path: the find walk is DENIED, the git fallback finds the repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/options?folder_id=${REPO_FOLDER}"
@@ -358,13 +422,13 @@
       }
     },
     {
-      "name": "node denial audited",
+      "name": "find denial audited",
       "audit": {
         "expect": {
           "$contains": {
             "outcome": "denied",
             "capability": "exec",
-            "detail": { "$regex": "node" }
+            "detail": { "$regex": "find" }
           }
         }
       }
