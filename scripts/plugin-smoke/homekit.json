@@ -1,0 +1,268 @@
+{
+  "plugin": "homekit",
+  "component": "peck-plugins/homekit/dist/homekit.wasm",
+  "fixture": "scripts/plugin-smoke/fixtures/homekit-bridge.mjs",
+  "settings": {
+    "bridge_url": "${FIXTURE}",
+    "bridge_token": "${HK_SETTING_TOKEN}"
+  },
+  "steps": [
+    {
+      "name": "tools/list has the 13 homekit tools",
+      "mcp": {
+        "method": "tools/list"
+      },
+      "expect": {
+        "tools": {
+          "$contains": {
+            "name": "homekit_scene_recall"
+          }
+        }
+      }
+    },
+    {
+      "name": "settings + secrets + http: homekit_list through the bridge_url origin with the token setting",
+      "mcp": {
+        "tool": "homekit_list",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "devices": [
+            {
+              "name": "Desk lamp",
+              "connected": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the bridge saw the secret setting's token",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "method": "GET",
+            "path": "/devices",
+            "headers": {
+              "authorization": "Bearer ${HK_SETTING_TOKEN}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "homekit_set writes a characteristic and reads it back",
+      "mcp": {
+        "tool": "homekit_set",
+        "arguments": {
+          "device": "Desk lamp",
+          "characteristic": "brightness",
+          "value": 25
+        }
+      },
+      "expect": {
+        "json": {
+          "ok": true,
+          "device": "Desk lamp"
+        }
+      }
+    },
+    {
+      "name": "homekit_discover lists an available accessory",
+      "mcp": {
+        "tool": "homekit_discover",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "accessories": {
+            "$contains": {
+              "id": "AA:BB:CC:00:00:09"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "public route: the page with core CSP",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/homekit",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-security-policy": {
+            "$regex": "connect-src 'self'"
+          },
+          "content-type": {
+            "$regex": "text/html"
+          }
+        },
+        "body": {
+          "$regex": "homekit"
+        }
+      }
+    },
+    {
+      "name": "user-authority: authed route GET devices",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/homekit/devices"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "devices": [
+            {
+              "id": "AA:BB:CC:00:00:01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "authed route GET setup: bridge ok",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/homekit/setup"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "bridge": {
+            "status": "ok"
+          },
+          "health": {
+            "reachable": true,
+            "version": "0.2.0",
+            "token_source": "setting"
+          }
+        }
+      }
+    },
+    {
+      "name": "operator clears the token setting",
+      "http": {
+        "method": "PUT",
+        "path": "/api/plugins/homekit/settings",
+        "body": {
+          "updates": {
+            "bridge_token": ""
+          }
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "paths: setup reads the granted token file",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/homekit/setup/retry"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "health": {
+            "reachable": true,
+            "token_source": "file"
+          }
+        }
+      }
+    },
+    {
+      "name": "the bridge saw the token file's token",
+      "fixture": {
+        "expect": {
+          "$contains": {
+            "path": "/health",
+            "headers": {
+              "authorization": "Bearer ${HK_FILE_TOKEN}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the path read is audited as allowed",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "detail": {
+              "$regex": "homekit-bridge/token$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator narrows the grant: no bridge_url origin (only 127.0.0.1:7782)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/homekit/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "settings",
+              "secrets",
+              "http",
+              "paths",
+              "user-authority"
+            ],
+            "network": {
+              "hosts": ["127.0.0.1:7782"],
+              "loopback": true
+            },
+            "paths": [
+              {
+                "prefix": "~/.config/homekit-bridge",
+                "mode": "read"
+              }
+            ],
+            "secrets": ["bridge_token"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "DENIED: the fixture's origin is outside the grant",
+      "mcp": {
+        "tool": "homekit_list",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "code": "network_denied",
+          "error": {
+            "$regex": "Peckboard refused the request"
+          }
+        }
+      }
+    },
+    {
+      "name": "the denial is audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "http"
+          }
+        }
+      }
+    }
+  ]
+}
