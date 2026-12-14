@@ -1992,3 +1992,13 @@ No server build, no e2e run (the map change is data; the specs themselves are un
 ### Disk
 
 No server build. `target-plugins` 9.2G; `.scratch/a12a` 19M (scripts and logs; the HEAD export is there); `df -h /`: 47 GB free.
+
+## Coordinator Note: No Test Runs in Cards (2026-12-14, Owner Decision, Overrides Every Card's Pass Section)
+
+The owner decided: cards stop running tests. All testing happens once, in card C1b, after every other card is done.
+
+- A card (and its reviewer) writes the code AND the regression tests, then proves only that things compile: `cargo check --tests` on the crates it touched (server crate under `flock /tmp/peckboard-verify.lock` with `CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0`), `npx tsc -b` and eslint for web files, `bash -n` / `node --check` for scripts. Formatters still run.
+- Do NOT run `cargo test`, e2e specs, plugin smokes, release builds, `scripts/verify.sh`, or "does the test fail without the fix" experiments. A run already in flight may finish; start no new one.
+- Commit with `git commit --no-verify -- <paths>` (the hook runs the server unit suite). Still commit only code that compiles.
+- In the handoff, list every test you added or changed (file and test name) under a heading "Tests for C1b", plus anything you expect might fail. C1b runs them and fixes what fails.
+- Do not create new cards. A problem you find that is out of scope goes in your handoff under "For C1b".
