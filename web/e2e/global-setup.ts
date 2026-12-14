@@ -1,20 +1,21 @@
+import { STAGED_COMPONENTS, componentMissing } from './plugin-components'
+
 /**
  * Global setup for Playwright e2e tests.
  *
- * Runs against the already-booted webServer: approves the staged wasm
- * plugins and completes the first-run wizard. The frontend + release
+ * Runs against the already-booted webServer: grants the staged plugin
+ * components and completes the first-run wizard. The frontend + release
  * binary are built earlier, at config-eval time in playwright.config.ts.
  */
 export default async function globalSetup() {
-  // NOTE: the staged wasm copies live in playwright.config.ts, not here —
-  // Playwright launches the webServer BEFORE globalSetup, so any copy made
-  // here lands after the server's plugin load_all and is never loaded.
+  // NOTE: the staged components are copied in playwright.config.ts, not
+  // here — Playwright launches the webServer BEFORE globalSetup, so any copy
+  // made here lands after the server's plugin load_all and is never loaded.
   // Config evaluation is the only pre-boot hook.
   //
   // The flip side: the server is already up NOW, so grant the copied
-  // plugins immediately. Left pending, the consent dialog overlays every
-  // page and times out unrelated UI tests. (A file built for the old
-  // runtime is moved aside as `legacy` at boot and never prompts.)
+  // components immediately. Left pending, the consent dialog overlays every
+  // page and times out unrelated UI tests.
   const port = process.env.PECKBOARD_E2E_PORT ?? '4444'
   const baseURL = `http://127.0.0.1:${port}`
 
@@ -45,22 +46,27 @@ export default async function globalSetup() {
 
   const token = await tokenFor()
   if (token) {
-    for (const plugin of [
-      'chicken-coop',
-      'app-manager',
-      'project-planner',
-      'pr-review',
-      'session-control',
-      'ui-gauge',
-      'ssh-fleet',
-    ]) {
-      await fetch(`${baseURL}/api/plugins/${plugin}/grants`, {
+    for (const plugin of STAGED_COMPONENTS) {
+      const missing = componentMissing(plugin)
+      if (missing) {
+        console.log(`[e2e] Not staged: ${missing}`)
+        continue
+      }
+      // No `grant` = everything the manifest requests; a spec that needs a
+      // narrower grant posts its own.
+      const res = await fetch(`${baseURL}/api/plugins/${plugin}/grants`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ decision: 'grant' }),
       })
+      // A component left pending puts its consent dialog over every page.
+      if (!res.ok) {
+        throw new Error(
+          `[e2e] Granting the staged component ${plugin} failed: ${res.status} ${await res.text()}`,
+        )
+      }
+      console.log(`[e2e] Granted component ${plugin}`)
     }
-    console.log('[e2e] Approved staged wasm plugins (if present)')
 
     // The fresh data dir is a "fresh install", so the server seeds the
     // first-run setup wizard as incomplete — which would overlay every

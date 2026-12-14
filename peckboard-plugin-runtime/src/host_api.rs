@@ -94,6 +94,18 @@ macro_rules! define_host_api {
             ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
                 Box::pin(async { Vec::new() })
             }
+
+            /// The directory of a Peckboard folder, by id, for an exec
+            /// request's `folder_id` (capability `exec-folders`): `None` when
+            /// the host knows no such folder. The guard checks the id and
+            /// names the folder in the audit line; the host resolves it
+            /// again when it runs the program. Not an import.
+            fn folder_path<'a>(
+                &'a self,
+                _folder_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+                Box::pin(async { None })
+            }
         }
 
         pub(crate) fn dispatch<'a>(api: &'a dyn HostApi, cx: &'a HostCx, input: String) -> HostFuture<'a> {

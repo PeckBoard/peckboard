@@ -1,11 +1,12 @@
 import { test, expect, type APIRequestContext, type Page } from '../harness'
+import { requireComponent } from './plugin-component-guard'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 /**
- * pr-review plugin (staged + approved by the e2e harness):
+ * pr-review plugin (component staged + granted by the e2e harness):
  *
  *  - The "PR Reviews" sidebar page starts reviews from a branch + target
  *    folder + model; each review is its own session, so two reviews run
@@ -33,12 +34,7 @@ async function authenticate(request: APIRequestContext) {
 }
 
 async function skipUnlessStaged(request: APIRequestContext, auth: Record<string, string>) {
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  test.skip(
-    !JSON.stringify(catalog).includes('pr-review'),
-    'pr-review wasm not built/staged — run peck-plugins/pr-review/build.sh',
-  )
+  await requireComponent(request, auth, 'pr-review')
 }
 
 /** A folder whose root is a git repo with a `feature/ABC-1-login` branch. */

@@ -43,6 +43,7 @@
     },
     {
       "name": "setup: import the fixture's client key into core's vault",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "POST",
         "path": "/api/ssh-keys",
@@ -60,6 +61,7 @@
     },
     {
       "name": "ssh_host_add with an inline key (store)",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_host_add",
         "arguments": {
@@ -83,6 +85,7 @@
     },
     {
       "name": "ssh_host_add with a vault key id",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_host_add",
         "arguments": {
@@ -106,6 +109,7 @@
     },
     {
       "name": "ssh_host_list never returns key material (ssh-keys: key names)",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_host_list",
         "arguments": {
@@ -133,6 +137,7 @@
     },
     {
       "name": "ssh_probe over the vault key (ssh, ssh-keys)",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_probe",
         "arguments": {
@@ -151,6 +156,7 @@
     },
     {
       "name": "ssh_run runs a real command on the loopback sshd (ssh, settings)",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_run",
         "arguments": {
@@ -170,6 +176,7 @@
     },
     {
       "name": "ssh_write_file over SFTP",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_write_file",
         "arguments": {
@@ -188,6 +195,7 @@
     },
     {
       "name": "ssh_edit_file reads, replaces, writes back",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_edit_file",
         "arguments": {
@@ -207,6 +215,7 @@
     },
     {
       "name": "ssh_read_file sees the edit",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_read_file",
         "arguments": {
@@ -223,6 +232,7 @@
     },
     {
       "name": "ssh_run_many over the tag",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_run_many",
         "arguments": {
@@ -240,6 +250,7 @@
     },
     {
       "name": "a slow SSH call does not freeze the plugin: two calls that wait for each other both finish (concurrency)",
+      "local-only": "needs the fixture sshd",
       "parallel": {
         "calls": [
           {
@@ -275,6 +286,7 @@
     },
     {
       "name": "dashboard activity shows both, with session and reason (user-authority)",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/ssh-fleet/activity?host=all&since=0"
@@ -300,6 +312,7 @@
     },
     {
       "name": "dashboard key picker (ssh-keys)",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/ssh-fleet/ssh-keys"
@@ -318,6 +331,7 @@
     },
     {
       "name": "dashboard connectivity test",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/ssh-fleet/probe",
@@ -335,6 +349,7 @@
     },
     {
       "name": "terminal picker lists the hosts (terminal.hosts.list)",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "GET",
         "path": "/api/terminals/hosts"
@@ -351,6 +366,7 @@
     },
     {
       "name": "a core terminal on h1 accepts the host the plugin lists (the connection is resolved at attach: browser check)",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "POST",
         "path": "/api/terminals",
@@ -373,6 +389,7 @@
     },
     {
       "name": "close the terminal",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "DELETE",
         "path": "/api/terminals/${TERMINAL}"
@@ -385,6 +402,7 @@
     },
     {
       "name": "allowed SSH calls audited",
+      "local-only": "needs the fixture sshd",
       "audit": {
         "expect": {
           "$contains": {
@@ -421,6 +439,7 @@
     },
     {
       "name": "ssh_run over the vault key is DENIED and recorded against the host",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_run",
         "arguments": {
@@ -439,6 +458,7 @@
     },
     {
       "name": "inline-key host still works without ssh-keys",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_run",
         "arguments": {
@@ -484,6 +504,7 @@
     },
     {
       "name": "ssh_probe of the loopback host is DENIED (outside the granted host patterns)",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_probe",
         "arguments": {
@@ -500,6 +521,7 @@
     },
     {
       "name": "host status shows the refusal",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "ssh_host_list",
         "arguments": {}
@@ -520,6 +542,7 @@
     },
     {
       "name": "vault-key denial audited",
+      "local-only": "needs the fixture sshd",
       "audit": {
         "expect": {
           "$contains": {
@@ -533,6 +556,7 @@
     },
     {
       "name": "host-pattern denial audited",
+      "local-only": "needs the fixture sshd",
       "audit": {
         "expect": {
           "$contains": {

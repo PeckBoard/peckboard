@@ -37,6 +37,7 @@
     },
     {
       "name": "kaiad_status talks to a stateless server (settings + secrets + http)",
+      "local-only": "needs the fixture Kaiad MCP server",
       "mcp": {
         "tool": "kaiad_status",
         "arguments": {}
@@ -54,6 +55,7 @@
     },
     {
       "name": "kaiad_list_tools full schema by name",
+      "local-only": "needs the fixture Kaiad MCP server",
       "mcp": {
         "tool": "kaiad_list_tools",
         "arguments": {
@@ -75,6 +77,7 @@
     },
     {
       "name": "kaiad_call proxies tools/call",
+      "local-only": "needs the fixture Kaiad MCP server",
       "mcp": {
         "tool": "kaiad_call",
         "arguments": {
@@ -92,6 +95,7 @@
     },
     {
       "name": "fixture saw the Bearer credential and no session id",
+      "local-only": "needs the fixture Kaiad MCP server",
       "fixture": {
         "expect": {
           "$contains": {
@@ -153,6 +157,7 @@
     },
     {
       "name": "request to the loopback origin DENIED",
+      "local-only": "needs the fixture Kaiad MCP server",
       "mcp": {
         "tool": "kaiad_call",
         "arguments": {
@@ -168,6 +173,7 @@
     },
     {
       "name": "network denial audited",
+      "local-only": "needs the fixture Kaiad MCP server",
       "audit": {
         "expect": {
           "$contains": {

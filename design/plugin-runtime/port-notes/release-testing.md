@@ -111,3 +111,7 @@ Commit `7f29668` on `component-port`. Manifest-review findings 5 and 6 and the d
 - **Read path `~` (core gap 1 still open).** The page has no folder scope, so the plugin cannot name the chosen Peckboard folder as its program's read root; `~` is the narrowest fixed prefix covering folders under the home directory. Needed from core (C1): exec in a named Peckboard folder (`folder_id`) for a plugin granted `projects`, then the plugin drops `paths`. Repositories outside the home directory stay unsupported from the page (refused with a reason now).
 - Consent (A10) does not treat a `~` path prefix as broad: it is ticked by default with no warning, unlike `exec-home-read`. Core / consent follow-up: flag a path prefix equal to the home directory like `exec-home-read`.
 - The 4,000-directory walk cap is not reproduced (see above).
+
+## C1: Programs in the Picked Folder (Version 1.0.2)
+
+Commit `67828c8` on `component-port` (`HUSKY=0`), built against the local SDK override (contract change, new SDK tag needed). New capability `exec-folders`: the plugin passes the New Run folder as `folder_id`, core makes that Peckboard folder the program's working directory and adds it to the read set (not writable). The `paths` read grant of `~` and the `paths` capability are gone, so core gap 1 is closed and repositories outside the home directory work from the global page. Without `exec-folders` the call is denied and audited. Component 2,780,543 B; 175 tests; smoke against the C1 binary 42 steps, including the outside-home repository and the DENIED step.

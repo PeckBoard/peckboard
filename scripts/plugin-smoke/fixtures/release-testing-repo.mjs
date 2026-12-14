@@ -9,14 +9,13 @@
 //   main:    A "base: add refund" -> B "main: tidy"
 //   feature: B -> C "feature: refund twice is refused"
 //
-// The directory lives under `.scratch/plugin-smoke/` (git-ignored, inside the
-// home directory, which the plugin reads through its `paths` read grant `~`)
-// and is removed by close().
+// The directory lives under `.scratch/plugin-smoke/` (git-ignored) and is
+// removed by close(). The plugin's programs read it through `folder_id`
+// (capability `exec-folders`): the scenario registers it as a folder.
 //
-// Vars (B8): REPO_TILDE, the fixture's directory written as `~/…` (an
-// operator's narrower path grant); OUTSIDE_REPO, a second repository in the
-// system temp directory, outside the home directory and so outside the
-// grant (the plugin's `cwd` there is refused).
+// Vars: OUTSIDE_REPO, a second repository in the system temp directory,
+// outside the home directory (C1: readable through `folder_id` too; before
+// C1 the plugin's `cwd` there was refused).
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -87,12 +86,6 @@ export async function start() {
   git("checkout", "-q", "main");
 
   const home = os.homedir();
-  const rel = path.relative(home, dir);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(
-      `fixture dir ${dir} is not under the home directory ${home}`,
-    );
-  }
   const tmpBase = os.tmpdir().startsWith(home + path.sep)
     ? "/tmp"
     : os.tmpdir();
@@ -104,7 +97,7 @@ export async function start() {
   return {
     url: repo,
     requests: [],
-    vars: { REPO_TILDE: `~/${rel}`, OUTSIDE_REPO: outside },
+    vars: { OUTSIDE_REPO: outside },
     close: async () => {
       fs.rmSync(dir, { recursive: true, force: true });
       fs.rmSync(outsideDir, { recursive: true, force: true });

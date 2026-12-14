@@ -115,6 +115,10 @@ pub enum FieldKind {
     StringList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_placeholder: Option<String>,
+        /// When set, every entry is validated as an http(s) URL at save
+        /// time (a plugin's network origin list setting).
+        #[serde(default, skip_serializing_if = "is_false")]
+        url_items: bool,
     },
     /// A model id (`provider:model[@account]`), picked in the UI from the
     /// live `/api/models` catalog with free-text fallback. Stored as a plain
@@ -291,7 +295,7 @@ pub fn validate_value(
                 .collect();
             Ok(serde_json::Value::Array(array))
         }
-        FieldKind::StringList { .. } => {
+        FieldKind::StringList { url_items, .. } => {
             let arr = value
                 .as_array()
                 .ok_or_else(|| ValidationError::wrong_type(&field.key, "array of strings"))?;
@@ -317,6 +321,9 @@ pub fn validate_value(
                         &field.key,
                         "entries must not contain control characters".into(),
                     ));
+                }
+                if *url_items {
+                    validate_http_url(&field.key, s)?;
                 }
                 out.push(serde_json::Value::String(s.to_string()));
             }
@@ -750,6 +757,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn string_list_url_items_rejects_non_http_entries() {
+        let field = SettingField {
+            key: "printer_addresses".into(),
+            title: "Printer addresses".into(),
+            description: None,
+            required: false,
+            kind: FieldKind::StringList {
+                item_placeholder: None,
+                url_items: true,
+            },
+        };
+        validate_value(
+            &field,
+            &serde_json::json!(["http://192.168.1.50:7125", "  ", "https://p.lan"]),
+        )
+        .unwrap();
+        for bad in ["file:///etc/passwd", "192.168.1.50", "javascript:alert(1)"] {
+            assert!(
+                validate_value(&field, &serde_json::json!(["http://ok.lan", bad])).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        // Without the flag any string is an entry (model ids).
+        let plain = SettingField {
+            kind: FieldKind::StringList {
+                item_placeholder: None,
+                url_items: false,
+            },
+            ..field
+        };
+        validate_value(&plain, &serde_json::json!(["llama3.1:8b"])).unwrap();
     }
 
     #[test]

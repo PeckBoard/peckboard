@@ -25,7 +25,12 @@
 //!   also keeps it from leaving the group: `setsid` / `setpgid` fail); the
 //!   cwd is the request's `cwd` (inside a granted path, checked by the guard
 //!   and again here; `/`, the home directory and its ancestors refused),
+//!   else the Peckboard folder named by `folder_id` (capability
+//!   `exec-folders`; added to the read set, not writable; same refusals),
 //!   else the caller's folder, else the temp directory;
+//! - the network is open only with `exec-network` and, when the manifest
+//!   lists `exec.network_programs`, only for the listed programs the grant
+//!   keeps; every other program gets the network-denying profile;
 //! - the request's in-memory `files` (name → text or `{"base64"}`, at most
 //!   16 of 64 KiB) are written to `<temp>/files/<name>` (0600) and every
 //!   `{{file:NAME}}` in `args` becomes that path, so a secret never sits in
@@ -73,6 +78,10 @@ pub(crate) struct ExecCall {
     pub grant: Arc<Grant>,
     /// The manifest's `exec.env` names.
     pub declared_env: Arc<Vec<String>>,
+    /// The manifest's `exec.network_programs`: with `exec-network`, only
+    /// these programs (as far as the grant keeps them) may connect; empty:
+    /// every program.
+    pub network_programs: Arc<Vec<String>>,
     /// The capabilities the manifest requests (the reply names refinements
     /// the operator left out of the grant).
     pub requested: Arc<BTreeSet<Capability>>,
@@ -118,6 +127,10 @@ struct ExecRequest {
     /// checked it); default the caller's folder.
     #[serde(default)]
     cwd: Option<String>,
+    /// A Peckboard folder id (capability `exec-folders`; not with `cwd`):
+    /// the folder is the working directory and readable, not writable.
+    #[serde(default)]
+    folder_id: Option<String>,
     /// Small in-memory files, by name, written into the call's temp
     /// directory (mode 0600) and referenced from `args` as `{{file:NAME}}`;
     /// keeps secrets out of argv and the environment.
@@ -256,6 +269,10 @@ fn not_granted(requested: &BTreeSet<Capability>, grant: &Grant) -> Vec<String> {
         (
             Capability::ExecUserEnv,
             "programs do not get your custom environment variables",
+        ),
+        (
+            Capability::ExecFolders,
+            "programs cannot run in a Peckboard folder named by the call",
         ),
     ]
     .into_iter()
@@ -405,6 +422,23 @@ struct Prepared {
     locked: Vec<String>,
 }
 
+/// The directory of the Peckboard folder `id` (an exec request's
+/// `folder_id`), canonical; an error for an unknown id or a folder whose
+/// directory is missing.
+fn named_folder_blocking(db: &Db, id: &str) -> Result<PathBuf, String> {
+    let folder = match db.get_folder_blocking(id) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Err(format!("unknown folder id '{id}'")),
+        Err(e) => return Err(e.to_string()),
+    };
+    let dir = std::fs::canonicalize(&folder.path)
+        .map_err(|e| format!("folder '{}' is unavailable: {e}", folder.path))?;
+    if !dir.is_dir() {
+        return Err(format!("folder '{}' is not a directory", dir.display()));
+    }
+    Ok(dir)
+}
+
 fn prepare_blocking(
     db: &Db,
     caller: Option<&InvocationContext>,
@@ -484,6 +518,28 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             Err(e) => return call.refuse(format!("working directory: {e}")),
         },
     };
+    // A Peckboard folder the call names (`exec-folders`): the working
+    // directory, readable but not writable. The guard checked the
+    // capability and the id; check both again here.
+    let named_folder = match req.folder_id.as_deref() {
+        None => None,
+        Some(id) => {
+            if !call.grant.has(Capability::ExecFolders) {
+                return call.refuse(format!(
+                    "folder_id '{id}' needs capability 'exec-folders', which is not granted"
+                ));
+            }
+            if work_dir.is_some() {
+                return call.refuse("pass either cwd or folder_id, not both".into());
+            }
+            let (db, id) = (call.db.clone(), id.to_string());
+            match tokio::task::spawn_blocking(move || named_folder_blocking(&db, &id)).await {
+                Ok(Ok(dir)) => Some(dir),
+                Ok(Err(e)) => return error_json(e),
+                Err(e) => return error_json(format!("resolving the folder failed: {e}")),
+            }
+        }
+    };
     let timeout = Duration::from_secs(
         req.timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -526,15 +582,24 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             return error_json(e);
         }
     };
+    let mut read_paths: Vec<PathBuf> = granted
+        .iter()
+        .filter(|g| g.mode.can_read() && !g.mode.can_write())
+        .map(|g| g.prefix.clone())
+        .collect();
+    // The named folder is read-only, unless it is the caller's own folder
+    // (which keeps its read-write rule).
+    if let Some(dir) = &named_folder
+        && prepared.folder.as_ref() != Some(dir)
+    {
+        read_paths.push(dir.clone());
+    }
+    let network = grant.program_network(&call.network_programs, &command);
     let exec_profile = ExecProfile {
         data_dir: call.data_dir.clone(),
         tmp_dir: tmp.path().to_path_buf(),
         folder: prepared.folder.clone(),
-        read_paths: granted
-            .iter()
-            .filter(|g| g.mode.can_read() && !g.mode.can_write())
-            .map(|g| g.prefix.clone())
-            .collect(),
+        read_paths,
         write_paths: granted
             .iter()
             .filter(|g| g.mode.can_write())
@@ -542,8 +607,10 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             .collect(),
         home_read: grant.has(Capability::ExecHomeRead),
         real_home: grant.has(Capability::ExecRealHome),
-        network: grant.has(Capability::ExecNetwork),
-        cwd: work_dir.clone(),
+        // `exec-network`, and the manifest's `exec.network_programs` empty
+        // or (as granted) naming this program.
+        network,
+        cwd: work_dir.clone().or_else(|| named_folder.clone()),
     };
     if let Err(e) = profile::check_writable_roots(&exec_profile, grant.allow_unsandboxed) {
         tmp.remove().await;
@@ -558,6 +625,7 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             }
         };
     let cwd = work_dir
+        .or(named_folder)
         .or_else(|| prepared.folder.clone())
         .unwrap_or_else(|| tmp.path().to_path_buf());
     cmd.args(&args)

@@ -12,7 +12,7 @@
 //! impl Plugin for Notes {
 //!     fn handle(hook: String, payload: String) -> Result<String, String> {
 //!         let input: serde_json::Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-//!         host::store_put(&serde_json::json!({"collection": "notes", "key": "last", "value": input}))?;
+//!         host::store_put(&serde_json::json!({"collection": "notes", "key": "last", "data": input}))?;
 //!         Ok(Verdict::skip().to_json())
 //!     }
 //! }

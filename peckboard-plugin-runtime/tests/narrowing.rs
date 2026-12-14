@@ -262,10 +262,139 @@ async fn the_exec_audit_detail_names_the_program_and_files_but_no_values() {
     assert_eq!(allowed.len(), 1);
     let detail = &allowed[0].detail;
     assert_eq!(
-        detail, "program 'git', 3 arguments, files: config, cred",
+        detail, "program 'git', 3 arguments, network allowed, files: config, cred",
         "{detail}"
     );
     assert!(!detail.contains(secret));
+}
+
+fn allowed_exec_details(l: &Loaded) -> Vec<String> {
+    l.audit
+        .events()
+        .into_iter()
+        .filter(|e| e.outcome == Outcome::Allowed && e.import.starts_with("exec#"))
+        .map(|e| e.detail)
+        .collect()
+}
+
+/// C1: `exec.network_programs` names the programs that keep the network;
+/// the audit line says which way each run went.
+#[tokio::test]
+async fn the_exec_audit_detail_says_whether_the_program_may_connect() {
+    let edit = |m: &mut peckboard_plugin_runtime::manifest::Manifest| {
+        m.exec.programs = vec!["git".into(), "curl".into()];
+        m.exec.network_programs = vec!["curl".into()];
+    };
+    let l = load_fixture(edit).await;
+    for p in ["curl", "git"] {
+        call_import(&l.plugin, "exec", "exec", json!({ "command": p }))
+            .await
+            .unwrap();
+    }
+    let d = allowed_exec_details(&l);
+    assert_eq!(d[0], "program 'curl', 0 arguments, network allowed");
+    assert_eq!(d[1], "program 'git', 0 arguments, network closed");
+
+    // The operator narrowed the list away: curl is closed too.
+    let l = load_fixture_granted(edit, |g| g.exec_network_programs.clear()).await;
+    call_import(&l.plugin, "exec", "exec", json!({ "command": "curl" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed_exec_details(&l)[0],
+        "program 'curl', 0 arguments, network closed"
+    );
+}
+
+/// C1: `folder_id` runs a program in a named Peckboard folder, only with
+/// `exec-folders`; the folder is named in the audit line.
+#[tokio::test]
+async fn a_folder_id_needs_exec_folders_and_a_known_folder() {
+    let with_folders = |m: &mut peckboard_plugin_runtime::manifest::Manifest| {
+        m.capabilities.insert(Capability::ExecFolders);
+    };
+    let l = load_fixture(with_folders).await;
+    l.host
+        .folders
+        .lock()
+        .unwrap()
+        .insert("f-1".into(), "/srv/repos/app".into());
+    call_import(
+        &l.plugin,
+        "exec",
+        "exec",
+        json!({ "command": "git", "args": ["status"], "folder_id": "f-1" }),
+    )
+    .await
+    .unwrap();
+    // The host gets the id unchanged; it resolves the folder itself.
+    let v: serde_json::Value =
+        serde_json::from_str(&l.host.last_input(Import::Exec).unwrap()).unwrap();
+    assert_eq!(v["folder_id"], "f-1");
+    assert_eq!(
+        allowed_exec_details(&l)[0],
+        "program 'git', 1 argument, network allowed, in folder /srv/repos/app (id f-1)"
+    );
+
+    // Unknown id: an error, the program is not run.
+    let r = call_import(
+        &l.plugin,
+        "exec",
+        "exec",
+        json!({ "command": "git", "folder_id": "nope" }),
+    )
+    .await;
+    match &r {
+        Err(CallError::Guest(e)) => assert!(e.contains("unknown folder id 'nope'"), "{e}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    // Not a string, or together with `cwd`: refused.
+    let r = call_import(
+        &l.plugin,
+        "exec",
+        "exec",
+        json!({ "command": "git", "folder_id": 3 }),
+    )
+    .await;
+    assert!(denied(&r).contains("folder_id must be a string"), "{r:?}");
+    let r = call_import(
+        &l.plugin,
+        "exec",
+        "exec",
+        json!({ "command": "git", "folder_id": "f-1", "cwd": "/srv" }),
+    )
+    .await;
+    assert!(denied(&r).contains("either cwd or folder_id"), "{r:?}");
+    assert_eq!(l.host.calls_to(Import::Exec), 1);
+
+    // Without the capability: denied and audited.
+    let l = load_fixture_granted(with_folders, |g| {
+        g.capabilities.remove(&Capability::ExecFolders);
+    })
+    .await;
+    l.host
+        .folders
+        .lock()
+        .unwrap()
+        .insert("f-1".into(), "/srv/repos/app".into());
+    let r = call_import(
+        &l.plugin,
+        "exec",
+        "exec-any",
+        json!({ "command": "sh", "folder_id": "f-1" }),
+    )
+    .await;
+    assert!(
+        denied(&r).contains("needs capability 'exec-folders'"),
+        "{r:?}"
+    );
+    assert_eq!(l.host.calls_to(Import::ExecAny), 0);
+    assert!(
+        l.audit
+            .denials()
+            .iter()
+            .any(|d| d.detail.contains("exec-folders") && d.import == "exec#exec-any")
+    );
 }
 
 #[tokio::test]

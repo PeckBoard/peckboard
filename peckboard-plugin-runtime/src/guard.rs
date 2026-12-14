@@ -87,18 +87,28 @@ fn exec_file_names(v: &Value) -> Vec<String> {
     names
 }
 
-/// The audit detail of an allowed exec: program name, argument count, the
-/// working directory and the names of in-memory files. Argument values and
-/// file contents are never recorded (they may hold secrets).
-fn exec_detail(v: &Value) -> String {
+/// The audit detail of an allowed exec: program name, argument count, for a
+/// plugin granted `exec-network` whether this program may connect,
+/// the working directory or Peckboard folder and the names of in-memory
+/// files. Argument values and file contents are never recorded (they may
+/// hold secrets).
+fn exec_detail(v: &Value, folder: Option<&str>, network: Option<bool>) -> String {
     let command = str_field(v, "command").unwrap_or("");
     let argc = v.get("args").and_then(Value::as_array).map_or(0, Vec::len);
     let mut out = format!(
         "program '{command}', {argc} argument{}",
         if argc == 1 { "" } else { "s" }
     );
+    match network {
+        Some(true) => out.push_str(", network allowed"),
+        Some(false) => out.push_str(", network closed"),
+        None => {}
+    }
     if let Some(cwd) = str_field(v, "cwd") {
         out.push_str(&format!(", working directory {cwd}"));
+    }
+    if let Some(folder) = folder {
+        out.push_str(&format!(", in folder {folder}"));
     }
     let files = exec_file_names(v);
     if !files.is_empty() {
@@ -287,6 +297,39 @@ impl Guard {
                 if import == Import::Exec && !self.grant.exec_programs.contains(&command) {
                     return self.deny(call, import, format!("program '{command}' is not granted"));
                 }
+                let has_cwd = !matches!(v.get("cwd"), None | Some(Value::Null));
+                // A Peckboard folder the call names: its directory becomes
+                // the working directory and is readable (capability
+                // `exec-folders`). The host resolves the id again.
+                let mut folder = None;
+                match v.get("folder_id") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(id)) => {
+                        if !self.grant.has(Capability::ExecFolders) {
+                            return self.deny(
+                                call,
+                                import,
+                                format!(
+                                    "folder_id '{id}' needs capability 'exec-folders', which is not granted"
+                                ),
+                            );
+                        }
+                        if has_cwd {
+                            return self.deny(
+                                call,
+                                import,
+                                "pass either cwd or folder_id, not both".into(),
+                            );
+                        }
+                        match self.api.folder_path(id).await {
+                            Some(dir) => folder = Some(format!("{dir} (id {id})")),
+                            None => return Err(format!("unknown folder id '{id}'")),
+                        }
+                    }
+                    Some(_) => {
+                        return self.deny(call, import, "folder_id must be a string".into());
+                    }
+                }
                 // A working directory other than the caller's folder must lie
                 // inside a granted path (read or read-write); the host gets
                 // the resolved path.
@@ -315,7 +358,13 @@ impl Guard {
                         return self.deny(call, import, "cwd must be a string".into());
                     }
                 }
-                allowed_detail = Some(exec_detail(&v));
+                // With `exec-network` granted, say whether this program
+                // gets it (`exec.network_programs`); without, none does.
+                let network = self.grant.has(Capability::ExecNetwork).then(|| {
+                    self.grant
+                        .program_network(&self.manifest.exec.network_programs, &command)
+                });
+                allowed_detail = Some(exec_detail(&v, folder.as_deref(), network));
             }
             Import::SshProbe | Import::SshExec | Import::SshReadFile | Import::SshWriteFile => {
                 let v = parse(&input);

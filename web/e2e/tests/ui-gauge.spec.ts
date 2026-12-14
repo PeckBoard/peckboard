@@ -1,10 +1,11 @@
 import { test, expect, type APIRequestContext, type Page } from '../harness'
+import { requireComponent } from './plugin-component-guard'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 /**
- * ui-gauge plugin 0.3.0 (staged + approved by the e2e harness):
+ * ui-gauge plugin (component staged + granted by the e2e harness):
  *
  *  - Generate: the page spawns a temp `mock:mcp` session whose dispatched
  *    prompt embeds the brief; the mock provider runs the ```mcp block in it
@@ -79,12 +80,7 @@ async function loginUi(page: Page, baseURL: string) {
 }
 
 async function skipUnlessStaged(request: APIRequestContext, auth: { Authorization: string }) {
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  test.skip(
-    !JSON.stringify(catalog).includes('ui-gauge'),
-    'ui-gauge wasm not built/staged — run peck-plugins/ui-gauge/build.sh',
-  )
+  await requireComponent(request, auth, 'ui-gauge')
 }
 
 test('ui-gauge loop: generate via mock, review elements, star, and attach the folder prompt', async ({

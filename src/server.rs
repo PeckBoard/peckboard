@@ -376,7 +376,10 @@ pub async fn run_server(
     // Plugin manifest schedules (`schedule.fire`) start with it: like
     // `timer.tick` below they are background plugin work, so both are off
     // under PECKBOARD_NO_RESUME, and they run only for approved plugins.
-    start_plugin_schedules(&state.plugins, no_resume).await;
+    // PECKBOARD_PLUGIN_SCHEDULES=1 turns plugin schedules back on for a
+    // scratch server (smoke tests of `schedule.fire`); agents stay off.
+    let plugin_schedules_off = no_resume && !plugin_schedules_forced();
+    start_plugin_schedules(&state.plugins, plugin_schedules_off).await;
     if !no_resume {
         let sched_state = state.clone();
         tokio::spawn(async move {
@@ -1014,9 +1017,23 @@ pub async fn run_server(
     Ok(())
 }
 
+/// Env var that turns plugin manifest schedules on even under
+/// `PECKBOARD_NO_RESUME` (scratch / smoke servers). Only plugin schedules:
+/// the worker orchestrator, resumes and the task scheduler stay off.
+pub const PLUGIN_SCHEDULES_ENV: &str = "PECKBOARD_PLUGIN_SCHEDULES";
+
+fn plugin_schedules_forced() -> bool {
+    plugin_schedules_forced_from(std::env::var(PLUGIN_SCHEDULES_ENV).ok().as_deref())
+}
+
+fn plugin_schedules_forced_from(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "yes"))
+}
+
 /// Boot step that starts plugin manifest schedules (`schedule.fire`): on,
 /// together with the loop that fires `timer.tick`, unless `no_resume`
-/// (`PECKBOARD_NO_RESUME`). Returns whether schedules were enabled.
+/// (`PECKBOARD_NO_RESUME` without `PECKBOARD_PLUGIN_SCHEDULES=1`). Returns
+/// whether schedules were enabled.
 pub async fn start_plugin_schedules(
     plugins: &crate::plugin::manager::PluginManager,
     no_resume: bool,
@@ -1232,4 +1249,18 @@ async fn last_crash_stderr(db: &crate::db::Db, session_id: &str) -> Option<Strin
             .map(str::to_string);
     }
     None
+}
+
+#[cfg(test)]
+mod plugin_schedule_env_tests {
+    use super::plugin_schedules_forced_from;
+
+    #[test]
+    fn plugin_schedules_env_turns_schedules_on_only_when_set() {
+        assert!(!plugin_schedules_forced_from(None));
+        assert!(!plugin_schedules_forced_from(Some("")));
+        assert!(!plugin_schedules_forced_from(Some("0")));
+        assert!(plugin_schedules_forced_from(Some("1")));
+        assert!(plugin_schedules_forced_from(Some(" true ")));
+    }
 }

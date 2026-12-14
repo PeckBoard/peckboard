@@ -52,6 +52,8 @@ pub struct MockHost {
     pub settings: Mutex<HashMap<String, String>>,
     /// List settings (`setting_list`), keyed by setting id.
     pub lists: Mutex<HashMap<String, Vec<String>>>,
+    /// Peckboard folders (`folder_path`): id → directory.
+    pub folders: Mutex<HashMap<String, String>>,
     /// `store-put` / `store-get` keep values here, keyed by `key`.
     pub store: Mutex<HashMap<String, serde_json::Value>>,
     pub release: Notify,
@@ -171,6 +173,14 @@ impl HostApi for MockHost {
             .get(key)
             .cloned()
             .unwrap_or_default();
+        Box::pin(async move { v })
+    }
+
+    fn folder_path<'a>(
+        &'a self,
+        folder_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        let v = self.folders.lock().unwrap().get(folder_id).cloned();
         Box::pin(async move { v })
     }
 }

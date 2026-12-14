@@ -59,6 +59,10 @@ capabilities! {
     /// and granted `paths` (grant `~/.local/share/<app>` to let a program
     /// read its data there).
     ExecRealHome => "exec-real-home",
+    /// Programs may run in a Peckboard folder the call names (`folder_id`):
+    /// that folder becomes the working directory and is readable (not
+    /// writable). Any folder the server knows, picked at run time.
+    ExecFolders => "exec-folders",
     /// Programs may open network connections.
     ExecNetwork => "exec-network",
     /// Read files of the caller's folder.
@@ -109,7 +113,9 @@ impl Capability {
     pub fn requires(self) -> &'static [&'static [Capability]] {
         use Capability::*;
         match self {
-            ExecUserEnv | ExecHomeRead | ExecRealHome | ExecNetwork => &[&[Exec, ExecAny]],
+            ExecUserEnv | ExecHomeRead | ExecRealHome | ExecFolders | ExecNetwork => {
+                &[&[Exec, ExecAny]]
+            }
             SshKeys => &[&[Ssh]],
             Secrets => &[&[Settings]],
             _ => &[],

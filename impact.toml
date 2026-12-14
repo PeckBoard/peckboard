@@ -44,7 +44,7 @@ ignore = [
   "binaryen/**",
   "orcaref/**",
   # Plugin sources that are not Rust: the root tests only see a plugin
-  # through its built blob in peck-plugins-wasm/ (which is NOT ignored).
+  # through a built component (peck-plugins-components/, which is NOT ignored).
   "peck-plugins/**/*.ts",
   "peck-plugins/**/*.tsx",
   "peck-plugins/**/*.js",

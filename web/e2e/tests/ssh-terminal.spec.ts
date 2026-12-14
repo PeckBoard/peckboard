@@ -1,5 +1,6 @@
 import { test, expect } from '../harness'
 import { existsSync } from 'node:fs'
+import { componentMissing } from '../plugin-components'
 import {
   FLEET_WASM,
   SERVER_BIN,
@@ -21,7 +22,7 @@ import {
  * The spec boots its OWN Peckboard (own data dir + port) so it can kill and
  * restart it without disturbing the shared suite server, and a throwaway
  * OpenSSH daemon accepting the current user by key. Skips cleanly when the
- * ssh-fleet wasm isn't built, OpenSSH isn't installed, or tmux isn't.
+ * ssh-fleet component isn't built, OpenSSH isn't installed, or tmux isn't.
  */
 
 const USER = 'term-user'
@@ -32,7 +33,7 @@ test('a real shell in an app tab: keystrokes, completion, vim, ^C, reload, serve
   page,
 }) => {
   test.setTimeout(240_000)
-  test.skip(!existsSync(FLEET_WASM), 'ssh-fleet plugin wasm not built')
+  test.skip(!existsSync(FLEET_WASM), componentMissing('ssh-fleet') ?? '')
   test.skip(!existsSync(SERVER_BIN), 'peckboard binary not built')
   test.skip(!which('tmux'), 'tmux not installed')
   const sshd = await spawnSshd()

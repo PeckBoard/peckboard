@@ -569,3 +569,98 @@ test('a legacy plugin updates in one click and opens consent', async ({ request,
   expect(installBody).toEqual({ id: 'old-tool' })
   await expect(row).toHaveAttribute('data-status', 'pending')
 })
+
+/**
+ * C1: `exec-network` limited to named programs is not broad (ticked, the
+ * programs listed); `exec-folders` reads in plain words; a path prefix at
+ * or above the home directory (`~`, `/home`) is broad and starts unticked.
+ */
+test('named network programs are not broad, and a path at or above home is', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const req: Json = {
+    ...broadRequest(),
+    capabilities: ['store', 'exec', 'exec-network', 'exec-folders', 'paths'],
+    network: {
+      hosts: [],
+      origin_settings: [],
+      origin_list_settings: [],
+      loopback: false,
+      lan: false,
+    },
+    exec_programs: ['curl', 'orca-slicer'],
+    exec_network_programs: ['curl'],
+    paths: [
+      { prefix: '~', mode: 'read' },
+      { prefix: '/home/', mode: 'read' },
+      { prefix: '~/.local/share/orca-slicer', mode: 'read' },
+    ],
+    ssh_hosts: [],
+  }
+  let state: Json = { status: 'pending', grant: null, granted: [] }
+  const posts = await mockCatalog(
+    page,
+    () => [
+      plugin({
+        request: req,
+        permissions: (req.capabilities as string[]).slice(),
+        ...state,
+      }),
+    ],
+    (body) => {
+      const grant = body.grant as PostedGrant
+      state = { status: 'approved', grant, granted: grant.capabilities }
+    },
+  )
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const caps = dialog.getByTestId('consent-capabilities')
+
+  // exec-network for named programs: ticked, no broad warning, names them.
+  await expect(dialog.getByTestId('consent-cap-exec-network')).toBeChecked()
+  await expect(dialog.getByTestId('consent-broad-exec-network')).toHaveCount(0)
+  await expect(dialog.getByTestId('consent-network-programs')).toContainText(
+    'Programs that may connect: curl',
+  )
+  await expect(caps.locator('[data-param="net-program:curl"] input')).toBeChecked()
+  await expect(caps.locator('[data-capability="exec-folders"]')).toContainText(
+    'any Peckboard folder you pick, reading that folder',
+  )
+  await expect(dialog.getByTestId('consent-cap-exec-folders')).toBeChecked()
+
+  // Paths at or above the home directory: unticked, with the warning.
+  for (const prefix of ['~', '/home/']) {
+    const row = caps.locator(`[data-param="path:${prefix}"]`)
+    await expect(row.locator('input')).not.toBeChecked()
+    await expect(row.getByTestId('consent-broad-path')).toContainText('Broad:')
+  }
+  const narrow = caps.locator('[data-param="path:~/.local/share/orca-slicer"]')
+  await expect(narrow.locator('input')).toBeChecked()
+  await expect(narrow.getByTestId('consent-broad-path')).toHaveCount(0)
+  await page.screenshot({ path: 'e2e/test-results/plugin-consent-network-programs.png' })
+
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect(dialog).toHaveCount(0)
+  expect(posts).toHaveLength(1)
+  const g = posts[0].grant as PostedGrant & {
+    exec_network_programs: string[]
+    paths: { prefix: string; mode: string }[]
+  }
+  expect(g.capabilities).toContain('exec-network')
+  expect(g.capabilities).toContain('exec-folders')
+  expect(g.exec_network_programs).toEqual(['curl'])
+  expect(g.paths).toEqual([{ prefix: '~/.local/share/orca-slicer', mode: 'read' }])
+
+  // Plugin details name the programs that may connect.
+  await page.goto('/plugins')
+  const row = page.getByTestId('wasm-plugin-demo')
+  await expect(row).toBeVisible({ timeout: 10_000 })
+  await row.getByTestId('wasm-plugin-open-demo').click()
+  const details = page.getByTestId('plugin-details-demo')
+  await expect(
+    details.locator('[data-testid="plugin-details-capabilities"] [data-capability="exec-network"]'),
+  ).toContainText('Programs that may connect: curl')
+})

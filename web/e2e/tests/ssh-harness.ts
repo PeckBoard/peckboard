@@ -1,4 +1,5 @@
 import { expect, type APIRequestContext, type Page } from '../harness'
+import { componentPath } from '../plugin-components'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import {
   copyFileSync,
@@ -25,7 +26,7 @@ const repoRoot = path.resolve(testsDir, '..', '..', '..')
 export const SERVER_BIN = process.env.PECKBOARD_E2E_BIN
   ? path.resolve(testsDir, '..', process.env.PECKBOARD_E2E_BIN)
   : path.join(repoRoot, 'target', 'verify', 'peckboard')
-export const FLEET_WASM = path.join(repoRoot, 'peck-plugins', 'ssh-fleet', 'dist', 'plugin.wasm')
+export const FLEET_WASM = componentPath('ssh-fleet')
 
 export async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -116,8 +117,9 @@ export class Server {
     readonly user: string,
     readonly pass: string,
   ) {
-    mkdirSync(path.join(this.dataDir, 'plugins'), { recursive: true })
-    copyFileSync(FLEET_WASM, path.join(this.dataDir, 'plugins', 'ssh-fleet.wasm'))
+    const componentsDir = path.join(this.dataDir, 'plugins', 'components')
+    mkdirSync(componentsDir, { recursive: true })
+    copyFileSync(FLEET_WASM, path.join(componentsDir, 'ssh-fleet.wasm'))
   }
   get base() {
     return `http://127.0.0.1:${this.port}`
@@ -174,8 +176,8 @@ export async function login(
   throw new Error('login failed')
 }
 
-/** Approve ssh-fleet, finish setup, and register the local sshd as a host.
- *  Returns the host's label. */
+/** Grant ssh-fleet everything it requests, finish setup, and register the
+ *  local sshd as a host. Returns the host's label. */
 export async function addFleetHost(
   request: APIRequestContext,
   base: string,
@@ -185,9 +187,9 @@ export async function addFleetHost(
   const auth = { Authorization: `Bearer ${token}` }
   expect(
     (
-      await request.post(`${base}/api/plugins/ssh-fleet/approval`, {
+      await request.post(`${base}/api/plugins/ssh-fleet/grants`, {
         headers: auth,
-        data: { decision: 'approve' },
+        data: { decision: 'grant' },
       })
     ).ok(),
   ).toBeTruthy()

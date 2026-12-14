@@ -49,6 +49,11 @@
           "type": "string"
         },
         {
+          "const": "exec-folders",
+          "description": "Programs may run in a Peckboard folder the call names (`folder_id`):\nthat folder becomes the working directory and is readable (not\nwritable). Any folder the server knows, picked at run time.",
+          "type": "string"
+        },
+        {
           "const": "exec-network",
           "description": "Programs may open network connections.",
           "type": "string"
@@ -137,6 +142,13 @@
         "env": {
           "default": [],
           "description": "Environment variable names passed to programs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "network_programs": {
+          "description": "Programs (from `programs`) that may open network connections when\ncapability `exec-network` is granted. Empty: every program may.\nOther programs run with the network closed.",
           "items": {
             "type": "string"
           },

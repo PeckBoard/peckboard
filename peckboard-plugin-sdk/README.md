@@ -10,7 +10,7 @@ A Peckboard plugin is a WebAssembly component of the world `peckboard:plugin@1.0
 | `ts/`       | npm package `peckboard-plugin-sdk`: TypeScript guest SDK and the `peck-plugin-build` script            |
 | `tool/`     | Crate `peckboard-plugin-tool`, binary `peck-plugin`: `pack`, `inspect`, `check`, `wit`, `imports`      |
 
-Every import is `func(input: string) -> result<string, string>` with the JSON shapes of the Extism-era `peckboard_*` host functions. A component may import only the functions whose capability its manifest requests, and none of a capability the manifest marks `hooks_only`; `peck-plugin check` refuses anything else, and so does Peckboard at install.
+Every import is `func(input: string) -> result<string, string>` with the JSON shapes of the 0.x `peckboard_*` host functions. A component may import only the functions whose capability its manifest requests, and none of a capability the manifest marks `hooks_only`; `peck-plugin check` refuses anything else, and so does Peckboard at install.
 
 ## Capabilities Used Only for Hook Payloads
 
@@ -44,16 +44,17 @@ The setting is a `string_list` (each entry a URL) or a `key_value_list` (each va
 
 ## Programs
 
-`exec` (named programs) and `exec.any` take `{command, args?, env?, timeout_secs?, cwd?, files?}`:
+`exec` (named programs) and `exec.any` take `{command, args?, env?, timeout_secs?, cwd?, folder_id?, files?}`:
 
 - **`cwd`**: run in a directory inside a granted `paths` prefix (read-only or read-write as granted) instead of the caller's folder. Outside every granted prefix the call is refused; `/`, the home directory and its ancestors are refused even when a grant covers them.
+- **`folder_id`**: run in a Peckboard folder (by id) that the call names, for example the folder a user picked on a global page. Needs capability `exec-folders`; the folder is the working directory and readable, not writable (the caller's own folder keeps its rules). Not together with `cwd`; `/`, the home directory and its ancestors are refused.
 - **`files`**: small in-memory files by name (`"name": "text"` or `"name": {"base64": "…"}`, at most 16 of 64 KiB, names `[A-Za-z0-9._-]`). Each is written 0600 into the call's private temp directory and removed with it; `{{file:NAME}}` anywhere in an argument becomes its path. Use it for credentials (`curl -K {{file:cfg}}`): argv is readable in `/proc/<pid>/cmdline`, the file is not, and the audit log records only the program name, the argument count and the file names.
 - **`HOME`** is the call's temp directory unless the grant has `exec-real-home` (the real home directory; reads stay limited to system locations, the caller's folder and granted `paths`, so grant `~/.local/share/<app>` to let a program read its data) or `exec-home-read` (the real home directory, readable as a whole except `~/.ssh` and other credential stores).
+- **Network**: with `exec-network` every program may connect, unless the manifest lists `exec.network_programs` (each also in `exec.programs`): then only those programs, as far as the grant keeps them, may connect, and every other program runs with the network closed. Name the one program that needs it (`"network_programs": ["curl"]`).
 - The reply's `not_granted` lists requested `exec-*` refinements the operator did not grant (`"not granted: exec-network (programs cannot open network connections)"`).
 
-Consent leaves broad requests unticked by default: host `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH host `*` and "allow unsandboxed". A call that needs one of them fails with a message naming it.
-
-Porting an Extism-era plugin: `PORTING-GUIDE.md`.
+Consent leaves broad requests unticked by default: host `*`, `exec.any`, `exec-home-read`, `exec-network` without `network_programs`, a `paths` prefix at or above the home directory, SSH host `*` and "allow unsandboxed". A call that needs one of them fails with a message naming it.
+Porting a 0.x plugin: `PORTING-GUIDE.md`.
 
 ## The Tool
 
@@ -95,7 +96,7 @@ struct Notes;
 
 impl Plugin for Notes {
     fn handle(hook: String, payload: String) -> Result<String, String> {
-        host::store_put(&json!({ "key": "last-hook", "value": hook }))?;
+        host::store_put(&json!({ "collection": "state", "key": "last-hook", "data": hook }))?;
         Ok(Verdict::skip().to_json())
     }
 }
@@ -129,7 +130,11 @@ Randomness: use the `getrandom` crate (or anything built on it, such as `uuid` w
 import { Verdict, hostCall } from "peckboard-plugin-sdk";
 
 export function handle(hook: string, payload: string): unknown {
-  hostCall("peckboard_store_put", { key: "last-hook", value: hook });
+  hostCall("peckboard_store_put", {
+    collection: "state",
+    key: "last-hook",
+    data: hook,
+  });
   return Verdict.skip();
 }
 ```

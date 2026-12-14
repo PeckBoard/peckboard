@@ -100,7 +100,7 @@ test('agent creates, updates, and deletes an orchestrator via MCP tools', async 
   const catalog = await (await request.get('/api/plugins', { headers: auth })).json()
   test.skip(
     !JSON.stringify(catalog).includes('session-control'),
-    'session-control plugin not loaded',
+    'embedded session-control component did not load — see the server log',
   )
   const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-orch-tools-'))
   const folderRes = await request.post('/api/folders', {
@@ -207,7 +207,7 @@ test("deleting an orchestrator from the page stops its brain's agent but keeps t
   const catalog = await (await request.get('/api/plugins', { headers: auth })).json()
   test.skip(
     !JSON.stringify(catalog).includes('session-control'),
-    'session-control plugin not loaded',
+    'embedded session-control component did not load — see the server log',
   )
   const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-orch-del-'))
   const folderRes = await request.post('/api/folders', {

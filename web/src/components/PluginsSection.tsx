@@ -391,6 +391,10 @@ function WasmPluginList({
             title={detailsFor.status === 'approved' ? 'Allowed' : 'Asks for'}
             testId="plugin-details-capabilities"
             hooksOnly={detailsFor.declarations?.hooks_only}
+            networkPrograms={
+              (detailsFor.status === 'approved' ? detailsFor.grant : detailsFor.request)
+                ?.exec_network_programs
+            }
           />
           <NotGranted plugin={detailsFor} />
           <HookIds hooks={detailsFor.hooks} title="Hooks" />

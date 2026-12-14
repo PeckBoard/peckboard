@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext } from '../harness'
+import { componentMissing, componentPath } from '../plugin-components'
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import {
   copyFileSync,
@@ -20,9 +21,9 @@ import { fileURLToPath } from 'node:url'
  * link opens the session in the app, and the page offers no way to run a
  * command itself.
  *
- * Boots its own Peckboard with the ssh-fleet wasm staged (like
- * ssh-terminal.spec.ts). Skips cleanly when the wasm isn't built or OpenSSH
- * isn't installed.
+ * Boots its own Peckboard with the ssh-fleet component staged (like
+ * ssh-terminal.spec.ts) and granted everything it requests. Skips cleanly
+ * when the component isn't built or OpenSSH isn't installed.
  */
 
 const USER = 'fleet-user'
@@ -32,7 +33,7 @@ const repoRoot = path.resolve(testsDir, '..', '..', '..')
 const SERVER_BIN = process.env.PECKBOARD_E2E_BIN
   ? path.resolve(testsDir, '..', process.env.PECKBOARD_E2E_BIN)
   : path.join(repoRoot, 'target', 'verify', 'peckboard')
-const FLEET_WASM = path.join(repoRoot, 'peck-plugins', 'ssh-fleet', 'dist', 'plugin.wasm')
+const FLEET_WASM = componentPath('ssh-fleet')
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -107,8 +108,9 @@ async function spawnSshd(): Promise<Sshd | null> {
 
 async function startServer(port: number): Promise<{ child: ChildProcess; base: string }> {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-fleet-'))
-  mkdirSync(path.join(dataDir, 'plugins'), { recursive: true })
-  copyFileSync(FLEET_WASM, path.join(dataDir, 'plugins', 'ssh-fleet.wasm'))
+  const componentsDir = path.join(dataDir, 'plugins', 'components')
+  mkdirSync(componentsDir, { recursive: true })
+  copyFileSync(FLEET_WASM, path.join(componentsDir, 'ssh-fleet.wasm'))
   const child = spawn(
     SERVER_BIN,
     ['--port', String(port), '--https-port', String(port + 1), '--host', '127.0.0.1'],
@@ -162,7 +164,7 @@ test('an agent ssh_run shows on the SSH Fleet page with its reason and a session
   page,
 }) => {
   test.setTimeout(120_000)
-  test.skip(!existsSync(FLEET_WASM), 'ssh-fleet plugin wasm not built')
+  test.skip(componentMissing('ssh-fleet') !== null, componentMissing('ssh-fleet') ?? '')
   test.skip(!existsSync(SERVER_BIN), 'peckboard binary not built')
   const sshd = await spawnSshd()
   test.skip(!sshd, 'OpenSSH sshd/ssh-keygen not available')
@@ -172,11 +174,12 @@ test('an agent ssh_run shows on the SSH Fleet page with its reason and a session
   try {
     const token = await login(request, server.base)
     const auth = { Authorization: `Bearer ${token}` }
-    const approve = await request.post(`${server.base}/api/plugins/ssh-fleet/approval`, {
+    // No `grant` body = everything the manifest requests (any SSH host).
+    const granted = await request.post(`${server.base}/api/plugins/ssh-fleet/grants`, {
       headers: auth,
-      data: { decision: 'approve' },
+      data: { decision: 'grant' },
     })
-    expect(approve.ok(), `approve failed: ${await approve.text()}`).toBeTruthy()
+    expect(granted.ok(), `grant failed: ${await granted.text()}`).toBeTruthy()
     await request.post(`${server.base}/api/settings/setup/complete`, { headers: auth })
 
     const label = `audit-host-${Date.now()}`

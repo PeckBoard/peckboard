@@ -17,7 +17,9 @@
 //   - those secret files.
 // `close()` restores HOME / PATH, stops the sshd and removes the directory.
 //
-// Vars: everything `sshd.mjs` returns, plus AM_HOME.
+// Vars: everything `sshd.mjs` returns, plus AM_HOME (the scratch home) and
+// AM_ROOT (its parent: a folder that contains the server's HOME, which core
+// refuses to run programs in; a fixed path such as /home is not portable).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -78,7 +80,7 @@ export async function start() {
   return {
     url: sshd.url,
     requests: sshd.requests,
-    vars: { ...sshd.vars, AM_HOME: home },
+    vars: { ...sshd.vars, AM_HOME: home, AM_ROOT: root },
     close: async () => {
       for (const [k, v] of Object.entries(previous)) {
         if (v === undefined) delete process.env[k];

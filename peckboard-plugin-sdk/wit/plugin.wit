@@ -1,7 +1,7 @@
 /// The contract between Peckboard and a WebAssembly plugin component.
 ///
 /// Every host function takes one JSON string and returns a JSON string on
-/// success or an error message. The JSON shapes are the ones the Extism-era
+/// success or an error message. The JSON shapes are the ones the 0.x
 /// `peckboard_*` host functions used. Imports are grouped by the capability
 /// that grants them; a plugin may only import functions whose capability its
 /// manifest requests and does not mark `hooks_only` (a capability requested
@@ -37,17 +37,22 @@ interface http {
 }
 
 /// Capabilities `exec` and `exec.any`. Input: `{command, args?, env?,
-/// timeout_secs?, cwd?, files?}`. `cwd`: a working directory inside a
-/// granted `paths` prefix (default the caller's folder; `/` and the home
-/// directory are refused). `files`: small in-memory files by name (text, or
-/// `{"base64"}`; at most 16 of 64 KiB), written 0600 into the call's
-/// private temp directory; `{{file:NAME}}` in an argument becomes the
-/// file's path, so secrets stay out of argv and the environment. The audit
-/// log records the program name, argument count and file names, never
-/// argument values or file contents. `HOME` is the real home directory
-/// with `exec-home-read` (reads the whole home) or `exec-real-home` (reads
-/// stay limited to granted paths). The reply's `not_granted` lists
-/// requested `exec-*` refinements the operator left out.
+/// timeout_secs?, cwd?, folder_id?, files?}`. `cwd`: a working directory
+/// inside a granted `paths` prefix (default the caller's folder; `/` and
+/// the home directory are refused). `folder_id` (capability
+/// `exec-folders`; not together with `cwd`): a Peckboard folder id; that
+/// folder becomes the working directory and is readable, not writable.
+/// `files`: small in-memory files by name (text, or `{"base64"}`; at most
+/// 16 of 64 KiB), written 0600 into the call's private temp directory;
+/// `{{file:NAME}}` in an argument becomes the file's path, so secrets stay
+/// out of argv and the environment. The audit log records the program
+/// name, argument count, folder and file names, never argument values or
+/// file contents. With `exec-network` a program may connect only when the
+/// manifest's `exec.network_programs` is empty or names it. `HOME` is the
+/// real home directory with `exec-home-read` (reads the whole home) or
+/// `exec-real-home` (reads stay limited to granted paths). The reply's
+/// `not_granted` lists requested `exec-*` refinements the operator left
+/// out.
 interface exec {
   exec: func(input: string) -> result<string, string>;
   exec-any: func(input: string) -> result<string, string>;

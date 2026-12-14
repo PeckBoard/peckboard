@@ -1646,9 +1646,9 @@ test('capture ssh terminal screenshot @screenshot', async ({ request, page }) =>
   const opened: string[] = []
   try {
     // addFleetHost's flow, with a host label that reads like a real box.
-    await request.post('/api/plugins/ssh-fleet/approval', {
+    await request.post('/api/plugins/ssh-fleet/grants', {
       headers: authHeader,
-      data: { decision: 'approve' },
+      data: { decision: 'grant' },
     })
     const label = 'build-01'
     const added = await request.post('/api/plugin-ui/ssh-fleet/hosts', {

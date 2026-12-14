@@ -33,6 +33,12 @@ export interface Grant {
   capabilities: string[]
   network: NetworkGrant
   exec_programs: string[]
+  /**
+   * Programs that may connect under `exec-network` (the manifest's
+   * `exec.network_programs`). Empty: every program may (the broad case).
+   * Absent in old payloads.
+   */
+  exec_network_programs: string[]
   paths: PathGrant[]
   ssh_hosts: string[]
   secrets: string[]
@@ -129,6 +135,10 @@ export const CAPABILITY_TEXT: Record<string, CapabilityText> = {
     title: 'Show its programs your real home folder',
     description:
       'Programs see your real home folder path (HOME), but can still read only the folders listed here.',
+  },
+  'exec-folders': {
+    title: 'Run its programs in your Peckboard folders',
+    description: 'Runs its programs in any Peckboard folder you pick, reading that folder.',
   },
   'exec-user-env': {
     title: 'Give its programs your environment variables',
@@ -234,6 +244,7 @@ export const CAPABILITY_PARENTS: Record<string, string[]> = {
   'exec-user-env': ['exec', 'exec.any'],
   'exec-home-read': ['exec', 'exec.any'],
   'exec-real-home': ['exec', 'exec.any'],
+  'exec-folders': ['exec', 'exec.any'],
   'exec-network': ['exec', 'exec.any'],
   'ssh-keys': ['ssh'],
   secrets: ['settings'],
@@ -276,6 +287,7 @@ export function emptyGrant(): Grant {
       lan: false,
     },
     exec_programs: [],
+    exec_network_programs: [],
     paths: [],
     ssh_hosts: [],
     secrets: [],
@@ -297,6 +309,7 @@ export function normalizeGrant(g: Partial<Grant> | null | undefined): Grant {
       origin_list_settings: g.network?.origin_list_settings ?? [],
     },
     exec_programs: g.exec_programs ?? [],
+    exec_network_programs: g.exec_network_programs ?? [],
     paths: g.paths ?? [],
     ssh_hosts: g.ssh_hosts ?? [],
     secrets: g.secrets ?? [],
@@ -327,6 +340,7 @@ export function grantDifference(request: Grant, previous: Grant): Grant {
       lan: request.network.lan && !previous.network.lan,
     },
     exec_programs: not(request.exec_programs, previous.exec_programs),
+    exec_network_programs: not(request.exec_network_programs, previous.exec_network_programs),
     paths: request.paths.filter(
       (p) => !previous.paths.some((o) => o.prefix === p.prefix && covers(o.mode, p.mode)),
     ),
@@ -345,6 +359,7 @@ export function isGrantEmpty(g: Grant): boolean {
     !g.network.loopback &&
     !g.network.lan &&
     g.exec_programs.length === 0 &&
+    g.exec_network_programs.length === 0 &&
     g.paths.length === 0 &&
     g.ssh_hosts.length === 0 &&
     g.secrets.length === 0
@@ -362,6 +377,7 @@ export function grantKey(g: Grant): string {
     g.network.loopback,
     g.network.lan,
     s(g.exec_programs),
+    s(g.exec_network_programs),
     s(g.paths.map((p) => `${p.prefix}\u0000${p.mode}`)),
     s(g.ssh_hosts),
     s(g.secrets),
@@ -385,6 +401,7 @@ export function tidyGrant(g: Grant): Grant {
     capabilities: caps,
     network: has('http') ? g.network : emptyGrant().network,
     exec_programs: has('exec') ? g.exec_programs : [],
+    exec_network_programs: has('exec-network') ? g.exec_network_programs : [],
     paths: has('paths') ? g.paths : [],
     ssh_hosts: has('ssh') ? g.ssh_hosts : [],
     secrets: has('secrets') ? g.secrets : [],
@@ -406,6 +423,7 @@ export const BROAD_WARNING = {
   'exec-home-read':
     'Broad: its programs can read every file in your home folder, keys and passwords included.',
   'exec-network': 'Broad: its programs can connect to any internet or local address.',
+  path: 'Broad: covers your whole home folder, or more.',
   ssh: 'Broad: lets it sign in over SSH to any host.',
   unsandboxed: 'Broad: nothing limits what its programs can do on this computer.',
 } as const
@@ -413,15 +431,45 @@ export const BROAD_WARNING = {
 /** Capabilities that are broad on their own. */
 const BROAD_CAPABILITIES = ['exec.any', 'exec-home-read', 'exec-network'] as const
 
-export function isBroadCapability(id: string): id is (typeof BROAD_CAPABILITIES)[number] {
+/**
+ * Whether a capability is broad. `exec-network` is broad only when the
+ * request names no programs (`exec_network_programs`): then every program
+ * may connect.
+ */
+export function isBroadCapability(
+  id: string,
+  request?: Pick<Grant, 'exec_network_programs'> | null,
+): id is (typeof BROAD_CAPABILITIES)[number] {
+  if (id === 'exec-network' && (request?.exec_network_programs?.length ?? 0) > 0) return false
   return (BROAD_CAPABILITIES as readonly string[]).includes(id)
 }
 
 /**
+ * Absolute prefixes that hold every home directory (Linux, macOS, root's
+ * home), so a path grant at or above them reaches the home folder. The UI
+ * cannot know the server's home directory; these and `/` stand for it.
+ */
+const HOME_ANCESTORS = ['/', '/home', '/Users', '/root']
+
+/**
+ * Whether a path prefix is at or above the home directory: `~`, `~/`, `/`,
+ * or an absolute prefix that holds home directories (`/home`, `/Users`,
+ * `/root`). Such a grant covers the whole home folder.
+ */
+export function isBroadPath(prefix: string): boolean {
+  const p = prefix.trim()
+  if (p === '~' || /^~\/+$/.test(p)) return true
+  if (!p.startsWith('/')) return false
+  const bare = p.replace(/\/+$/, '') || '/'
+  return HOME_ANCESTORS.includes(bare)
+}
+
+/**
  * The selection a consent opens with: everything requested except the broad
- * items (network host `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH
- * host `*`, unsandboxed). With `previous` (an update), broad items the
- * previous grant already held stay ticked; only new ones start unticked.
+ * items (network host `*`, `exec.any`, `exec-home-read`, `exec-network`
+ * without named programs, a path at or above the home directory, SSH host
+ * `*`, unsandboxed). With `previous` (an update), broad items the previous
+ * grant already held stay ticked; only new ones start unticked.
  */
 export function consentDefaults(request: Grant, previous?: Grant | null): Grant {
   const held = previous ?? emptyGrant()
@@ -430,12 +478,20 @@ export function consentDefaults(request: Grant, previous?: Grant | null): Grant 
   return {
     ...request,
     capabilities: request.capabilities.filter(
-      (c) => !isBroadCapability(c) || held.capabilities.includes(c),
+      (c) => !isBroadCapability(c, request) || held.capabilities.includes(c),
     ),
     network: { ...request.network, hosts: keepStar(request.network.hosts, held.network.hosts) },
+    paths: request.paths.filter(
+      (p) => !isBroadPath(p.prefix) || held.paths.some((h) => h.prefix === p.prefix),
+    ),
     ssh_hosts: keepStar(request.ssh_hosts, held.ssh_hosts),
     allow_unsandboxed: held.allow_unsandboxed,
   }
+}
+
+/** "Programs that may connect: curl, git" (empty list: none named). */
+export function networkProgramsText(programs: string[]): string {
+  return `Programs that may connect: ${programs.join(', ')}`
 }
 
 /** Each item of a grant (or difference) as one plain-words line. */
@@ -451,6 +507,7 @@ export function grantItemsText(g: Grant): string[] {
     ...(g.network.loopback ? ['Internet: this computer (localhost)'] : []),
     ...(g.network.lan ? ['Internet: your local network'] : []),
     ...g.exec_programs.map((p) => `Program: ${p}`),
+    ...g.exec_network_programs.map((p) => `Program that may connect: ${p}`),
     ...g.paths.map((p) => `Path: ${p.prefix} (${PATH_MODE_TEXT[p.mode].toLowerCase()})`),
     ...g.ssh_hosts.map((h) => `SSH: ${h === '*' ? 'any host' : h}`),
     ...g.secrets.map((s) => `Secret setting: ${s}`),

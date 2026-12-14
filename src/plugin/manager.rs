@@ -747,10 +747,12 @@ impl PluginManager {
             return Err("this plugin manager cannot run plugins".into());
         };
         // `exec.env`: the names a plugin may set (with its own values) for
-        // its programs. The requested capabilities name what the operator
-        // left out of the grant in program replies.
-        let (exec_env, requested) = read_manifest(&bytes)
-            .map(|m| (m.exec.env, m.capabilities))
+        // its programs; `exec.network_programs`: the programs that may
+        // connect under `exec-network` (empty: all). The requested
+        // capabilities name what the operator left out of the grant in
+        // program replies.
+        let (exec_env, network_programs, requested) = read_manifest(&bytes)
+            .map(|m| (m.exec.env, m.exec.network_programs, m.capabilities))
             .unwrap_or_default();
         let audit = self.audit_sink();
         let api = Arc::new(ServerHost::new(
@@ -759,6 +761,7 @@ impl PluginManager {
             self.data_dir(),
             grant.clone(),
             exec_env,
+            network_programs,
             requested,
             self.live.clone(),
             self.provider_registry.clone(),
@@ -1442,6 +1445,16 @@ impl PluginManager {
     /// Every installed plugin and every legacy file, for `/api/plugins`.
     pub async fn wasm_plugins(&self) -> Vec<WasmPluginInfo> {
         let mut out: Vec<WasmPluginInfo> = self.snapshot().iter().map(|e| e.info()).collect();
+        // The component carries no stability: the registry entry it was
+        // installed from does (recorded at install).
+        if let Some(db) = &self.db {
+            let experimental = experimental_ids(db).await;
+            for p in out.iter_mut() {
+                if experimental.contains(&p.name) {
+                    p.stability = PluginStability::Experimental;
+                }
+            }
+        }
         let legacy = self.legacy.read().map(|g| g.clone()).unwrap_or_default();
         for id in legacy {
             if out.iter().any(|p| p.name == id) {
@@ -1738,6 +1751,10 @@ impl PluginManager {
         // whose bytes differ from its grant follows the update rules only
         // when they match this record; otherwise it loads pending.
         record_operator_install(&db, id, &sha).await?;
+        // Stability comes from the registry entry, not the component: an
+        // install of bare bytes forgets it ([`Self::record_stability`] sets
+        // it again for a registry install).
+        store_stability(&db, id, PluginStability::Stable).await?;
 
         if let Some(old) = self.find(id).and_then(|e| e.plugin.clone()) {
             old.unload().await;
@@ -1936,7 +1953,22 @@ impl PluginManager {
         let bytes = registry::download_and_verify(&client, &entry.url, &entry.sha256)
             .await
             .map_err(|e| anyhow::anyhow!("download failed: {e}"))?;
-        self.install(&entry.id, &bytes).await
+        let mut info = self.install(&entry.id, &bytes).await?;
+        self.record_stability(&entry.id, entry.stability).await?;
+        info.stability = entry.stability;
+        Ok(info)
+    }
+    /// Record the `stability` of the registry entry `id` was just installed
+    /// from (the component manifest has none); the catalog reports it.
+    pub async fn record_stability(
+        &self,
+        id: &str,
+        stability: PluginStability,
+    ) -> anyhow::Result<()> {
+        match &self.db {
+            Some(db) => store_stability(db, id, stability).await,
+            None => Ok(()),
+        }
     }
 
     /// Uninstall a plugin (or remove a legacy file): stop it, delete its
@@ -1976,6 +2008,7 @@ impl PluginManager {
             db.delete_plugin_grant(id).await?;
             db.delete_plugin_settings(id).await?;
             forget_operator_install(db, id).await?;
+            store_stability(db, id, PluginStability::Stable).await?;
         }
         info!("Uninstalled plugin '{id}'");
         Ok(true)
@@ -2084,6 +2117,44 @@ async fn forget_operator_install(db: &Db, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Store collection of the registry `stability` of installed plugins (only
+/// non-stable values are kept).
+const STABILITY_COLLECTION: &str = "stability";
+
+/// Record (or, for `Stable`, forget) the registry stability of `id`.
+async fn store_stability(db: &Db, id: &str, stability: PluginStability) -> anyhow::Result<()> {
+    let (db, id) = (db.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        if stability.is_experimental() {
+            let data = serde_json::to_string(&stability)?;
+            db.plugin_store_put_blocking(INSTALLS_NS, STABILITY_COLLECTION, &id, &data)
+        } else {
+            db.plugin_store_delete_blocking(INSTALLS_NS, STABILITY_COLLECTION, &id)
+                .map(|_| ())
+        }
+    })
+    .await?
+}
+
+/// Ids whose recorded registry stability is experimental.
+async fn experimental_ids(db: &Db) -> Vec<String> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.plugin_store_list_blocking(INSTALLS_NS, STABILITY_COLLECTION)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|(_, raw)| {
+        serde_json::from_str::<PluginStability>(raw)
+            .map(|s| s.is_experimental())
+            .unwrap_or(false)
+    })
+    .map(|(id, _)| id)
+    .collect()
+}
 /// Whether `grant` still fits `manifest` and covers every capability it
 /// requests (an upgrade that keeps running under the old grant).
 fn grant_covers(grant: &Grant, manifest: &Manifest) -> bool {
@@ -2207,6 +2278,8 @@ fn setting_field(d: &SettingDef, origin: bool) -> SettingField {
         },
         "string_list" => FieldKind::StringList {
             item_placeholder: placeholder,
+            // An origin list setting holds http(s) origins only.
+            url_items: origin,
         },
         "key_value_list" => FieldKind::KeyValueList {
             secret_values: false,

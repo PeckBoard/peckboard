@@ -203,6 +203,11 @@ pub struct ExecRequest {
     /// Environment variable names passed to programs.
     #[serde(default)]
     pub env: Vec<String>,
+    /// Programs (from `programs`) that may open network connections when
+    /// capability `exec-network` is granted. Empty: every program may.
+    /// Other programs run with the network closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_programs: Vec<String>,
 }
 
 /// Access mode of a path grant.
@@ -640,6 +645,21 @@ impl Manifest {
         {
             e.push("exec.env is listed but no exec capability is requested".into());
         }
+        let mut net_seen = HashSet::new();
+        if !self.exec.network_programs.is_empty() && !caps.contains(&Capability::ExecNetwork) {
+            e.push(
+                "exec.network_programs is listed but capability 'exec-network' is not requested"
+                    .into(),
+            );
+        }
+        for p in &self.exec.network_programs {
+            if !net_seen.insert(p.as_str()) {
+                e.push(format!("network program '{p}' is listed twice"));
+            }
+            if !self.exec.programs.contains(p) {
+                e.push(format!("network program '{p}' is not in exec.programs"));
+            }
+        }
         for v in &self.exec.env {
             if !valid_env_name(v) {
                 e.push(format!("environment variable name '{v}' is invalid"));
@@ -682,6 +702,12 @@ impl Manifest {
         for t in &self.mcp_tools {
             if t.name.trim().is_empty() {
                 e.push("MCP tool with an empty name".into());
+            } else if !is_mcp_tool_name(&t.name) {
+                // Peckboard drops any other name from its MCP catalog.
+                e.push(format!(
+                    "MCP tool name '{}' must be 1-64 characters of a-z, 0-9 and '_'",
+                    t.name
+                ));
             }
             if !tools.insert(t.name.as_str()) {
                 e.push(format!("MCP tool '{}' is listed twice", t.name));
@@ -697,6 +723,11 @@ impl Manifest {
         if !self.routes.authed.is_empty() && !self.hooks.iter().any(|h| h == "http.request.authed")
         {
             e.push("authed routes need hook 'http.request.authed'".into());
+        }
+        if !self.routes.authed.is_empty() && !self.requests(Capability::UserAuthority) {
+            // Peckboard serves authed routes only to a plugin granted
+            // `user-authority` (they run with the calling user's scope).
+            e.push("authed routes need capability 'user-authority'".into());
         }
         for r in self.routes.public.iter().chain(&self.routes.authed) {
             if !r.path.starts_with('/') {
@@ -717,6 +748,15 @@ impl Manifest {
             Err(ManifestError::Invalid(e))
         }
     }
+}
+/// Whether `name` is a name Peckboard lists as an MCP tool: 1-64
+/// characters of `a-z`, `0-9` and `_`.
+pub fn is_mcp_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The JSON schema of the manifest.
@@ -746,6 +786,25 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => String::new(),
         }
+    }
+    #[test]
+    fn tool_names_and_authed_routes_follow_the_server_rules() {
+        let tools = |name: &str| {
+            errors(json!({ "hooks": ["mcp.tool.invoke"], "mcp_tools": [{ "name": name }] }))
+        };
+        assert_eq!(tools("good_tool_2"), "");
+        for bad in ["Bad", "has-dash", "dot.name", &"x".repeat(65)] {
+            assert!(tools(bad).contains("must be 1-64 characters"), "{bad}");
+        }
+        let authed = |caps: Value| {
+            errors(json!({
+                "capabilities": caps,
+                "hooks": ["http.request.authed"],
+                "routes": { "authed": [{ "method": "GET", "path": "/x" }] }
+            }))
+        };
+        assert!(authed(json!([])).contains("authed routes need capability 'user-authority'"));
+        assert_eq!(authed(json!(["user-authority"])), "");
     }
 
     #[test]
@@ -935,6 +994,53 @@ mod tests {
                 .contains("needs one of: exec, exec.any")
         );
         assert!(with(json!({ "capabilities": ["exec.any", "exec-real-home"] })).is_ok());
+    }
+    #[test]
+    fn exec_folders_refines_exec() {
+        assert!(
+            errors(json!({ "capabilities": ["exec-folders"] }))
+                .contains("needs one of: exec, exec.any")
+        );
+        assert!(
+            with(json!({
+                "capabilities": ["exec", "exec-folders"],
+                "exec": { "programs": ["git"] }
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn network_programs_are_requested_programs_with_exec_network() {
+        let ok = with(json!({
+            "capabilities": ["exec", "exec-network"],
+            "exec": { "programs": ["curl", "orca"], "network_programs": ["curl"] }
+        }))
+        .unwrap();
+        assert_eq!(ok.exec.network_programs, vec!["curl"]);
+        assert!(ok.to_json().contains("network_programs"));
+
+        let e = errors(json!({
+            "capabilities": ["exec"],
+            "exec": { "programs": ["curl"], "network_programs": ["curl", "wget", "curl"] }
+        }));
+        assert!(
+            e.contains("capability 'exec-network' is not requested"),
+            "{e}"
+        );
+        assert!(
+            e.contains("network program 'wget' is not in exec.programs"),
+            "{e}"
+        );
+        assert!(e.contains("network program 'curl' is listed twice"), "{e}");
+
+        // Empty list: omitted from the packed JSON (every program, as before).
+        let m = with(json!({
+            "capabilities": ["exec", "exec-network"],
+            "exec": { "programs": ["curl"] }
+        }))
+        .unwrap();
+        assert!(!m.to_json().contains("network_programs"));
     }
 
     /// `manifest.schema.json` matches the types (compared as JSON values, so

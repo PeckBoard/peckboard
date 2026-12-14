@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 /**
- * session-control orchestrators (plugin staged + approved by the e2e
- * harness):
+ * session-control orchestrators (the server embeds the session-control
+ * component and runs it without a grant):
  *
  *  - The global sidebar offers an "Orchestrators" page (manifest
  *    `sidebar_items`) served by the plugin.
@@ -68,7 +68,7 @@ test('orchestrator: create on the page → watched session idles → fire lands 
   const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
   test.skip(
     !JSON.stringify(catalog).includes('session-control'),
-    'session-control wasm not built/staged — run peck-plugins/session-control/build.sh',
+    'embedded session-control component did not load — see the server log (it is built into the binary from peck-plugins-components/session-control.wasm)',
   )
 
   // A folder for the orchestrator's brain + the watched session.
@@ -131,11 +131,13 @@ test('orchestrator: create on the page → watched session idles → fire lands 
   await frame.locator('.watchbox label', { hasText: watchedName }).locator('input').check()
   await frame.getByTestId('orch-save').click()
 
-  const card = frame.getByTestId('orch-card')
+  // Other specs on the shared server (dashboard-widgets) leave their own
+  // orchestrators on the page: scope everything to this test's card.
+  const card = frame.getByTestId('orch-card').filter({ hasText: 'Ship the widget' })
   await expect(card).toBeVisible({ timeout: 15_000 })
   await expect(card).toContainText('Ship the widget')
   await expect(card).toContainText('Build the widget end to end')
-  await expect(frame.getByTestId('orch-eta')).toContainText('no estimate yet')
+  await expect(card.getByTestId('orch-eta')).toContainText('no estimate yet')
 
   // Dry run renders the prompt (with the trigger var substituted) without
   // sending anything.
@@ -156,13 +158,13 @@ test('orchestrator: create on the page → watched session idles → fire lands 
   await expect
     .poll(
       async () => {
-        const txt = await frame.getByTestId('orch-actions').textContent()
+        const txt = await card.getByTestId('orch-actions').textContent()
         return Number(txt ?? '0')
       },
       { timeout: 90_000, message: 'the watched-idle trigger never fired' },
     )
     .toBeGreaterThan(0)
-  const feed = frame.getByTestId('orch-feed')
+  const feed = card.getByTestId('orch-feed')
   await expect(feed).toContainText('brain session created')
   await expect(feed).toContainText(`watched session "${watchedName}"`)
 

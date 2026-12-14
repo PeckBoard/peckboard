@@ -35,6 +35,7 @@
     },
     {
       "name": "gh_status: settings, secret token, rate limit over http (settings, secrets, http)",
+      "local-only": "needs the fixture GitHub API",
       "mcp": { "tool": "gh_status", "arguments": {} },
       "expect": {
         "json": {
@@ -48,11 +49,13 @@
     },
     {
       "name": "gh_import_issues: one card for issue #1, the PR skipped (cards, store)",
+      "local-only": "needs the fixture GitHub API",
       "mcp": { "tool": "gh_import_issues", "arguments": {} },
       "expect": { "json": { "imported": 1, "skipped": 1, "issues": [1] } }
     },
     {
       "name": "the imported card exists in the project",
+      "local-only": "needs the fixture GitHub API",
       "http": { "method": "GET", "path": "/api/projects/${PROJECT_ID}/cards" },
       "expect": {
         "status": 200,
@@ -64,6 +67,7 @@
     },
     {
       "name": "allowed GitHub call audited",
+      "local-only": "needs the fixture GitHub API",
       "audit": {
         "expect": {
           "$contains": {
@@ -78,6 +82,7 @@
     },
     {
       "name": "gh_link_pr: PR #5 linked to the mapped card, comment posted",
+      "local-only": "needs the fixture GitHub API",
       "mcp": {
         "tool": "gh_link_pr",
         "arguments": { "card_id": "${CARD_ID}", "pr_number": 5 }
@@ -86,6 +91,7 @@
     },
     {
       "name": "PR link comment reached GitHub",
+      "local-only": "needs the fixture GitHub API",
       "fixture": {
         "expect": {
           "$contains": {
@@ -99,6 +105,7 @@
     },
     {
       "name": "authed PRs & CI feed (http.request.authed, user-authority)",
+      "local-only": "needs the fixture GitHub API",
       "http": { "method": "GET", "path": "/api/plugin-ui/github-bridge/prs" },
       "expect": {
         "status": 200,
@@ -120,6 +127,7 @@
     },
     {
       "name": "move the card to done (fires card.step.after)",
+      "local-only": "needs the fixture GitHub API",
       "http": {
         "method": "PUT",
         "path": "/api/projects/${PROJECT_ID}/cards/${CARD_ID}",
@@ -129,6 +137,7 @@
     },
     {
       "name": "card.step.after closed the issue on GitHub",
+      "local-only": "needs the fixture GitHub API",
       "fixture": {
         "expect": {
           "$contains": {
@@ -159,6 +168,7 @@
     },
     {
       "name": "operator points github_api_base at the loopback server",
+      "local-only": "needs the fixture GitHub API",
       "http": {
         "method": "PUT",
         "path": "/api/plugins/github-bridge/settings",
@@ -168,6 +178,7 @@
     },
     {
       "name": "gh_sync_card: GitHub on loopback DENIED with the shipped grant",
+      "local-only": "needs the fixture GitHub API",
       "mcp": {
         "tool": "gh_sync_card",
         "arguments": { "card_id": "${CARD_ID}" }
@@ -176,6 +187,7 @@
     },
     {
       "name": "loopback denial audited",
+      "local-only": "needs the fixture GitHub API",
       "audit": {
         "expect": {
           "$contains": {
@@ -188,6 +200,7 @@
     },
     {
       "name": "operator restores the LAN origin",
+      "local-only": "needs the fixture GitHub API",
       "http": {
         "method": "PUT",
         "path": "/api/plugins/github-bridge/settings",
@@ -227,6 +240,7 @@
     },
     {
       "name": "gh_sync_card: GitHub on the LAN DENIED without lan",
+      "local-only": "needs the fixture GitHub API",
       "mcp": {
         "tool": "gh_sync_card",
         "arguments": { "card_id": "${CARD_ID}" }
@@ -235,6 +249,7 @@
     },
     {
       "name": "LAN denial audited",
+      "local-only": "needs the fixture GitHub API",
       "audit": {
         "expect": {
           "$contains": {

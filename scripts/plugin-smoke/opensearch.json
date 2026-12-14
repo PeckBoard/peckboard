@@ -38,6 +38,7 @@
     },
     {
       "name": "opensearch_status (settings + secrets + http)",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_status",
         "arguments": {}
@@ -58,6 +59,7 @@
     },
     {
       "name": "opensearch_index_doc",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_index_doc",
         "arguments": {
@@ -78,6 +80,7 @@
     },
     {
       "name": "opensearch_get_doc",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_get_doc",
         "arguments": {
@@ -95,6 +98,7 @@
     },
     {
       "name": "opensearch_search",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_search",
         "arguments": {
@@ -117,6 +121,7 @@
     },
     {
       "name": "opensearch_indices",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_indices",
         "arguments": {}
@@ -135,6 +140,7 @@
     },
     {
       "name": "opensearch_request escape hatch",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_request",
         "arguments": {
@@ -153,6 +159,7 @@
     },
     {
       "name": "opensearch_delete_doc",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_delete_doc",
         "arguments": {
@@ -168,6 +175,7 @@
     },
     {
       "name": "fixture saw basic auth",
+      "local-only": "needs the fixture OpenSearch",
       "fixture": {
         "expect": {
           "$contains": {
@@ -224,6 +232,7 @@
     },
     {
       "name": "password read denied, tolerated: the cluster rejects the empty password",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_status",
         "arguments": {}
@@ -240,6 +249,7 @@
     },
     {
       "name": "password denial audited",
+      "local-only": "needs the fixture OpenSearch",
       "audit": {
         "expect": {
           "$contains": {
@@ -280,6 +290,7 @@
     },
     {
       "name": "request to the loopback origin DENIED",
+      "local-only": "needs the fixture OpenSearch",
       "mcp": {
         "tool": "opensearch_indices",
         "arguments": {}
@@ -293,6 +304,7 @@
     },
     {
       "name": "network denial audited",
+      "local-only": "needs the fixture OpenSearch",
       "audit": {
         "expect": {
           "$contains": {

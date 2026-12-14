@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { STAGED_COMPONENTS, componentPath } from './plugin-components'
 
 /**
  * Playwright config for peckboard end-to-end tests.
@@ -61,15 +62,15 @@ const DATA_DIR =
   process.env.PECKBOARD_E2E_DATA_DIR ?? mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-'))
 process.env.PECKBOARD_E2E_DATA_DIR = DATA_DIR
 
-// Copy built WASM plugins into the fresh data dir NOW, at config-eval time:
-// Playwright launches the webServer BEFORE globalSetup runs, so a copy made
-// there lands after the server's plugin load_all and is never loaded.
+// Copy built plugin components into the fresh data dir NOW, at config-eval
+// time: Playwright launches the webServer BEFORE globalSetup runs, so a copy
+// made there lands after the server's plugin load_all and is never loaded.
 // Config evaluation happens first (it defines the webServer), making this
 // the only reliable pre-boot hook. Idempotent — worker processes re-eval
-// this file against the same DATA_DIR.
-// A plugin may live in-tree (`<repo>/peck-plugins/<id>`) or in the older
-// sibling checkout next to the repo — same two candidates the Rust plugin
-// tests probe. First one with a built wasm wins.
+// this file against the same DATA_DIR. Each built
+// `peck-plugins/<id>/dist/<id>.wasm` goes to `plugins/components/<id>.wasm`
+// (the server's component dir); global-setup.ts grants it. A missing one is
+// simply not staged, and the specs that need it skip with the build command.
 const e2eDir = path.dirname(fileURLToPath(import.meta.url))
 
 // Pairing-v2 enrollment (`remote-access-enroll.spec.ts`) runs a real local
@@ -135,40 +136,15 @@ if (teamHub) {
   process.env.PECKBOARD_E2E_TEAM_HUB = TEAM_HUB_URL
 }
 
-const pluginsSrcRoots = [
-  path.resolve(e2eDir, '..', '..', 'peck-plugins'),
-  path.resolve(e2eDir, '..', '..', '..', 'peck-plugins'),
-]
-// A JS-toolchain plugin ships `dist/plugin.wasm`; a Rust plugin's artifact
-// is `target/wasm32-unknown-unknown/release/peckboard_<id>_plugin.wasm`.
-const artifactCandidates = (plugin: string) => [
-  path.join(plugin, 'dist', 'plugin.wasm'),
-  path.join(
-    plugin,
-    'target',
-    'wasm32-unknown-unknown',
-    'release',
-    `peckboard_${plugin.replace(/-/g, '_')}_plugin.wasm`,
-  ),
-]
-for (const plugin of [
-  'chicken-coop',
-  'app-manager',
-  'session-control',
-  'project-planner',
-  'pr-review',
-  'ui-gauge',
-  'ssh-fleet',
-]) {
-  const wasm = pluginsSrcRoots
-    .flatMap((root) => artifactCandidates(plugin).map((rel) => path.join(root, rel)))
-    .find((candidate) => existsSync(candidate))
-  if (wasm) {
-    const pluginsDir = path.join(DATA_DIR, 'plugins')
-    mkdirSync(pluginsDir, { recursive: true })
-    copyFileSync(wasm, path.join(pluginsDir, `${plugin}.wasm`))
+for (const plugin of STAGED_COMPONENTS) {
+  const wasm = componentPath(plugin)
+  if (existsSync(wasm)) {
+    const componentsDir = path.join(DATA_DIR, 'plugins', 'components')
+    mkdirSync(componentsDir, { recursive: true })
+    copyFileSync(wasm, path.join(componentsDir, `${plugin}.wasm`))
   }
 }
+
 export default defineConfig({
   testDir: './tests',
   fullyParallel: false,

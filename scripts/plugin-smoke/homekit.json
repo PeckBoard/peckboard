@@ -22,6 +22,7 @@
     },
     {
       "name": "settings + secrets + http: homekit_list through the bridge_url origin with the token setting",
+      "local-only": "needs the fixture bridge",
       "mcp": {
         "tool": "homekit_list",
         "arguments": {}
@@ -39,6 +40,7 @@
     },
     {
       "name": "the bridge saw the secret setting's token",
+      "local-only": "needs the fixture bridge",
       "fixture": {
         "expect": {
           "$contains": {
@@ -53,6 +55,7 @@
     },
     {
       "name": "homekit_set writes a characteristic and reads it back",
+      "local-only": "needs the fixture bridge",
       "mcp": {
         "tool": "homekit_set",
         "arguments": {
@@ -70,6 +73,7 @@
     },
     {
       "name": "homekit_discover lists an available accessory",
+      "local-only": "needs the fixture bridge",
       "mcp": {
         "tool": "homekit_discover",
         "arguments": {}
@@ -108,6 +112,7 @@
     },
     {
       "name": "user-authority: authed route GET devices",
+      "local-only": "needs the fixture bridge",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/homekit/devices"
@@ -125,6 +130,7 @@
     },
     {
       "name": "authed route GET setup: bridge ok",
+      "local-only": "needs the fixture bridge",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/homekit/setup"
@@ -160,6 +166,7 @@
     },
     {
       "name": "paths: setup reads the granted token file",
+      "local-only": "needs the fixture bridge",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/homekit/setup/retry"
@@ -176,6 +183,7 @@
     },
     {
       "name": "the bridge saw the token file's token",
+      "local-only": "needs the fixture bridge",
       "fixture": {
         "expect": {
           "$contains": {
@@ -189,6 +197,7 @@
     },
     {
       "name": "the path read is audited as allowed",
+      "local-only": "needs the fixture bridge",
       "audit": {
         "expect": {
           "$contains": {
@@ -240,6 +249,7 @@
     },
     {
       "name": "DENIED: the fixture's origin is outside the grant",
+      "local-only": "needs the fixture bridge",
       "mcp": {
         "tool": "homekit_list",
         "arguments": {}
@@ -255,6 +265,7 @@
     },
     {
       "name": "the denial is audited",
+      "local-only": "needs the fixture bridge",
       "audit": {
         "expect": {
           "$contains": {

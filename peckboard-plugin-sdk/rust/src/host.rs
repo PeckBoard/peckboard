@@ -119,7 +119,7 @@ macro_rules! define_raw {
 for_each_host_fn!(define_raw);
 
 /// Parse a host reply. An object with a non-null `error` field (the shape
-/// Extism-era host functions used for failures) becomes `Err`.
+/// 0.x host functions used for failures) becomes `Err`.
 pub fn parse_reply(out: &str) -> Result<Value, String> {
     if out.is_empty() {
         return Ok(Value::Null);

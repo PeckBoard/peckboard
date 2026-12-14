@@ -2,6 +2,7 @@ import { test, expect, type Page } from '../harness'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { componentMissing } from '../plugin-components'
 import {
   FLEET_WASM,
   SERVER_BIN,
@@ -38,7 +39,7 @@ test('a view mixes a session with two terminals on one host: isolated, focus-dri
   page,
 }) => {
   test.setTimeout(180_000)
-  test.skip(!existsSync(FLEET_WASM), 'ssh-fleet plugin wasm not built')
+  test.skip(!existsSync(FLEET_WASM), componentMissing('ssh-fleet') ?? '')
   test.skip(!existsSync(SERVER_BIN), 'peckboard binary not built')
   test.skip(!which('tmux'), 'tmux not installed')
   const sshd = await spawnSshd()

@@ -39,6 +39,8 @@ struct Env {
     granted: PathBuf,
     /// Granted with `paths` (read only): a program may read it.
     readable: PathBuf,
+    /// The server database (folder rows).
+    db: Db,
     _dir: tempfile::TempDir,
 }
 
@@ -88,7 +90,7 @@ async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)
     .await
     .unwrap();
 
-    let plugins = Arc::new(PluginManager::new(&data, db));
+    let plugins = Arc::new(PluginManager::new(&data, db.clone()));
     let wasm = echo_fixture::echo_with(|m| {
         m.exec.env = vec!["PECK_DECLARED".into()];
         m.network.hosts.push("127.0.0.1".into());
@@ -121,6 +123,7 @@ async fn setup(edit: impl FnOnce(&mut Manifest), narrow: impl FnOnce(&mut Grant)
         outside,
         granted,
         readable,
+        db,
         _dir: dir,
     }
 }
@@ -1532,5 +1535,180 @@ async fn a_secret_passed_as_a_file_stays_out_of_argv_and_the_audit_log() {
     assert!(
         r["error"].as_str().unwrap_or("").contains("file 'missing'"),
         "{r}"
+    );
+}
+
+/// Connects to 127.0.0.1:<argv[1]>; prints `tcp=ok` or `tcp=denied:<errno>`.
+const PY_CONNECT: &str = r#"
+import socket, sys
+try:
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 3); s.close(); print("tcp=ok")
+except OSError as e:
+    print("tcp=denied:" + str(e.errno))
+"#;
+
+/// The audit entries of `env`'s plugin allowed so far.
+async fn allowed(env: &Env) -> Vec<peckboard::db::models::PluginAuditRow> {
+    env.plugins
+        .audit_log(&env.id, None, Some("allowed"), 200)
+        .await
+        .unwrap()
+}
+
+/// C1 item 1: with `exec.network_programs`, `exec-network` opens the
+/// network only for the listed programs the grant keeps; every other
+/// granted program runs with the network-denying profile. The audit line
+/// says which way each run went.
+#[tokio::test]
+async fn only_the_listed_network_programs_connect() {
+    if !sandbox_available() || !have_python() || !have("bash") {
+        return;
+    }
+    let edit = |m: &mut Manifest| {
+        m.exec.programs = vec!["bash".into(), "python3".into()];
+        m.exec.network_programs = vec!["bash".into()];
+    };
+    let keep_network = |g: &mut Grant| {
+        g.capabilities.remove(&Capability::ExecUserEnv);
+        g.capabilities.remove(&Capability::ExecHomeRead);
+    };
+    let env = setup(edit, keep_network).await;
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = tcp.local_addr().unwrap().port().to_string();
+    let bash = json!({
+        "command": "bash",
+        "args": ["-c", format!("if exec 3<>/dev/tcp/127.0.0.1/{port}; then echo tcp=ok; else echo tcp=denied; fi")]
+    });
+    let python = json!({ "command": "python3", "args": ["-c", PY_CONNECT, port] });
+
+    let r = call(&env, "exec", "exec", bash.clone()).await.unwrap();
+    assert_eq!(r["stdout"], "tcp=ok\n", "listed program: {r}");
+    let r = call(&env, "exec", "exec", python.clone()).await.unwrap();
+    let out = r["stdout"].as_str().unwrap_or("").to_string();
+    eprintln!("unlisted program with exec-network granted: {out}");
+    if enforced(Part::Tcp) {
+        assert!(out.starts_with("tcp=denied"), "unlisted program: {r}");
+    }
+    let rows = allowed(&env).await;
+    let details: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.import == "exec#exec")
+        .map(|r| r.detail.as_str())
+        .collect();
+    assert!(
+        details.contains(&"program 'bash', 2 arguments, network allowed"),
+        "{details:?}"
+    );
+    assert!(
+        details.contains(&"program 'python3', 3 arguments, network closed"),
+        "{details:?}"
+    );
+
+    // The operator narrowed the list away at consent: bash is closed too.
+    let env = setup(edit, |g| {
+        keep_network(g);
+        g.exec_network_programs.clear();
+    })
+    .await;
+    let r = call(&env, "exec", "exec", bash).await.unwrap();
+    if enforced(Part::Tcp) {
+        assert_eq!(r["stdout"], "tcp=denied\n", "narrowed grant: {r}");
+    }
+}
+
+/// C1 item 2: `folder_id` (capability `exec-folders`) runs a program in a
+/// named Peckboard folder outside the caller's scope and the home
+/// directory: it is the working directory and readable, not writable.
+/// Without the capability the call is refused and audited; an unknown id is
+/// an error.
+#[tokio::test]
+async fn a_program_runs_in_a_named_folder_only_with_exec_folders() {
+    if !sandbox_available() {
+        return;
+    }
+    let with = |m: &mut Manifest| {
+        m.capabilities.insert(Capability::ExecFolders);
+    };
+    let env = setup(with, no_network).await;
+    env.db
+        .create_folder(NewFolder {
+            id: "c1-repo".into(),
+            name: "repo".into(),
+            path: env.outside.to_string_lossy().into_owned(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    let script = r#"pwd; cat secret; echo; if echo x > here 2>/dev/null; then echo write=yes; else echo write=no; fi"#;
+    let run =
+        |folder: &str| json!({ "command": "sh", "args": ["-c", script], "folder_id": folder });
+
+    // Without folder_id the folder is out of reach.
+    let r = call(
+        &env,
+        "exec",
+        "exec-any",
+        json!({ "command": "cat", "args": [env.outside.join("secret")] }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !r["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("OUTSIDE-SECRET"),
+        "{r}"
+    );
+
+    let r = call(&env, "exec", "exec-any", run("c1-repo"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r["stdout"],
+        format!("{}\nOUTSIDE-SECRET\nwrite=no\n", env.outside.display()),
+        "named folder: {r}"
+    );
+    assert!(!env.outside.join("here").exists());
+    let rows = allowed(&env).await;
+    assert!(
+        rows.iter().any(|r| r.import == "exec#exec-any"
+            && r.detail
+                .contains(&format!("in folder {} (id c1-repo)", env.outside.display()))),
+        "{rows:?}"
+    );
+
+    // An unknown id: an error, nothing runs.
+    let r = call(&env, "exec", "exec-any", run("no-such-folder")).await;
+    let msg = format!("{r:?}");
+    assert!(msg.contains("unknown folder id 'no-such-folder'"), "{msg}");
+
+    // Without the capability: denied by the guard and audited.
+    let env = setup(with, |g| {
+        no_network(g);
+        g.capabilities.remove(&Capability::ExecFolders);
+    })
+    .await;
+    env.db
+        .create_folder(NewFolder {
+            id: "c1-repo".into(),
+            name: "repo".into(),
+            path: env.outside.to_string_lossy().into_owned(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+    let r = call(&env, "exec", "exec-any", run("c1-repo")).await;
+    let msg = format!("{r:?}");
+    assert!(
+        r.is_err() && msg.contains("denied") && msg.contains("exec-folders"),
+        "{msg}"
+    );
+    assert!(!env.outside.join("here").exists());
+    assert!(
+        denials(&env)
+            .await
+            .iter()
+            .any(|d| d.detail.contains("exec-folders")),
+        "the refusal must be audited"
     );
 }

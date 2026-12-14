@@ -50,6 +50,7 @@
     },
     {
       "name": "npm_status handshakes (settings + secrets + http)",
+      "local-only": "needs the fixture NPM MCP server",
       "mcp": {
         "tool": "npm_status",
         "arguments": {}
@@ -70,6 +71,7 @@
     },
     {
       "name": "npm_list_tools compact catalog",
+      "local-only": "needs the fixture NPM MCP server",
       "mcp": {
         "tool": "npm_list_tools",
         "arguments": {}
@@ -88,6 +90,7 @@
     },
     {
       "name": "npm_call proxies tools/call",
+      "local-only": "needs the fixture NPM MCP server",
       "mcp": {
         "tool": "npm_call",
         "arguments": {
@@ -106,6 +109,7 @@
     },
     {
       "name": "fixture saw the secret key and the session",
+      "local-only": "needs the fixture NPM MCP server",
       "fixture": {
         "expect": {
           "$contains": {
@@ -126,6 +130,7 @@
     },
     {
       "name": "allowed http audited",
+      "local-only": "needs the fixture NPM MCP server",
       "audit": {
         "expect": {
           "$contains": {
@@ -183,6 +188,7 @@
     },
     {
       "name": "secret read DENIED and reported",
+      "local-only": "needs the fixture NPM MCP server",
       "mcp": {
         "tool": "npm_status",
         "arguments": {}
@@ -198,6 +204,7 @@
     },
     {
       "name": "denial audited",
+      "local-only": "needs the fixture NPM MCP server",
       "audit": {
         "expect": {
           "$contains": {

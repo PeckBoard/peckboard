@@ -27,6 +27,7 @@
     },
     {
       "name": "runs: browser_runs (browser-runs, user-authority)",
+      "local-only": "expects a fresh data dir with no browser runs",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/playwright-video/runs"

@@ -26,6 +26,7 @@
     },
     {
       "name": "user-authority + store: add a Moonraker printer from the page API",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/print-farm/printers",
@@ -50,6 +51,7 @@
     },
     {
       "name": "http (printer on loopback/LAN): printer_status reads Moonraker",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "printer_status",
         "arguments": {
@@ -67,6 +69,7 @@
     },
     {
       "name": "the printer fixture was queried",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "fixture": {
         "expect": {
           "$contains": {
@@ -78,6 +81,7 @@
     },
     {
       "name": "settings + secrets: bridge health with the secret token",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/print-farm/diagnostics?bridge=1"
@@ -94,6 +98,7 @@
     },
     {
       "name": "the bridge saw the secret setting's token",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "fixture": {
         "expect": {
           "$contains": {
@@ -123,6 +128,7 @@
     },
     {
       "name": "paths (read): the token comes from ~/.config/print-bridge/token",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/print-farm/diagnostics?bridge=1"
@@ -139,6 +145,7 @@
     },
     {
       "name": "the bridge saw the token file's token",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "fixture": {
         "expect": {
           "$contains": {
@@ -153,6 +160,7 @@
     },
     {
       "name": "exec curl + exec-network + paths (read-write): camera_capture stores a snapshot",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "camera_capture",
         "arguments": {
@@ -169,6 +177,7 @@
     },
     {
       "name": "capture_view reads the stored snapshot back",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "capture_view",
         "arguments": {
@@ -185,6 +194,7 @@
     },
     {
       "name": "the program run and the storage write are audited as allowed",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "audit": {
         "expect": {
           "$contains": {
@@ -199,6 +209,7 @@
     },
     {
       "name": "upload a G-code through the page API (write-path chunks)",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/print-farm/uploads",
@@ -223,6 +234,7 @@
     },
     {
       "name": "send it to the printer (curl multipart upload), not started",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/print-farm/print",
@@ -245,6 +257,7 @@
     },
     {
       "name": "the printer received the multipart upload",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "fixture": {
         "expect": {
           "$contains": {
@@ -257,6 +270,7 @@
     },
     {
       "name": "lease: two overlapping starts of the same print, one wins",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "parallel": {
         "calls": [
           {
@@ -294,6 +308,7 @@
     },
     {
       "name": "the print is started exactly once",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/print-farm/prints"
@@ -312,6 +327,7 @@
     },
     {
       "name": "questions: an agent's print_start asks the user and does not start",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "print_start",
         "arguments": {
@@ -330,6 +346,7 @@
     },
     {
       "name": "upload a model for slicing",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/print-farm/uploads",
@@ -354,6 +371,7 @@
     },
     {
       "name": "paths (profile tree) + exec orca-slicer (--help probe): slice_model prepares and queues a job",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "slice_model",
         "arguments": {
@@ -375,47 +393,68 @@
       }
     },
     {
-      "name": "the presets were read from the granted profile tree and the orca probe ran",
+      "name": "the presets were read from the granted profile tree and the orca probe ran with the network closed (C1: exec.network_programs is curl only)",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "audit": {
         "expect": {
           "$contains": {
             "outcome": "allowed",
             "import": "exec#exec",
             "detail": {
-              "$regex": "orca-slicer"
+              "$regex": "^program 'orca-slicer', \\d+ arguments?, network closed"
             }
           }
         }
       }
     },
     {
-      "name": "the job is queued for the schedule (blocked by core: schedules are off under PECKBOARD_NO_RESUME)",
+      "name": "C1: curl runs are audited with the network allowed",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "import": "exec#exec",
+            "detail": {
+              "$regex": "^program 'curl', \\d+ arguments?, network allowed"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "schedule.fire runs the queued job: the fake orca-slicer slices it (PECKBOARD_PLUGIN_SCHEDULES=1)",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "slice_status",
         "arguments": {
           "job_id": "${JOB_ID}"
         }
       },
+      "until": {
+        "timeout_ms": 45000
+      },
       "expect": {
         "json": {
-          "status": "running",
-          "phase": "queued"
+          "status": "succeeded"
         }
       }
     },
     {
-      "name": "exec-real-home, DENIED home reads: the orca-slicer probe ran with the real HOME, read the granted ~/.local/share/orca-slicer, and could not read ~/.ssh or ~/.aws",
+      "name": "exec-real-home, DENIED home reads, C1 DENIED network: the orca-slicer probe ran with the real HOME, read the granted ~/.local/share/orca-slicer, could not read ~/.ssh or ~/.aws, and could not connect (only curl may)",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "fixture": {
         "expect": {
           "$contains": {
-            "server": "bridge",
-            "path": "/probe/home=real/ssh=denied/aws=denied/orca=read"
+            "server": "probe",
+            "path": "/probe/home=real/ssh=denied/aws=denied/orca=read/net=closed"
           }
         }
       }
     },
     {
       "name": "add a printer whose address is not in the printer addresses",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/print-farm/printers",
@@ -435,6 +474,7 @@
     },
     {
       "name": "DENIED (http): the guard refuses an address outside the printer addresses, and the plugin says which one to add",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "printer_status",
         "arguments": {
@@ -454,6 +494,7 @@
     },
     {
       "name": "the http denial is audited with the address",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "audit": {
         "expect": {
           "$contains": {
@@ -468,6 +509,7 @@
     },
     {
       "name": "add a listed printer whose camera is on an unlisted address",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/print-farm/printers",
@@ -487,6 +529,7 @@
     },
     {
       "name": "DENIED (curl): the snapshot on the unlisted camera address is refused before curl runs (the camera would have answered a JPEG)",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "camera_capture",
         "arguments": {
@@ -503,6 +546,7 @@
     },
     {
       "name": "the listed printer itself was reached over brokered http (its webcam list)",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "fixture": {
         "expect": {
           "$contains": {
@@ -551,6 +595,7 @@
               "mv",
               "sleep"
             ],
+            "exec_network_programs": ["curl"],
             "paths": [
               {
                 "prefix": "~/.local/share/peckboard-print-farm",
@@ -580,6 +625,7 @@
     },
     {
       "name": "DENIED: the printer's address is outside the grant",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "mcp": {
         "tool": "printer_status",
         "arguments": {
@@ -599,6 +645,7 @@
     },
     {
       "name": "the denial is audited",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "audit": {
         "expect": {
           "$contains": {
@@ -610,6 +657,7 @@
     },
     {
       "name": "the bridge origin is still allowed",
+      "local-only": "needs the fixture printers, bridge and scratch HOME",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/print-farm/diagnostics?bridge=1"
@@ -623,8 +671,5 @@
         }
       }
     }
-  ],
-  "blocked_by_core": [
-    "schedule.fire never fires on a PECKBOARD_NO_RESUME server (src/server.rs start_plugin_schedules), so the queued slice is not run here; the runner is covered by the plugin test test/shell.test.ts (runSliceJobs with a fake orca-slicer). Failing call when this step expects success: mcp slice_status {job_id} until status succeeded -> stays {status: running, phase: queued}. See design/plugin-runtime/port-notes/print-farm.md."
   ]
 }

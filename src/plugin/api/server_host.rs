@@ -202,6 +202,9 @@ pub(crate) struct ServerHost {
     grant: Arc<Grant>,
     /// The manifest's `exec.env` names.
     exec_env: Arc<Vec<String>>,
+    /// The manifest's `exec.network_programs` (empty: every program may
+    /// connect under `exec-network`).
+    network_programs: Arc<Vec<String>>,
     /// The capabilities the manifest requests (to name what the grant left
     /// out in program replies).
     requested: Arc<std::collections::BTreeSet<Capability>>,
@@ -222,6 +225,7 @@ impl ServerHost {
         data_dir: PathBuf,
         grant: Grant,
         exec_env: Vec<String>,
+        network_programs: Vec<String>,
         requested: std::collections::BTreeSet<Capability>,
         live: LiveSlot,
         registry: ProviderRegistrySlot,
@@ -234,6 +238,7 @@ impl ServerHost {
             data_dir,
             grant: Arc::new(grant),
             exec_env: Arc::new(exec_env),
+            network_programs: Arc::new(network_programs),
             requested: Arc::new(requested),
             paths: Arc::new(paths),
             live,
@@ -251,6 +256,7 @@ impl ServerHost {
             call_id: cx.call.call_id,
             grant: self.grant.clone(),
             declared_env: self.exec_env.clone(),
+            network_programs: self.network_programs.clone(),
             requested: self.requested.clone(),
             caller: Caller::from_cx(cx).effective(&self.grant),
             audit: self.audit.clone(),
@@ -768,6 +774,20 @@ impl HostApi for ServerHost {
             .ok()
             .flatten();
             list_setting_entries(value.as_ref())
+        })
+    }
+
+    fn folder_path<'a>(
+        &'a self,
+        folder_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.db
+                .get_folder(folder_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|f| f.path)
         })
     }
 }

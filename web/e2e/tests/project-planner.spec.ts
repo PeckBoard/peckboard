@@ -1,11 +1,12 @@
 import { test, expect, type APIRequestContext } from '../harness'
+import { requireComponent } from './plugin-component-guard'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 /**
- * project-planner plugin (staged + approved by the e2e harness):
+ * project-planner plugin (component staged + granted by the e2e harness):
  *
  *  - The Folders page offers a per-folder "Project Planner" button
  *    (manifest `folder_items`), which opens the sandboxed slideshow page.
@@ -63,16 +64,10 @@ test('slideshow page: start → thinking → watchdog verdict on a tool-less run
   expect(baseURL).toBeTruthy()
   const auth = await authenticate(request)
 
-  // The plugin is staged from peck-plugins/project-planner/dist/plugin.wasm
+  // The component is staged from peck-plugins/project-planner/dist/project-planner.wasm
   // at config-eval time; a checkout that never built it (each plugin is its
   // own repo) simply doesn't have the plugin — skip rather than fail.
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  const staged = JSON.stringify(catalog).includes('project-planner')
-  test.skip(
-    !staged,
-    'project-planner wasm not built/staged — run peck-plugins/project-planner/build.sh',
-  )
+  await requireComponent(request, auth, 'project-planner')
 
   // Interviews are repo-scoped: the folder root is made a git repo so the
   // picker auto-selects it (a single-repo folder skips the picker).
@@ -152,12 +147,7 @@ test('repo rows offer the repo-scoped Project Planner; header does not', async (
   expect(baseURL).toBeTruthy()
   const auth = await authenticate(request)
 
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  test.skip(
-    !JSON.stringify(catalog).includes('project-planner'),
-    'project-planner wasm not built/staged — run peck-plugins/project-planner/build.sh',
-  )
+  await requireComponent(request, auth, 'project-planner')
 
   const folderName = `e2e-planner-repos-${Date.now()}`
   // Repo-scoped planner: the folder must hold a git repo for the start
@@ -199,12 +189,7 @@ test('interview session stays out of session lists and survives being viewed', a
   expect(baseURL).toBeTruthy()
   const auth = await authenticate(request)
 
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  test.skip(
-    !JSON.stringify(catalog).includes('project-planner'),
-    'project-planner wasm not built/staged — run peck-plugins/project-planner/build.sh',
-  )
+  await requireComponent(request, auth, 'project-planner')
 
   const folderName = `e2e-planner-hidden-${Date.now()}`
   const root = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-planner-'))
@@ -291,12 +276,7 @@ test('split definition: root index + section files are listed and browsable', as
   expect(baseURL).toBeTruthy()
   const auth = await authenticate(request)
 
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  test.skip(
-    !JSON.stringify(catalog).includes('project-planner'),
-    'project-planner wasm not built/staged — run peck-plugins/project-planner/build.sh',
-  )
+  await requireComponent(request, auth, 'project-planner')
 
   const folderName = `e2e-planner-split-${Date.now()}`
   const root = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-planner-'))
@@ -373,12 +353,7 @@ test('batch: every slide answered with no agent run between, then one record run
   expect(baseURL).toBeTruthy()
   const auth = await authenticate(request)
 
-  const catalogRes = await request.get('/api/plugins', { headers: auth })
-  const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
-  test.skip(
-    !JSON.stringify(catalog).includes('project-planner'),
-    'project-planner wasm not built/staged — run peck-plugins/project-planner/build.sh',
-  )
+  await requireComponent(request, auth, 'project-planner')
 
   const folderName = `e2e-planner-batch-${Date.now()}`
   const root = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-planner-'))

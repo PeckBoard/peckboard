@@ -59,7 +59,7 @@ test('plugin page picks up an API-side change via pushed plugin-data event', asy
   const catalog = catalogRes.ok() ? await catalogRes.json() : { plugins: [] }
   test.skip(
     !JSON.stringify(catalog).includes('session-control'),
-    'session-control wasm not built/staged — run peck-plugins/session-control/build.sh',
+    'embedded session-control component did not load — see the server log (it is built into the binary from peck-plugins-components/session-control.wasm)',
   )
 
   const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-push-'))

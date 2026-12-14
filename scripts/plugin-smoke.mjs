@@ -1,10 +1,62 @@
 #!/usr/bin/env node
-// Plugin smoke harness: boots a scratch Peckboard, installs one plugin
-// component from a local registry, grants it, and runs a scenario of MCP
-// calls, HTTP requests and audit checks against it. Node 20+, no npm deps.
+// Plugin smoke harness: runs a scenario of MCP calls, HTTP requests and
+// audit checks against one plugin component on a Peckboard server. Node 20+,
+// no npm deps.
 //
-// Usage: node scripts/plugin-smoke.mjs <binary> <component.wasm> <scenario.json>
+// Local mode boots a scratch Peckboard, installs the component from the
+// harness's own registry, grants it and runs the scenario:
+//   node scripts/plugin-smoke.mjs <binary> <component.wasm> <scenario.json>
 //   PLUGIN_SMOKE_KEEP=1  keep .scratch/plugin-smoke/<run>/ (server.log, data)
+// The server gets PECKBOARD_NO_RESUME=1 and PECKBOARD_PLUGIN_SCHEDULES=1
+// (plugin manifest schedules fire although NO_RESUME switches the other
+// schedulers off).
+//
+// Remote mode runs the scenario against an already running Peckboard. It
+// starts no server, creates no local data dir and kills nothing:
+//   node scripts/plugin-smoke.mjs --server <url> --token <token>
+//     [--registry <url>] [--work-dir <server path>] [--insecure]
+//     <component.wasm> <scenario.json>
+//   --server    the server's base URL. /oauth/token refuses plain HTTP from
+//               a remote address, so give the https:// URL unless the server
+//               is on loopback; --insecure accepts a self-signed certificate.
+//   --token     an admin API token: the `token` that POST /api/auth/login
+//               {username, password} answers for an admin user. Or set
+//               PLUGIN_SMOKE_TOKEN, which keeps it out of the process list.
+//   --registry  URL of a registry-v2 index the server can fetch that names
+//               the plugin (required unless the scenario is `embedded`):
+//               {"schema_version": 2, "plugins": [{"id", "name",
+//               "description", "author", "version", "url" (the component,
+//               downloaded by the server), "sha256" (hex of the component's
+//               bytes: must be <component.wasm>'s), "capabilities": [...],
+//               "hooks": [...]}], "mcp_servers": []}, as the local mode
+//               serves it (send `capabilities`, not also v1 `permissions`).
+//               The harness adds the URL as a plugin repository when the
+//               server does not list it yet, and installs from it.
+//   --work-dir  a path on the server's disk for the folder the OAuth client
+//               is bound to (created; default <server HOME>/
+//               .peckboard-plugin-smoke/<run>, from GET /api/folders/home).
+// Remote mode refuses a plugin the server already has installed (it never
+// replaces one). It skips the scenario's `fixture` (it runs on the harness
+// host), every step marked `local-only`, and `settings` values and steps
+// that still name an unset ${VAR} (${REGISTRY}, ${SINK}, ${FIXTURE}, the
+// fixture's vars, or a name a skipped step would have saved). At the end it
+// undoes what the run did, the most dependent first: revokes the OAuth
+// client; deletes the projects and SSH keys that steps created through POST
+// /api/projects and /api/ssh-keys, and the folders (its own and those of
+// POST /api/folders) with their sessions; restores each /api/settings/*
+// route a step PUT (as GET answered before); uninstalls plugins a step
+// switched on through POST /api/plugins/registry/install that were off
+// before (the bundled mock provider, for example), then the scenario's
+// plugin (an embedded one only when it was off before; grants that steps
+// narrowed go with it); and removes the repository it added. An undo that
+// fails prints UNDO FAILED and fails the run. What remains: the work
+// directory on the server's disk, what steps changed through other routes,
+// and what the plugin created through core with its own capabilities (for
+// example app-manager's "App installs" folder, a project-planner file).
+// Run it against a test server, not one people work on.
+//
+// Every step prints PASS, FAIL or SKIPPED (<reason>); the run ends with the
+// counts and `plugin smoke: ok` (or `plugin smoke: FAILED`).
 //
 // Scenario (JSON):
 //   plugin     manifest id of the component (must match its
@@ -59,6 +111,11 @@
 //             repeat the call every 250 ms until `expect` matches or the
 //             time is up, for state that settles asynchronously (an agent
 //             run the plugin started, for example)
+//     local-only  true or a reason: the step needs something on the harness
+//             host (the fixture or the sink, a HOME / PATH fake, local
+//             files the server reads, a fresh data dir), so remote mode
+//             skips it. A scenario-level `fixture` skips nothing by itself:
+//             each step that needs it carries `local-only`.
 //
 // Matchers: objects match key by key (extra actual keys are fine), arrays
 // element by element by position, {"$contains": m} = some element matches m,
@@ -68,15 +125,19 @@
 // Strings in steps, `grant` and `settings` may use ${BASE} (server URL),
 // ${REGISTRY} (the harness's HTTP server), ${SINK} (${REGISTRY}/sink),
 // ${FIXTURE} (the scenario's fixture server, when it has one),
-// ${FOLDER_ID} / ${WORK_DIR} (the folder the OAuth client is bound to),
-// ${SESSION_ID} (the OAuth client's backing session), ${PLUGIN}, and names
-// stored with `save`.
+// ${FOLDER_ID} / ${WORK_DIR} (the folder the OAuth client is bound to; in
+// remote mode a path on the server), ${SESSION_ID} (the OAuth client's
+// backing session), ${PLUGIN}, ${HOME} (the harness user's real home from
+// the user database, not $HOME, which a fixture may point elsewhere), and
+// names stored with `save`. Remote mode sets no ${REGISTRY}, ${SINK},
+// ${FIXTURE} or fixture vars.
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -202,6 +263,24 @@ function substitute(value, vars) {
   return value;
 }
 
+/** Names of the ${VAR}s still left in `value` after substitution. */
+function unresolvedVars(value) {
+  const names = new Set();
+  const text = JSON.stringify(value ?? null);
+  for (const m of text.matchAll(/\$\{([A-Z0-9_]+)\}/g)) names.add(m[1]);
+  return [...names];
+}
+
+const varRef = (name) => "${" + name + "}";
+
+/** The harness user's real home (user database), whatever $HOME says. */
+function realHome() {
+  try {
+    return os.userInfo().homedir;
+  } catch {
+    return os.homedir();
+  }
+}
 // ── Process and network helpers ─────────────────────────────────────────
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -229,33 +308,163 @@ function trunc(v, n = 1500) {
 
 // ── Harness ─────────────────────────────────────────────────────────────
 
+// Remote mode undoes in this order: the OAuth client first (it holds a
+// session in the folder), the repository last (the plugins came from it).
+const UNDO_ORDER = [
+  "oauth",
+  "project",
+  "ssh-key",
+  "folder",
+  "setting",
+  "step-plugin",
+  "plugin",
+  "repository",
+];
 class Harness {
-  constructor(binary, componentPath, scenario) {
-    this.binary = path.resolve(binary);
+  constructor({ binary, componentPath, scenario, remote = null }) {
+    this.binary = binary ? path.resolve(binary) : null;
     this.componentPath = path.resolve(componentPath);
     this.scenario = scenario;
-    this.dir = path.join(
-      REPO,
-      ".scratch",
-      "plugin-smoke",
-      `${Date.now()}-${randomBytes(4).toString("hex")}`,
-    );
+    // {server, token, registry, workDir} in remote mode, else null.
+    this.remote = remote;
+    this.runId = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+    this.dir = path.join(REPO, ".scratch", "plugin-smoke", this.runId);
     this.child = null;
     this.childExited = null;
     this.registry = null;
     this.sink = [];
-    this.vars = {};
+    this.vars = { HOME: realHome() };
     this.failed = false;
     this.rpcId = 0;
+    this.counts = { pass: 0, fail: 0, skip: 0 };
+    // Remote mode: what to undo on the server, and what was installed there
+    // before the run.
+    this.undo = [];
+    this.undoKeys = new Set();
+    this.installedBefore = new Set();
+    if (remote) {
+      this.vars.BASE = remote.server;
+      this.token = remote.token;
+    }
   }
 
   report(ok, name, detail) {
+    this.counts[ok ? "pass" : "fail"]++;
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}`);
     if (!ok) {
       this.failed = true;
       if (detail) console.log(detail.replace(/^/gm, "      "));
     }
     return ok;
+  }
+
+  skip(name, reason) {
+    this.counts.skip++;
+    console.log(`SKIPPED (${reason})  ${name}`);
+  }
+
+  // ── Remote mode: undo what the run did on the server ──
+
+  /**
+   * Queue `method path [body]` for the end of the run, once per `key`.
+   * `kind` orders the undo (UNDO_ORDER); within a kind the newest goes
+   * first. Local mode throws the whole data dir away instead.
+   */
+  onUndo(kind, key, label, method, p, body) {
+    if (!this.remote || this.undoKeys.has(key)) return;
+    this.undoKeys.add(key);
+    this.undo.push({ kind, label, method, path: p, body });
+  }
+
+  async runUndo() {
+    const queued = UNDO_ORDER.flatMap((k) =>
+      this.undo.filter((u) => u.kind === k).reverse(),
+    );
+    this.undo = [];
+    for (const u of queued) {
+      let err;
+      try {
+        const r = await this.request(u.method, u.path, { body: u.body });
+        // 404: already gone (a project deleted with its folder, …).
+        if ((r.status < 200 || r.status >= 300) && r.status !== 404) {
+          err = `HTTP ${r.status} ${trunc(r.body, 300)}`;
+        }
+      } catch (e) {
+        err = String(e?.message ?? e);
+      }
+      if (err) {
+        this.failed = true;
+        console.log(`UNDO FAILED  ${u.label}: ${err}`);
+      } else {
+        console.log(`undone  ${u.label}`);
+      }
+    }
+  }
+
+  /** Remote mode, before a step's HTTP call: keep a settings route to restore. */
+  async beforeHttp(h) {
+    const method = (h.method ?? "GET").toUpperCase();
+    if (method !== "PUT" || !/^\/api\/settings\/[^?]+$/.test(h.path)) return;
+    const key = `setting ${h.path}`;
+    if (this.undoKeys.has(key)) return;
+    const r = await this.request("GET", h.path);
+    if (r.status === 200 && isObj(r.body)) {
+      this.onUndo("setting", key, `restore ${h.path}`, "PUT", h.path, r.body);
+    } else {
+      console.log(
+        `      note: GET ${h.path} answered ${r.status}; this PUT is not undone`,
+      );
+    }
+  }
+
+  /** Remote mode, after a step's HTTP call: note what it created. */
+  afterHttp(h, actual) {
+    const method = (h.method ?? "GET").toUpperCase();
+    if (method !== "POST" || actual.status < 200 || actual.status >= 300) {
+      return;
+    }
+    const id = actual.body?.id;
+    const enc = encodeURIComponent;
+    if (h.path === "/api/projects" && id) {
+      this.onUndo(
+        "project",
+        `project ${id}`,
+        `delete project ${id}`,
+        "DELETE",
+        `/api/projects/${enc(id)}`,
+      );
+    } else if (h.path === "/api/ssh-keys" && id) {
+      this.onUndo(
+        "ssh-key",
+        `ssh-key ${id}`,
+        `delete SSH key ${id}`,
+        "DELETE",
+        `/api/ssh-keys/${enc(id)}`,
+      );
+    } else if (h.path === "/api/folders" && id) {
+      this.onUndo(
+        "folder",
+        `folder ${id}`,
+        `delete folder ${id} and its sessions`,
+        "POST",
+        `/api/folders/${enc(id)}/delete-sessions`,
+      );
+    } else if (h.path === "/api/plugins/registry/install") {
+      const pid = h.body?.id;
+      if (
+        pid &&
+        pid !== this.scenario.plugin &&
+        !this.installedBefore.has(pid)
+      ) {
+        this.onUndo(
+          "step-plugin",
+          `plugin ${pid}`,
+          `uninstall ${pid} (a step switched it on)`,
+          "DELETE",
+          `/api/plugins/${enc(pid)}`,
+        );
+      }
+    }
   }
 
   // ── Local registry + webhook sink ──
@@ -351,6 +560,8 @@ class Harness {
         env: {
           ...process.env,
           PECKBOARD_NO_RESUME: "1",
+          // Plugin manifest schedules (`schedule.fire`) despite NO_RESUME.
+          PECKBOARD_PLUGIN_SCHEDULES: "1",
           PECKBOARD_BOOTSTRAP_USERNAME: "smoke-admin",
           PECKBOARD_BOOTSTRAP_PASSWORD: this.password,
           PECKBOARD_TTS_DOWNLOAD: "0",
@@ -462,7 +673,14 @@ class Harness {
   // ── Scenario setup ──
 
   async bootstrap(manifest) {
-    const sc = this.scenario;
+    if (this.remote) await this.connectRemote(manifest);
+    else await this.loginLocal();
+    await this.setup("oauth client", () => this.oauthClient());
+    await this.install(manifest);
+    await this.writeSettings(manifest.id);
+  }
+
+  async loginLocal() {
     await this.setup("server healthy", () => this.waitHealthy());
     await this.setup("login", async () => {
       const r = await this.request("POST", "/api/auth/login", {
@@ -480,95 +698,264 @@ class Harness {
         "POST /api/settings/setup/complete",
       );
     });
+  }
 
-    // MCP auth. `/mcp` accepts a per-dispatch agent token (only minted for a
-    // running agent) or an OAuth client_credentials access token. An admin
-    // mints a client bound to a folder (POST /api/oauth-clients
-    // {name, folder_id} → {client: {client_id, session_id}, client_secret}),
-    // then swaps the secret at POST /oauth/token for a 1-hour `pbat_` bearer.
-    // Both are served over loopback HTTP. The client's backing session is
-    // sealed (`external_mcp`): plugin tools are callable, except the
-    // agent-driving names in `external_blocked_tool_names()`.
-    await this.setup("oauth client", async () => {
-      const work = path.join(this.dir, "work");
-      fs.mkdirSync(work, { recursive: true });
-      this.vars.WORK_DIR = work;
-      const f = await this.request("POST", "/api/folders", {
-        body: { name: "plugin-smoke", path: work, create: true },
-      });
-      if (f.status !== 201) {
-        return this.expectStatus(f, () => false, "POST /api/folders");
+  /** Remote mode: check the server and the token; note what is installed. */
+  async connectRemote(manifest) {
+    const id = manifest.id;
+    await this.setup(`server ${this.vars.BASE}, admin token`, async () => {
+      const h = await this.request("GET", "/api/health", { auth: false });
+      if (h.status !== 200) {
+        return this.expectStatus(h, () => false, "GET /api/health");
       }
-      this.vars.FOLDER_ID = f.body.id;
-      const c = await this.request("POST", "/api/oauth-clients", {
-        body: { name: "plugin-smoke", folder_id: f.body.id },
-      });
-      if (c.status !== 201) {
-        return this.expectStatus(c, () => false, "POST /api/oauth-clients");
+      const p = await this.request("GET", "/api/plugins");
+      if (p.status !== 200) {
+        return this.expectStatus(p, () => false, "GET /api/plugins (--token)");
       }
-      this.vars.SESSION_ID = c.body.client.session_id;
-      const t = await this.request("POST", "/oauth/token", {
-        auth: false,
-        body: {
-          grant_type: "client_credentials",
-          client_id: c.body.client.client_id,
-          client_secret: c.body.client_secret,
-        },
-      });
-      if (t.status !== 200 || !t.body?.access_token) {
-        return this.expectStatus(t, () => false, "POST /oauth/token");
+      // An admin-only route: a non-admin token fails here, not halfway.
+      const o = await this.request("GET", "/api/oauth-clients");
+      if (o.status !== 200) {
+        return this.expectStatus(
+          o,
+          () => false,
+          "GET /api/oauth-clients (is --token an admin's?)",
+        );
       }
-      this.mcpToken = t.body.access_token;
+      for (const e of p.body?.plugins ?? []) {
+        if (e?.metadata?.id) this.installedBefore.add(e.metadata.id);
+      }
+      for (const w of p.body?.wasm_plugins ?? []) {
+        if (w?.name) this.installedBefore.add(w.name);
+      }
+      if (!this.scenario.embedded && this.installedBefore.has(id)) {
+        return `plugin '${id}' is already installed on the server; remote mode never replaces an installed plugin (uninstall it first)`;
+      }
       return null;
     });
+  }
 
+  // MCP auth. `/mcp` accepts a per-dispatch agent token (only minted for a
+  // running agent) or an OAuth client_credentials access token. An admin
+  // mints a client bound to a folder (POST /api/oauth-clients
+  // {name, folder_id} → {client: {id, client_id, session_id}, client_secret}),
+  // then swaps the secret at POST /oauth/token for a 1-hour `pbat_` bearer.
+  // Both are served over loopback HTTP. The client's backing session is
+  // sealed (`external_mcp`): plugin tools are callable, except the
+  // agent-driving names in `external_blocked_tool_names()`.
+  async oauthClient() {
+    let work;
+    if (this.remote) {
+      work = this.remote.workDir;
+      if (!work) {
+        const h = await this.request("GET", "/api/folders/home");
+        const home = h.status === 200 ? h.body?.home : null;
+        if (!home) {
+          return `GET /api/folders/home: HTTP ${h.status}, no home; pass --work-dir <path on the server>`;
+        }
+        work = `${home.replace(/[\\/]+$/, "")}/.peckboard-plugin-smoke/${this.runId}`;
+      }
+    } else {
+      work = path.join(this.dir, "work");
+      fs.mkdirSync(work, { recursive: true });
+    }
+    this.vars.WORK_DIR = work;
+    const name = this.remote ? `plugin-smoke ${this.runId}` : "plugin-smoke";
+    const f = await this.request("POST", "/api/folders", {
+      body: { name, path: work, create: true },
+    });
+    if (f.status !== 201) {
+      return this.expectStatus(f, () => false, "POST /api/folders");
+    }
+    this.vars.FOLDER_ID = f.body.id;
+    this.onUndo(
+      "folder",
+      `folder ${f.body.id}`,
+      `delete the work folder ${work} (row and sessions; the directory stays)`,
+      "POST",
+      `/api/folders/${encodeURIComponent(f.body.id)}/delete-sessions`,
+    );
+    const c = await this.request("POST", "/api/oauth-clients", {
+      body: { name, folder_id: f.body.id },
+    });
+    if (c.status !== 201) {
+      return this.expectStatus(c, () => false, "POST /api/oauth-clients");
+    }
+    this.vars.SESSION_ID = c.body.client.session_id;
+    this.onUndo(
+      "oauth",
+      "oauth",
+      `revoke the OAuth client ${c.body.client.client_id}`,
+      "DELETE",
+      `/api/oauth-clients/${encodeURIComponent(c.body.client.id)}`,
+    );
+    const t = await this.request("POST", "/oauth/token", {
+      auth: false,
+      body: {
+        grant_type: "client_credentials",
+        client_id: c.body.client.client_id,
+        client_secret: c.body.client_secret,
+      },
+    });
+    if (t.status !== 200 || !t.body?.access_token) {
+      return this.expectStatus(t, () => false, "POST /oauth/token");
+    }
+    this.mcpToken = t.body.access_token;
+    return null;
+  }
+
+  /**
+   * Remote mode: check the index names the component, and add it as a
+   * repository unless the server lists it already.
+   */
+  async addRepository(id) {
+    const url = this.remote.registry;
+    // The harness host may not reach the URL the server fetches: then the
+    // index is not checked here, and the install says what is wrong.
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (res.ok) {
+        const doc = await res.json();
+        if (doc?.schema_version !== 2) {
+          return `${url} is not a registry-v2 index (schema_version ${doc?.schema_version})`;
+        }
+        const entry = (doc.plugins ?? []).find((p) => p?.id === id);
+        if (!entry) return `${url} lists no plugin '${id}'`;
+        if (String(entry.sha256).toLowerCase() !== this.sha256) {
+          return `the index's sha256 of '${id}' (${entry.sha256}) is not that of ${this.componentPath} (${this.sha256})`;
+        }
+      } else {
+        console.log(
+          `      note: GET ${url} from the harness: HTTP ${res.status}; index not checked`,
+        );
+      }
+    } catch (e) {
+      console.log(
+        `      note: GET ${url} from the harness: ${e?.message ?? e}; index not checked`,
+      );
+    }
+    const list = await this.request("GET", "/api/plugins/repositories");
+    if (list.status !== 200) {
+      return this.expectStatus(
+        list,
+        () => false,
+        "GET /api/plugins/repositories",
+      );
+    }
+    if ((list.body?.repositories ?? []).some((r) => r?.url === url))
+      return null;
+    const add = await this.request("POST", "/api/plugins/repositories", {
+      body: { repository: url },
+    });
+    if (add.status !== 200) {
+      return this.expectStatus(
+        add,
+        () => false,
+        "POST /api/plugins/repositories",
+      );
+    }
+    const stored = add.body?.repository?.url ?? url;
+    this.onUndo(
+      "repository",
+      "repository",
+      `remove the repository ${stored}`,
+      "DELETE",
+      "/api/plugins/repositories",
+      { url: stored },
+    );
+    return null;
+  }
+
+  async install(manifest) {
+    const sc = this.scenario;
     const id = manifest.id;
+    const idPath = encodeURIComponent(id);
     if (sc.embedded) {
       await this.setup(`activate embedded ${id}`, async () => {
         const r = await this.request("POST", "/api/plugins/registry/install", {
           body: { id },
         });
-        if (r.status === 200 && r.body?.status === "approved") return null;
+        if (r.status === 200 && r.body?.status === "approved") {
+          if (!this.installedBefore.has(id)) {
+            this.onUndo(
+              "plugin",
+              "plugin",
+              `switch ${id} off again`,
+              "DELETE",
+              `/api/plugins/${idPath}`,
+            );
+          }
+          return null;
+        }
         return `POST /api/plugins/registry/install: HTTP ${r.status}, want status "approved"\n${trunc(r.body)}`;
       });
-    } else {
-      await this.setup(`install ${id}`, async () => {
-        const r = await this.request("POST", "/api/plugins/registry/install", {
-          body: { id },
-        });
-        if (r.status === 200 && r.body?.plugin?.status === "pending") {
-          return null;
-        }
-        return `POST /api/plugins/registry/install: HTTP ${r.status}, want plugin.status "pending"\n${trunc(r.body)}`;
-      });
-      await this.setup(`grant ${id}`, async () => {
-        const body = { decision: "grant" };
-        if (sc.grant) body.grant = substitute(sc.grant, this.vars);
-        const r = await this.request(
-          "POST",
-          `/api/plugins/${encodeURIComponent(id)}/grants`,
-          { body },
-        );
-        if (r.status === 200 && r.body?.plugin?.status === "approved") {
-          return null;
-        }
-        return `POST /api/plugins/${id}/grants: HTTP ${r.status}, want plugin.status "approved"\n${trunc(r.body)}`;
-      });
+      return;
     }
-    if (sc.settings) {
-      await this.setup(`settings ${id}`, async () => {
-        const r = await this.request(
-          "PUT",
-          `/api/plugins/${encodeURIComponent(id)}/settings`,
-          { body: { updates: substitute(sc.settings, this.vars) } },
-        );
-        return this.expectStatus(
-          r,
-          (c) => c === 200,
-          `PUT /api/plugins/${id}/settings`,
-        );
-      });
+    if (this.remote) {
+      await this.setup(`repository ${this.remote.registry}`, () =>
+        this.addRepository(id),
+      );
     }
+    await this.setup(`install ${id}`, async () => {
+      const body = { id };
+      if (this.remote) body.repository = this.remote.registry;
+      const r = await this.request("POST", "/api/plugins/registry/install", {
+        body,
+      });
+      if (r.status === 200) {
+        this.onUndo(
+          "plugin",
+          "plugin",
+          `uninstall ${id}`,
+          "DELETE",
+          `/api/plugins/${idPath}`,
+        );
+      }
+      if (r.status === 200 && r.body?.plugin?.status === "pending") {
+        return null;
+      }
+      return `POST /api/plugins/registry/install: HTTP ${r.status}, want plugin.status "pending"\n${trunc(r.body)}`;
+    });
+    await this.setup(`grant ${id}`, async () => {
+      const body = { decision: "grant" };
+      if (sc.grant) body.grant = substitute(sc.grant, this.vars);
+      const r = await this.request("POST", `/api/plugins/${idPath}/grants`, {
+        body,
+      });
+      if (r.status === 200 && r.body?.plugin?.status === "approved") {
+        return null;
+      }
+      return `POST /api/plugins/${id}/grants: HTTP ${r.status}, want plugin.status "approved"\n${trunc(r.body)}`;
+    });
+  }
+
+  async writeSettings(id) {
+    if (!this.scenario.settings) return;
+    let updates = substitute(this.scenario.settings, this.vars);
+    if (this.remote) {
+      const kept = {};
+      for (const [k, v] of Object.entries(updates)) {
+        const missing = unresolvedVars(v);
+        if (missing.length) {
+          this.skip(`setting ${k}`, `needs ${missing.map(varRef).join(", ")}`);
+        } else {
+          kept[k] = v;
+        }
+      }
+      updates = kept;
+      if (!Object.keys(updates).length) return;
+    }
+    await this.setup(`settings ${id}`, async () => {
+      const r = await this.request(
+        "PUT",
+        `/api/plugins/${encodeURIComponent(id)}/settings`,
+        { body: { updates } },
+      );
+      return this.expectStatus(
+        r,
+        (c) => c === 200,
+        `PUT /api/plugins/${id}/settings`,
+      );
+    });
   }
 
   // ── Steps ──
@@ -678,6 +1065,22 @@ class Harness {
   }
 
   async runStep(raw) {
+    if (this.remote) {
+      const label = raw.name ?? JSON.stringify(raw).slice(0, 60);
+      const why = raw["local-only"];
+      if (why) {
+        const reason =
+          typeof why === "string" ? `local-only: ${why}` : "local-only";
+        return this.skip(label, reason);
+      }
+      const missing = unresolvedVars(substitute(raw, this.vars));
+      if (missing.length) {
+        return this.skip(
+          label,
+          `needs ${missing.map(varRef).join(", ")}, unset in remote mode`,
+        );
+      }
+    }
     const step = substitute(raw, this.vars);
     const name = step.name ?? JSON.stringify(step).slice(0, 60);
     let actual;
@@ -706,11 +1109,13 @@ class Harness {
             }
           } else {
             const h = step.http;
+            if (this.remote) await this.beforeHttp(h);
             actual = await this.request(h.method ?? "GET", h.path, {
               body: h.body,
               auth: h.auth !== false,
               headers: h.headers,
             });
+            if (this.remote) this.afterHttp(h, actual);
             if (step.expect) problems = mismatches(step.expect, actual);
           }
           if (!until || !problems.length || Date.now() >= deadline) break;
@@ -780,9 +1185,14 @@ class Harness {
   }
 
   async run() {
-    fs.mkdirSync(this.dir, { recursive: true });
-    console.log(`scratch: ${path.relative(REPO, this.dir)}`);
     const wasm = fs.readFileSync(this.componentPath);
+    this.sha256 = createHash("sha256").update(wasm).digest("hex");
+    if (this.remote) {
+      console.log(`remote: ${this.vars.BASE} (run ${this.runId})`);
+    } else {
+      fs.mkdirSync(this.dir, { recursive: true });
+      console.log(`scratch: ${path.relative(REPO, this.dir)}`);
+    }
     let manifest;
     await this.setup("read manifest", () => {
       manifest = readManifest(wasm);
@@ -792,30 +1202,41 @@ class Harness {
       this.vars.PLUGIN = manifest.id;
       return null;
     });
-    await this.startRegistry(manifest, wasm);
-    if (this.scenario.fixture) {
-      await this.setup("fixture server", async () => {
-        const mod = await import(
-          pathToFileURL(path.resolve(REPO, this.scenario.fixture)).href
+    if (this.remote) {
+      if (this.scenario.fixture) {
+        this.skip(
+          `fixture server ${this.scenario.fixture}`,
+          "local-only: it runs on the harness host",
         );
-        this.fixture = await mod.start();
-        this.vars.FIXTURE = this.fixture.url;
-        Object.assign(this.vars, this.fixture.vars ?? {});
-        return null;
-      });
+      }
+    } else {
+      await this.startRegistry(manifest, wasm);
+      if (this.scenario.fixture) {
+        await this.setup("fixture server", async () => {
+          const mod = await import(
+            pathToFileURL(path.resolve(REPO, this.scenario.fixture)).href
+          );
+          this.fixture = await mod.start();
+          this.vars.FIXTURE = this.fixture.url;
+          Object.assign(this.vars, this.fixture.vars ?? {});
+          return null;
+        });
+      }
+      await this.startServer();
     }
-    await this.startServer();
     await this.bootstrap(manifest);
     for (const step of this.scenario.steps ?? []) await this.runStep(step);
   }
 
   async cleanup() {
-    await this.stopServer();
+    if (this.remote) await this.runUndo();
+    else await this.stopServer();
     if (this.fixture) await this.fixture.close();
     if (this.registry) {
       this.registry.closeAllConnections?.();
       await new Promise((r) => this.registry.close(() => r()));
     }
+    if (this.remote) return;
     if (this.failed) {
       console.log(`--- last 40 lines of ${this.logPath ?? "server.log"} ---`);
       console.log(this.serverLogTail(40));
@@ -828,21 +1249,88 @@ class Harness {
   }
 }
 
+const USAGE = `usage:
+  node scripts/plugin-smoke.mjs <binary> <component.wasm> <scenario.json>
+  node scripts/plugin-smoke.mjs --server <url> --token <token> [--registry <url>]
+      [--work-dir <server path>] [--insecure] <component.wasm> <scenario.json>
+(see the header of scripts/plugin-smoke.mjs)`;
+
+function parseArgs(argv) {
+  const opts = {};
+  const positional = [];
+  const valued = {
+    "--server": "server",
+    "--token": "token",
+    "--registry": "registry",
+    "--work-dir": "workDir",
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a in valued) {
+      if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
+      opts[valued[a]] = argv[++i];
+    } else if (a === "--insecure") {
+      opts.insecure = true;
+    } else if (a.startsWith("--")) {
+      throw new Error(`unknown option ${a}`);
+    } else {
+      positional.push(a);
+    }
+  }
+  return { opts, positional };
+}
+
 async function main(argv) {
-  if (argv.length !== 3) {
-    console.error(
-      "usage: node scripts/plugin-smoke.mjs <binary> <component.wasm> <scenario.json>",
-    );
+  let opts;
+  let positional;
+  try {
+    ({ opts, positional } = parseArgs(argv));
+  } catch (e) {
+    console.error(`${e.message}\n${USAGE}`);
     return 2;
   }
-  const [binary, component, scenarioPath] = argv;
+  const remoteMode = opts.server !== undefined;
+  const usage = (why) => {
+    console.error(`${why}\n${USAGE}`);
+    return 2;
+  };
+  if (!remoteMode && Object.keys(opts).length) {
+    return usage(
+      "--token, --registry, --work-dir and --insecure need --server",
+    );
+  }
+  if (positional.length !== (remoteMode ? 2 : 3))
+    return usage("wrong arguments");
+  const [binary, component, scenarioPath] = remoteMode
+    ? [null, ...positional]
+    : positional;
   const scenario = JSON.parse(fs.readFileSync(scenarioPath, "utf8"));
-  const h = new Harness(binary, component, scenario);
+  let remote = null;
+  if (remoteMode) {
+    const token = opts.token ?? process.env.PLUGIN_SMOKE_TOKEN;
+    if (!token)
+      return usage("remote mode needs --token (or PLUGIN_SMOKE_TOKEN)");
+    if (!scenario.embedded && !opts.registry) {
+      return usage(
+        "remote mode needs --registry for a scenario that is not embedded",
+      );
+    }
+    if (opts.insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    remote = {
+      server: opts.server.replace(/\/+$/, ""),
+      token,
+      registry: opts.registry,
+      workDir: opts.workDir,
+    };
+  }
+  const h = new Harness({ binary, componentPath: component, scenario, remote });
   let stopping = false;
   const onSignal = (sig) => {
     if (stopping) return;
     stopping = true;
-    console.log(`\n${sig}: stopping server pid ${h.child?.pid ?? "-"}`);
+    console.log(
+      `\n${sig}: ${remote ? "undoing on the server" : `stopping server pid ${h.child?.pid ?? "-"}`}`,
+    );
     h.failed = true;
     h.cleanup().finally(() => process.exit(130));
   };
@@ -865,6 +1353,8 @@ async function main(argv) {
     }
   }
   await h.cleanup();
+  const c = h.counts;
+  console.log(`steps: ${c.pass} passed, ${c.fail} failed, ${c.skip} skipped`);
   console.log(h.failed ? "plugin smoke: FAILED" : "plugin smoke: ok");
   return h.failed ? 1 : 0;
 }

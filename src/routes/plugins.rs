@@ -1009,7 +1009,16 @@ async fn install_registry(
     };
 
     match state.plugins.install(&entry.id, &bytes).await {
-        Ok(info) => {
+        Ok(mut info) => {
+            // The component has no stability; the index entry does.
+            if let Err(e) = state
+                .plugins
+                .record_stability(&entry.id, entry.stability)
+                .await
+            {
+                tracing::warn!("plugin '{}': stability not recorded: {e}", entry.id);
+            }
+            info.stability = entry.stability;
             state
                 .broadcaster
                 .broadcast(crate::ws::broadcaster::WsEvent {

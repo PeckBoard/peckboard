@@ -1,7 +1,7 @@
 // Peckboard plugin SDK for TypeScript / JavaScript guests.
 //
 // Plugin code calls host functions with `hostCall(name, input)` (the same
-// call shape as Extism-era plugins: `hostCall("peckboard_store_put", {...})`)
+// call shape as 0.x plugins: `hostCall("peckboard_store_put", {...})`)
 // or the typed helpers below. The build script (`peck-plugin-build`)
 // generates the component's entry module, which imports exactly the
 // contract functions the plugin's code names as string literals (or its

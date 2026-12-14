@@ -133,3 +133,7 @@ On a machine with OrcaSlicer installed by App Manager (both the old wrapper with
 4. Self-signed HTTPS printer with `tls_insecure` (curl `-k`) and an OctoPrint camera snapshot: work when listed, refused when not.
 5. PrusaLink upload (Digest through `-K`).
 6. `ps -o args` during an upload shows no API key or password.
+
+## C1: Network for `curl` Only (Version 1.0.2)
+
+Commit `984e894` on `component-port` (`HUSKY=0`), built against the local SDK override (contract change, new SDK tag needed). `exec.network_programs: ["curl"]`: with `exec-network` granted only `curl` may connect; `orca-slicer` and every other granted program run with the network closed (seccomp socket filter and Landlock TCP rules on). Closes B8 open item 1 / core gap 6. Consent no longer marks this `exec-network` as broad and shows "Programs that may connect: curl". Smoke against the C1 binary: 42 steps, including the slice run through `schedule.fire` (now possible with `PECKBOARD_PLUGIN_SCHEDULES=1`, core gap 2 closed) and a DENIED network probe from the fake `orca-slicer` (`net=closed`). Open: B8 item 2 (curl follows the setting, not the grant) is unchanged.

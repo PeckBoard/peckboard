@@ -334,13 +334,23 @@ export async function start() {
   const printer2Port = await listen(printer2);
   cameraPort = await listen(camera);
   const probeUrl = `http://127.0.0.1:${bridgePort}/probe`;
+  // The probe cannot report over the network: since C1 only `curl` may
+  // connect (`exec.network_programs`), so `orca-slicer` (and the curl it
+  // starts) runs with the network closed. It writes its findings, `net`
+  // included, into the granted storage directory; the fixture picks the
+  // file up and records it as a `/probe/...` request.
+  const probeFile = path.join(
+    home,
+    ".local/share/peckboard-print-farm/.fixture-probe",
+  );
   fs.writeFileSync(
     path.join(bin, "orca-slicer"),
     `#!/bin/sh
 if [ "$1" = --help ]; then
   r() { cat "$1" >/dev/null 2>&1 && echo read || echo denied; }
   h=temp; [ "$HOME" = "${home}" ] && h=real
-  curl -q -s -o /dev/null -m 5 "${probeUrl}/home=$h/ssh=$(r "$HOME/.ssh/id_fixture")/aws=$(r "$HOME/.aws/credentials")/orca=$(r "$HOME/.local/share/orca-slicer/VERSION")" || true
+  net=closed; curl -q -s -o /dev/null -m 5 "${probeUrl}/ping" && net=open
+  printf '%s\\n' "home=$h/ssh=$(r "$HOME/.ssh/id_fixture")/aws=$(r "$HOME/.aws/credentials")/orca=$(r "$HOME/.local/share/orca-slicer/VERSION")/net=$net" > "${probeFile}" 2>/dev/null || true
   echo "OrcaSlicer-fixture: Usage"; exit 0
 fi
 out=""; prev=""
@@ -357,6 +367,23 @@ echo "sliced (fixture)"
       s.closeAllConnections?.();
       s.close(() => resolve());
     });
+  const probeWatch = setInterval(() => {
+    let text;
+    try {
+      text = fs.readFileSync(probeFile, "utf8").trim();
+      fs.rmSync(probeFile, { force: true });
+    } catch {
+      return;
+    }
+    all.push({
+      server: "probe",
+      method: "FILE",
+      path: `/probe/${text}`,
+      query: "",
+      headers: {},
+      body: null,
+    });
+  }, 200);
   const bridgeUrl = `http://127.0.0.1:${bridgePort}`;
   return {
     url: bridgeUrl,
@@ -381,6 +408,7 @@ echo "sliced (fixture)"
       PF_HOME: home,
     },
     close: async () => {
+      clearInterval(probeWatch);
       await close(bridge);
       await close(printer);
       await close(printer2);

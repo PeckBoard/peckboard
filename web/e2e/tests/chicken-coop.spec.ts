@@ -1,13 +1,14 @@
 import { test, expect, type APIRequestContext, type Page } from '../harness'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { componentMissing } from '../plugin-components'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 /**
  * End-to-end tests for the chicken-coop plugin: one 3D hen per card being
- * worked on. The wasm is staged into the data dir by playwright.config.ts
- * and approved by global-setup; tests self-skip when it isn't built.
+ * worked on. The component is staged into the data dir by
+ * playwright.config.ts and granted by global-setup; tests self-skip when it
+ * isn't built.
  *
  * Determinism: workers run mock models. `mock:ask` blocks forever, giving a
  * stable in-progress worker (a hen that stays out); `mock:happy-path` emits
@@ -17,18 +18,6 @@ import { fileURLToPath } from 'node:url'
 
 const E2E_USER = 'e2e-user'
 const E2E_PASS = 'e2e-password-1234'
-
-const WASM_PATH = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '..',
-  '..',
-  '..',
-  '..',
-  'peck-plugins',
-  'chicken-coop',
-  'dist',
-  'plugin.wasm',
-)
 
 const FRAME_SEL = '[data-testid="plugin-fullpage-frame"]'
 
@@ -43,7 +32,7 @@ async function authenticate(
   return { token, auth: { Authorization: `Bearer ${token}` } }
 }
 
-/** Skip when the wasm isn't staged/approved; re-approve if merely pending. */
+/** Skip when the component isn't staged/granted; grant it if merely pending. */
 async function ensurePluginActive(
   request: APIRequestContext,
   auth: Record<string, string>,
@@ -54,16 +43,16 @@ async function ensurePluginActive(
     wasm_plugins?: Array<{ name: string; status: string }>
   }
   const plugin = (catalog.wasm_plugins ?? []).find((p) => p.name === 'chicken-coop')
-  if (!plugin) {
-    test.skip(true, 'chicken-coop plugin not loaded — config should stage the wasm')
-    return
-  }
+  // The beforeEach skips when the component was never built; a built one
+  // that did not load is a failure.
+  expect(plugin, 'chicken-coop component built but not loaded — see the server log').toBeTruthy()
+  if (!plugin) return
   if (plugin.status !== 'approved') {
-    const approve = await request.post('/api/plugins/chicken-coop/approval', {
+    const grant = await request.post('/api/plugins/chicken-coop/grants', {
       headers: auth,
-      data: { decision: 'approve' },
+      data: { decision: 'grant' },
     })
-    expect(approve.ok(), `approval failed: ${await approve.text()}`).toBeTruthy()
+    expect(grant.ok(), `grant failed: ${await grant.text()}`).toBeTruthy()
   }
 }
 
@@ -123,7 +112,10 @@ async function moveCard(
   expect(res.ok(), `move to ${step} failed: ${await res.text()}`).toBeTruthy()
 }
 
-/** Poll until the card has a worker_session_id (orchestrator tick ≤ 5s). */
+/** Poll until a worker has been spawned for the card (orchestrator tick ≤ 5s).
+ *  `last_worker_session_id` counts too: a `mock:happy-path` worker finishes
+ *  within milliseconds and clears `worker_session_id` before a 500 ms poll
+ *  can see it (the hen still follows `last_worker_session_id`). */
 async function waitForWorker(
   request: APIRequestContext,
   auth: Record<string, string>,
@@ -135,9 +127,14 @@ async function waitForWorker(
   while (Date.now() < deadline) {
     const res = await request.get(`/api/projects/${projectId}/cards`, { headers: auth })
     expect(res.ok()).toBeTruthy()
-    const cards = (await res.json()) as Array<{ id: string; worker_session_id: string | null }>
+    const cards = (await res.json()) as Array<{
+      id: string
+      worker_session_id: string | null
+      last_worker_session_id?: string | null
+    }>
     const card = cards.find((c) => c.id === cardId)
-    if (card && typeof card.worker_session_id === 'string') return card.worker_session_id
+    const sid = card?.worker_session_id ?? card?.last_worker_session_id
+    if (typeof sid === 'string') return sid
     await new Promise((r) => setTimeout(r, 500))
   }
   throw new Error(`worker never spawned within ${timeoutMs}ms`)
@@ -181,10 +178,7 @@ async function openCoopPage(page: Page, token: string) {
 test.describe.configure({ timeout: 150_000 })
 
 test.beforeEach(() => {
-  test.skip(
-    !existsSync(WASM_PATH),
-    'chicken-coop wasm not built — run peck-plugins/chicken-coop/build.sh',
-  )
+  test.skip(componentMissing('chicken-coop') !== null, componentMissing('chicken-coop') ?? '')
 })
 
 test('coop page is served and listed in the sidebar catalog', async ({ request, baseURL }) => {
@@ -351,7 +345,7 @@ test('one hen per card: two active cards → two hens', async ({ request, page, 
   await page.screenshot({ path: test.info().outputPath('flock.png') })
 })
 
-test('a plain chat session spawns a rooster (session birds need the brief-list host fn)', async ({
+test('a plain chat session spawns a rooster (session birds need the sessions-read grant)', async ({
   request,
   page,
   baseURL,
@@ -360,9 +354,10 @@ test('a plain chat session spawns a rooster (session birds need the brief-list h
   const { token, auth } = await authenticate(request)
   await ensurePluginActive(request, auth)
 
-  // A card-less chat session: covered by `peckboard_list_sessions_brief`,
-  // which the wasm must DECLARE in src/index.d.ts to be able to call — an
-  // undeclared import degrades silently to card-hens-only (the v0.4.0 bug).
+  // A card-less chat session: covered by `list-sessions-brief` in the
+  // `sessions-read` interface the component requests (and global-setup
+  // grants). Without it the roster used to degrade silently to card hens
+  // only (the v0.4.0 bug).
   const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-coop-chat-'))
   const folderRes = await request.post('/api/folders', {
     headers: auth,

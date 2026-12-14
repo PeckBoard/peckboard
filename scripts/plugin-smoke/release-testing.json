@@ -1,5 +1,5 @@
 {
-  "description": "release-testing (B4, narrowed in B8): the global page with core CSP; the 25 tools listed; a real git repository (fixture: main + feature branch) registered as a second folder; GET state (store, projects: list_folders, models); GET options runs find (repository walk, no node) and git -C <absolute path> for real in the sandbox with cwd = the repository inside the read path ~ (exec, paths; no exec-home-read), both runs audited with their working directory; B8 DENIED: a repository outside the home directory (fixture: system temp dir) is refused as a working directory, audited; GET projects (projects: list_projects); POST start on mock:mcp (sessions-orchestrate: create_session + send); the owner's POST message carries mcp blocks, so the plugin-created planner session calls the planner tools (mcp.tool.invoke) and records a route with a failing test and an issue; POST issue-card creates a card (cards); the any-session tools from the OAuth client; the planner's silent turns end, so session.agent.ended (sessions-read, hooks_only) runs the watchdog, which nudges (orchestrate_send inside the hook) and then fails the run; a second run cancelled at once (orchestrate_terminate). B8 DENIED: a grant naming node is refused (not requested). Then the operator narrows the grant (drops models and the program find, narrows the read path to the fixture directory): the find walk is DENIED (tolerated: git fallback inside the narrowed path) and the model list is DENIED; both denials audited.",
+  "description": "release-testing (B4, narrowed in B8, exec-folders in C1): the global page with core CSP; the 25 tools listed; a real git repository (fixture: main + feature branch) registered as a second folder; GET state (store, projects: list_folders, models); GET options runs find (repository walk, no node) and git -C <absolute path> for real in the sandbox in the chosen Peckboard folder (folder_id; exec, exec-folders; no paths, no exec-home-read), both runs audited with the folder; C1: a repository outside the home directory (fixture: system temp dir) now works through folder_id, audited with its folder; GET projects (projects: list_projects); POST start on mock:mcp (sessions-orchestrate: create_session + send); the owner's POST message carries mcp blocks, so the plugin-created planner session calls the planner tools (mcp.tool.invoke) and records a route with a failing test and an issue; POST issue-card creates a card (cards); the any-session tools from the OAuth client; the planner's silent turns end, so session.agent.ended (sessions-read, hooks_only) runs the watchdog, which nudges (orchestrate_send inside the hook) and then fails the run; a second run cancelled at once (orchestrate_terminate). B8 DENIED: a grant naming node is refused (not requested); a grant with paths is refused (not requested). Then the operator narrows the grant (drops models and the program find): the find walk is DENIED (tolerated: git fallback in the folder) and the model list is DENIED; both denials audited. C1 DENIED: without exec-folders, options for any folder is refused by core (folder_id needs exec-folders), audited.",
   "component": "peck-plugins/release-testing/dist/release-testing.wasm",
   "plugin": "release-testing",
   "fixture": "scripts/plugin-smoke/fixtures/release-testing-repo.mjs",
@@ -33,6 +33,7 @@
     },
     {
       "name": "setup: switch on the bundled mock provider",
+      "local-only": "only the fixture repository's runs use the mock provider",
       "http": {
         "method": "POST",
         "path": "/api/plugins/registry/install",
@@ -42,6 +43,7 @@
     },
     {
       "name": "setup: register the fixture repository as a folder",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/folders",
@@ -52,6 +54,7 @@
     },
     {
       "name": "setup: a project for the issue card",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/projects",
@@ -67,6 +70,7 @@
     },
     {
       "name": "state: store, list_folders (projects), list_models (models)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/state"
@@ -83,7 +87,8 @@
       }
     },
     {
-      "name": "options: find walk + git -C <abs path> in the sandbox, cwd inside the granted read path ~ (exec, paths; no exec-home-read)",
+      "name": "options: find walk + git -C <abs path> in the sandbox, in the chosen folder (folder_id; exec, exec-folders; no paths, no exec-home-read)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/options?folder_id=${REPO_FOLDER}&ref=feature"
@@ -102,31 +107,36 @@
       }
     },
     {
-      "name": "git run audited as allowed, with its working directory",
+      "name": "git run audited as allowed, with its folder",
+      "local-only": "needs the fixture repository",
       "audit": {
         "expect": {
           "$contains": {
             "outcome": "allowed",
             "capability": "exec",
-            "detail": { "$regex": "program 'git'.*working directory" }
+            "detail": {
+              "$regex": "program 'git'.*in folder ${FIXTURE} \\(id ${REPO_FOLDER}\\)"
+            }
           }
         }
       }
     },
     {
       "name": "find walk audited as allowed (no node)",
+      "local-only": "needs the fixture repository",
       "audit": {
         "expect": {
           "$contains": {
             "outcome": "allowed",
             "capability": "exec",
-            "detail": { "$regex": "program 'find'.*working directory" }
+            "detail": { "$regex": "program 'find'.*in folder ${FIXTURE}" }
           }
         }
       }
     },
     {
       "name": "setup: a second repository outside the home directory registered as a folder",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/folders",
@@ -136,30 +146,37 @@
       "save": { "OUTSIDE_FOLDER": "body.id" }
     },
     {
-      "name": "B8 must be DENIED: options for a repository outside the granted read path (cwd refused by core)",
+      "name": "C1: options for a repository outside the home directory work through folder_id (exec-folders)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/options?folder_id=${OUTSIDE_FOLDER}"
       },
       "expect": {
-        "status": 400,
-        "body": { "error": { "$regex": "^denied: .*working directory" } }
+        "status": 200,
+        "body": {
+          "repos": [{ "path": "${OUTSIDE_REPO}", "name": "." }],
+          "default_branch": "main",
+          "commits": [{ "subject": "outside" }]
+        }
       }
     },
     {
-      "name": "the refused working directory is audited",
+      "name": "the run in the outside folder is audited with that folder",
+      "local-only": "needs the fixture repository",
       "audit": {
         "expect": {
           "$contains": {
-            "outcome": "denied",
+            "outcome": "allowed",
             "capability": "exec",
-            "detail": { "$regex": "working directory" }
+            "detail": { "$regex": "program 'git'.*in folder ${OUTSIDE_REPO}" }
           }
         }
       }
     },
     {
       "name": "projects (projects: list_projects)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/projects"
@@ -173,6 +190,7 @@
     },
     {
       "name": "start on mock:mcp (sessions-orchestrate: create_session, send)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/release-testing/start",
@@ -203,6 +221,7 @@
     },
     {
       "name": "message: the planner session runs the planner tools (mcp.tool.invoke from the plugin-created session)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/release-testing/message",
@@ -215,6 +234,7 @@
     },
     {
       "name": "the route and its issue are recorded by the planner's tool calls",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/run?id=${RUN_ID}"
@@ -235,6 +255,7 @@
     },
     {
       "name": "issue-card creates a card (cards: list_projects + create_card)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/release-testing/issue-card",
@@ -260,6 +281,7 @@
     },
     {
       "name": "the card is on the project's board",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/projects/${PROJECT_ID}/cards"
@@ -276,6 +298,7 @@
     },
     {
       "name": "any-session tool: release_testing_list from the OAuth client",
+      "local-only": "needs the fixture repository",
       "mcp": { "tool": "release_testing_list", "arguments": {} },
       "expect": {
         "json": { "runs": { "$contains": { "id": "${RUN_ID}" } } }
@@ -283,6 +306,7 @@
     },
     {
       "name": "any-session tool: release_testing_options from the OAuth client (git in another folder)",
+      "local-only": "needs the fixture repository",
       "mcp": {
         "tool": "release_testing_options",
         "arguments": { "folder_id": "${REPO_FOLDER}" }
@@ -303,6 +327,7 @@
     },
     {
       "name": "watchdog (session.agent.ended, sessions-read): silent turns nudged, then the run fails",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/run?id=${RUN_ID}"
@@ -327,6 +352,7 @@
     },
     {
       "name": "second run on mock:mcp",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/release-testing/start",
@@ -342,6 +368,7 @@
     },
     {
       "name": "cancel it (orchestrate_terminate)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/release-testing/cancel",
@@ -351,6 +378,7 @@
     },
     {
       "name": "cancelled run listed (orchestrate_session_state on GET state)",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/state"
@@ -383,7 +411,27 @@
       }
     },
     {
-      "name": "operator drops models and the exec program find, and narrows the read path to the fixture's directory",
+      "name": "C1 must be DENIED: a grant with paths is refused (1.0.2 requests no path)",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/release-testing/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["store", "exec", "paths"],
+            "exec_programs": ["git"],
+            "paths": [{ "prefix": "~", "mode": "read" }]
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": { "error": { "$regex": "capability 'paths' is not requested" } }
+      }
+    },
+    {
+      "name": "operator drops models and the exec program find",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "POST",
         "path": "/api/plugins/release-testing/grants",
@@ -394,14 +442,13 @@
               "store",
               "projects",
               "exec",
-              "paths",
+              "exec-folders",
               "sessions-orchestrate",
               "sessions-read",
               "cards",
               "user-authority"
             ],
-            "exec_programs": ["git"],
-            "paths": [{ "prefix": "${REPO_TILDE}", "mode": "read" }]
+            "exec_programs": ["git"]
           }
         }
       },
@@ -411,7 +458,8 @@
       }
     },
     {
-      "name": "options still answer inside the narrowed path: the find walk is DENIED, the git fallback finds the repository",
+      "name": "options still answer: the find walk is DENIED, the git fallback finds the repository",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/options?folder_id=${REPO_FOLDER}"
@@ -423,6 +471,7 @@
     },
     {
       "name": "find denial audited",
+      "local-only": "needs the fixture repository",
       "audit": {
         "expect": {
           "$contains": {
@@ -435,6 +484,7 @@
     },
     {
       "name": "state DENIED without models",
+      "local-only": "needs the fixture repository",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/release-testing/state"
@@ -443,9 +493,67 @@
     },
     {
       "name": "models denial audited",
+      "local-only": "needs the fixture repository",
       "audit": {
         "expect": {
           "$contains": { "outcome": "denied", "capability": "models" }
+        }
+      }
+    },
+    {
+      "name": "operator leaves out exec-folders",
+      "local-only": "needs the fixture repository",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/release-testing/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "store",
+              "projects",
+              "models",
+              "exec",
+              "sessions-orchestrate",
+              "sessions-read",
+              "cards",
+              "user-authority"
+            ],
+            "exec_programs": ["git", "find"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": { "plugin": { "status": "approved" } }
+      }
+    },
+    {
+      "name": "C1 must be DENIED: folder_id without exec-folders (core refuses, nothing runs)",
+      "local-only": "needs the fixture repository",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/release-testing/options?folder_id=${OUTSIDE_FOLDER}"
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": {
+            "$regex": "^denied: folder_id .* needs capability 'exec-folders'"
+          }
+        }
+      }
+    },
+    {
+      "name": "the exec-folders denial is audited",
+      "local-only": "needs the fixture repository",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "exec",
+            "detail": { "$regex": "needs capability 'exec-folders'" }
+          }
         }
       }
     }

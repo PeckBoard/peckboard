@@ -80,6 +80,7 @@
     },
     {
       "name": "webhook delivered (http allowed)",
+      "local-only": "needs the harness's sink",
       "sink": {
         "timeout_ms": 15000,
         "expect": {
@@ -93,6 +94,7 @@
     },
     {
       "name": "allowed webhook audited",
+      "local-only": "the webhook URL is the harness's sink",
       "audit": {
         "expect": {
           "$contains": {

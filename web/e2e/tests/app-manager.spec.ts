@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext, type FrameLocator, type Page } from '../harness'
+import { componentMissing } from '../plugin-components'
 
 /**
  * UI e2e for the app-manager plugin's App Manager page (sidebar →
@@ -13,9 +14,9 @@ import { test, expect, type APIRequestContext, type FrameLocator, type Page } fr
  * The install/remove job lifecycle is covered by the plugin's own vitest
  * suite (`peck-plugins/app-manager/test/`).
  *
- * SKIPS when the plugin wasm isn't built — `playwright.config.ts` only stages
- * `peck-plugins/app-manager/dist/plugin.wasm` if it exists (build it
- * with `peck-plugins/app-manager/build.sh`, which needs `extism-js`).
+ * SKIPS when the component isn't built — `playwright.config.ts` only stages
+ * `peck-plugins/app-manager/dist/app-manager.wasm` if it exists (build it
+ * with `npm ci && npm run build` in `peck-plugins/app-manager`).
  */
 
 const PLUGIN = 'app-manager'
@@ -36,9 +37,9 @@ async function loadApp(page: Page, token: string) {
   await page.goto('/')
   await expect(page.locator('.rail-brand')).toBeVisible({ timeout: 20_000 })
 }
-/** Is the plugin's sidebar entry there? False = its wasm was never staged.
- *  The rail renders before `/api/plugins` resolves, so this waits rather than
- *  sampling once (a bare count() races the fetch and skips a working plugin). */
+/** Is the plugin's sidebar entry there? False = the staged component never
+ *  loaded. The rail renders before `/api/plugins` resolves, so this waits
+ *  rather than sampling once (a bare count() races the fetch). */
 async function pluginPresent(page: Page): Promise<boolean> {
   return page
     .getByTestId(`plugin-sidebar-${PLUGIN}-${PLUGIN}`)
@@ -55,6 +56,9 @@ async function openAppManager(page: Page): Promise<FrameLocator> {
 }
 
 test.describe('app-manager page', () => {
+  test.beforeEach(() => {
+    test.skip(componentMissing(PLUGIN) !== null, componentMissing(PLUGIN) ?? '')
+  })
   // The AI-session tests (install, upgrade, research) each wait on a real
   // temp session plus the page's 2s status poll and ran 26-29s against the
   // default 30s cap — a busy box tipped them over. Their own expects already
@@ -66,7 +70,9 @@ test.describe('app-manager page', () => {
   }) => {
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
 
@@ -102,7 +108,9 @@ test.describe('app-manager page', () => {
   }) => {
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
     await f.locator('#addTargetBtn').click()
@@ -135,7 +143,9 @@ test.describe('app-manager page', () => {
   }) => {
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
 
@@ -177,7 +187,9 @@ test.describe('app-manager page', () => {
   }) => {
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
     const rows = f.locator('.approw')
@@ -250,7 +262,9 @@ test.describe('app-manager page', () => {
   }) => {
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
     // git is installed on the suite host (this repo is a git checkout).
@@ -299,7 +313,9 @@ test.describe('app-manager page', () => {
   }) => {
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
     await expect(f.locator('.approw').first()).toBeVisible({ timeout: 60_000 })
@@ -366,7 +382,9 @@ test.describe('app-manager page', () => {
     await page.setViewportSize({ width: 390, height: 844 })
     const token = await authenticate(request)
     await loadApp(page, token)
-    test.skip(!(await pluginPresent(page)), 'app-manager wasm not built')
+    expect(await pluginPresent(page), 'app-manager component built but not in the sidebar').toBe(
+      true,
+    )
 
     const f = await openAppManager(page)
     const rows = f.locator('.approw')

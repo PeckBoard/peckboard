@@ -1,5 +1,5 @@
 {
-  "description": "app-manager (B6, narrowed in B8): the sidebar page with core CSP; the tools listed; app_targets from the store; app_status runs real read-only probes through exec.any (sh -c 'command -v git' / 'git --version') in the sandbox in the smoke folder, audited as allowed; B8: with exec-real-home + paths (no exec-home-read) and the fixture's scratch HOME, the catalog's OrcaSlicer probe reads ~/.local/bin and ~/.local/share/orca-slicer, while a hand-added app's probe sees HOME = the scratch home, can read the granted prefix and is DENIED ~/.ssh, ~/.aws, ~/.config/gh, a file at the home's top level and a listing of the home; the page's targets / apps routes (user-authority) probe every catalog app; the dependency refresh reads the package database (dpkg-query, apt-cache) through the /var/lib path grants; the key picker (ssh-keys) lists the fixture's vault key; a remote target on the fixture sshd (127.0.0.1) answers app_status over ssh_exec with the vault key (ssh, ssh-keys); the install picker (models) offers mock models; a hand-added app's research session on mock:mcp (sessions-write: create_session + dispatch_capture), polled through the event tail (sessions-read). Core refuses a local program while the caller's folder is / and the plugin answers with what to do (refusal audited). Then the operator narrows SSH to another host: the remote probe is DENIED; then drops exec.any: the local probe is DENIED; both denials audited.",
+  "description": "app-manager (B6, narrowed in B8): the sidebar page with core CSP; the tools listed; app_targets from the store; app_status runs real read-only probes through exec.any (sh -c 'command -v git' / 'git --version') in the sandbox in the smoke folder, audited as allowed; B8: with exec-real-home + paths (no exec-home-read) and the fixture's scratch HOME, the catalog's OrcaSlicer probe reads ~/.local/bin and ~/.local/share/orca-slicer, while a hand-added app's probe sees HOME = the scratch home, can read the granted prefix and is DENIED ~/.ssh, ~/.aws, ~/.config/gh, a file at the home's top level and a listing of the home; the page's targets / apps routes (user-authority) probe every catalog app; the dependency refresh reads the package database (dpkg-query, apt-cache) through the /var/lib path grants; the key picker (ssh-keys) lists the fixture's vault key; a remote target on the fixture sshd (127.0.0.1) answers app_status over ssh_exec with the vault key (ssh, ssh-keys); the install picker (models) offers mock models; a hand-added app's research session on mock:mcp (sessions-write: create_session + dispatch_capture), polled through the event tail (sessions-read). Core refuses a local program while the caller's folder contains the server's HOME (the fixture's scratch root) and the plugin answers with what to do (refusal audited). Then the operator narrows SSH to another host: the remote probe is DENIED; then drops exec.any: the local probe is DENIED; both denials audited.",
   "component": "peck-plugins/app-manager/dist/app-manager.wasm",
   "plugin": "app-manager",
   "fixture": "scripts/plugin-smoke/fixtures/app-manager.mjs",
@@ -66,6 +66,7 @@
     },
     {
       "name": "B8: the catalog's OrcaSlicer probe reads the granted ~/.local/bin and ~/.local/share/orca-slicer of the real (fixture) HOME",
+      "local-only": "needs the fixture's scratch HOME and PATH",
       "mcp": {
         "tool": "app_status",
         "arguments": { "app": "orca-slicer", "target": "local" }
@@ -80,6 +81,7 @@
     },
     {
       "name": "B8 setup: hand-add the fixture's home probe",
+      "local-only": "the probe binary is the fixture's",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/app-manager/apps-custom",
@@ -90,6 +92,7 @@
     },
     {
       "name": "B8 must be DENIED: a probe has HOME = the real (fixture) home and reads the granted prefix, but ~/.ssh, ~/.aws, ~/.config/gh, ~/notes.txt and the home listing are DENIED",
+      "local-only": "needs the fixture's scratch HOME and PATH",
       "mcp": {
         "tool": "app_status",
         "arguments": { "app": "${PROBE}", "target": "local" }
@@ -165,6 +168,7 @@
     },
     {
       "name": "setup: import the fixture's client key into core's vault",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "POST",
         "path": "/api/ssh-keys",
@@ -175,6 +179,7 @@
     },
     {
       "name": "page: key picker (ssh-keys, metadata only)",
+      "local-only": "needs the fixture sshd's key",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/app-manager/ssh-keys"
@@ -188,6 +193,7 @@
     },
     {
       "name": "page: register the fixture sshd as a remote target (store)",
+      "local-only": "needs the fixture sshd",
       "http": {
         "method": "POST",
         "path": "/api/plugin-ui/app-manager/targets",
@@ -207,6 +213,7 @@
     },
     {
       "name": "app_status git on the remote target over ssh_exec with the vault key (ssh, ssh-keys)",
+      "local-only": "needs the fixture sshd",
       "mcp": {
         "tool": "app_status",
         "arguments": { "app": "git", "target": "${REMOTE}" }
@@ -291,17 +298,19 @@
       }
     },
     {
-      "name": "setup: a folder at /home, which contains the home directory (core refuses programs there; core refuses / itself as a folder)",
+      "name": "setup: a folder at the fixture's scratch root, which contains the server's HOME (the scratch home; core refuses programs there, and refuses / itself as a folder)",
+      "local-only": "needs the fixture's scratch HOME",
       "http": {
         "method": "POST",
         "path": "/api/folders",
-        "body": { "name": "home-parent", "path": "/home" }
+        "body": { "name": "home-parent", "path": "${AM_ROOT}" }
       },
       "expect": { "status": 201 },
       "save": { "HOME_FOLDER": "body.id" }
     },
     {
-      "name": "page from folder /home: the refused program comes back as what happened and what to do",
+      "name": "page from the folder that contains HOME: the refused program comes back as what happened and what to do",
+      "local-only": "needs the fixture's scratch HOME",
       "http": {
         "method": "GET",
         "path": "/api/plugin-ui/app-manager/apps?target=local",
@@ -321,6 +330,7 @@
     },
     {
       "name": "the refusal is audited",
+      "local-only": "needs the fixture's scratch HOME",
       "audit": {
         "expect": {
           "$contains": {
@@ -377,6 +387,7 @@
     },
     {
       "name": "remote probe DENIED: 127.0.0.1 is outside the granted host patterns",
+      "local-only": "needs the fixture sshd target",
       "mcp": {
         "tool": "app_status",
         "arguments": { "app": "git", "target": "${REMOTE}" }
@@ -390,6 +401,7 @@
     },
     {
       "name": "ssh denial audited",
+      "local-only": "needs the fixture sshd target",
       "audit": {
         "expect": {
           "$contains": {
@@ -452,6 +464,7 @@
     },
     {
       "name": "the store still answers without exec.any",
+      "local-only": "needs the fixture sshd target",
       "mcp": { "tool": "app_targets", "arguments": {} },
       "expect": {
         "json": { "targets": { "$contains": { "id": "${REMOTE}" } } }

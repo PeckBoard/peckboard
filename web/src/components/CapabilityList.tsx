@@ -1,4 +1,9 @@
-import { HOOKS_ONLY_NOTE, capabilityText, sortCapabilities } from '../utils/pluginCapabilities'
+import {
+  HOOKS_ONLY_NOTE,
+  capabilityText,
+  networkProgramsText,
+  sortCapabilities,
+} from '../utils/pluginCapabilities'
 
 /**
  * Read-only list of capability ids in plain words (a bold title over a
@@ -6,18 +11,23 @@ import { HOOKS_ONLY_NOTE, capabilityText, sortCapabilities } from '../utils/plug
  * capabilities are shown without deciding them (registry details); the
  * consent dialog renders its own editable rows. An unknown id is shown as
  * itself, never hidden. `hooksOnly` (from the plugin's declarations) marks
- * capabilities requested only to receive event details from hooks.
+ * itself, never hidden. `hooksOnly` (from the plugin's declarations) marks
+ * capabilities requested only to receive event details from hooks;
+ * `networkPrograms` names the programs that may connect under
+ * `exec-network` (empty: every program).
  */
 export default function CapabilityList({
   capabilities,
   title,
   testId,
   hooksOnly = [],
+  networkPrograms = [],
 }: {
   capabilities: string[]
   title?: string
   testId?: string
   hooksOnly?: string[]
+  networkPrograms?: string[]
 }) {
   if (capabilities.length === 0) return null
   return (
@@ -35,6 +45,12 @@ export default function CapabilityList({
                   <span className="consent-hooks-only" data-hooks-only="">
                     {' '}
                     {HOOKS_ONLY_NOTE}
+                  </span>
+                )}
+                {c === 'exec-network' && networkPrograms.length > 0 && (
+                  <span className="consent-network-programs" data-network-programs="">
+                    {' '}
+                    {networkProgramsText(networkPrograms)}.
                   </span>
                 )}
               </span>

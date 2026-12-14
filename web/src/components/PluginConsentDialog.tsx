@@ -15,7 +15,9 @@ import {
   grantKey,
   hostText,
   isBroadCapability,
+  isBroadPath,
   isGrantEmpty,
+  networkProgramsText,
   narrowerModes,
   normalizeGrant,
   recordGrant,
@@ -307,6 +309,31 @@ export function PluginConsentDialog({
             )}
           </ul>
         ) : null
+      case 'exec-network':
+        // Named programs: only these may connect (not broad); none named:
+        // every program may (the broad warning is on the capability).
+        return request.exec_network_programs.length ? (
+          <>
+            <p className="consent-scope" data-testid="consent-network-programs">
+              {networkProgramsText(request.exec_network_programs)}. The others run without network.
+            </p>
+            <ul className="consent-params">
+              {request.exec_network_programs.map((p) =>
+                row(
+                  `net-program:${p}`,
+                  draft.exec_network_programs.includes(p),
+                  (on) =>
+                    setDraft((d) => ({
+                      ...d,
+                      exec_network_programs: toggle(d.exec_network_programs, p, on),
+                    })),
+                  <code>{p}</code>,
+                  !!diff?.exec_network_programs.includes(p),
+                ),
+              )}
+            </ul>
+          </>
+        ) : null
       case 'paths':
         return request.paths.length ? (
           <ul className="consent-params">
@@ -362,6 +389,7 @@ export function PluginConsentDialog({
                   ) : (
                     <span className="consent-mode-text">{PATH_MODE_TEXT[p.mode]}</span>
                   )}
+                  {isBroadPath(p.prefix) && <BroadWarning kind="path" />}
                 </li>
               )
             })}
@@ -486,7 +514,7 @@ export function PluginConsentDialog({
                             </span>
                           )}
                         </span>
-                        {isBroadCapability(cap) && <BroadWarning kind={cap} />}
+                        {isBroadCapability(cap, request) && <BroadWarning kind={cap} />}
                       </span>
                     </label>
                     {params(cap)}
@@ -719,6 +747,14 @@ function DifferenceView({ diff }: { diff: Grant }) {
       text: (
         <>
           Program: <code>{p}</code>
+        </>
+      ),
+    })),
+    ...diff.exec_network_programs.map((p) => ({
+      key: `net-program:${p}`,
+      text: (
+        <>
+          Program that may connect: <code>{p}</code>
         </>
       ),
     })),

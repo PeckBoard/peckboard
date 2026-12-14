@@ -112,7 +112,10 @@ fn perform_outbound_http(req: OutboundHttp) -> Result<serde_json::Value, String>
             .build()
             .map_err(|e| format!("runtime: {e}"))?;
         rt.block_on(async move {
+            // No system proxy: the connection is pinned to the checked
+            // address, which a proxy would bypass.
             let client = crate::http_client::builder()
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(req.timeout_secs))
                 .user_agent(req.user_agent)
@@ -364,7 +367,11 @@ pub(crate) async fn http_request_plugin(
         .unwrap_or(HTTP_REQUEST_DEFAULT_TIMEOUT_SECS)
         .clamp(1, HTTP_REQUEST_MAX_TIMEOUT_SECS);
     let exchange = async {
+        // No system proxy (`HTTP(S)_PROXY` of the server's environment):
+        // the guard checked these addresses, and a proxy would connect
+        // elsewhere.
         let client = crate::http_client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(timeout_secs))
             .user_agent("Peckboard-plugin/0.1")

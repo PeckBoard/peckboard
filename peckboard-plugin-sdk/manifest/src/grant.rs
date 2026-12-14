@@ -22,6 +22,11 @@ pub struct Grant {
     /// Granted programs (capability `exec`).
     #[serde(default)]
     pub exec_programs: Vec<String>,
+    /// Programs that may open network connections under `exec-network`
+    /// (a subset of the manifest's `exec.network_programs`). Used only when
+    /// that list is non-empty; an empty request list means every program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exec_network_programs: Vec<String>,
     /// Granted path prefixes.
     #[serde(default)]
     pub paths: Vec<PathRequest>,
@@ -57,6 +62,7 @@ impl Grant {
             capabilities: m.capabilities.clone(),
             network: m.network.clone(),
             exec_programs: m.exec.programs.clone(),
+            exec_network_programs: m.exec.network_programs.clone(),
             paths: m.paths.clone(),
             ssh_hosts: m.ssh.hosts.clone(),
             secrets: m.secrets.clone(),
@@ -68,6 +74,14 @@ impl Grant {
     /// Whether a capability is granted.
     pub fn has(&self, cap: Capability) -> bool {
         self.capabilities.contains(&cap)
+    }
+
+    /// Whether `program` may open network connections: `exec-network` is
+    /// granted and the manifest's `exec.network_programs` (`requested`) is
+    /// empty, or the grant keeps this program in its subset.
+    pub fn program_network(&self, requested: &[String], program: &str) -> bool {
+        self.has(Capability::ExecNetwork)
+            && (requested.is_empty() || self.exec_network_programs.iter().any(|p| p == program))
     }
 
     /// Check that this grant is within what `m` requests.
@@ -110,6 +124,11 @@ impl Grant {
         for p in &self.exec_programs {
             if !m.exec.programs.contains(p) {
                 e.push(format!("program '{p}' is not requested"));
+            }
+        }
+        for p in &self.exec_network_programs {
+            if !m.exec.network_programs.contains(p) {
+                e.push(format!("network program '{p}' is not requested"));
             }
         }
         for p in &self.paths {
@@ -242,5 +261,63 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn network_programs_narrow_at_consent() {
+        let m = Manifest::from_json(
+            json!({
+                "id": "demo", "name": "Demo", "version": "1.0.0",
+                "capabilities": ["exec", "exec-network"],
+                "exec": { "programs": ["curl", "wget", "orca"], "network_programs": ["curl", "wget"] }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let full = Grant::full(&m);
+        assert_eq!(full.exec_network_programs, vec!["curl", "wget"]);
+        full.check_within(&m).unwrap();
+        let req = &m.exec.network_programs;
+        assert!(full.program_network(req, "curl"));
+        assert!(!full.program_network(req, "orca"));
+
+        // Narrowed: only curl keeps the network.
+        let mut g = full.clone();
+        g.exec_network_programs = vec!["curl".into()];
+        g.check_within(&m).unwrap();
+        assert!(g.program_network(req, "curl"));
+        assert!(!g.program_network(req, "wget"));
+        // Without exec-network nothing connects.
+        g.capabilities.remove(&Capability::ExecNetwork);
+        assert!(!g.program_network(req, "curl"));
+        // Wider than the request.
+        let mut g = full.clone();
+        g.exec_network_programs.push("orca".into());
+        let err = g.check_within(&m).unwrap_err();
+        assert!(err.to_string().contains("network program 'orca'"), "{err}");
+
+        // A request without a list: every program (as before), and the
+        // grant cannot name programs.
+        let open = Manifest::from_json(
+            json!({
+                "id": "demo", "name": "Demo", "version": "1.0.0",
+                "capabilities": ["exec", "exec-network"],
+                "exec": { "programs": ["curl", "orca"] }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let g = Grant::full(&open);
+        assert!(g.program_network(&open.exec.network_programs, "orca"));
+        assert!(
+            !serde_json::to_string(&g)
+                .unwrap()
+                .contains("exec_network_programs")
+        );
+        let mut g = g;
+        g.exec_network_programs = vec!["curl".into()];
+        assert!(g.check_within(&open).is_err());
     }
 }
