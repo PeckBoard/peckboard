@@ -2138,3 +2138,9 @@ Fix: duplicated 502 `warn!` in `with_connect` and a stale doc line above `grant_
 **Warning for A12 / C1b:** the fix commit `07e1b359` was made with `git commit -- src/plugin/manager.rs` and so also took A12's then-uncommitted `manager.rs` hunks (`previous_manifest`, `reviewed-manifest`, `carry_over`, `super::update_rule::*`, boot block edits). Nothing was reset; A12's tree is untouched. Until A12 commits its other files (e.g. `src/plugin/update_rule.rs`), HEAD alone may not compile. Worker messaging is disabled, so A12 was not told directly.
 
 For C1b (not gaps): L1 for plugin-identity-only calls refuses every folder (grants list no folders); L4's embedded `session-control` can still write the consent table through the store redirect (trusted embedded code; third-party store writes are no longer read).
+
+## Coordinator Note: For C1b (2026-12-14)
+
+- Fix, do not only record, the item A11 left under "For C1b": a plugin call made for a signed-in user must carry that user's id, so session reads and lists through plugin routes are limited to sessions that user may access. Add a test (a non-admin user naming another user's private session through an authed plugin route gets nothing).
+- The WebSocket ticket item A11 left: re-check the ticket's user and plugin when it is redeemed; add a test.
+- The SDK is not tagged before C1b: build plugins with the local SDK override. The coordinator tags after C1b's fixes.
