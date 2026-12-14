@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 peckboard-plugin-manifest = { path = "../peckboard-plugin-sdk/manifest" }
+# The compiled-code cache's MAC key.
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -36,6 +38,7 @@ wasmtime-wasi-io = { version = "=51.0.1", default-features = false }
 # geteuid: compiled-cache files are trusted only when the server's user owns them.
 libc = "0.2"
 
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model", "validate", "features"] }
 [dev-dependencies]
 wat = "1.263"
 # The SDK fixture tests compile a 12 MB JavaScript component; an unoptimised

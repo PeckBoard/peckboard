@@ -9,10 +9,15 @@
 //! record cannot be queued the guard refuses the call (fail closed).
 //!
 //! Audit detail never holds request contents: [`audit_url`] keeps only
-//! `scheme://host:port/path` of a URL, and [`input_summary`] only a target
-//! id and the input's length. [`scrub_detail`] reduces any URL left in a
-//! detail (a refusal reason, a server-side record) to that form; the guard,
-//! [`LogAudit`] and the server's writer apply it to every detail.
+//! `scheme://host:port/path` of a URL, with every path segment longer than
+//! [`MAX_URL_SEGMENT`] characters replaced by `…` (webhook and bot tokens
+//! travel in paths), and [`input_summary`] only a target id and the
+//! input's length. [`scrub_detail`] reduces any URL left in a detail (a
+//! refusal reason, a server-side record) to that form; the guard,
+//! [`LogAudit`] and the server's writer apply it to every detail. Every
+//! detail is also capped at [`MAX_DETAIL_BYTES`] ([`cap_detail`], applied
+//! by [`clean_detail`]): a plugin-controlled string in a refusal reason can
+//! be megabytes long.
 
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,9 +91,18 @@ pub trait AuditSink: Send + Sync + 'static {
     }
 }
 
-/// The audit form of a request URL: `scheme://host:port/path`. User
+/// Longest URL path segment an audit record keeps; a longer one (a token)
+/// is replaced by `…`.
+pub const MAX_URL_SEGMENT: usize = 20;
+
+/// Largest audit detail (and denial reason) recorded, in bytes.
+pub const MAX_DETAIL_BYTES: usize = 512;
+
+/// The audit form of a request URL: `scheme://host:port/path`, every path
+/// segment longer than [`MAX_URL_SEGMENT`] characters replaced by `…`. User
 /// information, query string and fragment (API keys, tokens, signed-URL
-/// signatures) are never recorded.
+/// signatures) are never recorded, and neither are tokens carried in the
+/// path (`/bot<TOKEN>/sendMessage`, `/api/webhooks/<id>/<token>`).
 pub fn audit_url(url: &Url) -> String {
     let host = match url.host() {
         Some(url::Host::Ipv6(ip)) => format!("[{ip}]"),
@@ -99,7 +113,59 @@ pub fn audit_url(url: &Url) -> String {
         .port_or_known_default()
         .map(|p| format!(":{p}"))
         .unwrap_or_default();
-    format!("{}://{host}{port}{}", url.scheme(), url.path())
+    format!("{}://{host}{port}{}", url.scheme(), redact_path(url.path()))
+}
+
+/// `path` with every segment longer than [`MAX_URL_SEGMENT`] characters
+/// replaced by `…`.
+fn redact_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            if seg.chars().count() > MAX_URL_SEGMENT {
+                "…"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `detail` cut to at most [`MAX_DETAIL_BYTES`] bytes on a character
+/// boundary, ending in a marker that says how long it was.
+pub fn cap_detail(detail: &str) -> String {
+    cut_with_marker(detail, detail.len())
+}
+
+/// `text` cut so that it plus the marker naming `total` bytes fits
+/// [`MAX_DETAIL_BYTES`] (unchanged when `text` is `total` bytes and fits).
+fn cut_with_marker(text: &str, total: usize) -> String {
+    if total <= MAX_DETAIL_BYTES && text.len() == total {
+        return text.to_string();
+    }
+    let marker = format!("… [truncated, {total} bytes]");
+    let mut end = MAX_DETAIL_BYTES
+        .saturating_sub(marker.len())
+        .min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{marker}", &text[..end])
+}
+
+/// A detail as it is recorded and logged: URLs scrubbed ([`scrub_detail`])
+/// and the result capped ([`cap_detail`]). Only the first `8 ×`
+/// [`MAX_DETAIL_BYTES`] bytes are scanned for URLs, so a huge detail costs
+/// no more than a small one; the rest would be cut anyway.
+pub fn clean_detail(detail: &str) -> String {
+    if detail.len() <= 8 * MAX_DETAIL_BYTES {
+        return cap_detail(&scrub_detail(detail));
+    }
+    let mut end = 8 * MAX_DETAIL_BYTES;
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    cut_with_marker(&scrub_detail(&detail[..end]), detail.len())
 }
 
 /// `detail` with every URL in it (`scheme://`, up to the next whitespace,
@@ -217,7 +283,7 @@ pub struct LogAudit;
 
 impl AuditSink for LogAudit {
     fn record(&self, e: AuditEvent) {
-        let detail = scrub_detail(&e.detail);
+        let detail = clean_detail(&e.detail);
         match e.outcome {
             Outcome::Allowed => tracing::info!(
                 target: "peckboard::plugin::audit",
@@ -293,5 +359,55 @@ mod tests {
         ] {
             assert!(!scrub_detail(s).contains('S'), "{s} -> {}", scrub_detail(s));
         }
+    }
+
+    /// A13 follow-up, Low 1: tokens carried in URL paths (Telegram bot,
+    /// Slack and Discord webhooks) are not recorded; scheme, host, port and
+    /// short segments stay.
+    #[test]
+    fn long_path_segments_are_redacted() {
+        let cases = [
+            (
+                "https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage",
+                "https://api.telegram.org:443/…/sendMessage",
+            ),
+            (
+                "https://hooks.example.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+                "https://hooks.example.com:443/services/T00000000/B00000000/…",
+            ),
+            (
+                "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789",
+                "https://discord.com:443/api/webhooks/123456789012345678/…",
+            ),
+            (
+                "http://127.0.0.1:7781/api/v1/printers",
+                "http://127.0.0.1:7781/api/v1/printers",
+            ),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(audit_url(&Url::parse(raw).unwrap()), want, "{raw}");
+            assert_eq!(scrub_detail(&format!("POST {raw}")), format!("POST {want}"));
+        }
+    }
+
+    /// A13 follow-up, Medium 3: a 4 MiB plugin-controlled reason becomes at
+    /// most 512 bytes, cut on a character boundary, with a marker.
+    #[test]
+    fn details_are_capped_at_512_bytes() {
+        let huge = format!("setting '{}' is not declared", "é".repeat(2 * 1024 * 1024));
+        assert!(huge.len() > 4 * 1024 * 1024);
+        for capped in [cap_detail(&huge), clean_detail(&huge)] {
+            assert!(capped.len() <= MAX_DETAIL_BYTES, "{}", capped.len());
+            assert!(capped.starts_with("setting 'éé"), "{capped}");
+            assert!(
+                capped.ends_with(&format!("… [truncated, {} bytes]", huge.len())),
+                "{capped}"
+            );
+        }
+        assert_eq!(cap_detail("short"), "short");
+        assert_eq!(
+            clean_detail("see https://h.example/x?k=S"),
+            "see https://h.example:443/x"
+        );
     }
 }

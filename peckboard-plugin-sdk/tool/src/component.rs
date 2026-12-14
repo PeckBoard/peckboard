@@ -10,7 +10,7 @@ use peckboard_plugin_manifest::exports::{render_func, render_result};
 use peckboard_plugin_manifest::{EffectiveImport, ExportSig, NOT_AN_INSTANCE};
 use wasmparser::component_types::{ComponentDefinedType, ComponentEntityType, ComponentValType};
 use wasmparser::types::TypesRef;
-use wasmparser::{Encoding, Parser, Payload, PrimitiveValType, Validator, WasmFeatures};
+use wasmparser::{Encoding, Parser, Payload, PrimitiveValType, Validator};
 
 /// Kind of a top-level export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +76,9 @@ pub fn analyze(bytes: &[u8]) -> Result<Analysis, String> {
             "not a WebAssembly binary".to_string()
         });
     }
-    let types = Validator::new_with_features(WasmFeatures::default())
+    // The runtime engine's feature set: a component that passes `check`
+    // compiles at install (no threads, shared memories or GC types).
+    let types = Validator::new_with_features(peckboard_plugin_manifest::engine_features())
         .validate_all(bytes)
         .map_err(|e| format!("invalid component: {e}"))?;
     let types = types.as_ref();
@@ -194,5 +196,19 @@ mod tests {
         let core = wat::parse_str("(module)").unwrap();
         assert!(analyze(&core).unwrap_err().contains("core module"));
         assert!(analyze(b"nope").unwrap_err().contains("not a WebAssembly"));
+    }
+
+    /// A13 follow-up, Nit 2: a shared memory (threads) is refused by the
+    /// engine at install, so `check` refuses it too (it used to pass with
+    /// the default feature set).
+    #[test]
+    fn validates_with_the_engine_feature_set() {
+        let shared =
+            wat::parse_str(r#"(component (core module (memory (export "m") 1 1 shared)))"#)
+                .unwrap();
+        let err = analyze(&shared).unwrap_err();
+        assert!(err.contains("invalid component"), "{err}");
+        let plain = wat::parse_str("(component (core module (memory 1)))").unwrap();
+        analyze(&plain).unwrap();
     }
 }

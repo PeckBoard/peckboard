@@ -20,6 +20,16 @@ use crate::host_api::CallInfo;
 /// Most host resources (WASI pollables, streams, ...) one instance may
 /// hold at once in its resource table. Creating more fails with a trap.
 pub const MAX_RESOURCE_HANDLES: usize = 10_000;
+/// Most component-model handles of resources the guest defines itself
+/// (`resource.new`, kept in Wasmtime's per-instance handle tables) one
+/// store may allocate. Beyond it the guest traps. Wasmtime's default is
+/// 100,000.
+pub const MAX_COMPONENT_HANDLES: usize = 10_000;
+/// Largest `wasi:random` request (`get-random-bytes`,
+/// `get-insecure-random-bytes`): the host allocates the whole length before
+/// copying it into the guest, so a larger request traps instead. Wasmtime's
+/// default is 64 MiB.
+pub const MAX_RANDOM_BYTES: u64 = 1024 * 1024;
 /// Most elements one table may grow to. Every element is also charged to
 /// the instance's memory budget (a pointer's worth each).
 pub const MAX_TABLE_ELEMENTS: usize = 65_536;
@@ -166,16 +176,7 @@ fn new_table() -> ResourceTable {
 impl StoreState {
     pub fn new(guard: Arc<Guard>, plugin_id: &str, memory_budget: usize) -> Self {
         let output = Arc::new(OutputBudget::new());
-        let wasi = WasiCtx::builder()
-            .stdout(wasmtime_wasi::cli::AsyncStdoutStream::new(
-                8192,
-                LogWriter::new(plugin_id, "stdout", output.clone()),
-            ))
-            .stderr(wasmtime_wasi::cli::AsyncStdoutStream::new(
-                8192,
-                LogWriter::new(plugin_id, "stderr", output.clone()),
-            ))
-            .build();
+        let wasi = new_wasi(plugin_id, &output);
         StoreState {
             wasi,
             table: new_table(),
@@ -198,6 +199,21 @@ impl StoreState {
     pub fn end(&mut self) {
         self.active = None;
     }
+}
+/// The WASI context of one instance: guest stdout / stderr go to the log
+/// (capped), random requests are capped at [`MAX_RANDOM_BYTES`].
+fn new_wasi(plugin_id: &str, output: &Arc<OutputBudget>) -> WasiCtx {
+    WasiCtx::builder()
+        .stdout(wasmtime_wasi::cli::AsyncStdoutStream::new(
+            8192,
+            LogWriter::new(plugin_id, "stdout", output.clone()),
+        ))
+        .stderr(wasmtime_wasi::cli::AsyncStdoutStream::new(
+            8192,
+            LogWriter::new(plugin_id, "stderr", output.clone()),
+        ))
+        .max_random_size(MAX_RANDOM_BYTES)
+        .build()
 }
 
 impl WasiView for StoreState {
@@ -457,6 +473,26 @@ mod tests {
             t.push(0u8).unwrap();
         }
         assert!(t.push(0u8).is_err(), "a handle past the cap was created");
+    }
+    /// A13 follow-up, could-not-check item: `get-random-bytes(len)` and
+    /// `get-insecure-random-bytes(len)` allocate `len` bytes on the host
+    /// before copying; a request above [`MAX_RANDOM_BYTES`] fails instead
+    /// (Wasmtime's default would allow 64 MiB per request).
+    #[test]
+    fn random_requests_are_capped() {
+        use wasmtime_wasi::p2::bindings::random::{insecure, random};
+        let output = Arc::new(OutputBudget::new());
+        let mut wasi = new_wasi("p", &output);
+        let r = wasi.random();
+        assert_eq!(
+            random::Host::get_random_bytes(r, 32).unwrap().len(),
+            32,
+            "a small request is served"
+        );
+        assert!(random::Host::get_random_bytes(r, MAX_RANDOM_BYTES).is_ok());
+        assert!(random::Host::get_random_bytes(r, MAX_RANDOM_BYTES + 1).is_err());
+        assert!(random::Host::get_random_bytes(r, 64 << 20).is_err());
+        assert!(insecure::Host::get_insecure_random_bytes(r, 64 << 20).is_err());
     }
 
     #[test]

@@ -147,6 +147,11 @@ impl PluginHostBuilder {
         self
     }
     /// Directory of the compiled-code cache (`<data>/plugins/cache`).
+    /// Entries are authenticated with a keyed MAC (the key lives in the
+    /// same directory, mode 0600, and in memory); a file that does not
+    /// verify is recompiled. The cache is pruned when the host is built
+    /// (entries unused for [`engine::CACHE_MAX_AGE`], then oldest first
+    /// down to [`engine::CACHE_MAX_BYTES`]).
     pub fn cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(dir.into());
         self
@@ -176,14 +181,22 @@ impl PluginHostBuilder {
     /// working directory, whatever its grant says (Peckboard's data
     /// directory: the database and the compiled-code cache live there). A
     /// granted prefix that contains it is clipped; one inside it reaches
-    /// nothing.
+    /// nothing. It must be absolute: [`Self::try_build`] refuses a relative
+    /// or unresolvable one.
     pub fn protected_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.protected.push(dir.into());
         self
     }
-    /// Finish.
-    pub fn build(self) -> PluginHost {
-        PluginHost {
+    /// Finish. Every protected directory is resolved here
+    /// ([`crate::paths::resolve_protected`]); a relative or unresolvable one
+    /// is an error, never dropped. With a cache directory, the cache is
+    /// pruned.
+    pub fn try_build(self) -> Result<PluginHost, String> {
+        let protected = crate::paths::resolve_protected(&self.protected)?;
+        if let Some(dir) = &self.cache_dir {
+            engine::prune_cache(dir, engine::CACHE_MAX_AGE, engine::CACHE_MAX_BYTES);
+        }
+        Ok(PluginHost {
             rt: self.rt.unwrap_or_else(runtime::global),
             cache_dir: self.cache_dir,
             resolver: self.resolver,
@@ -191,8 +204,17 @@ impl PluginHostBuilder {
             idle_ttl: self.idle_ttl,
             broker_in_flight: self.broker_in_flight,
             broker_buffered: self.broker_buffered,
-            protected: self.protected,
-        }
+            protected,
+        })
+    }
+    /// Finish ([`Self::try_build`]).
+    ///
+    /// # Panics
+    ///
+    /// When a protected directory is relative or cannot be resolved.
+    pub fn build(self) -> PluginHost {
+        self.try_build()
+            .unwrap_or_else(|e| panic!("plugin host: {e}"))
     }
 }
 
@@ -364,8 +386,9 @@ impl PluginHost {
 
     /// The install-time check: the same manifest, compile, import, export
     /// and link checks as [`PluginHost::load`], without a grant and without
-    /// keeping the compiled component in memory (the disk cache is still
-    /// written). Returns the component's manifest.
+    /// keeping the compiled component in memory. The disk cache is written
+    /// only when every check passes (a refused component is never cached).
+    /// Returns the component's manifest.
     pub async fn check(&self, bytes: Vec<u8>) -> Result<Manifest, LoadError> {
         let manifest = read_manifest(&bytes)?;
         self.prepare(bytes, &manifest, false).await?;
@@ -381,10 +404,9 @@ impl PluginHost {
         let sha256 = engine::sha256_hex(&bytes);
         let memory_budget = manifest.memory_mib as usize * 1024 * 1024;
         let entry = engine::engine_for(memory_budget as u64).map_err(LoadError::Compile)?;
-
         let cache_dir = self.cache_dir.clone();
         let (entry2, sha2) = (entry.clone(), sha256.clone());
-        let (component, lease) = self
+        let (component, lease, fresh) = self
             .rt
             .spawn_blocking(move || {
                 engine::compile(&entry2, &sha2, &bytes, cache_dir.as_deref(), keep)
@@ -404,6 +426,14 @@ impl PluginHost {
         let pre = linker
             .instantiate_pre(&component)
             .map_err(|e| LoadError::Link(format!("{e:#}")))?;
+        // Only a component that passed every check reaches the disk cache.
+        if fresh && let Some(dir) = self.cache_dir.clone() {
+            let (entry2, sha2, c) = (entry.clone(), sha256.clone(), component.clone());
+            let _ = self
+                .rt
+                .spawn_blocking(move || engine::store_cache(&entry2, &sha2, &c, &dir))
+                .await;
+        }
         Ok(Prepared {
             sha256,
             memory_budget,
@@ -781,6 +811,10 @@ impl Plugin {
         let state = StoreState::new(self.guard.clone(), &self.id, self.memory_budget);
         let mut store = Store::new(&self.engine.engine, state);
         store.limiter(|s| &mut s.limiter);
+        // Handles of resources the guest defines itself (`resource.new`)
+        // live in Wasmtime's per-instance handle tables, not in the capped
+        // host `ResourceTable`: cap them too.
+        store.set_max_component_handles(crate::store::MAX_COMPONENT_HANDLES);
         store.epoch_deadline_callback(|mut ctx| {
             if Instant::now() >= ctx.data().deadline {
                 ctx.data_mut().deadline_hit = true;

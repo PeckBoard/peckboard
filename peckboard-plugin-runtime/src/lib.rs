@@ -28,11 +28,13 @@ pub mod schedule;
 mod store;
 
 pub use audit::{
-    AuditEvent, AuditSink, FullAudit, LogAudit, MemoryAudit, Outcome, audit_url, input_summary,
-    scrub_detail,
+    AuditEvent, AuditSink, FullAudit, LogAudit, MAX_DETAIL_BYTES, MemoryAudit, Outcome, audit_url,
+    cap_detail, clean_detail, input_summary, scrub_detail,
 };
 pub use cancel::{Cancel, CancelToken};
-pub use engine::{clear_memory_cache, compiled_in_memory};
+pub use engine::{
+    CACHE_MAX_AGE, CACHE_MAX_BYTES, clear_memory_cache, compiled_in_memory, prune_cache,
+};
 pub use guard::GuardLimits;
 pub use host_api::{CallInfo, HostApi, HostCx, HostFuture, HostResult, StubHost};
 pub use peckboard_plugin_manifest as manifest;

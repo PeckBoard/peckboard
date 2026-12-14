@@ -731,4 +731,26 @@ mod tests {
         strip_credentials(&mut h);
         assert_eq!(h.keys().collect::<Vec<_>>(), vec!["Accept"]);
     }
+
+    /// A13 follow-up, Nit 1: an origin setting naming an IPv6 host in a
+    /// non-canonical form (`[0:0::1]`) matches the request host `::1`.
+    #[test]
+    fn ipv6_origin_settings_compare_canonically() {
+        let p = NetPolicy::new(
+            &NetworkRequest {
+                hosts: vec![],
+                origin_settings: vec!["base".into()],
+                origin_list_settings: vec![],
+                loopback: true,
+                lan: false,
+            },
+            &["http://[0:0::1]:8080/api".to_string()],
+        );
+        p.host_allowed(&Url::parse("http://[::1]:8080/x").unwrap())
+            .unwrap();
+        assert!(
+            p.host_allowed(&Url::parse("http://[::1]:8081/x").unwrap())
+                .is_err()
+        );
+    }
 }

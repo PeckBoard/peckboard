@@ -8,6 +8,7 @@
 
 mod capability;
 pub mod exports;
+pub mod features;
 pub mod grant;
 pub mod hooks;
 pub mod imports;
@@ -17,6 +18,7 @@ pub mod section;
 
 pub use capability::{Capability, UnknownCapability};
 pub use exports::{ExportSig, REQUIRED_EXPORTS, check_exports};
+pub use features::engine_features;
 pub use grant::{Grant, GrantError, HookDelivery};
 pub use imports::{
     EffectiveImport, Import, ImportKind, ImportViolation, LINKABLE_WASI, NOT_AN_INSTANCE,

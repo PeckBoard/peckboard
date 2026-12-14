@@ -72,6 +72,26 @@ async fn creating_host_handles_in_a_loop_fails_cleanly() {
     assert!(matches!(&r, Err(CallError::Trap(_))), "{r:?}");
 }
 
+/// A13 follow-up, could-not-check item: handles of a resource the guest
+/// defines itself (`resource.new`) live in Wasmtime's handle tables, not in
+/// the capped host resource table. The store's component-handle cap stops a
+/// loop creating them with a trap (Wasmtime's default cap would let the
+/// fixture's 50,000 through).
+#[tokio::test]
+async fn creating_guest_resource_handles_in_a_loop_fails_cleanly() {
+    let l = load_with(
+        &default_host(),
+        wat("guest-resources.wat"),
+        Some(bare_manifest("guest-resources")),
+        None,
+    )
+    .await
+    .unwrap();
+    let r = call(&l.plugin, json!({})).await;
+    assert!(matches!(&r, Err(CallError::Trap(_))), "{r:?}");
+    assert_eq!(l.plugin.live_instances(), 0);
+}
+
 #[tokio::test]
 async fn trap_replaces_the_instance() {
     let l = load_fixture(|m| m.concurrency = 1).await;

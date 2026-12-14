@@ -198,9 +198,13 @@ impl Origin {
         }
         let (host, port) = split_port(authority).map_err(|_| bad())?;
         let host = normalize_host(host);
-        if host.parse::<IpAddr>().is_err() && !valid_dns_name(&host) {
-            return Err(bad());
-        }
+        // An IP host in its canonical text form (`[0:0::1]` → `::1`), the
+        // form a request URL's host is compared in.
+        let host = match host.parse::<IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) if valid_dns_name(&host) => host,
+            Err(_) => return Err(bad()),
+        };
         Ok(Origin {
             scheme,
             host,
@@ -278,5 +282,24 @@ mod tests {
         );
         assert!(Origin::parse("ftp://x", false).is_err());
         assert!(Origin::parse("https://user@x", false).is_err());
+    }
+
+    /// A13 follow-up, Nit 1: an IPv6 origin compares canonically.
+    #[test]
+    fn ipv6_origin_hosts_are_canonical() {
+        for s in [
+            "http://[0:0::1]:8080",
+            "http://[0000:0000:0000:0000:0000:0000:0000:0001]:8080/x",
+            "http://[::1]:8080",
+        ] {
+            let o = Origin::parse(s, true).unwrap();
+            assert_eq!(o.host, "::1", "{s}");
+            assert_eq!(o.to_string(), "http://[::1]:8080");
+        }
+        assert_eq!(
+            Origin::parse("http://[FD00:0::1]", false).unwrap().host,
+            "fd00::1"
+        );
+        assert!(Origin::parse("http://[::1", false).is_err());
     }
 }

@@ -6,11 +6,15 @@
 //! [`DENIAL_WINDOW`] the first denial of each import and reason is recorded,
 //! repeats are counted, at most [`DENIALS_PER_WINDOW`] distinct denials are
 //! recorded, and when the window ends one record per repeated denial (with
-//! its count) and one record of the suppressed rest are written. Allowed
+//! its count) and one record of the suppressed rest (with the number and
+//! names of the distinct imports suppressed) are written. Allowed
 //! operations are recorded before they run, and refused when the record
-//! cannot be queued within [`REQUIRED_AUDIT_WAIT`].
+//! cannot be queued within [`REQUIRED_AUDIT_WAIT`]. Every detail and
+//! denial reason is capped at [`crate::audit::MAX_DETAIL_BYTES`] where it is created
+//! ([`clean_detail`]): a reason can quote a plugin-controlled string of up
+//! to the host-call input limit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +22,9 @@ use std::time::{Duration, Instant};
 use peckboard_plugin_manifest::{Capability, Grant, HostPattern, Import, Manifest};
 use serde_json::Value;
 
-use crate::audit::{AuditEvent, AuditSink, Outcome, audit_url, input_summary, scrub_detail};
+use crate::audit::{
+    AuditEvent, AuditSink, Outcome, audit_url, cap_detail, clean_detail, input_summary,
+};
 use crate::broker::HttpBroker;
 use crate::cancel::CancelToken;
 use crate::host_api::{CallInfo, HostApi, HostCx, HostResult, dispatch};
@@ -45,8 +51,11 @@ struct DenialLimiter {
     window_start: Instant,
     /// Recorded in this window: (import, capability, reason) → repeats since.
     seen: HashMap<(Import, String), u64>,
-    /// Denials beyond [`DENIALS_PER_WINDOW`] in this window.
+    /// Denials beyond [`DENIALS_PER_WINDOW`] in this window (all counted).
     suppressed: u64,
+    /// The distinct imports of the suppressed denials (named in the
+    /// window's summary record).
+    suppressed_imports: BTreeSet<String>,
 }
 
 impl DenialLimiter {
@@ -55,6 +64,7 @@ impl DenialLimiter {
             window_start: Instant::now(),
             seen: HashMap::new(),
             suppressed: 0,
+            suppressed_imports: BTreeSet::new(),
         }
     }
 }
@@ -81,6 +91,20 @@ fn suppressed_base() -> String {
     )
 }
 
+/// The text of a window's suppressed-denials record: how many denials
+/// beyond [`DENIALS_PER_WINDOW`] were counted, and how many distinct
+/// imports they came from, by name (so a flood of one harmless denial
+/// cannot hide which other imports were probed).
+fn suppressed_detail(count: u64, secs: f64, imports: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = imports.iter().map(String::as_str).collect();
+    cap_detail(&format!(
+        "{count} further denial{} suppressed within {secs:.1} s (more than {DENIALS_PER_WINDOW} distinct denials), from {} distinct import{}: {}",
+        if count == 1 { "" } else { "s" },
+        names.len(),
+        if names.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    ))
+}
 /// Size limits on data crossing the host-call boundary.
 #[derive(Clone, Copy, Debug)]
 pub struct GuardLimits {
@@ -193,6 +217,13 @@ fn requests_any_host(patterns: &[String]) -> bool {
 impl Guard {
     /// Build a guard for one loaded plugin. `protected` lists directories
     /// no granted path or program working directory may reach.
+    ///
+    /// # Panics
+    ///
+    /// When a protected directory is relative or cannot be resolved
+    /// ([`paths::resolve_protected`]). [`crate::PluginHostBuilder::try_build`]
+    /// refuses such a directory first, so a host never gets here with one.
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         plugin_id: Arc<str>,
@@ -211,7 +242,8 @@ impl Guard {
             .filter_map(|h| HostPattern::parse(h).ok())
             .collect();
         let paths = paths::resolve_grants(&grant.paths);
-        let protected = paths::resolve_protected(protected);
+        let protected = paths::resolve_protected(protected)
+            .unwrap_or_else(|e| panic!("plugin guard for '{plugin_id}': {e}"));
         Guard {
             plugin_id,
             manifest,
@@ -247,7 +279,7 @@ impl Guard {
             import: import.to_string(),
             capability: import.capability().map(|c| c.as_str().to_string()),
             outcome,
-            detail: scrub_detail(&detail),
+            detail: clean_detail(&detail),
             at_ms: AuditEvent::now_ms(),
         }
     }
@@ -287,8 +319,10 @@ impl Guard {
 
     fn deny(&self, call: &CallInfo, import: Import, reason: String) -> HostResult {
         // The record never holds a URL's query or user information, even
-        // when a refusal reason quotes one; the plugin gets its own text.
-        let recorded = scrub_detail(&reason);
+        // when a refusal reason quotes one, and is capped at
+        // MAX_DETAIL_BYTES (the limiter key too); the plugin gets its own
+        // text.
+        let recorded = clean_detail(&reason);
         let action = {
             let mut l = self.denials.lock().unwrap_or_else(|e| e.into_inner());
             let summaries = self.roll_window(&mut l, false);
@@ -298,6 +332,7 @@ impl Guard {
                 DenialAction::Counted
             } else if l.seen.len() >= DENIALS_PER_WINDOW {
                 l.suppressed += 1;
+                l.suppressed_imports.insert(import.to_string());
                 DenialAction::Counted
             } else {
                 l.seen.insert(key, 0);
@@ -342,10 +377,10 @@ impl Guard {
                         import: import.to_string(),
                         capability: import.capability().map(|c| c.as_str().to_string()),
                         outcome: Outcome::Denied,
-                        detail: format!(
+                        detail: cap_detail(&format!(
                             "{reason} (repeated {n} more time{} within {secs:.1} s)",
                             if n == 1 { "" } else { "s" }
-                        ),
+                        )),
                         at_ms: AuditEvent::now_ms(),
                     },
                     base: reason,
@@ -362,11 +397,7 @@ impl Guard {
                     import: "denials".into(),
                     capability: None,
                     outcome: Outcome::Denied,
-                    detail: format!(
-                        "{} further denial{} suppressed within {secs:.1} s (more than {DENIALS_PER_WINDOW} distinct denials)",
-                        l.suppressed,
-                        if l.suppressed == 1 { "" } else { "s" }
-                    ),
+                    detail: suppressed_detail(l.suppressed, secs, &l.suppressed_imports),
                     at_ms: AuditEvent::now_ms(),
                 },
                 base: suppressed_base(),
@@ -374,6 +405,7 @@ impl Guard {
             });
         }
         l.suppressed = 0;
+        l.suppressed_imports.clear();
         l.window_start = now;
         out
     }
@@ -407,9 +439,9 @@ impl Guard {
             import: HOOK_DELIVERY_IMPORT.into(),
             capability: Some(cap.as_str().to_string()),
             outcome: Outcome::Denied,
-            detail: format!(
+            detail: clean_detail(&format!(
                 "hook '{hook}' not delivered: its payload needs capability '{cap}', which is not granted (recorded once per load)"
-            ),
+            )),
             at_ms: AuditEvent::now_ms(),
         });
     }

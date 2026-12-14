@@ -12,7 +12,9 @@ schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model"] }
+# `features`: `engine_features()` (the runtime engine's feature set, used by
+# `peck-plugin check`).
+wasmparser = { version = "0.263", default-features = false, features = ["std", "component-model", "features"] }
 
 [dev-dependencies]
 wasmparser = { version = "0.263", features = ["validate", "features"] }

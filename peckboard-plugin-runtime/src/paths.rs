@@ -107,15 +107,30 @@ pub fn resolve_grants(paths: &[PathRequest]) -> Vec<PathGrant> {
         .collect()
 }
 /// Resolve protected directories ([`crate::PluginHostBuilder::protected_dir`]).
-/// A directory that does not exist yet is kept as given (absolute), so it
-/// is protected once it is created.
-pub fn resolve_protected(dirs: &[PathBuf]) -> Vec<PathBuf> {
+/// A directory that does not exist yet is resolved through its deepest
+/// existing ancestor, so it is protected once it is created. A relative
+/// directory, or one that cannot be resolved (a dangling symlink, no
+/// existing ancestor, an I/O error), is an error: a protected directory is
+/// never dropped silently, because the checks compare resolved absolute
+/// paths and a dropped entry would protect nothing.
+pub fn resolve_protected(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     dirs.iter()
-        .filter(|d| d.is_absolute())
-        .map(|d| resolve(d).unwrap_or_else(|_| d.clone()))
+        .map(|d| {
+            if !d.is_absolute() {
+                return Err(format!(
+                    "protected directory '{}' is not an absolute path",
+                    d.display()
+                ));
+            }
+            resolve(d).map_err(|e| {
+                format!(
+                    "protected directory '{}' cannot be resolved: {e}",
+                    d.display()
+                )
+            })
+        })
         .collect()
 }
-
 /// Refuse a resolved path inside (or equal to) a protected directory
 /// (Peckboard's data directory). A granted prefix that contains the data
 /// directory is clipped by this check; one inside it reaches nothing.
@@ -221,7 +236,7 @@ mod tests {
             prefix: home.to_string_lossy().into_owned(),
             mode: PathMode::ReadWrite,
         }]);
-        let protected = resolve_protected(std::slice::from_ref(&data));
+        let protected = resolve_protected(std::slice::from_ref(&data)).unwrap();
         let ok = check(
             &home.join("notes/a.txt").to_string_lossy(),
             &grants,
@@ -256,5 +271,29 @@ mod tests {
             &home.join("notes").to_string_lossy(),
             &protected
         ));
+    }
+
+    /// A13 follow-up, Medium 1: a relative protected directory (a relative
+    /// `--data-dir`) used to be dropped, leaving nothing protected. Now it
+    /// is an error, and so is one that cannot be resolved.
+    #[test]
+    fn a_relative_or_unresolvable_protected_dir_is_an_error() {
+        let err = resolve_protected(&[PathBuf::from("pb-data")]).unwrap_err();
+        assert!(err.contains("not an absolute path"), "{err}");
+        let err = resolve_protected(&[PathBuf::from("/srv/../etc")]).unwrap_err();
+        assert!(err.contains("cannot be resolved"), "{err}");
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let dangling = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+            assert!(resolve_protected(&[dangling.join("data")]).is_err());
+        }
+        // A missing but absolute directory is fine (protected once created).
+        let dir = tempfile::tempdir().unwrap();
+        let later = dir.path().join("later/data");
+        let p = resolve_protected(std::slice::from_ref(&later)).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(p[0].is_absolute() && p[0].ends_with("later/data"));
     }
 }

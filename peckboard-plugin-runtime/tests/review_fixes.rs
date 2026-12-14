@@ -186,6 +186,123 @@ async fn distinct_denials_are_rate_limited_per_window() {
     );
     assert_eq!(d.len(), DENIALS_PER_WINDOW + 1);
 }
+/// A13 follow-up, Medium 3: a denial reason quoting a 4 MiB
+/// plugin-controlled string is recorded (and used as the limiter key) at
+/// most 512 bytes long; the plugin still gets its own text.
+#[tokio::test]
+async fn a_huge_denial_reason_is_capped_at_512_bytes() {
+    let audit = Arc::new(MemoryAudit::new());
+    let (guard, _api) = guard_with(
+        fixture_manifest(),
+        Grant::full(&fixture_manifest()),
+        audit.clone(),
+        &[],
+    );
+    let call = call_info();
+    let cancel = CancelToken::new();
+    let key = "k".repeat(4 * 1024 * 1024 - 64);
+    let r = guard
+        .call(
+            &call,
+            &cancel,
+            Import::SetPluginSetting,
+            json!({"key": key, "value": "x"}).to_string(),
+        )
+        .await;
+    assert!(r.unwrap_err().len() > 4 * 1024 * 1024 - 64);
+    let d = audit.denials();
+    assert_eq!(d.len(), 1);
+    assert!(
+        d[0].detail.len() <= peckboard_plugin_runtime::MAX_DETAIL_BYTES,
+        "{} bytes",
+        d[0].detail.len()
+    );
+    assert!(d[0].detail.contains("[truncated, "), "{}", d[0].detail);
+    // The same huge reason again is a repeat of the capped key.
+    let _ = guard
+        .call(
+            &call,
+            &cancel,
+            Import::SetPluginSetting,
+            json!({"key": "k".repeat(4 * 1024 * 1024 - 64), "value": "x"}).to_string(),
+        )
+        .await;
+    guard.flush_audit_now();
+    let d = audit.denials();
+    assert_eq!(d.len(), 2, "{d:?}");
+    assert!(
+        d.iter()
+            .all(|e| e.detail.len() <= peckboard_plugin_runtime::MAX_DETAIL_BYTES)
+    );
+}
+
+/// A13 follow-up, Low 4: denials beyond the per-window distinct limit are
+/// all counted, and the window's summary names how many distinct imports
+/// they came from (a flood of one import cannot hide probes of others).
+#[tokio::test]
+async fn suppressed_denials_name_their_distinct_imports() {
+    let audit = Arc::new(MemoryAudit::new());
+    let (guard, _api) = guard_with(
+        fixture_manifest(),
+        Grant::full(&fixture_manifest()),
+        audit.clone(),
+        &[],
+    );
+    let call = call_info();
+    let cancel = CancelToken::new();
+    for i in 0..DENIALS_PER_WINDOW {
+        let _ = guard
+            .call(
+                &call,
+                &cancel,
+                Import::SetPluginSetting,
+                json!({"key": format!("flood-{i}"), "value": "x"}).to_string(),
+            )
+            .await;
+    }
+    for i in 0..3 {
+        let r = guard
+            .call(
+                &call,
+                &cancel,
+                Import::GetPluginSetting,
+                json!({"key": format!("probe-{i}")}).to_string(),
+            )
+            .await;
+        assert!(r.unwrap_err().starts_with("denied: "));
+    }
+    for p in ["relative/a", "relative/b"] {
+        let r = guard
+            .call(
+                &call,
+                &cancel,
+                Import::ReadPath,
+                json!({"path": p}).to_string(),
+            )
+            .await;
+        assert!(r.unwrap_err().starts_with("denied: "));
+    }
+    assert_eq!(audit.denials().len(), DENIALS_PER_WINDOW);
+    guard.flush_audit_now();
+    let last = audit.denials().pop().unwrap();
+    assert_eq!(last.import, "denials");
+    assert!(
+        last.detail.contains("5 further denials suppressed"),
+        "{}",
+        last.detail
+    );
+    assert!(
+        last.detail.contains("from 2 distinct imports"),
+        "{}",
+        last.detail
+    );
+    assert!(
+        last.detail.contains(&Import::GetPluginSetting.to_string())
+            && last.detail.contains(&Import::ReadPath.to_string()),
+        "{}",
+        last.detail
+    );
+}
 
 #[tokio::test]
 async fn an_allowed_operation_whose_record_cannot_be_queued_does_not_run() {

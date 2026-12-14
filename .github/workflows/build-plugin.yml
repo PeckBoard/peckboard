@@ -20,18 +20,33 @@
 #         language: typescript     # or rust
 #         backend: quickjs         # TypeScript only, optional: starlingmonkey | quickjs
 #
-# The `build` job (read-only token) checks that `sdk-tag` still points at
-# `sdk-commit` (a moved tag fails the build), installs `peck-plugin` from
-# that commit (cached per commit), checks that the plugin consumes the SDK at
-# that tag, builds the component (`npm ci --ignore-scripts` for TypeScript),
-# packs it with `manifest.json`, runs `peck-plugin check --repo`, and uploads
-# `<id>.wasm` and `<id>.wasm.sha256` as the artifact `<id>`. On a tag
-# `v<version>` (which must equal the manifest's version) the separate
-# `release` job, the only one holding `contents: write`, downloads that
-# artifact and creates a GitHub release with both files. No input or
-# manifest value is ever written into shell text: everything reaches the
-# scripts through environment variables, and the manifest id must match
-# `^[a-z0-9][a-z0-9-]*$` before it is used anywhere.
+# Four jobs, so that no plugin or dependency code ever runs where the
+# `peck-plugin` tool is installed or cached, or where the component is
+# checked:
+#
+# - `tool` (read-only token) checks that `sdk-tag` still points at
+#   `sdk-commit` (a moved tag fails the build) and installs `peck-plugin`
+#   from that commit. It is the only job that saves the tool cache
+#   (`peck-plugin-tool-<os>-<sdk-commit>`), and it runs no plugin code.
+# - `build` (read-only token) checks that the plugin consumes the SDK at
+#   that tag, builds the component (`npm ci --ignore-scripts` for
+#   TypeScript; `build.rs` and proc macros for Rust run here), packs it with
+#   `manifest.json` using the tool restored read-only (never saved from this
+#   job), and uploads the unchecked `<id>.wasm` as the artifact
+#   `<id>-unchecked`.
+# - `check` (read-only token) restores the tool read-only, downloads that
+#   artifact, runs `peck-plugin check --repo` and `inspect`, computes the
+#   SHA-256 and uploads `<id>.wasm` and `<id>.wasm.sha256` as the artifact
+#   `<id>`. It runs no plugin or dependency code.
+# - `release`, on a tag `v<version>` (which must equal the manifest's
+#   version), is the only job holding `contents: write`: it downloads the
+#   checked artifact, verifies its SHA-256 against the `check` job's output
+#   (not only against the `.sha256` file that came with it) and creates a
+#   GitHub release with both files.
+#
+# No input or manifest value is ever written into shell text: everything
+# reaches the scripts through environment variables, and the manifest id
+# must match `^[a-z0-9][a-z0-9-]*$` before it is used anywhere.
 name: Build Peckboard plugin
 
 on:
@@ -78,17 +93,66 @@ on:
         description: "The manifest's id"
         value: ${{ jobs.build.outputs.plugin-id }}
       sha256:
-        description: "SHA-256 of the packed component"
-        value: ${{ jobs.build.outputs.sha256 }}
+        description: "SHA-256 of the packed and checked component"
+        value: ${{ jobs.check.outputs.sha256 }}
 
 jobs:
+  tool:
+    # Installs and caches the checker. No plugin code runs in this job, so
+    # nothing a plugin's dependencies do can reach the cached tool.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      SDK_TAG: ${{ inputs.sdk-tag }}
+      SDK_COMMIT: ${{ inputs.sdk-commit }}
+      TOOL_ROOT: ${{ github.workspace }}/../peck-plugin-tool
+    steps:
+      - name: Check the SDK tag against the expected commit
+        run: |
+          set -euo pipefail
+          if ! [[ "$SDK_TAG" =~ ^plugin-sdk-v[0-9A-Za-z.+-]+$ ]]; then
+            echo "::error::sdk-tag must look like plugin-sdk-v1.2.3"; exit 1
+          fi
+          if ! [[ "$SDK_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sdk-commit must be a full 40-character commit SHA"; exit 1
+          fi
+          # Peeled (annotated) tag first, then a lightweight tag.
+          refs=$(git ls-remote https://github.com/PeckBoard/peckboard "refs/tags/${SDK_TAG}^{}" "refs/tags/${SDK_TAG}")
+          actual=$(printf '%s\n' "$refs" | awk '$2 ~ /\^\{\}$/ {print $1; exit}')
+          if [ -z "$actual" ]; then actual=$(printf '%s\n' "$refs" | awk 'NR==1 {print $1}'); fi
+          if [ "$actual" != "$SDK_COMMIT" ]; then
+            echo "::error::SDK tag ${SDK_TAG} points at '${actual}', not the expected ${SDK_COMMIT}"; exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97"
+
+      - name: Restore or save peck-plugin
+        id: tool-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ github.workspace }}/../peck-plugin-tool
+          key: peck-plugin-tool-${{ runner.os }}-${{ inputs.sdk-commit }}
+
+      - name: Install peck-plugin
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install --locked --git https://github.com/PeckBoard/peckboard --rev "$SDK_COMMIT" \
+            --root "$TOOL_ROOT" peckboard-plugin-tool
+
   build:
+    needs: tool
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       plugin-id: ${{ steps.meta.outputs.id }}
-      sha256: ${{ steps.hash.outputs.sha256 }}
     defaults:
       run:
         shell: bash
@@ -129,23 +193,6 @@ jobs:
             echo "::error::tag does not match manifest version $version"; exit 1
           fi
 
-      - name: Check the SDK tag against the expected commit
-        run: |
-          set -euo pipefail
-          if ! [[ "$SDK_TAG" =~ ^plugin-sdk-v[0-9A-Za-z.+-]+$ ]]; then
-            echo "::error::sdk-tag must look like plugin-sdk-v1.2.3"; exit 1
-          fi
-          if ! [[ "$SDK_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::sdk-commit must be a full 40-character commit SHA"; exit 1
-          fi
-          # Peeled (annotated) tag first, then a lightweight tag.
-          refs=$(git ls-remote https://github.com/PeckBoard/peckboard "refs/tags/${SDK_TAG}^{}" "refs/tags/${SDK_TAG}")
-          actual=$(printf '%s\n' "$refs" | awk '$2 ~ /\^\{\}$/ {print $1; exit}')
-          if [ -z "$actual" ]; then actual=$(printf '%s\n' "$refs" | awk 'NR==1 {print $1}'); fi
-          if [ "$actual" != "$SDK_COMMIT" ]; then
-            echo "::error::SDK tag ${SDK_TAG} points at '${actual}', not the expected ${SDK_COMMIT}"; exit 1
-          fi
-
       - name: Check the SDK reference
         run: |
           set -euo pipefail
@@ -163,14 +210,16 @@ jobs:
           toolchain: "1.97"
           targets: wasm32-wasip2
 
-      - name: Restore peck-plugin
+      # Read-only: plugin and dependency code runs in this job, so it may
+      # restore the tool (to pack) but never saves the tool cache.
+      - name: Restore peck-plugin (read-only)
         id: tool-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}/../peck-plugin-tool
           key: peck-plugin-tool-${{ runner.os }}-${{ inputs.sdk-commit }}
 
-      - name: Install peck-plugin
+      - name: Install peck-plugin (not cached)
         if: steps.tool-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -225,18 +274,77 @@ jobs:
             --entry "$TS_ENTRY" --out "dist/$ID.wasm" \
             "${backend_args[@]}"
 
-      - name: Check
-        env:
-          ID: ${{ steps.meta.outputs.id }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.meta.outputs.id }}-unchecked
+          path: ${{ inputs.working-directory }}/dist/${{ steps.meta.outputs.id }}.wasm
+          if-no-files-found: error
+
+  check:
+    # Checks the built component with a tool no plugin code could touch:
+    # restored read-only from the `tool` job's cache (or installed fresh),
+    # in a job that runs no plugin or dependency code.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SDK_COMMIT: ${{ inputs.sdk-commit }}
+      ID: ${{ needs.build.outputs.plugin-id }}
+      TOOL_ROOT: ${{ github.workspace }}/../peck-plugin-tool
+      PECK_PLUGIN: ${{ github.workspace }}/../peck-plugin-tool/bin/peck-plugin
+    steps:
+      - name: Validate the plugin id
         run: |
           set -euo pipefail
-          "$PECK_PLUGIN" check --repo . "dist/$ID.wasm"
+          if ! [[ "$ID" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then echo "::error::bad plugin id"; exit 1; fi
+
+      # The repository holds the manifest `check --repo` compares with; it
+      # is read, never executed.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: repo
+
+      - name: Restore peck-plugin (read-only)
+        id: tool-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ github.workspace }}/../peck-plugin-tool
+          key: peck-plugin-tool-${{ runner.os }}-${{ inputs.sdk-commit }}
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        with:
+          toolchain: "1.97"
+
+      - name: Install peck-plugin (not cached)
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install --locked --git https://github.com/PeckBoard/peckboard --rev "$SDK_COMMIT" \
+            --root "$TOOL_ROOT" peckboard-plugin-tool
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.plugin-id }}-unchecked
+          path: dist
+
+      - name: Check
+        env:
+          REPO_DIR: repo/${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          "$PECK_PLUGIN" check --repo "$REPO_DIR" "dist/$ID.wasm"
           "$PECK_PLUGIN" inspect "dist/$ID.wasm"
 
       - name: SHA-256
         id: hash
-        env:
-          ID: ${{ steps.meta.outputs.id }}
         run: |
           set -euo pipefail
           cd dist
@@ -245,16 +353,17 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ steps.meta.outputs.id }}
+          name: ${{ needs.build.outputs.plugin-id }}
           path: |
-            ${{ inputs.working-directory }}/dist/${{ steps.meta.outputs.id }}.wasm
-            ${{ inputs.working-directory }}/dist/${{ steps.meta.outputs.id }}.wasm.sha256
+            dist/${{ needs.build.outputs.plugin-id }}.wasm
+            dist/${{ needs.build.outputs.plugin-id }}.wasm.sha256
           if-no-files-found: error
 
   release:
     # Only this job holds a write token. It runs no build tool and no
-    # dependency code: it downloads the checked artifact and publishes it.
-    needs: build
+    # dependency code: it downloads the checked artifact, verifies it
+    # against the `check` job's SHA-256 and publishes it.
+    needs: [build, check]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     permissions:
@@ -265,7 +374,7 @@ jobs:
     env:
       SDK_TAG: ${{ inputs.sdk-tag }}
       ID: ${{ needs.build.outputs.plugin-id }}
-      SHA256: ${{ needs.build.outputs.sha256 }}
+      SHA256: ${{ needs.check.outputs.sha256 }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -279,6 +388,12 @@ jobs:
           set -euo pipefail
           if ! [[ "$ID" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then echo "::error::bad plugin id"; exit 1; fi
           if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then echo "::error::bad SHA-256"; exit 1; fi
+          # The artifact must be the one the check job checked: compare with
+          # the job output, not only with the file that came with it.
+          actual=$(sha256sum "dist/$ID.wasm" | cut -d' ' -f1)
+          if [ "$actual" != "$SHA256" ]; then
+            echo "::error::artifact SHA-256 $actual differs from the checked component's $SHA256"; exit 1
+          fi
           (cd dist && sha256sum -c "$ID.wasm.sha256")
           gh release create "$GITHUB_REF_NAME" \
             "dist/$ID.wasm" "dist/$ID.wasm.sha256" \
