@@ -570,7 +570,11 @@ export function PluginConsentDialog({
 
   return (
     <Modal
-      onClose={() => onClose(prompted)}
+      // Escape or a backdrop click while a decision is in flight does
+      // nothing: closing would hide a refusal the server may still send.
+      onClose={() => {
+        if (!busy) onClose(prompted)
+      }}
       maxWidth={600}
       className="plugin-consent-modal"
       data-testid="plugin-consent"

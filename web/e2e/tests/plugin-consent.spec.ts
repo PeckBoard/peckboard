@@ -1187,3 +1187,30 @@ test('an undecidable consent request does not block the automatic prompt', async
   await expect(dialog).toBeVisible({ timeout: 10_000 })
   await expect(dialog.getByTestId('plugin-consent-name')).toHaveText('demo')
 })
+
+/**
+ * Browser check (A12): Escape while a decision is in flight does not close
+ * the dialog, so a refusal the server sends afterwards is still shown.
+ */
+test('escape while a decision is in flight keeps the dialog and shows the refusal', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  await mockCatalog(page, () => [plugin({})])
+  await page.route('**/api/plugins/demo/grants', async (route) => {
+    await new Promise((r) => setTimeout(r, 1500))
+    await route.fulfill({
+      status: 400,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: "grant exceeds the request: program 'sh' is not requested" }),
+    })
+  })
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByTestId('plugin-consent-error')).toContainText('is not requested')
+})
