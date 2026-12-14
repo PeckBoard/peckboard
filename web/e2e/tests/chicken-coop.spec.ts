@@ -245,9 +245,12 @@ test('hen lifecycle: out of the coop → working → nesting in review → home 
       card.id,
     )
   expect(henFound).toBe(true)
+  // A queued peck plays once the hen is idle (wandering, not mid-walk). On
+  // the shared full-suite server the page animates dozens of birds from
+  // earlier specs, so frames are slow under load: allow 45 s.
   await expect
     .poll(async () => Number(await hen.getAttribute('data-pecks').then((v) => v ?? '0')), {
-      timeout: 15_000,
+      timeout: 45_000,
     })
     .toBeGreaterThan(0)
   await page.screenshot({ path: test.info().outputPath('2-peck.png') })

@@ -275,6 +275,7 @@ async fn probe_network(env: &Env, l: &Listeners) -> (String, bool) {
 
 #[tokio::test]
 async fn without_exec_network_a_program_cannot_reach_the_network() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() {
         return;
     }
@@ -305,6 +306,7 @@ async fn without_exec_network_a_program_cannot_reach_the_network() {
 /// `socket(2)`), while `socketpair(2)` still works.
 #[tokio::test]
 async fn the_socket_filter_closes_udp_and_unix_sockets_without_exec_network() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() {
         return;
     }
@@ -404,6 +406,7 @@ fn have(program: &str) -> bool {
 /// filter (and the rest of the profile, without `exec-network`).
 #[tokio::test]
 async fn the_programs_plugins_run_still_work_without_exec_network() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -485,6 +488,7 @@ async fn the_programs_plugins_run_still_work_without_exec_network() {
 
 #[tokio::test]
 async fn with_exec_network_the_same_probe_connects() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() {
         return;
     }
@@ -506,6 +510,7 @@ async fn with_exec_network_the_same_probe_connects() {
 
 #[tokio::test]
 async fn a_program_reads_and_writes_only_inside_its_scope() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -598,6 +603,7 @@ echo "sandbox=$PECKBOARD_PLUGIN_SANDBOX"
 
 #[tokio::test]
 async fn user_environment_needs_exec_user_env() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -648,6 +654,7 @@ fn gone(pid: u32) -> bool {
 
 #[tokio::test]
 async fn a_program_is_gone_within_two_seconds_of_the_call_deadline() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -690,6 +697,7 @@ async fn a_program_is_gone_within_two_seconds_of_the_call_deadline() {
 
 #[tokio::test]
 async fn an_http_request_to_a_slow_server_is_aborted_at_the_deadline() {
+    let _serial = serial();
     use tokio::io::AsyncReadExt;
     let env = setup(|m| m.deadline_secs = 1, no_network).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -731,6 +739,7 @@ async fn an_http_request_to_a_slow_server_is_aborted_at_the_deadline() {
 
 #[tokio::test]
 async fn path_functions_deny_outside_the_prefix() {
+    let _serial = serial();
     let env = setup(|_| {}, no_network).await;
     let inside = env.granted.join("inside.txt");
     let r = call(&env, "paths", "read-path", json!({ "path": inside }))
@@ -803,6 +812,7 @@ async fn path_functions_deny_outside_the_prefix() {
 /// review): other processes' `/proc/<pid>/cmdline`, user namespaces.
 #[tokio::test]
 async fn review_a_program_cannot_reach_the_server_process_or_shared_locations() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -904,6 +914,7 @@ echo "fds=$(for f in /proc/self/fd/*; do printf '%s->%s ' "${f##*/}" "$(readlink
 /// socket the program can name.
 #[tokio::test]
 async fn review_other_socket_families_and_io_uring_are_refused_without_exec_network() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() {
         return;
     }
@@ -1010,6 +1021,7 @@ else:
 /// a child that tried and sleeps on is gone within 2 s of the deadline.
 #[tokio::test]
 async fn a_setsid_child_is_refused_and_gone_within_two_seconds_of_the_deadline() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() {
         return;
     }
@@ -1089,6 +1101,7 @@ async fn denials(env: &Env) -> Vec<peckboard::db::models::PluginAuditRow> {
 /// when declared.
 #[tokio::test]
 async fn plugin_env_names_never_get_server_values_and_denied_names_are_refused() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -1168,14 +1181,23 @@ async fn plugin_env_names_never_get_server_values_and_denied_names_are_refused()
     }
 }
 
+/// Serializes the tests of this file: several change process-wide state
+/// (`HOME`, other environment variables) that the server reads while
+/// another test's program starts. Taken first by every test, so the file
+/// is correct under the default parallel test runner too.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Restores the server's `HOME` when dropped.
 struct HomeGuard(Option<std::ffi::OsString>);
 
 impl HomeGuard {
     fn set(to: &Path) -> HomeGuard {
         let old = std::env::var_os("HOME");
-        // SAFETY: this test file runs with --test-threads=1 (see the
-        // handoff); restored on drop.
+        // SAFETY: the calling test holds `serial()`, so no other test of
+        // this file runs; restored on drop.
         unsafe {
             std::env::set_var("HOME", to);
         }
@@ -1201,6 +1223,7 @@ impl Drop for HomeGuard {
 /// programs.
 #[tokio::test]
 async fn a_folder_or_write_grant_at_or_above_home_is_refused_and_audited() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -1285,6 +1308,7 @@ async fn a_folder_or_write_grant_at_or_above_home_is_refused_and_audited() {
 /// device the program opens is refused; reading it still works.
 #[tokio::test]
 async fn device_ioctls_are_refused_where_landlock_handles_them() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() {
         return;
     }
@@ -1315,6 +1339,7 @@ with open("/dev/null", "rb") as f:
 /// the grant the reply names the left-out permission.
 #[tokio::test]
 async fn exec_real_home_sets_home_but_reads_stay_limited_to_granted_paths() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -1399,6 +1424,7 @@ check list_home 'ls "$HOME"'
 /// the home directory stays refused even when a path grant covers it.
 #[tokio::test]
 async fn a_program_runs_in_a_working_directory_inside_a_granted_path() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -1473,6 +1499,7 @@ async fn a_program_runs_in_a_working_directory_inside_a_granted_path() {
 /// the call.
 #[tokio::test]
 async fn a_secret_passed_as_a_file_stays_out_of_argv_and_the_audit_log() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
@@ -1561,6 +1588,7 @@ async fn allowed(env: &Env) -> Vec<peckboard::db::models::PluginAuditRow> {
 /// says which way each run went.
 #[tokio::test]
 async fn only_the_listed_network_programs_connect() {
+    let _serial = serial();
     if !sandbox_available() || !have_python() || !have("bash") {
         return;
     }
@@ -1623,6 +1651,7 @@ async fn only_the_listed_network_programs_connect() {
 /// an error.
 #[tokio::test]
 async fn a_program_runs_in_a_named_folder_only_with_exec_folders() {
+    let _serial = serial();
     if !sandbox_available() {
         return;
     }
