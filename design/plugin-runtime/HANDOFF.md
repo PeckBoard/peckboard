@@ -1312,3 +1312,34 @@ No server build in B3. `du -sh .wt-plugin-runtime/target`: 9.3G (other cards), `
 ## B3 Review (2026-12-13)
 
 Verdict: pass, no gap cards. Re-ran `.scratch/b3/verify.sh` (SDK rc.2): tests 82 / 65 / 33 / 47 green, `peck-plugin check --repo` ok, `examples/load` prints `loaded`, smoke green for all four against `.tooling/bin/peckboard-1ccd1d7b`. Re-ran `.scratch/b3/browser-check.mjs` for project-planner, pr-review, experts: render, script runs (project-planner mermaid SVG drawn), 0 console messages, 0 CSP violations, outside `fetch` blocked by `connect-src 'self'`. Manifests checked against the plan's Hook → capability table and inventory §3. Notes: `.scratch/b3/verify.sh` pipes the smoke through `awk`, so a smoke failure does not set its exit code (read the `FAIL` / `plugin smoke:` lines); `a95b1cd`'s message says 12.3 MB, measured 10.8 MB (port notes correct). Coordinator still needs to publish the SDK tag carrying `e83b6a50`.
+
+## A9: Plugin Tests Independent of Machine Load (2026-12-14)
+
+Not pushed, no tag. Commit `f169ff23` on `feat/plugin-runtime` (with the pre-commit hook: `cargo test --lib` 1731 passed), then this section (`HUSKY=0`, Markdown only).
+
+Cause of the A6b failure in `plugin::manager::tests::no_host_operation_dispatches_a_hook_synchronously`: `inner_done >= outer_done` compared two `Instant`s taken on different tasks. The outer call releases the instance before the test task is polled again, so the nested call could finish (and stamp its time) before the test recorded `outer_done`. Also wall-clock bounds of 5 s (`started.elapsed()`) and 10 s (`timeout(rx)`), the latter shorter than the fixture's 15 s call deadline.
+
+Changed tests (all added by this project):
+
+- `src/plugin/manager/tests.rs` `no_host_operation_dispatches_a_hook_synchronously`: no clocks. The live host records the pool state inside the host operation (`live 1, idle 0`: the outer call holds the only instance) and spawns the nested call; asserts pool size 1, outer `ok`, that record, nested `Ok`, one live instance after. Only bound left is the plugin's own call deadline, which turns a deadlock into an `Err` the assertions reject. Mutation check: `spawn` → `block_on` in the live host (a synchronous dispatch) fails with `plugin call deadline exceeded`.
+- `tests/plugin_concurrency_and_schedules.rs`: new `Gate` live host parks the `store-put` host operation until the test opens it (opened on drop, so a failing test leaves no parked thread). `two_tool_calls_to_one_plugin_overlap`: both calls parked at once (was `< 1800 ms`). Mutation check: pool of 1 fails with `call 1 ended without parking: plugin busy`. `hook_dispatch_completes_while_a_long_tool_call_runs`: hook answered while the tool call is parked (was `sleep(200 ms)` + `< 1000 ms`). `schedule_fires_through_the_server_loop_and_stops_at_uninstall`: waits until the schedule loop dropped its handle (`Arc::strong_count == 1`) instead of `sleep(100)` + `sleep(600)`; `wait_for` hang guard 3 s → 60 s.
+- `src/plugin/ssh.rs` `a_cancelled_operation_returns_without_waiting_for_the_connection`: bound 2 s → 30 s (half the 60 s connect timeout it must beat).
+- `src/plugin/api/tests.rs` `exec_returns_while_a_backgrounded_child_holds_the_pipe` and `exec_timeout_kills_the_whole_group`: child `sleep 30` → `sleep 120`, bound 10 s → 60 s.
+- `src/plugin/api/paths.rs` `a_huge_file_is_read_only_up_to_the_cap`: sparse file 8 GiB → 1 TiB, bound 5 s → 60 s (a whole read cannot fit in memory or finish in time).
+- `src/plugin/audit.rs` `a_lone_event_is_written_without_a_flush`, `the_thread_writes_what_is_queued_when_the_writer_is_dropped`: poll hang guard 5 s → 60 s (`WRITE_GUARD`).
+
+Left as they are: `with_concurrency_one_the_second_call_waits_and_both_succeed` (a lower bound, `>= 950 ms`, which load cannot break); `schedules_do_not_fire_under_no_resume` (its `sleep(600)` synchronises nothing, the assertion is on state); `tests/plugin_exec_profile.rs` "gone within two seconds of the deadline" tests (the 2 s is the A6 requirement itself, not synchronisation); the `ssh.rs` sshd fixture start loop (skips, never fails). Outside tests: `AuditWriter::flush` waits at most 5 s in production code (not changed).
+
+### Commands
+
+```sh
+flock /tmp/peckboard-verify.lock env CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --lib --test plugin_concurrency_and_schedules --no-run
+sh .wt-plugin-runtime/.scratch/a9/load-loop.sh ./.scratch/a9/lib-tests ./.scratch/a9/conc-tests   # copies of the two test binaries; 64 `yes` processes killed by PID at exit, plus a clippy build in parallel
+# 20 of 20 runs green, load average 77-170 on 64 cores: lib `plugin::` 145 passed each, plugin_concurrency_and_schedules 5 passed each
+flock /tmp/peckboard-verify.lock env CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo clippy --profile test --lib --test plugin_concurrency_and_schedules   # no warning in the six changed files
+rustfmt --edition 2024 --check <the six files>
+```
+
+### Disk
+
+Server built (`df -h /`: 49 GB free before); `.wt-plugin-runtime/target/debug` removed at the end; `.scratch/a9/` holds the loop script (binaries deleted).
