@@ -1547,3 +1547,102 @@ Not pushed, no tag. Docs only, no code change, no server build. Commit `7a030425
 ### Disk
 
 No build. `du -sh .wt-plugin-runtime/target-plugins` unchanged; `df -h /`: 53 GB free.
+
+## A10: Core and SDK Changes to Narrow Plugin Permissions (2026-12-14)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`: `c87d0035` (manifest crate, runtime crate, tool, TypeScript SDK, fixtures, WIT, SDK docs; `HUSKY=0`, no server file), `d17e4489` (server, tests, web, screenshots; **with** the pre-commit hook: whole server `cargo test --lib` 1737 passed) and this section (`HUSKY=0`, Markdown only). The TypeScript build / tool part (item 4) and the consent UI (item 5) were written by two subagents (Opus 5.5, same rules); the parent reviewed both diffs and re-ran every check below.
+
+### SDK / Contract Changes (Coordinator: Publish a New SDK Tag)
+
+- **Manifest crate** (`peckboard-plugin-sdk/manifest`):
+  - `network.origin_list_settings: [setting id]`: settings whose value is a list of origins the operator types. The setting must be declared, of type `string_list` or `key_value_list` (values are the origins), not secret, not `plugin_writable`, and not also in `origin_settings`. It satisfies `http` alone. `Manifest::is_origin_setting` covers both kinds, so the guard's write refusal and the admin-write audit apply unchanged. `Grant::check_within` checks it.
+  - New setting kind `key_value_list` (`SETTING_KINDS`).
+  - New capability `exec-real-home` (refines `exec` / `exec.any`).
+  - `hooks_only: [capability]` (omitted from the packed JSON when empty): each entry must be in `capabilities` and needed by a subscribed hook. `Manifest::is_hooks_only`.
+  - `check_effective_imports(imports, requested, hooks_only)` (new third argument) returns `ImportViolation::HooksOnly`; new `contract_functions(&[EffectiveImport])`.
+  - `manifest.schema.json` regenerated.
+- **Runtime crate** (`peckboard-plugin-runtime`):
+  - `HostApi::setting_list(plugin, key) -> Vec<String>` (default empty), used by the guard for `origin_list_settings`.
+  - Load refuses imports of a `hooks_only` capability.
+  - Guard:
+    - refuses every import of a `hooks_only` capability (denied, audited);
+    - `http-request` adds the listed origins (same address-class, DNS and redirect rules as single origins);
+    - `exec` / `exec-any` accept `cwd` only inside a granted `paths` prefix (read access; needs capability `paths`), rewrite it to the resolved path, and audit `program '<name>', N arguments[, working directory <dir>][, files: a, b]` instead of 200 bytes of raw input (no argument values);
+    - a denial for a host / SSH host outside the grant adds `; not granted: network host '*' (any host), which the plugin requested` (SSH: `SSH host '*'`) when the plugin asked for `*` and the operator left it out.
+- **WIT** (`wit/plugin.wit`): doc comments only (contract header, `http`, `exec` input shape). No function changed; `peckboard:plugin@1.0.0` stays.
+- **Tool** (`peck-plugin`): `wit --functions <names>` (legacy or `interface#function` names; unknown, unrequested and hooks-only names refused with the function and capability named); without it `wit` leaves out hooks-only functions; new `imports <manifest>` (every contract function with its status, JSON; the TypeScript build reads it); `check` prints a second line `imports: store#store-put, …` (`imports: none`); `inspect` shows `hooks_only`.
+- **TypeScript SDK** (`ts/bin`): `peck-plugin-build` bundles once with Rolldown (`globals-use.mjs`, shared with the `URL` check) and imports only the host functions whose legacy name (or `peckboard_<name>`) appears as a string literal or expression-free template literal in the bundled code, SDK helpers included (tree-shaken); `"peckPlugin": {"imports": [...]}` in `package.json` adds names built at run time; a named function whose capability is not requested or is `hooks_only` fails the build (`src code references host function 'create_card' (capability 'cards'), which the manifest does not request`); `--list-imports` prints the set and exits. QuickJS builds always import `log` (the SDK `console`). New `bin/host-functions.mjs`; `hostCallRaw`'s missing-function message says how to fix it. **The build needs a `peck-plugin` with the `imports` subcommand** (older ones fail with "update peck-plugin to the SDK's tag").
+- **Rust SDK**: unchanged. Built Rust components already import only the functions they call (wit-bindgen + linker): session-control 2 of 6 `sessions-read`, 1 of 6 `sessions-write`; nginx-manager / kaiad-manager `get-plugin-setting` without `set`; api `list-cards`, `create-card` without `update-card`; ui-gauge imports no `sessions-read` function at all.
+- **Fixtures**: `sdk-ts.wasm` 12,144,792 → 12,140,851 B, `sdk-ts-quickjs.wasm` 5,681,902 → 5,700,089 B (imports `store-put,store-get`, `http-request`, `caller-scope` via `peckPlugin.imports`, `log`), `SDK-SOURCE-HASH`; `SOURCE-HASH` refreshed (WIT comment; `echo.wasm` byte-identical). Rebuilt with `fixtures/build-sdk-fixtures.sh` and `fixtures/build-echo.sh`.
+- **Docs**: `README.md` (Capabilities Used Only for Hook Payloads, Network Origins From a List Setting, Programs, Imported Host Functions, tool commands), `PORTING-GUIDE.md` (hook capabilities → `hooks_only`, per-function imports, network list origins, programs, setting kinds, checklist item 8).
+
+### Server (`src/`)
+
+- `ServerHost::setting_list` reads a `string_list` array, a `key_value_list` array (`value`s) or an object form; blanks dropped (`list_setting_entries`, unit-tested). `ServerHost::new` takes the manifest's requested capabilities.
+- Settings form: a manifest `key_value_list` becomes `FieldKind::KeyValueList` with `url_values` when it is an origin setting.
+- `GET /api/plugins` `declarations.hooks_only`.
+- Exec profile (`src/sandbox/plugin_exec.rs`): `ExecProfile.real_home` (`HOME` = real home with `exec-home-read` **or** `exec-real-home`; the Landlock rules are identical with and without it) and `ExecProfile.cwd` (included in `check_writable_roots`: `/`, the home directory or an ancestor is refused even when a path grant covers it, audited).
+- Exec host op (`src/plugin/api/plugin_exec.rs`):
+  - `cwd` re-checked against the grant (`paths::check`, must be a directory), used as the working directory;
+  - `files: {name: text | {"base64"}}` (≤ 16, ≤ 64 KiB each, names `[A-Za-z0-9._-]`, not starting with `.`) written to `<temp>/files/<name>` (dir 0700, files 0600, `O_CREAT|O_EXCL|O_NOFOLLOW`), `{{file:NAME}}` in arguments replaced by the path (unknown name / unterminated → error), removed with the temp directory;
+  - reply `not_granted: ["not granted: exec-network (programs cannot open network connections)", …]` for requested `exec-network` / `exec-home-read` / `exec-real-home` / `exec-user-env` the grant lacks.
+- "Allow unsandboxed" not granted: unchanged message ("… the operator can allow this plugin to run programs unsandboxed (full access)"); `exec.any` not granted: "capability 'exec.any' is not granted".
+
+### Consent UI (`web/`)
+
+- `consentDefaults(request, previous)`: a new consent opens with everything ticked except network host `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH host `*` and "Allow unsandboxed"; each shows a one-line warning (`consent-broad-host`, `-exec.any`, `-exec-home-read`, `-exec-network`, `-ssh`, `-unsandboxed`). On an update a broad item stays ticked only if the previous grant held it; "Change access…" starts from the grant in force.
+- Approved plugins whose grant is narrower than the request: badge "Running with reduced permissions" on the row (`plugin-reduced-<id>`, title lists what was left out) and in details (`plugin-details-reduced-<id>`), plus "Asked for but Not Granted" (`plugin-not-granted-<id>`).
+- `exec-real-home` text, origin list settings ("the addresses listed in its setting `printers`", `data-param="origin-list:<id>"`), hooks-only suffix "(only to receive event details; it cannot use them)" in the dialog and in details.
+- e2e `plugin-consent.spec.ts`: existing tests adjusted to the new defaults, three new tests (broad defaults + POSTed grant + reduced label + new fields; ticking a broad item includes it; reopening an approved plugin).
+
+### Commands (All Green on the Build Box)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/manifest/Cargo.toml          # 24
+CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins cargo test --locked --manifest-path .wt-plugin-runtime/peckboard-plugin-runtime/Cargo.toml   # 82 (new tests/narrowing.rs 6)
+CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins cargo test --manifest-path .wt-plugin-runtime/peckboard-plugin-sdk/tool/Cargo.toml           # 13 + 11
+env -C .wt-plugin-runtime/peckboard-plugin-sdk/ts npm test                                                                                                         # 26
+CARGO_TARGET_DIR=… cargo clippy --all-targets (manifest, runtime, tool)                                                                                            # clean
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_exec_profile -- --test-threads=1                         # 18 (3 new)
+flock /tmp/peckboard-verify.lock cargo test --manifest-path .wt-plugin-runtime/Cargo.toml --test plugin_grants --lib -- sandbox:: plugin:: …                     # lib 285, plugin_grants 19 (1 new)
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --tests --no-deps   # lib 98, lib test 117, custom_workflows_routes 9, settings_providers 1: unchanged, none in A10 code
+flock /tmp/peckboard-verify.lock env -C .wt-plugin-runtime PECKBOARD_E2E_SKIP_TOOLS=1 scripts/build-local-release.sh
+sh .scratch/a10/e2e.sh tests/plugin-consent.spec.ts --repeat-each 3                                                                                                # 24 passed (8 tests x 3)
+sh .scratch/a10/e2e.sh tests/plugin-audit.spec.ts tests/plugin-registry.spec.ts tests/plugin-uninstall.spec.ts tests/settings-plugins.spec.ts tests/plugin-settings-wasm.spec.ts tests/settings-mutation-errors.spec.ts   # 13 passed
+node .scratch/a10/prep.mjs && node .scratch/a10/shots.mjs <abs>/target/verify/peckboard <abs>/design/plugin-runtime/screens                                        # screenshots
+# web: npx tsc -b; eslint + prettier on the touched files: clean
+```
+
+New tests: manifest `origin_list_settings`, `hooks_only_needs_a_requested_capability_and_a_hook`, `exec_real_home_refines_exec`, `hooks_only_capabilities_refuse_every_function_of_the_group`, `origin_list_settings_are_granted_only_when_requested`; runtime `tests/narrowing.rs` (hooks-only refused at load and by the guard; list origins with the `lan` rule, other ports, plugin write refused + audited, grant without the list; `cwd` inside / outside a granted path and without `paths`; exec audit detail without values; `*` named in host and SSH denials); server lib `list_setting_entries`, `real_home_sets_home_without_widening_the_read_set`, `a_working_directory_at_or_above_home_is_refused`, `plugin_exec::file_tests::*` (3); integration `tests/plugin_exec_profile.rs::{exec_real_home_sets_home_but_reads_stay_limited_to_granted_paths (fake HOME: granted ~/.local/share/app readable; ~/.ssh, ~/.aws, home listing not; reply names exec-real-home when not granted), a_program_runs_in_a_working_directory_inside_a_granted_path (read-only vs read-write, outside refused, home and / refused under a / grant), a_secret_passed_as_a_file_stays_out_of_argv_and_the_audit_log (file read by the child, `/proc/$$/cmdline` without the secret, mode 600, file gone, no audit row holds it)}`, `tests/plugin_grants.rs::origins_listed_in_a_list_setting_are_granted_and_operator_only`; tool `wit --functions` / `imports` / `check` lines / hooks-only (10); TS SDK literal scan / failure / `--list-imports` (6).
+
+### End-to-End Check of Item 4
+
+`notifier` built against the worktree SDK (`npm install --no-save`, lockfile restored with `npm ci`, plugin tree clean): `peck-plugin-build: imported host functions: get_plugin_setting, http_request, log`; `peck-plugin check` → `imports: settings#get-plugin-setting, http#http-request, log#log`; `examples/load` → `loaded`; 1,663,141 B. Repacked with `hooks_only: [cards, sessions-read, questions, projects]` it passes `check` (used for the consent screenshot).
+
+Survey (`--list-imports` over all 16 TypeScript plugins): no build failure, no false positive, no run-time host-function names. Functions no longer imported (before: every function of each requested capability): notifier keeps only `get_plugin_setting`, `http_request`, `log` (drops `create_card`, `update_card`, `ask_user`, `answer_question`, every `sessions-read`, `list_projects` …); experts, pre-hatcher, release-testing, storyboarding, pr-review, project-planner, graphify, app-manager and chicken-coop drop 8 to 20 each (mostly unused `sessions-*`, `questions`, `cards`); diff-viewer, playwright-video, homekit, ssh-fleet, github-bridge and print-farm drop 1 to 4. `hooks_only` candidates for B8: notifier (`cards`, `sessions-read`, `questions`, `projects`), experts (`questions`), pre-hatcher, release-testing, storyboarding (`sessions-read`), ui-gauge (`sessions-read`, Rust).
+
+The deny test of `plugin-consent.spec.ts` (A8) was flaky: its mocked catalog kept answering `pending` after the deny, so the host's refetch reopened the dialog and the test passed only when it caught the gap (failed 1 of 3 here). The mock now answers `denied` after the deny POST, like the server; no UI change.
+
+### Screenshots
+
+`design/plugin-runtime/screens/a10-<screen>-<light|dark>-<380|1280>.png` (plus `-full-` variants), taken by `.scratch/a10/shots.mjs` on a scratch server (random port, data dir `.scratch/a10/shots-data-<port>`, `PECKBOARD_NO_RESUME=1`, killed by PID) from the release binary of this tree, with a local registry serving `.scratch/a10/echo-broad.wasm` (the echo fixture repacked by `.scratch/a10/prep.mjs` to ask also for host `*`, `exec-real-home` and the list setting `printers`) and `.scratch/a10/notifier-hooks.wasm` (notifier built against this SDK, repacked with `hooks_only`). Screens: `consent-broad` (six broad items unticked, each with its warning; origin list row; `exec-real-home`), `reduced-row` and `reduced-details` (after **Allow** with the defaults in the real UI; the script also checks the stored grant: no `exec.any` / `exec-home-read` / `exec-network` / `*` / SSH `*` / unsandboxed, `exec-real-home` and `printers` kept), `consent-hooks-only`. Looked at: consent dark 380, consent light 1280 (full), reduced row light 380, reduced details dark 1280, hooks-only light 1280: readable, badge does not crowd the row at 380 px.
+
+### Facts the Next Cards Need (B8)
+
+- print-farm: replace host `*` with `origin_list_settings` on a printer list setting (`key_value_list` keys must be header-name tokens: no spaces); credentials via `files` + `curl -K {{file:cfg}}`; `exec-real-home` + `paths` read of `~/.local/share/orca-slicer` instead of `exec-home-read`.
+- app-manager: `exec-real-home` + `paths` reads of `~/.local/bin`, `~/.local/lib`, `~/.local/share` and the npm / nvm prefixes instead of `exec-home-read`.
+- release-testing: `cwd` in a granted read path for the run's repository instead of `exec-home-read`.
+- TS plugins with hook-only capabilities: add `hooks_only`; rebuild against the new SDK tag (needs the new `peck-plugin`).
+- Consent now leaves `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH `*` unticked: a plugin that truly needs one (ssh-fleet `ssh *`, app-manager `exec.any`) runs reduced until the operator ticks it; their docs should say so.
+
+### Not Done in A10
+
+- No plugin manifest changed (B8).
+- No way to exclude a string literal that only happens to equal a host-function name (the survey found none); such a build fails with the message above.
+- A `string_list` origin setting is not URL-validated when saved (the guard ignores entries that are not http(s) origins); a `key_value_list` one is.
+- `exec-network` stays per plugin (manifest-review core gap 6).
+
+### Disk
+
+Server built three times under the lock (tests, clippy, release). After `rm -rf .wt-plugin-runtime/target/debug`: `du -sh .wt-plugin-runtime/target` 7.0G (`target/verify`, release binary of this tree with the A10 UI), `.wt-plugin-runtime/target-plugins` 7.6G. `df -h /`: 53 GB free. `.scratch/a10/` holds the helper scripts, the e2e / shots data dirs and the repacked components (git-ignored).
