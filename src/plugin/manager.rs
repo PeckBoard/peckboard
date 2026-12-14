@@ -1384,6 +1384,11 @@ impl PluginManager {
                             return Err(e.to_string());
                         }
                     }
+                    entry.schedules = self.schedules_for(&plugin);
+                    entry.grant = Some(grant);
+                    entry.plugin = Some(plugin);
+                    entry.error = error;
+                }
                 Err(e) => {
                     entry.status = PluginStatus::Pending;
                     entry.error = Some(e);
@@ -1403,11 +1408,6 @@ impl PluginManager {
         let _w = self.write.lock().await;
         if let Ok(mut g) = self.embedded_off.write() {
             g.retain(|x| x != id);
-                    entry.schedules = self.schedules_for(&plugin);
-                    entry.grant = Some(grant);
-                    entry.plugin = Some(plugin);
-                    entry.error = error;
-                }
             if !active {
                 g.push(id.to_string());
             }
