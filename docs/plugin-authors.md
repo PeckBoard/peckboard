@@ -29,7 +29,7 @@ The contract is the WIT world `peckboard:plugin@1.0.0` in [`peckboard-plugin-sdk
 
 The export is `setup`, not `init`. Imports are grouped into one WIT interface per capability (`store`, `http`, `sessions-read`, …). Every import has the same shape, `func(input: string) -> result<string, string>`: a JSON string in, a JSON string out, and an error string for a denial or a failure. `peck-plugin pack` writes the manifest into the component's custom section `peckboard-manifest`.
 
-The SDK lives in [`peckboard-plugin-sdk/`](https://github.com/PeckBoard/peckboard/tree/main/peckboard-plugin-sdk) and is published under git tags `plugin-sdk-v<version>`. The current tag is **`plugin-sdk-v1.0.0-rc.2`**, used in every example below. The tool binary, the Rust crate and the npm tarball of one tag belong together: take all three from the same tag.
+The SDK lives in [`peckboard-plugin-sdk/`](https://github.com/PeckBoard/peckboard/tree/main/peckboard-plugin-sdk) and is published under git tags `plugin-sdk-v<version>`. The current tag is **`plugin-sdk-v1.0.0-rc.3`**, used in every example below. The tool binary, the Rust crate and the npm tarball of one tag belong together: take all three from the same tag.
 
 ## Quick Start: TypeScript
 
@@ -37,7 +37,7 @@ Install the tool once (it needs a Rust toolchain):
 
 ```sh
 cargo install --locked --git https://github.com/PeckBoard/peckboard \
-  --tag plugin-sdk-v1.0.0-rc.2 peckboard-plugin-tool
+  --tag plugin-sdk-v1.0.0-rc.3 peckboard-plugin-tool
 ```
 
 `package.json`:
@@ -47,7 +47,7 @@ cargo install --locked --git https://github.com/PeckBoard/peckboard \
   "type": "module",
   "scripts": { "build": "peck-plugin-build" },
   "dependencies": {
-    "peckboard-plugin-sdk": "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.2/peckboard-plugin-sdk.tgz"
+    "peckboard-plugin-sdk": "https://github.com/PeckBoard/peckboard/releases/download/plugin-sdk-v1.0.0-rc.3/peckboard-plugin-sdk.tgz"
   }
 }
 ```
@@ -142,7 +142,7 @@ If you depend on a local SDK checkout through `file:`, add `install-links=false`
 crate-type = ["cdylib"]
 
 [dependencies]
-peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.2" }
+peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.3" }
 serde_json = "1"
 
 [profile.release]
@@ -667,9 +667,9 @@ permissions:
   contents: write # the reusable job requests it on every run; used to create the release on a tag
 jobs:
   build:
-    uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.2
+    uses: PeckBoard/peckboard/.github/workflows/build-plugin.yml@plugin-sdk-v1.0.0-rc.3
     with:
-      sdk-tag: plugin-sdk-v1.0.0-rc.2
+      sdk-tag: plugin-sdk-v1.0.0-rc.3
       language: typescript # or rust
       # backend: starlingmonkey   # TypeScript only
 ```
