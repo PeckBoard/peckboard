@@ -2072,3 +2072,17 @@ Print-farm's override: `npm install --no-save` of a tarball packed from the work
 ### Disk
 
 One server build (exported tree `.scratch/a14/srv-src`, own `target`, removed after the smoke). `df -h /`: 46 GB free at start and end. `target-plugins` 11G, `target` 16G (A11's `target/debug`). `.scratch/a14/` holds the scripts, patches, SDK tarball and this draft.
+
+## A14 Review (2026-12-14)
+
+Verdict: pass. Checked every requirement against `89333cb3` and print-farm `ca2d181`: WIT `scope#granted-network`, import table entry (no capability), guard arm answering it itself (`src/guard/own_grant.rs`), Rust `host::network_grant()`, TypeScript `networkGrant()` (tree-shaken unless used, tested), print-farm `curlTarget` checks origins, host patterns, address classes and curl's network grant before any `curl` run and fails closed; curl gets no `-L`, so redirects cannot leave the target; smoke step "A14 DENIED" follows the unticked-grant reload; version 1.0.3; `docs/plugin-authors.md` section "Your Own Network Grant". No tests run (coordinator note); `cargo fmt --check`, `cargo check --tests` and `cargo clippy --tests` on the runtime crate clean; print-farm `npm run typecheck` clean.
+
+Fixed in review: `network_programs` was empty for a grant with `exec-any` but not `exec` while the manifest names `exec.network_programs`, though the guard gives those programs network (`Grant::program_network`). `own_grant.rs` now adds the granted `exec_network_programs` in that case.
+
+### Tests for C1b
+
+- `peckboard-plugin-runtime/tests/own_grant.rs::exec_any_reports_the_granted_network_programs` (new; may need the fixture manifest to accept `exec-any` alongside `exec.network_programs`).
+
+### For C1b
+
+- The WIT and `docs/plugin-authors.md` describe `network_programs` as "granted `exec` programs"; with `exec-any` it is the granted subset of `exec.network_programs`. Doc-only, left because A11 has uncommitted edits in `docs/plugin-authors.md` and a WIT edit changes fixture hashes.

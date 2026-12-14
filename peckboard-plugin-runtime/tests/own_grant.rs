@@ -126,6 +126,26 @@ async fn every_program_has_network_when_the_manifest_names_none() {
 }
 
 #[tokio::test]
+async fn exec_any_reports_the_granted_network_programs() {
+    // `exec-any` without `exec`: the guard gives network to the granted
+    // subset of `exec.network_programs`, so the reply names it.
+    let l = load_fixture_granted(
+        |m| {
+            with_printers_and_curl(m);
+            m.capabilities.insert(Capability::ExecAny);
+        },
+        |g| {
+            g.capabilities.remove(&Capability::Exec);
+        },
+    )
+    .await;
+    let g = granted(&l).await;
+    assert_eq!(g["exec_network"], json!(true));
+    assert_eq!(g["network_programs"], json!(["curl"]));
+    assert_eq!(g["all_programs_network"], json!(false));
+}
+
+#[tokio::test]
 async fn a_refused_plugin_gets_an_empty_grant() {
     let mut m = common::fixture_manifest();
     with_printers_and_curl(&mut m);

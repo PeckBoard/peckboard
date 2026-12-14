@@ -55,15 +55,27 @@ pub(crate) async fn granted_network(
     let exec_network = grant.has(Capability::ExecNetwork);
     let can_exec = grant.has(Capability::Exec) || grant.has(Capability::ExecAny);
     let requested = &manifest.exec.network_programs;
-    let network_programs: Vec<&String> = if exec_network && grant.has(Capability::Exec) {
-        grant
-            .exec_programs
-            .iter()
-            .filter(|p| grant.program_network(requested, p))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // As the guard decides per call (`Grant::program_network`): with `exec`,
+    // the granted programs that may connect; with `exec-any` and a manifest
+    // that names `exec.network_programs`, the granted subset of those.
+    let mut network_programs: Vec<&String> = Vec::new();
+    if exec_network {
+        if grant.has(Capability::Exec) {
+            network_programs.extend(
+                grant
+                    .exec_programs
+                    .iter()
+                    .filter(|p| grant.program_network(requested, p)),
+            );
+        }
+        if grant.has(Capability::ExecAny) && !requested.is_empty() {
+            for p in &grant.exec_network_programs {
+                if !network_programs.contains(&p) {
+                    network_programs.push(p);
+                }
+            }
+        }
+    }
     json!({
         "http": grant.has(Capability::Http),
         "hosts": hosts,
