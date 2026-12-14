@@ -499,8 +499,15 @@ fn write_cache(
     std::io::Write::write_all(&mut tmp, &mac(mac_key, name, &bytes))?;
     std::io::Write::write_all(&mut tmp, &bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(file).map_err(|e| e.error)?;
-    Ok(())
+    match tmp.persist(file) {
+        Ok(_) => Ok(()),
+        // Another compile of the same component won the rename (Windows
+        // refuses to replace a file that is being replaced or read): the
+        // entry is keyed by content, so the file that is there is this one.
+        // The temporary file is removed when the error is dropped.
+        Err(_) if file.is_file() => Ok(()),
+        Err(e) => Err(e.error),
+    }
 }
 
 /// Forget in-memory compiled components (tests of the disk cache).

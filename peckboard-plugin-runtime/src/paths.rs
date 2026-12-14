@@ -280,8 +280,12 @@ mod tests {
     fn a_relative_or_unresolvable_protected_dir_is_an_error() {
         let err = resolve_protected(&[PathBuf::from("pb-data")]).unwrap_err();
         assert!(err.contains("not an absolute path"), "{err}");
-        let err = resolve_protected(&[PathBuf::from("/srv/../etc")]).unwrap_err();
-        assert!(err.contains("cannot be resolved"), "{err}");
+        // A Unix-style absolute path (on Windows it is not absolute at all).
+        #[cfg(unix)]
+        {
+            let err = resolve_protected(&[PathBuf::from("/srv/../etc")]).unwrap_err();
+            assert!(err.contains("cannot be resolved"), "{err}");
+        }
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
