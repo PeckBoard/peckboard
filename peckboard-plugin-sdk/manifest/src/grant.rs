@@ -96,6 +96,11 @@ impl Grant {
                 e.push(format!("origin setting '{s}' is not requested"));
             }
         }
+        for s in &self.network.origin_list_settings {
+            if !m.network.origin_list_settings.contains(s) {
+                e.push(format!("origin list setting '{s}' is not requested"));
+            }
+        }
         if self.network.loopback && !m.network.loopback {
             e.push("loopback is not requested".into());
         }
@@ -206,5 +211,36 @@ mod tests {
         g.concurrency = Some(5);
         let err = g.check_within(&m).unwrap_err();
         assert_eq!(err.0.len(), 6, "{err}");
+    }
+
+    #[cfg(test)]
+    mod origin_list_tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn origin_list_settings_are_granted_only_when_requested() {
+            let m = Manifest::from_json(
+                json!({
+                    "id": "demo", "name": "Demo", "version": "1.0.0",
+                    "capabilities": ["settings", "http"],
+                    "settings": [{ "id": "printers", "type": "string_list" }],
+                    "network": { "origin_list_settings": ["printers"], "lan": true }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            let full = Grant::full(&m);
+            assert_eq!(full.network.origin_list_settings, vec!["printers"]);
+            full.check_within(&m).unwrap();
+            let mut g = Grant::full(&m);
+            g.network.origin_list_settings.push("other".into());
+            let err = g.check_within(&m).unwrap_err();
+            assert!(
+                err.to_string().contains("origin list setting 'other'"),
+                "{err}"
+            );
+        }
     }
 }

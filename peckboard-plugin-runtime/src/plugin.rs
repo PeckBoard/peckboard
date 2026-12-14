@@ -296,7 +296,8 @@ impl PluginHost {
             .map_err(LoadError::Compile)?;
 
         let imports = effective_imports(&entry, &component);
-        let violations = check_effective_imports(&imports, &manifest.capabilities);
+        let violations =
+            check_effective_imports(&imports, &manifest.capabilities, &manifest.hooks_only);
         if !violations.is_empty() {
             return Err(LoadError::Imports(violations));
         }

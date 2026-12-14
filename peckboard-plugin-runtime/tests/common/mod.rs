@@ -50,6 +50,8 @@ pub struct MockHost {
     /// Tokens of every parked host call.
     pub tokens: Mutex<Vec<CancelToken>>,
     pub settings: Mutex<HashMap<String, String>>,
+    /// List settings (`setting_list`), keyed by setting id.
+    pub lists: Mutex<HashMap<String, Vec<String>>>,
     /// `store-put` / `store-get` keep values here, keyed by `key`.
     pub store: Mutex<HashMap<String, serde_json::Value>>,
     pub release: Notify,
@@ -154,6 +156,21 @@ impl HostApi for MockHost {
         key: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
         let v = self.settings.lock().unwrap().get(key).cloned();
+        Box::pin(async move { v })
+    }
+
+    fn setting_list<'a>(
+        &'a self,
+        _plugin_id: &'a str,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
+        let v = self
+            .lists
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
         Box::pin(async move { v })
     }
 }

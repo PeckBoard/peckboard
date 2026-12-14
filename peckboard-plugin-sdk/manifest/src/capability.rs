@@ -54,6 +54,11 @@ capabilities! {
     ExecUserEnv => "exec-user-env",
     /// Programs may read the whole home directory.
     ExecHomeRead => "exec-home-read",
+    /// Programs get the user's real home directory in `HOME`. Reads are not
+    /// widened: they stay limited to system locations, the caller's folder
+    /// and granted `paths` (grant `~/.local/share/<app>` to let a program
+    /// read its data there).
+    ExecRealHome => "exec-real-home",
     /// Programs may open network connections.
     ExecNetwork => "exec-network",
     /// Read files of the caller's folder.
@@ -104,7 +109,7 @@ impl Capability {
     pub fn requires(self) -> &'static [&'static [Capability]] {
         use Capability::*;
         match self {
-            ExecUserEnv | ExecHomeRead | ExecNetwork => &[&[Exec, ExecAny]],
+            ExecUserEnv | ExecHomeRead | ExecRealHome | ExecNetwork => &[&[Exec, ExecAny]],
             SshKeys => &[&[Ssh]],
             Secrets => &[&[Settings]],
             _ => &[],

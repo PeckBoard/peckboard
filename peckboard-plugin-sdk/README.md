@@ -8,9 +8,50 @@ A Peckboard plugin is a WebAssembly component of the world `peckboard:plugin@1.0
 | `manifest/` | Crate `peckboard-plugin-manifest`: manifest types, validation, capability and import rules             |
 | `rust/`     | Crate `peckboard-plugin-sdk`: Rust guest SDK                                                           |
 | `ts/`       | npm package `peckboard-plugin-sdk`: TypeScript guest SDK and the `peck-plugin-build` script            |
-| `tool/`     | Crate `peckboard-plugin-tool`, binary `peck-plugin`: `pack`, `inspect`, `check`, `wit`                 |
+| `tool/`     | Crate `peckboard-plugin-tool`, binary `peck-plugin`: `pack`, `inspect`, `check`, `wit`, `imports`      |
 
-Every import is `func(input: string) -> result<string, string>` with the JSON shapes of the Extism-era `peckboard_*` host functions. A component may import only the functions whose capability its manifest requests; `peck-plugin check` refuses anything else, and so does Peckboard at install.
+Every import is `func(input: string) -> result<string, string>` with the JSON shapes of the Extism-era `peckboard_*` host functions. A component may import only the functions whose capability its manifest requests, and none of a capability the manifest marks `hooks_only`; `peck-plugin check` refuses anything else, and so does Peckboard at install.
+
+## Capabilities Used Only for Hook Payloads
+
+A hook needs the capability its payload exposes (`card.step.after` needs `cards`). A plugin that only receives such payloads, and never calls the capability's host functions, lists it under `hooks_only` as well:
+
+```json
+{
+  "capabilities": ["cards", "http"],
+  "hooks_only": ["cards"],
+  "hooks": ["card.step.after"]
+}
+```
+
+Each `hooks_only` entry must be in `capabilities` and needed by a subscribed hook. The component may then import none of its functions (`create-card`, `update-card`, …): `pack` and `check` refuse one, `peck-plugin wit` leaves them out of the world, and the guard refuses every call.
+
+## Network Origins From a List Setting
+
+Besides host patterns and `origin_settings` (one URL setting each), a manifest may name settings whose value is a list of origins the operator types, for example printer addresses:
+
+```json
+{
+  "capabilities": ["settings", "http"],
+  "settings": [
+    { "id": "printers", "type": "string_list", "label": "Printer addresses" }
+  ],
+  "network": { "origin_list_settings": ["printers"], "lan": true }
+}
+```
+
+The setting is a `string_list` (each entry a URL) or a `key_value_list` (each value a URL; the Settings form then validates the values as http(s) URLs). The rules are those of `origin_settings`: the plugin cannot write the setting (refused and audited; the operator writes it in Settings, and that write is audited), every entry is checked after DNS resolution, and loopback or LAN entries still need `loopback` / `lan`. Entries that are not http(s) origins are ignored.
+
+## Programs
+
+`exec` (named programs) and `exec.any` take `{command, args?, env?, timeout_secs?, cwd?, files?}`:
+
+- **`cwd`**: run in a directory inside a granted `paths` prefix (read-only or read-write as granted) instead of the caller's folder. Outside every granted prefix the call is refused; `/`, the home directory and its ancestors are refused even when a grant covers them.
+- **`files`**: small in-memory files by name (`"name": "text"` or `"name": {"base64": "…"}`, at most 16 of 64 KiB, names `[A-Za-z0-9._-]`). Each is written 0600 into the call's private temp directory and removed with it; `{{file:NAME}}` anywhere in an argument becomes its path. Use it for credentials (`curl -K {{file:cfg}}`): argv is readable in `/proc/<pid>/cmdline`, the file is not, and the audit log records only the program name, the argument count and the file names.
+- **`HOME`** is the call's temp directory unless the grant has `exec-real-home` (the real home directory; reads stay limited to system locations, the caller's folder and granted `paths`, so grant `~/.local/share/<app>` to let a program read its data) or `exec-home-read` (the real home directory, readable as a whole except `~/.ssh` and other credential stores).
+- The reply's `not_granted` lists requested `exec-*` refinements the operator did not grant (`"not granted: exec-network (programs cannot open network connections)"`).
+
+Consent leaves broad requests unticked by default: host `*`, `exec.any`, `exec-home-read`, `exec-network`, SSH host `*` and "allow unsandboxed". A call that needs one of them fails with a message naming it.
 
 Porting an Extism-era plugin: `PORTING-GUIDE.md`.
 
@@ -21,8 +62,13 @@ cargo install --git https://github.com/PeckBoard/peckboard --tag plugin-sdk-v1.0
 peck-plugin pack <component.wasm> manifest.json -o dist/<id>.wasm   # embed the manifest, then check
 peck-plugin check dist/<id>.wasm [--repo .]                         # static checks; --repo: no local SDK dependency
 peck-plugin inspect dist/<id>.wasm [--json]                         # manifest, imports, exports, size, SHA-256
-peck-plugin wit manifest.json -o <dir>                              # contract narrowed to the manifest, plus wasi:random/random (used by the TS build)
+peck-plugin wit manifest.json -o <dir> [--functions <names>]        # contract narrowed to the manifest (or to the named functions), plus wasi:random/random (used by the TS build)
+peck-plugin imports manifest.json                                   # every contract function as JSON, with its status under the manifest (used by the TS build)
 ```
+
+On success `check` prints `ok: <id> <version> (<file>)` and a second line with the contract functions the component imports, as consent will see them, e.g. `imports: store#store-put, store#store-get, log#log` (`imports: none` when there are none). `inspect` lists the same per interface, and the manifest's `hooks_only` when it has one.
+
+`wit --functions` takes a comma-separated list of legacy names (`store_put`; the `peckboard_` prefix is accepted) or `interface#function` names. The world and `imports.json` then hold only those functions; an unknown name, or a function whose capability the manifest does not request or marks `hooks_only`, is an error naming the function and its capability. Without `--functions` the world holds every function of the requested capabilities except `hooks_only` ones.
 
 `check` does not run the component. To instantiate it and run `setup` against a stub host: `cargo run --manifest-path peckboard-plugin-runtime/Cargo.toml --example load -- dist/<id>.wasm`. To deliver hook payloads to it as well: `--example call -- dist/<id>.wasm <hook> '<payload-json>'…`.
 
@@ -88,9 +134,17 @@ export function handle(hook: string, payload: string): unknown {
 }
 ```
 
-Build: `npm ci && PECK_PLUGIN=$(command -v peck-plugin) npm run build` → `dist/<id>.wasm`. `peck-plugin-build` narrows the contract to the manifest's capabilities (`peck-plugin wit`), generates the entry that registers exactly those imports for `hostCall`, runs `jco componentize` with the chosen JavaScript engine and `peck-plugin pack`. `handle` may return a string or any JSON value; a thrown error fails the call with its message. Host functions are called synchronously. In unit tests outside a component, install fakes with `setHostFunctionsForTesting`.
+Build: `npm ci && PECK_PLUGIN=$(command -v peck-plugin) npm run build` → `dist/<id>.wasm`. `peck-plugin-build` finds the host functions the plugin's code names (below), narrows the contract to them (`peck-plugin wit --functions`), generates the entry that registers exactly those imports for `hostCall`, runs `jco componentize` with the chosen JavaScript engine and `peck-plugin pack`. `handle` may return a string or any JSON value; a thrown error fails the call with its message. Host functions are called synchronously. In unit tests outside a component, install fakes with `setHostFunctionsForTesting`.
 
 **Every plugin commits its `package-lock.json`** and builds with `npm ci`. jco depends on `componentize-qjs` (the QuickJS engine) only through a caret range (`^0.5.0`), so without the lock file a fresh install can pick a newer engine than the SDK was tested with.
+
+### Imported Host Functions
+
+The component imports a host function only when the plugin's bundled code names it: a string literal, or a template literal without `${}`, equal to its legacy name or `peckboard_<name>` (`hostCall("store_put", …)`, `hostCallRaw("peckboard_store_get", …)`). The build bundles the plugin once with Rolldown, SDK included and tree-shaken, so the SDK helpers it uses count with their own names (`getSetting` → `get_plugin_setting`, `httpRequest` → `http_request`, `callerScope` → `caller_scope`, `log` → `log`). The QuickJS prelude always adds `log` (its `console` writes through it). The build prints `peck-plugin-build: imported host functions: …`.
+
+- **Names built at run time** (`hostCall("store_" + op, …)`) are invisible to the scan. List them in `package.json`: `"peckPlugin": { "imports": ["store_put", "store#store-list"] }`. Calling a function the component does not import throws a `HostError` saying how to fix it.
+- **A named function the manifest does not allow stops the build**, for example `peck-plugin-build: src code references host function 'create_card' (capability 'cards'), which the manifest does not request` (or `… which the manifest marks hooks_only`). Request the capability, or remove the name. Any string equal to a host-function name counts, so rename a string that only looks like one.
+- `peck-plugin-build --list-imports` prints the functions and exits without building (non-zero with the message above).
 
 ### JavaScript Engine
 

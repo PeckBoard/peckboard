@@ -15,6 +15,11 @@
 //   `crypto.getRandomValues` (hex).
 // - `globals`: uses `console`, `URL` and `URLSearchParams` through
 //   `globalThis` (as library code does) and reports what it saw.
+//
+// The component imports only the host functions this code names
+// (`store_put`, `store_get`, `http_request` through `httpRequest`, `log`)
+// plus `caller_scope`, listed under `peckPlugin.imports` in `package.json`
+// to exercise that escape hatch (`tests/sdk_fixtures.rs` checks the set).
 import { Verdict, hostCall, httpRequest, log } from "peckboard-plugin-sdk";
 
 const g: any = globalThis;

@@ -4,8 +4,9 @@
 // call shape as Extism-era plugins: `hostCall("peckboard_store_put", {...})`)
 // or the typed helpers below. The build script (`peck-plugin-build`)
 // generates the component's entry module, which imports exactly the
-// contract functions the manifest's capabilities allow and registers them
-// here before any export runs.
+// contract functions the plugin's code names as string literals (or its
+// `package.json` lists under `peckPlugin.imports`), each allowed by the
+// manifest, and registers them here before any export runs.
 
 const TABLE = Symbol.for("peckboard.plugin.host-table");
 
@@ -55,7 +56,7 @@ export function hostCallRaw(name, input) {
     throw new HostError(
       key,
       table
-        ? `host function '${key}' is not available: the manifest does not request its capability`
+        ? `host function '${key}' is not imported by this component: the manifest does not request its capability (or marks it hooks_only), or the plugin's code does not name it; write the name as a string literal (hostCall("${key}", …)) or list it under "peckPlugin": {"imports": ["${key}"]} in package.json, then rebuild`
         : `host function '${key}' called outside a plugin component (use setHostFunctionsForTesting in tests)`,
     );
   }

@@ -29,7 +29,8 @@ impl Report {
 
 /// Check a component: valid component; manifest section present and valid
 /// (including hook → capability rules); effective imports within the
-/// linkable set and the requested capabilities; required exports present.
+/// linkable set and the requested capabilities, none of a `hooks_only`
+/// capability; required exports present.
 pub fn check_component(bytes: &[u8]) -> Report {
     let mut problems = Vec::new();
     let analysis = match analyze(bytes) {
@@ -62,7 +63,7 @@ pub fn check_component(bytes: &[u8]) -> Report {
         }
     };
     if let (Some(a), Some(m)) = (&analysis, &manifest) {
-        for v in check_effective_imports(&a.imports, &m.capabilities) {
+        for v in check_effective_imports(&a.imports, &m.capabilities, &m.hooks_only) {
             problems.push(v.to_string());
         }
     }

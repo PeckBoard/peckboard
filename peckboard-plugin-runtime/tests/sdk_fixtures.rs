@@ -78,12 +78,15 @@ async fn components_import_only_what_the_manifest_allows() {
             "peckboard:plugin/log@1.0.0: log",
         ]
     );
+    // TypeScript (A10): only the functions the plugin's code names
+    // (`caller_scope` through the fixture's `peckPlugin.imports`), not every
+    // function of each requested capability.
     for sdk in [Sdk::Ts, Sdk::TsQuickJs] {
         let ts = load(sdk, |_| {}, |_| {}).await;
         assert_eq!(
             contract_imports(&ts),
             [
-                "peckboard:plugin/store@1.0.0: store-put,store-get,store-list,store-delete,store-put-if-absent",
+                "peckboard:plugin/store@1.0.0: store-put,store-get",
                 "peckboard:plugin/http@1.0.0: http-request",
                 "peckboard:plugin/scope@1.0.0: caller-scope",
                 "peckboard:plugin/log@1.0.0: log",

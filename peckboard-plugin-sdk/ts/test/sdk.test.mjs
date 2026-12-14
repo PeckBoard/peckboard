@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,7 +20,18 @@ import {
 } from "../bin/backends.mjs";
 import { entrySource, preludeSource } from "../bin/entry.mjs";
 import { installQuickjsGlobals, uuidV4, xoshiro128 } from "../src/globals.js";
-import { globalsUsed, namesInAst } from "../bin/globals-use.mjs";
+import {
+  analyzeBundle,
+  globalsUsed,
+  namesInAst,
+  stringLiterals,
+} from "../bin/globals-use.mjs";
+import {
+  PRELUDE_FUNCTIONS,
+  findFunction,
+  referencedFunctions,
+  resolveHostFunctions,
+} from "../bin/host-functions.mjs";
 import {
   HostError,
   Verdict,
@@ -489,3 +501,213 @@ test("globalsUsed bundles the plugin and finds URL use, ignoring strings and dea
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("string literals: plain and expression-free template literals count", () => {
+  const program = {
+    type: "Program",
+    body: [
+      { type: "Literal", value: "store_put" },
+      { type: "Literal", value: 42 },
+      {
+        type: "TemplateLiteral",
+        expressions: [],
+        quasis: [{ value: { raw: "peckboard_log", cooked: "peckboard_log" } }],
+      },
+      {
+        type: "TemplateLiteral",
+        expressions: [{ type: "Identifier", name: "x" }],
+        quasis: [
+          { value: { raw: "store_", cooked: "store_" } },
+          { value: { raw: "", cooked: "" } },
+        ],
+      },
+      { type: "Identifier", name: "create_card" },
+    ],
+  };
+  assert.deepEqual([...stringLiterals(program)].sort(), [
+    "peckboard_log",
+    "store_put",
+  ]);
+});
+
+/** A slice of `peck-plugin imports` output for a manifest requesting
+ * `store` and `cards` (hooks_only), not `http`. */
+const TABLE = [
+  ["store", "store-put", "store_put", "store", "allowed"],
+  ["store", "store-get", "store_get", "store", "allowed"],
+  ["http", "http-request", "http_request", "http", "not-requested"],
+  ["cards", "create-card", "create_card", "cards", "hooks-only"],
+  ["scope", "caller-scope", "caller_scope", null, "allowed"],
+  ["log", "log", "log", null, "allowed"],
+].map(([iface, func, legacy, capability, status]) => ({
+  module: `peckboard:plugin/${iface}@1.0.0`,
+  interface: iface,
+  function: func,
+  js: func,
+  legacy,
+  capability,
+  status,
+}));
+
+test("host functions: names in the code and package.json, in contract order", () => {
+  assert.equal(findFunction(TABLE, "peckboard_store_get").legacy, "store_get");
+  assert.equal(findFunction(TABLE, "store#store-put").legacy, "store_put");
+  assert.equal(findFunction(TABLE, "store#nope"), null);
+  assert.deepEqual(
+    referencedFunctions(
+      new Set(["peckboard_store_get", "log", "unrelated", "store-put"]),
+      TABLE,
+    ).map((e) => e.legacy),
+    ["store_get", "log"],
+  );
+  assert.deepEqual(
+    resolveHostFunctions(TABLE, {
+      literals: new Set(["store_get"]),
+      extra: ["store#store-put", "peckboard_store_get"],
+      always: ["log"],
+    }),
+    { functions: ["store_put", "store_get", "log"], problems: [] },
+  );
+  assert.deepEqual(resolveHostFunctions(TABLE), {
+    functions: [],
+    problems: [],
+  });
+});
+
+test("host functions: an unrequested, hooks_only or unknown name fails", () => {
+  const { problems } = resolveHostFunctions(TABLE, {
+    literals: new Set(["create_card", "peckboard_http_request", "store_put"]),
+    extra: ["nope"],
+  });
+  assert.deepEqual(problems, [
+    "src code references host function 'http_request' (capability 'http'), which the manifest does not request",
+    "src code references host function 'create_card' (capability 'cards'), which the manifest marks hooks_only",
+    "package.json peckPlugin.imports lists 'nope', which is not a host function",
+  ]);
+  assert.match(
+    resolveHostFunctions(TABLE, { extra: ["http#http-request"] }).problems[0],
+    /^package\.json peckPlugin\.imports lists host function 'http_request' \(capability 'http'\), which the manifest does not request$/,
+  );
+  assert.match(
+    resolveHostFunctions(TABLE, { extra: "store_put" }).problems[0],
+    /must be a list/,
+  );
+});
+
+const SDK_INDEX = fileURLToPath(new URL("../src/index.js", import.meta.url))
+  .split(path.sep)
+  .join("/");
+
+test("analyzeBundle: the plugin's literals and those of the SDK helpers it uses; unused helpers are tree-shaken", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "peck-imports-"));
+  try {
+    const entry = path.join(dir, "index.ts");
+    writeFileSync(
+      entry,
+      `import { hostCall, getSetting } from ${JSON.stringify(SDK_INDEX)};
+const KEY = \`peckboard_store_get\`;
+export function handle(h: string, p: string) {
+  hostCall("store_put", { k: getSetting("a") });
+  return hostCall(KEY, {});
+}
+export function unused() { return hostCall("create_card", {}); }
+`,
+    );
+    const { literals, globals } = await analyzeBundle(entry, ["URL"]);
+    assert.equal(globals.size, 0);
+    const table = [
+      ...TABLE,
+      { legacy: "get_plugin_setting", status: "allowed" },
+    ];
+    assert.deepEqual(
+      referencedFunctions(literals, table)
+        .map((e) => e.legacy)
+        .sort(),
+      // `unused` is an entry export, so it stays: entry exports are kept.
+      ["create_card", "get_plugin_setting", "store_get", "store_put"],
+    );
+    // SDK helpers the plugin does not use are tree-shaken with their names.
+    assert.ok(!literals.has("http_request"));
+    assert.ok(!literals.has("caller_scope"));
+    assert.ok(!literals.has("log"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the QuickJS prelude needs exactly PRELUDE_FUNCTIONS", async () => {
+  const globalsJs = fileURLToPath(
+    new URL("../src/globals.js", import.meta.url),
+  );
+  const { literals } = await analyzeBundle(globalsJs, []);
+  const named = referencedFunctions(literals, TABLE).map((e) => e.legacy);
+  assert.deepEqual(named, PRELUDE_FUNCTIONS);
+});
+
+/** Run build.mjs in a temporary project with a stand-in `peck-plugin`
+ * whose `imports` prints `TABLE`. */
+function buildProject(source, packageJson, args) {
+  const dir = mkdtempSync(path.join(tmpdir(), "peck-build-imports-"));
+  mkdirSync(path.join(dir, "src"));
+  writeFileSync(path.join(dir, "manifest.json"), '{"id":"x"}');
+  writeFileSync(path.join(dir, "src/index.ts"), source);
+  if (packageJson)
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify(packageJson));
+  const fake = path.join(dir, "fake-peck-plugin.mjs");
+  writeFileSync(
+    fake,
+    `#!${process.execPath}
+if (process.argv[2] !== "imports") process.exit(3);
+process.stdout.write(${JSON.stringify(JSON.stringify(TABLE))});
+`,
+  );
+  chmodSync(fake, 0o755);
+  const build = fileURLToPath(new URL("../bin/build.mjs", import.meta.url));
+  const r = spawnSync(
+    process.execPath,
+    [build, "--peck-plugin", fake, ...args],
+    { cwd: dir, encoding: "utf8" },
+  );
+  return { r, dir };
+}
+
+test(
+  "peck-plugin-build --list-imports prints the named functions, or fails on an unrequested one",
+  { skip: process.platform === "win32" },
+  () => {
+    const sdk = JSON.stringify(SDK_INDEX);
+    const ok = buildProject(
+      `import { hostCall } from ${sdk};
+export function handle() { return hostCall("store_get", {}); }
+`,
+      { peckPlugin: { imports: ["store_put"] } },
+      ["--list-imports"],
+    );
+    try {
+      assert.equal(ok.r.status, 0, ok.r.stderr);
+      assert.match(
+        ok.r.stdout,
+        /^peck-plugin-build: imported host functions: store_put, store_get, log$/m,
+      );
+      assert.ok(!existsSync(path.join(ok.dir, ".peck-build")));
+    } finally {
+      rmSync(ok.dir, { recursive: true, force: true });
+    }
+    const bad = buildProject(
+      `import { hostCall } from ${sdk};
+export function handle() { return hostCall("create_card", {}); }
+`,
+      null,
+      ["--list-imports", "--backend", "starlingmonkey"],
+    );
+    try {
+      assert.equal(bad.r.status, 1, bad.r.stdout);
+      assert.match(
+        bad.r.stderr,
+        /peck-plugin-build: src code references host function 'create_card' \(capability 'cards'\), which the manifest marks hooks_only/,
+      );
+    } finally {
+      rmSync(bad.dir, { recursive: true, force: true });
+    }
+  },
+);

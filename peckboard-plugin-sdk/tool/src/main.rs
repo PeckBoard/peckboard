@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use peckboard_plugin_manifest::imports::contract_functions;
 use peckboard_plugin_manifest::{Manifest, write_manifest};
 use sha2::{Digest, Sha256};
 
@@ -58,12 +59,25 @@ enum Cmd {
     /// (`<out>/plugin.wit`, plus the `wasi:random` package it imports under
     /// `<out>/deps/`) and the matching import table (`<out>/imports.json`),
     /// for guest toolchains that import every function in their world.
+    /// Functions of `hooks_only` capabilities are left out.
     Wit {
         /// The plugin's `manifest.json`.
         manifest: PathBuf,
         /// Output directory.
         #[arg(short, long)]
         out: PathBuf,
+        /// Import only these functions: comma-separated legacy names
+        /// (`store_put`, `peckboard_` prefix accepted) or
+        /// `interface#function` names. Each must be allowed by the manifest.
+        #[arg(long)]
+        functions: Option<String>,
+    },
+    /// Print every contract function as JSON (`module`, `interface`,
+    /// `function`, `js`, `legacy`, `capability`) with its `status` under a
+    /// manifest: `allowed`, `not-requested` or `hooks-only`.
+    Imports {
+        /// The plugin's `manifest.json`.
+        manifest: PathBuf,
     },
 }
 
@@ -141,6 +155,10 @@ fn inspect(file: &Path, as_json: bool) -> Result<bool, String> {
             println!("plugin:  {} {} ({})", m.id, m.version, m.name);
             let caps: Vec<&str> = m.capabilities.iter().map(|c| c.as_str()).collect();
             println!("capabilities: {}", caps.join(", "));
+            if !m.hooks_only.is_empty() {
+                let caps: Vec<&str> = m.hooks_only.iter().map(|c| c.as_str()).collect();
+                println!("hooks_only: {}", caps.join(", "));
+            }
             println!("hooks:   {}", m.hooks.join(", "));
             println!(
                 "limits:  concurrency {}, memory {} MiB, deadline {} s",
@@ -188,6 +206,20 @@ fn check(file: &Path, repo_dir: Option<&Path>) -> Result<bool, String> {
     if problems.is_empty() {
         let m = report.manifest.as_ref().expect("ok report has a manifest");
         println!("ok: {} {} ({})", m.id, m.version, file.display());
+        let functions = report
+            .analysis
+            .as_ref()
+            .map(|a| contract_functions(&a.imports))
+            .unwrap_or_default();
+        let names: Vec<String> = functions.iter().map(|i| i.to_string()).collect();
+        println!(
+            "imports: {}",
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            }
+        );
         Ok(true)
     } else {
         print_problems(file, &problems);
@@ -195,10 +227,18 @@ fn check(file: &Path, repo_dir: Option<&Path>) -> Result<bool, String> {
     }
 }
 
-fn wit_cmd(manifest: &Path, out: &Path) -> Result<bool, String> {
+fn read_manifest_file(manifest: &Path) -> Result<Manifest, String> {
     let json = read(manifest)?;
-    let m = Manifest::from_json(&json).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    let allowed = wit::allowed_imports(&m);
+    Manifest::from_json(&json).map_err(|e| format!("{}: {e}", manifest.display()))
+}
+
+fn wit_cmd(manifest: &Path, out: &Path, functions: Option<&str>) -> Result<bool, String> {
+    let m = read_manifest_file(manifest)?;
+    let allowed = match functions {
+        Some(names) => wit::named_imports(&m, names)
+            .map_err(|e| format!("{}: {}", manifest.display(), e.replace('\n', "\n  ")))?,
+        None => wit::allowed_imports(&m),
+    };
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let wit_path = out.join("plugin.wit");
     std::fs::write(&wit_path, wit::narrowed_wit(&allowed))
@@ -216,6 +256,13 @@ fn wit_cmd(manifest: &Path, out: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn imports_cmd(manifest: &Path) -> Result<bool, String> {
+    let m = read_manifest_file(manifest)?;
+    let table = serde_json::to_string_pretty(&wit::function_table(&m)).expect("json");
+    println!("{table}");
+    Ok(true)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.cmd {
@@ -226,7 +273,12 @@ fn main() -> ExitCode {
         } => pack(component, manifest, out),
         Cmd::Inspect { file, json } => inspect(file, *json),
         Cmd::Check { file, repo } => check(file, repo.as_deref()),
-        Cmd::Wit { manifest, out } => wit_cmd(manifest, out),
+        Cmd::Wit {
+            manifest,
+            out,
+            functions,
+        } => wit_cmd(manifest, out, functions.as_deref()),
+        Cmd::Imports { manifest } => imports_cmd(manifest),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

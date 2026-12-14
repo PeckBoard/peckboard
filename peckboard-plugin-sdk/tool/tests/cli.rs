@@ -177,3 +177,153 @@ fn wit_narrows_the_contract() {
             .any(|e| e["legacy"] == "http_request" && e["js"] == "httpRequest")
     );
 }
+
+#[test]
+fn check_lists_the_effective_contract_functions() {
+    let (ok, out) = run(bin().arg("check").arg(fixtures().join("sdk-rust.wasm")));
+    assert!(ok, "{out}");
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("imports: "))
+        .unwrap_or_else(|| panic!("no imports line: {out}"));
+    let functions: Vec<&str> = line.split(", ").collect();
+    assert!(functions.contains(&"store#store-put"), "{line}");
+    assert!(functions.contains(&"http#http-request"), "{line}");
+    assert!(functions.iter().all(|f| f.contains('#')), "{line}");
+    assert!(!line.contains("wasi:"), "{line}");
+
+    // A component with no contract imports says so.
+    let (ok, out) = run(bin().arg("check").arg(fixtures().join("echo.wasm")));
+    assert!(ok, "{out}");
+    assert!(out.lines().any(|l| l.starts_with("imports: ")), "{out}");
+}
+
+fn write_manifest_file(dir: &Path, json: &str) -> PathBuf {
+    let path = dir.join("manifest.json");
+    std::fs::write(&path, json).unwrap();
+    path
+}
+
+const HOOKS_ONLY_CARDS: &str = r#"{"id":"h","name":"h","version":"0.1.0","capabilities":["cards","store"],"hooks_only":["cards"],"hooks":["card.step.after"]}"#;
+
+#[test]
+fn wit_functions_narrows_to_the_named_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = write_manifest_file(dir.path(), HOOKS_ONLY_CARDS);
+    let out_dir = dir.path().join("wit");
+    let (ok, out) = run(bin()
+        .arg("wit")
+        .arg(&manifest)
+        .arg("-o")
+        .arg(&out_dir)
+        .args(["--functions", "peckboard_store_get,store#store-put,log"]));
+    assert!(ok, "{out}");
+    let wit = std::fs::read_to_string(out_dir.join("plugin.wit")).unwrap();
+    assert!(
+        wit.contains("store-get") && wit.contains("store-put"),
+        "{wit}"
+    );
+    assert!(!wit.contains("store-list"), "{wit}");
+    assert!(wit.contains("import log;") && !wit.contains("import scope;"));
+    let table: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out_dir.join("imports.json")).unwrap()).unwrap();
+    let legacy: Vec<&str> = table
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["legacy"].as_str().unwrap())
+        .collect();
+    assert_eq!(legacy, ["store_put", "store_get", "log"]);
+
+    // Without --functions: every allowed function, none of the hooks_only
+    // capability.
+    let (ok, out) = run(bin().arg("wit").arg(&manifest).arg("-o").arg(&out_dir));
+    assert!(ok, "{out}");
+    let wit = std::fs::read_to_string(out_dir.join("plugin.wit")).unwrap();
+    assert!(
+        wit.contains("store-list") && !wit.contains("import cards;"),
+        "{wit}"
+    );
+}
+
+#[test]
+fn wit_functions_refuses_unknown_unrequested_and_hooks_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = write_manifest_file(dir.path(), HOOKS_ONLY_CARDS);
+    for (names, expected) in [
+        ("store_nuke", "'store_nuke' is not a host function"),
+        (
+            "http_request",
+            "'http_request' (http#http-request) needs capability 'http', which the manifest does not request",
+        ),
+        (
+            "store_get,cards#create-card",
+            "'cards#create-card' (cards#create-card) belongs to capability 'cards', which the manifest marks hooks_only",
+        ),
+    ] {
+        let out_dir = dir.path().join("wit");
+        let (ok, out) = run(bin()
+            .arg("wit")
+            .arg(&manifest)
+            .arg("-o")
+            .arg(&out_dir)
+            .args(["--functions", names]));
+        assert!(!ok, "{names}: {out}");
+        assert!(out.contains(expected), "{names}: {out}");
+        assert!(!out_dir.join("plugin.wit").exists(), "{names}");
+    }
+}
+
+#[test]
+fn imports_prints_every_function_with_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = write_manifest_file(dir.path(), HOOKS_ONLY_CARDS);
+    let (ok, out) = run(bin().arg("imports").arg(&manifest));
+    assert!(ok, "{out}");
+    let table: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let status = |legacy: &str| {
+        table
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["legacy"] == legacy)
+            .map(|e| (e["capability"].clone(), e["status"].clone()))
+            .unwrap()
+    };
+    assert_eq!(status("store_put").1, "allowed");
+    assert_eq!(status("create_card"), ("cards".into(), "hooks-only".into()));
+    assert_eq!(
+        status("http_request"),
+        ("http".into(), "not-requested".into())
+    );
+    assert_eq!(status("log"), (serde_json::Value::Null, "allowed".into()));
+}
+
+#[test]
+fn check_refuses_a_hooks_only_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let component = wat::parse_str(
+        r#"(component
+  (import "peckboard:plugin/cards@1.0.0" (instance
+    (export "create-card" (func (param "input" string) (result (result string (error string)))))
+  ))
+)"#,
+    )
+    .unwrap();
+    let manifest =
+        peckboard_plugin_manifest::Manifest::from_json(HOOKS_ONLY_CARDS.as_bytes()).unwrap();
+    let file = dir.path().join("hooks-only.wasm");
+    std::fs::write(
+        &file,
+        peckboard_plugin_manifest::write_manifest(&component, &manifest).unwrap(),
+    )
+    .unwrap();
+    let (ok, out) = run(bin().arg("check").arg(&file));
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("import 'peckboard:plugin/cards@1.0.0#create-card' belongs to capability 'cards', which the manifest marks hooks_only"),
+        "{out}"
+    );
+    let (_, out) = run(bin().arg("inspect").arg(&file));
+    assert!(out.contains("hooks_only: cards"), "{out}");
+}

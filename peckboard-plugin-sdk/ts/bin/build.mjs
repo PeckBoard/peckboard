@@ -5,22 +5,34 @@
 //   peck-plugin-build [--entry src/index.ts] [--manifest manifest.json]
 //                     [--out dist/<id>.wasm] [--peck-plugin <path>]
 //                     [--backend starlingmonkey|quickjs] [--keep]
+//                     [--list-imports]
 //
 // Steps (all inside `<project>/.peck-build/`, removed afterwards unless
 // `--keep`):
-//   1. `peck-plugin wit <manifest> -o .peck-build/wit`: the contract world
-//      narrowed to the manifest's capabilities (plus `wasi:random/random`),
-//      and `imports.json`.
-//   2. Generate `.peck-build/entry.ts`: imports exactly those contract
+//   1. `peck-plugin imports <manifest>`: every contract function and whether
+//      the manifest allows it (`allowed`, `not-requested`, `hooks-only`).
+//   2. Bundle the plugin entry once with Rolldown (`globals-use.mjs`) and
+//      read its string literals: a function is imported only when the code
+//      names it (`hostCall("store_put", …)`, or an SDK helper such as
+//      `getSetting`, whose literal is bundled in), or `"peckPlugin":
+//      {"imports": […]}` in `package.json` lists it (names built at run
+//      time). A named function the manifest does not request, or marks
+//      `hooks_only`, stops the build (`host-functions.mjs`). The QuickJS
+//      prelude always adds `log` (its `console`). `--list-imports` prints
+//      the result and stops here.
+//   3. `peck-plugin wit <manifest> -o .peck-build/wit --functions <names>`:
+//      the contract world narrowed to exactly those functions (plus
+//      `wasi:random/random`), and `imports.json`.
+//   4. Generate `.peck-build/entry.ts`: imports exactly those contract
 //      functions, registers them for `hostCall`, and exports `setup`,
 //      `handle`, `shutdown` around the plugin's entry module. For QuickJS
 //      also `.peck-build/prelude.ts`, imported first: the SDK's globals
 //      (`src/globals.js`) backed by the world's `wasi:random/random`, plus
 //      the `URL` / `URLSearchParams` shims only when the plugin's bundle
-//      names them (`globals-use.mjs`; the `URL` shim is about 4 MB).
-//   3. `jco componentize` with the chosen JavaScript engine (see
+//      names them (the same bundle as step 2; the `URL` shim is about 4 MB).
+//   5. `jco componentize` with the chosen JavaScript engine (see
 //      `BACKENDS`; the `ts-toolchain` experiment measured both).
-//   4. `peck-plugin pack` (embeds the manifest, runs every static check).
+//   6. `peck-plugin pack` (embeds the manifest, runs every static check).
 //
 // The backend is taken from `--backend`, then `"peckPlugin": {"backend"}`
 // in the project's `package.json`, then `DEFAULT_BACKEND`.
@@ -44,7 +56,8 @@ import { fileURLToPath } from "node:url";
 
 import { BACKENDS, DEFAULT_BACKEND, PRELUDE_BACKENDS } from "./backends.mjs";
 import { entrySource, preludeSource } from "./entry.mjs";
-import { globalsUsed } from "./globals-use.mjs";
+import { analyzeBundle } from "./globals-use.mjs";
+import { PRELUDE_FUNCTIONS, resolveHostFunctions } from "./host-functions.mjs";
 
 // Optional QuickJS globals: name → the SDK module whose default export it is.
 const OPTIONAL_SHIMS = {
@@ -57,7 +70,7 @@ const require = createRequire(import.meta.url);
 function usage(msg) {
   if (msg) console.error(`peck-plugin-build: ${msg}`);
   console.error(
-    "usage: peck-plugin-build [--entry src/index.ts] [--manifest manifest.json] [--out dist/<id>.wasm] [--peck-plugin <path>] [--backend starlingmonkey|quickjs] [--keep]",
+    "usage: peck-plugin-build [--entry src/index.ts] [--manifest manifest.json] [--out dist/<id>.wasm] [--peck-plugin <path>] [--backend starlingmonkey|quickjs] [--keep] [--list-imports]",
   );
   process.exit(2);
 }
@@ -70,6 +83,7 @@ function parseArgs(argv) {
     peckPlugin: null,
     keep: false,
     backend: null,
+    listImports: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -83,6 +97,7 @@ function parseArgs(argv) {
     else if (a === "--peck-plugin") opts.peckPlugin = next();
     else if (a === "--backend") opts.backend = next();
     else if (a === "--keep") opts.keep = true;
+    else if (a === "--list-imports") opts.listImports = true;
     else if (a === "--help" || a === "-h") usage();
     else usage(`unknown argument '${a}'`);
   }
@@ -99,6 +114,26 @@ function run(cmd, args, what) {
     console.error(`peck-plugin-build: ${what} failed (exit ${r.status})`);
     process.exit(1);
   }
+}
+
+/** `peck-plugin imports <manifest>`: every contract function and its status. */
+function functionTable(peckPlugin, manifestPath) {
+  const r = spawnSync(peckPlugin, ["imports", manifestPath], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (r.error) {
+    console.error(`peck-plugin-build: peck-plugin imports: ${r.error.message}`);
+    process.exit(1);
+  }
+  if (r.status !== 0) {
+    console.error(
+      `peck-plugin-build: peck-plugin imports failed (exit ${r.status}); update ${peckPlugin} to the SDK's tag if it does not know 'imports'`,
+    );
+    process.exit(1);
+  }
+  return JSON.parse(r.stdout);
 }
 
 function jcoBin() {
@@ -120,11 +155,12 @@ function jcoBin() {
   }
 }
 
-function projectBackend(root) {
+/** The `peckPlugin` section of the project's `package.json`, or `{}`. */
+function projectConfig(root) {
   const pkgPath = path.join(root, "package.json");
-  if (!existsSync(pkgPath)) return null;
+  if (!existsSync(pkgPath)) return {};
   const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-  return pkg.peckPlugin?.backend ?? null;
+  return pkg.peckPlugin ?? {};
 }
 
 async function main() {
@@ -141,11 +177,35 @@ async function main() {
   );
   const peckPlugin =
     opts.peckPlugin ?? process.env.PECK_PLUGIN ?? "peck-plugin";
-  const backend = opts.backend ?? projectBackend(root) ?? DEFAULT_BACKEND;
+  const config = projectConfig(root);
+  const backend = opts.backend ?? config.backend ?? DEFAULT_BACKEND;
   if (!Object.hasOwn(BACKENDS, backend))
     usage(
       `unknown backend '${backend}' (one of: ${Object.keys(BACKENDS).join(", ")})`,
     );
+  const withPrelude = PRELUDE_BACKENDS.has(backend);
+
+  const table = functionTable(peckPlugin, manifestPath);
+  const { globals: used, literals } = await analyzeBundle(
+    entryPath,
+    withPrelude ? Object.keys(OPTIONAL_SHIMS) : [],
+  );
+  const { functions, problems } = resolveHostFunctions(table, {
+    literals,
+    extra: config.imports ?? [],
+    always: withPrelude ? PRELUDE_FUNCTIONS : [],
+  });
+  if (problems.length) {
+    for (const p of problems) console.error(`peck-plugin-build: ${p}`);
+    console.error(
+      "peck-plugin-build: request the capability in manifest.json (and leave it out of hooks_only), or remove the name from the code / peckPlugin.imports",
+    );
+    process.exit(1);
+  }
+  console.log(
+    `peck-plugin-build: imported host functions: ${functions.length ? functions.join(", ") : "none"}`,
+  );
+  if (opts.listImports) return;
 
   const work = path.join(root, ".peck-build");
   rmSync(work, { recursive: true, force: true });
@@ -153,7 +213,11 @@ async function main() {
   mkdirSync(path.dirname(out), { recursive: true });
 
   const witDir = path.join(work, "wit");
-  run(peckPlugin, ["wit", manifestPath, "-o", witDir], "peck-plugin wit");
+  run(
+    peckPlugin,
+    ["wit", manifestPath, "-o", witDir, "--functions", functions.join(",")],
+    "peck-plugin wit",
+  );
   const imports = JSON.parse(
     readFileSync(path.join(witDir, "imports.json"), "utf8"),
   );
@@ -161,7 +225,7 @@ async function main() {
   let rel = path.relative(work, entryPath).split(path.sep).join("/");
   if (!rel.startsWith(".")) rel = `./${rel}`;
   let prelude = null;
-  if (PRELUDE_BACKENDS.has(backend)) {
+  if (withPrelude) {
     const witText = readFileSync(path.join(witDir, "plugin.wit"), "utf8");
     const random = /^\s*import (wasi:random\/random@[0-9.]+);/m.exec(witText);
     if (!random) {
@@ -174,7 +238,6 @@ async function main() {
       fileURLToPath(new URL(`../src/${name}`, import.meta.url))
         .split(path.sep)
         .join("/");
-    const used = await globalsUsed(entryPath, Object.keys(OPTIONAL_SHIMS));
     const shims = Object.fromEntries(
       [...used].sort().map((n) => [n, sdkSrc(OPTIONAL_SHIMS[n])]),
     );

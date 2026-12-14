@@ -1,10 +1,12 @@
 // The entry module `peck-plugin-build` generates around a plugin's own
 // entry. It imports exactly the contract functions in `imports` (from
-// `peck-plugin wit`'s `imports.json`), registers them for the SDK's
-// `hostCall`, and exports the world's `setup`, `handle` and `shutdown`.
-// With a prelude (QuickJS), the prelude is imported first, so its globals
-// exist before any plugin module is evaluated, and `setup` calls its
-// `live()` before the plugin's own `setup`.
+// `peck-plugin wit --functions`'s `imports.json`: the functions the
+// plugin's code names, or `peckPlugin.imports` lists, see
+// `host-functions.mjs`), registers them for the SDK's `hostCall`, and
+// exports the world's `setup`, `handle` and `shutdown`. With a prelude
+// (QuickJS), the prelude is imported first, so its globals exist before any
+// plugin module is evaluated, and `setup` calls its `live()` before the
+// plugin's own `setup`.
 
 /**
  * The prelude for the QuickJS backend: installs the SDK's globals

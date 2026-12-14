@@ -82,6 +82,18 @@ macro_rules! define_host_api {
             ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
                 Box::pin(async { None })
             }
+
+            /// Current entries of one of the plugin's list settings (a
+            /// `string_list`: each string; a `key_value_list`: each value),
+            /// for origins named by a network grant's `origin_list_settings`.
+            /// Not an import.
+            fn setting_list<'a>(
+                &'a self,
+                _plugin_id: &'a str,
+                _key: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
+                Box::pin(async { Vec::new() })
+            }
         }
 
         pub(crate) fn dispatch<'a>(api: &'a dyn HostApi, cx: &'a HostCx, input: String) -> HostFuture<'a> {

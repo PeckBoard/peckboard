@@ -18,7 +18,7 @@ pub use capability::{Capability, UnknownCapability};
 pub use grant::{Grant, GrantError};
 pub use imports::{
     EffectiveImport, Import, ImportKind, ImportViolation, LINKABLE_WASI, check_effective_imports,
-    classify_import, linkable_import_names,
+    classify_import, contract_functions, linkable_import_names,
 };
 pub use manifest::{Manifest, ManifestError, PathMode, PathRequest};
 pub use pattern::{HostPattern, Origin};

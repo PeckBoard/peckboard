@@ -8,6 +8,11 @@
     "build": "peck-plugin-build --backend starlingmonkey --out ../sdk-ts.wasm",
     "build:quickjs": "peck-plugin-build --backend quickjs --out ../sdk-ts-quickjs.wasm"
   },
+  "peckPlugin": {
+    "imports": [
+      "caller_scope"
+    ]
+  },
   "dependencies": {
     "peckboard-plugin-sdk": "file:../../../peckboard-plugin-sdk/ts"
   }

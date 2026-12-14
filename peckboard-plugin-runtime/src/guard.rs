@@ -75,6 +75,42 @@ fn summary(input: &str) -> String {
     }
 }
 
+/// Names of the in-memory files an exec request carries (`files` object:
+/// name → content), sorted. Contents are never looked at here.
+fn exec_file_names(v: &Value) -> Vec<String> {
+    let mut names: Vec<String> = v
+        .get("files")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The audit detail of an allowed exec: program name, argument count, the
+/// working directory and the names of in-memory files. Argument values and
+/// file contents are never recorded (they may hold secrets).
+fn exec_detail(v: &Value) -> String {
+    let command = str_field(v, "command").unwrap_or("");
+    let argc = v.get("args").and_then(Value::as_array).map_or(0, Vec::len);
+    let mut out = format!(
+        "program '{command}', {argc} argument{}",
+        if argc == 1 { "" } else { "s" }
+    );
+    if let Some(cwd) = str_field(v, "cwd") {
+        out.push_str(&format!(", working directory {cwd}"));
+    }
+    let files = exec_file_names(v);
+    if !files.is_empty() {
+        out.push_str(&format!(", files: {}", files.join(", ")));
+    }
+    summary(&out)
+}
+
+fn requests_any_host(patterns: &[String]) -> bool {
+    patterns.iter().any(|h| h.trim() == "*")
+}
+
 impl Guard {
     /// Build a guard for one loaded plugin.
     #[allow(clippy::too_many_arguments)]
@@ -155,6 +191,17 @@ impl Guard {
         {
             return self.deny(call, import, format!("capability '{cap}' is not granted"));
         }
+        if let Some(cap) = import.capability()
+            && self.manifest.is_hooks_only(cap)
+        {
+            return self.deny(
+                call,
+                import,
+                format!(
+                    "capability '{cap}' is marked hooks_only in the manifest: it only delivers hook payloads, its host functions cannot be called"
+                ),
+            );
+        }
 
         let mut allowed_detail: Option<String> = None;
         let mut http = None;
@@ -204,10 +251,24 @@ impl Guard {
                         origins.push(val);
                     }
                 }
+                for key in &self.grant.network.origin_list_settings {
+                    origins.extend(self.api.setting_list(&self.plugin_id, key).await);
+                }
                 let policy = NetPolicy::new(&self.grant.network, &origins);
                 let target = match policy.check_url(&url, self.resolver.as_ref()).await {
                     Ok(t) => t,
-                    Err(d) => return self.deny(call, import, d.0),
+                    Err(d) => {
+                        let mut reason = d.0;
+                        if reason.contains("is not in the network grant")
+                            && requests_any_host(&self.manifest.network.hosts)
+                            && !requests_any_host(&self.grant.network.hosts)
+                        {
+                            reason.push_str(
+                                "; not granted: network host '*' (any host), which the plugin requested",
+                            );
+                        }
+                        return self.deny(call, import, reason);
+                    }
                 };
                 let permit = match self.broker.begin() {
                     Ok(p) => p,
@@ -220,15 +281,42 @@ impl Guard {
                 http = Some(target);
                 http_permit = Some(permit);
             }
-            Import::Exec => {
-                let v = parse(&input);
-                let command = str_field(&v, "command").unwrap_or("");
-                if !self.grant.exec_programs.iter().any(|p| p == command) {
+            Import::Exec | Import::ExecAny => {
+                let mut v = parse(&input);
+                let command = str_field(&v, "command").unwrap_or("").to_string();
+                if import == Import::Exec && !self.grant.exec_programs.contains(&command) {
                     return self.deny(call, import, format!("program '{command}' is not granted"));
                 }
-                allowed_detail = Some(summary(&input));
+                // A working directory other than the caller's folder must lie
+                // inside a granted path (read or read-write); the host gets
+                // the resolved path.
+                match v.get("cwd") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(dir)) => {
+                        if !self.grant.has(Capability::Paths) {
+                            return self.deny(
+                                call,
+                                import,
+                                format!(
+                                    "working directory '{dir}' needs a granted path (capability 'paths' is not granted)"
+                                ),
+                            );
+                        }
+                        let resolved = match paths::check(dir, &self.paths, Access::Read) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return self.deny(call, import, format!("working directory: {e}"));
+                            }
+                        };
+                        v["cwd"] = Value::String(resolved.to_string_lossy().into_owned());
+                        input = v.to_string();
+                    }
+                    Some(_) => {
+                        return self.deny(call, import, "cwd must be a string".into());
+                    }
+                }
+                allowed_detail = Some(exec_detail(&v));
             }
-            Import::ExecAny => allowed_detail = Some(summary(&input)),
             Import::SshProbe | Import::SshExec | Import::SshReadFile | Import::SshWriteFile => {
                 let v = parse(&input);
                 let host = str_field(&v, "host").unwrap_or("");
@@ -249,11 +337,16 @@ impl Guard {
                     },
                 };
                 if host.is_empty() || !self.ssh_hosts.iter().any(|p| p.matches(host, port)) {
-                    return self.deny(
-                        call,
-                        import,
-                        format!("ssh host '{host}:{port}' is outside the granted host patterns"),
-                    );
+                    let mut reason =
+                        format!("ssh host '{host}:{port}' is outside the granted host patterns");
+                    if requests_any_host(&self.manifest.ssh.hosts)
+                        && !requests_any_host(&self.grant.ssh_hosts)
+                    {
+                        reason.push_str(
+                            "; not granted: SSH host '*' (any host), which the plugin requested",
+                        );
+                    }
+                    return self.deny(call, import, reason);
                 }
                 let uses_vault_key = v.pointer("/auth/key_id").is_some();
                 if uses_vault_key && !self.grant.has(Capability::SshKeys) {

@@ -44,6 +44,11 @@
           "type": "string"
         },
         {
+          "const": "exec-real-home",
+          "description": "Programs get the user's real home directory in `HOME`. Reads are not\nwidened: they stay limited to system locations, the caller's folder\nand granted `paths` (grant `~/.local/share/<app>` to let a program\nread its data there).",
+          "type": "string"
+        },
+        {
           "const": "exec-network",
           "description": "Programs may open network connections.",
           "type": "string"
@@ -190,6 +195,13 @@
           "default": false,
           "description": "Allow loopback addresses.",
           "type": "boolean"
+        },
+        "origin_list_settings": {
+          "description": "Settings whose value is a list of allowed origins the operator typed\n(for example printer addresses): a `string_list` setting (each entry\na URL) or a `key_value_list` setting (each value a URL). Same rules\nas `origin_settings`: written only through the admin settings API,\neach entry checked after DNS resolution, loopback and LAN entries\nneed `loopback` / `lan`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "origin_settings": {
           "default": [],
@@ -347,7 +359,7 @@
         },
         "type": {
           "default": "string",
-          "description": "`string`, `text`, `number`, `boolean`, `url`, `select` or\n`string_list` (a list of strings).",
+          "description": "`string`, `text`, `number`, `boolean`, `url`, `select`,\n`string_list` (a list of strings) or `key_value_list` (a list of\n`{key, value}` pairs).",
           "type": "string"
         }
       },
@@ -444,6 +456,14 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "hooks_only": {
+      "description": "Requested capabilities used only to receive hook payloads: the\nplugin imports none of their host functions, and the guard refuses\nevery call to one (for example `cards` for `card.step.after`, without\n`create-card` / `update-card`). Each must be in `capabilities` and\nneeded by a subscribed hook.",
+      "items": {
+        "$ref": "#/$defs/Capability"
+      },
+      "type": "array",
+      "uniqueItems": true
     },
     "id": {
       "description": "Plugin id: lowercase letters, digits and `-`, at most 64 characters.",

@@ -3,9 +3,11 @@
 /// Every host function takes one JSON string and returns a JSON string on
 /// success or an error message. The JSON shapes are the ones the Extism-era
 /// `peckboard_*` host functions used. Imports are grouped by the capability
-/// that grants them; a plugin may only import interfaces whose capability its
-/// manifest requests, and a call outside the operator's grant is refused and
-/// audited.
+/// that grants them; a plugin may only import functions whose capability its
+/// manifest requests and does not mark `hooks_only` (a capability requested
+/// only to receive hook payloads), and a call outside the operator's grant is
+/// refused and audited. The TypeScript SDK build imports only the functions
+/// the plugin's code names; the Rust SDK's linker drops unused imports.
 package peckboard:plugin@1.0.0;
 
 /// Capability `store`.
@@ -23,12 +25,29 @@ interface settings {
   set-plugin-setting: func(input: string) -> result<string, string>;
 }
 
-/// Capability `http`: the only network access a plugin has.
+/// Capability `http`: the only network access a plugin has. Allowed
+/// targets: the grant's host patterns, the origin in each granted
+/// `origin_settings` setting, and every origin listed in each granted
+/// `origin_list_settings` setting (a `string_list`, or the values of a
+/// `key_value_list`); all checked after DNS resolution, loopback and LAN
+/// addresses only with the `loopback` / `lan` flags. Origin settings are
+/// written only through the admin settings API.
 interface http {
   http-request: func(input: string) -> result<string, string>;
 }
 
-/// Capabilities `exec` and `exec.any`.
+/// Capabilities `exec` and `exec.any`. Input: `{command, args?, env?,
+/// timeout_secs?, cwd?, files?}`. `cwd`: a working directory inside a
+/// granted `paths` prefix (default the caller's folder; `/` and the home
+/// directory are refused). `files`: small in-memory files by name (text, or
+/// `{"base64"}`; at most 16 of 64 KiB), written 0600 into the call's
+/// private temp directory; `{{file:NAME}}` in an argument becomes the
+/// file's path, so secrets stay out of argv and the environment. The audit
+/// log records the program name, argument count and file names, never
+/// argument values or file contents. `HOME` is the real home directory
+/// with `exec-home-read` (reads the whole home) or `exec-real-home` (reads
+/// stay limited to granted paths). The reply's `not_granted` lists
+/// requested `exec-*` refinements the operator left out.
 interface exec {
   exec: func(input: string) -> result<string, string>;
   exec-any: func(input: string) -> result<string, string>;

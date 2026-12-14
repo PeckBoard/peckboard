@@ -66,6 +66,13 @@ pub struct Manifest {
     /// Requested capabilities.
     #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
+    /// Requested capabilities used only to receive hook payloads: the
+    /// plugin imports none of their host functions, and the guard refuses
+    /// every call to one (for example `cards` for `card.step.after`, without
+    /// `create-card` / `update-card`). Each must be in `capabilities` and
+    /// needed by a subscribed hook.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hooks_only: BTreeSet<Capability>,
     /// Hook subscriptions.
     #[serde(default)]
     pub hooks: Vec<String>,
@@ -123,8 +130,9 @@ pub struct SettingDef {
     /// Help text.
     #[serde(default)]
     pub description: String,
-    /// `string`, `text`, `number`, `boolean`, `url`, `select` or
-    /// `string_list` (a list of strings).
+    /// `string`, `text`, `number`, `boolean`, `url`, `select`,
+    /// `string_list` (a list of strings) or `key_value_list` (a list of
+    /// `{key, value}` pairs).
     #[serde(rename = "type", default = "default_setting_kind")]
     pub kind: String,
     /// Placeholder shown in an empty input.
@@ -158,6 +166,14 @@ pub struct NetworkRequest {
     /// Settings whose value (a URL) names an allowed origin.
     #[serde(default)]
     pub origin_settings: Vec<String>,
+    /// Settings whose value is a list of allowed origins the operator typed
+    /// (for example printer addresses): a `string_list` setting (each entry
+    /// a URL) or a `key_value_list` setting (each value a URL). Same rules
+    /// as `origin_settings`: written only through the admin settings API,
+    /// each entry checked after DNS resolution, loopback and LAN entries
+    /// need `loopback` / `lan`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin_list_settings: Vec<String>,
     /// Allow loopback addresses.
     #[serde(default)]
     pub loopback: bool,
@@ -169,7 +185,11 @@ pub struct NetworkRequest {
 impl NetworkRequest {
     /// Nothing requested.
     pub fn is_empty(&self) -> bool {
-        self.hosts.is_empty() && self.origin_settings.is_empty() && !self.loopback && !self.lan
+        self.hosts.is_empty()
+            && self.origin_settings.is_empty()
+            && self.origin_list_settings.is_empty()
+            && !self.loopback
+            && !self.lan
     }
 }
 
@@ -301,7 +321,11 @@ const SETTING_KINDS: &[&str] = &[
     "url",
     "select",
     "string_list",
+    "key_value_list",
 ];
+
+/// Setting kinds an `origin_list_settings` entry may name.
+const LIST_KINDS: &[&str] = &["string_list", "key_value_list"];
 
 fn valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -373,9 +397,17 @@ impl Manifest {
         self.settings.iter().find(|s| s.id == id)
     }
 
-    /// Whether a setting names an origin the network grant may use.
+    /// Whether a setting names one or more origins the network grant may use
+    /// (`origin_settings` or `origin_list_settings`).
     pub fn is_origin_setting(&self, id: &str) -> bool {
         self.network.origin_settings.iter().any(|s| s == id)
+            || self.network.origin_list_settings.iter().any(|s| s == id)
+    }
+
+    /// Whether a capability is marked `hooks_only` (no host function of it
+    /// may be imported or called).
+    pub fn is_hooks_only(&self, cap: Capability) -> bool {
+        self.hooks_only.contains(&cap)
     }
 
     /// Check every rule; all problems are reported together.
@@ -426,6 +458,26 @@ impl Manifest {
                         names.join(", ")
                     ));
                 }
+            }
+        }
+
+        // Hooks-only capabilities.
+        for cap in &self.hooks_only {
+            if !caps.contains(cap) {
+                e.push(format!(
+                    "hooks_only capability '{cap}' is not in capabilities"
+                ));
+                continue;
+            }
+            let needed = self
+                .hooks
+                .iter()
+                .filter_map(|h| hook_capabilities(h))
+                .any(|need| need.contains(cap));
+            if !needed {
+                e.push(format!(
+                    "hooks_only capability '{cap}' is not needed by any subscribed hook"
+                ));
             }
         }
 
@@ -546,6 +598,26 @@ impl Manifest {
                 Some(s) if !s.secret => {}
                 Some(_) => e.push(format!("origin setting '{id}' cannot be secret")),
                 None => e.push(format!("origin setting '{id}' is not a declared setting")),
+            }
+        }
+        for id in &self.network.origin_list_settings {
+            if self.network.origin_settings.contains(id) {
+                e.push(format!(
+                    "setting '{id}' is listed in both origin_settings and origin_list_settings"
+                ));
+            }
+            match self.setting(id) {
+                Some(s) if s.secret => {
+                    e.push(format!("origin list setting '{id}' cannot be secret"))
+                }
+                Some(s) if !LIST_KINDS.contains(&s.kind.as_str()) => e.push(format!(
+                    "origin list setting '{id}' must be of type string_list or key_value_list, not '{}'",
+                    s.kind
+                )),
+                Some(_) => {}
+                None => e.push(format!(
+                    "origin list setting '{id}' is not a declared setting"
+                )),
             }
         }
 
@@ -780,6 +852,89 @@ mod tests {
         assert!(
             errors(json!({ "ui": { "connect": ["https://x.com/path"] } })).contains("ui.connect")
         );
+    }
+
+    #[test]
+    fn origin_list_settings() {
+        let ok = json!({
+            "capabilities": ["settings", "http"],
+            "settings": [
+                { "id": "printers", "type": "string_list" },
+                { "id": "named", "type": "key_value_list" }
+            ],
+            "network": { "origin_list_settings": ["printers", "named"], "lan": true }
+        });
+        let m = with(ok).unwrap();
+        assert!(m.is_origin_setting("printers"));
+        assert!(m.is_origin_setting("named"));
+        // `origin_list_settings` alone satisfies `http`.
+        let alone = json!({
+            "capabilities": ["settings", "http"],
+            "settings": [{ "id": "printers", "type": "string_list" }],
+            "network": { "origin_list_settings": ["printers"] }
+        });
+        assert!(with(alone).is_ok());
+        let wrong_kind = json!({
+            "capabilities": ["settings", "http"],
+            "settings": [{ "id": "printers", "type": "url" }],
+            "network": { "origin_list_settings": ["printers"] }
+        });
+        assert!(errors(wrong_kind).contains("must be of type string_list or key_value_list"));
+        let writable = json!({
+            "capabilities": ["settings", "http"],
+            "settings": [{ "id": "printers", "type": "string_list", "plugin_writable": true }],
+            "network": { "origin_list_settings": ["printers"] }
+        });
+        assert!(errors(writable).contains("names a network origin"));
+        let secret = json!({
+            "capabilities": ["settings", "http"],
+            "settings": [{ "id": "printers", "type": "string_list", "secret": true }],
+            "network": { "origin_list_settings": ["printers"] }
+        });
+        assert!(errors(secret).contains("cannot be secret"));
+        let undeclared = json!({
+            "capabilities": ["http"],
+            "network": { "origin_list_settings": ["printers"] }
+        });
+        assert!(errors(undeclared).contains("is not a declared setting"));
+        let both = json!({
+            "capabilities": ["settings", "http"],
+            "settings": [{ "id": "printers", "type": "string_list" }],
+            "network": { "origin_settings": ["printers"], "origin_list_settings": ["printers"] }
+        });
+        assert!(errors(both).contains("listed in both"));
+    }
+
+    #[test]
+    fn hooks_only_needs_a_requested_capability_and_a_hook() {
+        let ok = json!({
+            "capabilities": ["cards"],
+            "hooks_only": ["cards"],
+            "hooks": ["card.step.after"]
+        });
+        let m = with(ok).unwrap();
+        assert!(m.is_hooks_only(Capability::Cards));
+        assert!(!m.is_hooks_only(Capability::Store));
+        assert!(
+            errors(json!({ "hooks_only": ["cards"], "hooks": [] }))
+                .contains("is not in capabilities")
+        );
+        assert!(
+            errors(json!({ "capabilities": ["store"], "hooks_only": ["store"] }))
+                .contains("not needed by any subscribed hook")
+        );
+        // Left out of the packed JSON when empty, so older readers see the
+        // same manifest.
+        assert!(!with(json!({})).unwrap().to_json().contains("hooks_only"));
+    }
+
+    #[test]
+    fn exec_real_home_refines_exec() {
+        assert!(
+            errors(json!({ "capabilities": ["exec-real-home"] }))
+                .contains("needs one of: exec, exec.any")
+        );
+        assert!(with(json!({ "capabilities": ["exec.any", "exec-real-home"] })).is_ok());
     }
 
     /// `manifest.schema.json` matches the types (compared as JSON values, so

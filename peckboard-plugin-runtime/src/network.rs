@@ -405,6 +405,7 @@ mod tests {
             &NetworkRequest {
                 hosts: hosts.iter().map(|s| s.to_string()).collect(),
                 origin_settings: vec![],
+                origin_list_settings: vec![],
                 loopback,
                 lan,
             },

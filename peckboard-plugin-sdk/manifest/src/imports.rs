@@ -256,13 +256,24 @@ pub enum ImportViolation {
         function: String,
         capability: Capability,
     },
+    /// A function of a capability the manifest marks `hooks_only`.
+    #[error(
+        "import '{name}#{function}' belongs to capability '{capability}', which the manifest marks hooks_only (hook payloads only, no host functions)"
+    )]
+    HooksOnly {
+        name: String,
+        function: String,
+        capability: Capability,
+    },
 }
 
 /// Check effective imports against the linkable set and the requested
-/// capabilities. Returns every violation (empty when the imports are fine).
+/// capabilities; functions of a `hooks_only` capability are refused too.
+/// Returns every violation (empty when the imports are fine).
 pub fn check_effective_imports(
     imports: &[EffectiveImport],
     requested: &BTreeSet<Capability>,
+    hooks_only: &BTreeSet<Capability>,
 ) -> Vec<ImportViolation> {
     let mut out = Vec::new();
     for imp in imports {
@@ -276,22 +287,42 @@ pub fn check_effective_imports(
                             name: imp.name.clone(),
                             function: f.clone(),
                         }),
-                        Some(i) => {
-                            if let Some(cap) = i.capability()
-                                && !requested.contains(&cap)
-                            {
+                        Some(i) => match i.capability() {
+                            Some(cap) if !requested.contains(&cap) => {
                                 out.push(ImportViolation::NotRequested {
                                     name: imp.name.clone(),
                                     function: f.clone(),
                                     capability: cap,
-                                });
+                                })
                             }
-                        }
+                            Some(cap) if hooks_only.contains(&cap) => {
+                                out.push(ImportViolation::HooksOnly {
+                                    name: imp.name.clone(),
+                                    function: f.clone(),
+                                    capability: cap,
+                                })
+                            }
+                            _ => {}
+                        },
                     }
                 }
             }
         }
     }
+    out
+}
+
+/// Effective imports as `interface#function` names of the contract (WASI
+/// imports left out), in contract order: what `peck-plugin check` reports.
+pub fn contract_functions(imports: &[EffectiveImport]) -> Vec<Import> {
+    let mut out: Vec<Import> = Vec::new();
+    for imp in imports {
+        if let Some(ImportKind::Contract(iface)) = classify_import(&imp.name) {
+            out.extend(imp.functions.iter().filter_map(|f| Import::find(iface, f)));
+        }
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -361,7 +392,7 @@ mod tests {
                 functions: vec![],
             },
         ];
-        let v = check_effective_imports(&imports, &requested);
+        let v = check_effective_imports(&imports, &requested, &BTreeSet::new());
         assert_eq!(v.len(), 3, "{v:?}");
         assert!(matches!(v[0], ImportViolation::UnknownFunction { .. }));
         assert!(matches!(
@@ -372,5 +403,39 @@ mod tests {
             }
         ));
         assert!(matches!(v[2], ImportViolation::NotLinkable(_)));
+    }
+
+    #[test]
+    fn hooks_only_capabilities_refuse_every_function_of_the_group() {
+        let requested: BTreeSet<_> = [Capability::Store, Capability::Cards].into();
+        let hooks_only: BTreeSet<_> = [Capability::Cards].into();
+        let imports = vec![
+            EffectiveImport {
+                name: "peckboard:plugin/store@1.0.0".into(),
+                functions: vec!["store-get".into()],
+            },
+            EffectiveImport {
+                name: "peckboard:plugin/cards@1.0.0".into(),
+                functions: vec!["list-cards".into(), "create-card".into()],
+            },
+        ];
+        let v = check_effective_imports(&imports, &requested, &hooks_only);
+        assert_eq!(v.len(), 2, "{v:?}");
+        for violation in &v {
+            assert!(matches!(
+                violation,
+                ImportViolation::HooksOnly {
+                    capability: Capability::Cards,
+                    ..
+                }
+            ));
+            assert!(violation.to_string().contains("hooks_only"), "{violation}");
+        }
+        // Without the mark the same imports pass.
+        assert!(check_effective_imports(&imports, &requested, &BTreeSet::new()).is_empty());
+        assert_eq!(
+            contract_functions(&imports),
+            vec![Import::StoreGet, Import::ListCards, Import::CreateCard]
+        );
     }
 }
