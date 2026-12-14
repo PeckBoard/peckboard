@@ -1492,3 +1492,11 @@ homekit: a real homekit-bridge (installed with App Manager), HomeKit pairing / u
 ### Disk
 
 No server build. `du -sh .wt-plugin-runtime/target` 6.7G (other cards), `.wt-plugin-runtime/target-plugins` 7.5G. `node_modules` of both plugins are git-ignored. `df -h /`: 53 GB free.
+
+### B7 Review (2026-12-14)
+
+Re-ran independently: `npm ci`, vitest (homekit 41, print-farm 208 + 2 skipped), typecheck, build (6,362,307 / 10,189,061 B), `peck-plugin check --repo` ok, `examples/load` → `loaded`, both smoke scenarios ok against `.tooling/bin/peckboard-1ccd1d7b` (lease race and DENIED steps included, no process left), both browser checks (render, 0 console, 0 CSP violations, outside fetch blocked). App Manager's catalog has `homekit-bridge`, `print-bridge`, `orca-slicer`, so the install links resolve.
+
+Fix (print-farm `component-port` `1b2f212`): the start-lease constants had split `dismissPrint`'s doc comment.
+
+Accepted deviations (recorded in the port notes): self-installs replaced by App Manager links; `exec-network` serves `curl` to printers, not an install path, so curl requests bypass the `http` host grant (a narrowed grant does not stop camera / upload / self-signed requests); `python3` is a general interpreter under that same network grant. C1 should weigh per-program network (core gap 6) with these two in mind. No gap cards.
