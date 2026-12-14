@@ -326,8 +326,7 @@ impl Declarations {
         let route = |r: &peckboard_plugin_runtime::manifest::manifest::RouteDecl| {
             format!("{} {}", r.method, r.path)
         };
-        let protected =
-            peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
+        let protected = super::api::files::protected_dirs(data_dir);
         Declarations {
             mcp_tools: m.mcp_tools.iter().map(|t| t.name.clone()).collect(),
             hook_capabilities: m
@@ -735,8 +734,13 @@ pub struct PluginManager {
 }
 
 impl PluginManager {
-    /// Create a new plugin manager. Does not load plugins yet.
+    /// Create a new plugin manager. Does not load plugins yet. The data
+    /// directory is made absolute and canonical here (boot already hands a
+    /// canonical one): the plugin host's data-directory protection compares
+    /// resolved absolute paths.
     pub fn new(data_dir: &Path, db: Db) -> Self {
+        let data_dir =
+            crate::config::absolute_data_dir(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let mut m = PluginManager::empty();
         m.plugins_dir = data_dir.join("plugins");
         m.audit = Some(AuditWriter::start(db.clone()));
@@ -825,13 +829,28 @@ impl PluginManager {
 
     fn host(&self) -> &PluginHost {
         self.host.get_or_init(|| {
-            PluginHost::builder()
-                .cache_dir(self.plugins_dir.join("cache"))
-                // No granted path or program working directory reaches the
-                // data directory (database, grants, compiled-code cache).
-                .protected_dir(self.data_dir())
-                .build()
+            let mut b = PluginHost::builder();
+            // No granted path or program working directory reaches the
+            // data directory (database, grants, compiled-code cache). An
+            // `empty()` manager has no data directory (and loads nothing).
+            if !self.plugins_dir.as_os_str().is_empty() {
+                b = b
+                    .cache_dir(self.plugins_dir.join("cache"))
+                    .protected_dir(self.data_dir());
+            }
+            // A relative or unresolvable data directory is a hard error:
+            // the protection must never be silently off.
+            b.try_build()
+                .unwrap_or_else(|e| panic!("plugin host: data directory protection: {e}"))
         })
+    }
+
+    /// Required audit records (allowed program, SSH, HTTP, path and
+    /// session-control operations) of plugin `id` that were queued but
+    /// could not be written to the database since the server started
+    /// (`lost_records` in `GET /api/plugins/{id}/audit`).
+    pub fn audit_lost_records(&self, id: &str) -> u64 {
+        self.audit.as_ref().map_or(0, |w| w.lost_records(id))
     }
 
     fn audit_sink(&self) -> Arc<dyn AuditSink> {
@@ -1110,7 +1129,7 @@ impl PluginManager {
         let setup_error = match plugin.warm().await {
             Ok(()) => None,
             Err(e) => {
-                warn!("Plugin '{id}' setup failed: {e}");
+                warn!("Plugin '{id}' setup failed: {}", super::audit::log_text(&e));
                 Some(e.to_string())
             }
         };
@@ -1472,7 +1491,11 @@ impl PluginManager {
                         )
                     }
                 },
-                Err(e) => warn!("Plugin '{}' failed on hook '{hook}': {e}", t.id),
+                Err(e) => warn!(
+                    "Plugin '{}' failed on hook '{hook}': {}",
+                    t.id,
+                    super::audit::log_text(&e)
+                ),
             }
         }
         HookResult::Allowed(current)
@@ -1535,7 +1558,11 @@ impl PluginManager {
         };
         for t in self.targets(hook) {
             if let Err(e) = self.call(&t, hook, &payload, Some(scope.clone())).await {
-                warn!("Plugin '{}' failed on authed hook '{hook}': {e}", t.id);
+                warn!(
+                    "Plugin '{}' failed on authed hook '{hook}': {}",
+                    t.id,
+                    super::audit::log_text(&e)
+                );
             }
         }
     }
@@ -1559,7 +1586,11 @@ impl PluginManager {
                     .await;
                 t.stats.record(started.elapsed(), r.is_err());
                 if let Err(e) = r {
-                    warn!("Plugin '{}' failed on notify hook '{hook}': {e}", t.id);
+                    warn!(
+                        "Plugin '{}' failed on notify hook '{hook}': {}",
+                        t.id,
+                        super::audit::log_text(&e)
+                    );
                 }
             });
         }
@@ -1636,7 +1667,7 @@ impl PluginManager {
                 .await
             {
                 Ok(answer) => out.push((id, answer)),
-                Err(e) => warn!("{e}"),
+                Err(e) => warn!("{}", super::audit::log_text(&e)),
             }
         }
         out
@@ -1808,7 +1839,11 @@ impl PluginManager {
                         t.id
                     ),
                 },
-                Err(e) => warn!("Plugin '{}' failed serving '{path}': {e}", t.id),
+                Err(e) => warn!(
+                    "Plugin '{}' failed serving '{path}': {}",
+                    t.id,
+                    super::audit::log_text(&e)
+                ),
             }
         }
         error_outcome(500, "plugin did not produce a response")
@@ -3193,7 +3228,10 @@ pub(super) fn verdict_to_outcome(payload: serde_json::Value, plugin: &str) -> Pl
     let resp: PluginHttpResponse = match serde_json::from_value(payload) {
         Ok(r) => r,
         Err(e) => {
-            warn!("Plugin '{plugin}' returned malformed http response: {e}");
+            warn!(
+                "Plugin '{plugin}' returned malformed http response: {}",
+                super::audit::log_text(&e)
+            );
             return error_outcome(500, "plugin returned a malformed response");
         }
     };

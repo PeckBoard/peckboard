@@ -272,7 +272,9 @@ struct AuditQuery {
 /// newest first: every denial, every allowed network, program, SSH, path
 /// and session-control call, and operator writes to its origin and secret
 /// settings. `next_before` is the cursor of the next page (`null` at the
-/// end).
+/// end). `lost_records`: required records (allowed operations) of this
+/// plugin that could not be written to the database since the server
+/// started (each was logged at error instead).
 async fn plugin_audit(
     State(state): State<Arc<AppState>>,
     Path(plugin_id): Path<String>,
@@ -314,6 +316,7 @@ async fn plugin_audit(
         "plugin_id": plugin_id,
         "entries": entries,
         "next_before": next_before,
+        "lost_records": state.plugins.audit_lost_records(&plugin_id),
     })))
 }
 /// DELETE /api/plugins/:plugin_id — uninstall an installed component plugin

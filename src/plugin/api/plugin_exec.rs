@@ -578,15 +578,19 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
         Err(e) => return error_json(e),
     };
     let granted = peckboard_plugin_runtime::paths::resolve_grants(&call.grant.paths);
+    let protected = super::files::protected_dirs(&call.data_dir);
     // A working directory inside a granted path. The guard resolved and
-    // checked it; check again against this host's view of the grant.
+    // checked it; check again against this host's view of the grant and
+    // Peckboard's data directory (never a working directory).
     let work_dir = match req.cwd.as_deref() {
         None => None,
         Some(dir) => match peckboard_plugin_runtime::paths::check(
             dir,
             &granted,
             peckboard_plugin_runtime::paths::Access::Read,
-        ) {
+        )
+        .and_then(|p| peckboard_plugin_runtime::paths::refuse_protected(&p, &protected).map(|()| p))
+        {
             Ok(p) if p.is_dir() => Some(p),
             Ok(p) => {
                 return error_json(format!(
@@ -617,7 +621,17 @@ pub(crate) async fn run(call: ExecCall, input: String, cancel: CancelToken) -> S
             }
             let (db, id) = (call.db.clone(), id.to_string());
             match tokio::task::spawn_blocking(move || named_folder_blocking(&db, &id)).await {
-                Ok(Ok(dir)) => Some(dir),
+                Ok(Ok(dir)) => {
+                    // A folder at or inside the data directory is never a
+                    // program's working directory either.
+                    if let Err(e) = peckboard_plugin_runtime::paths::refuse_protected(
+                        &peckboard_plugin_runtime::paths::resolve(&dir).unwrap_or(dir.clone()),
+                        &protected,
+                    ) {
+                        return call.refuse(format!("folder: {e}"));
+                    }
+                    Some(dir)
+                }
                 Ok(Err(e)) => return error_json(e),
                 Err(e) => return error_json(format!("resolving the folder failed: {e}")),
             }
@@ -905,5 +919,51 @@ mod file_tests {
             ..Default::default()
         };
         assert!(check_folder_caller(&db, Some(&user), "f1").await.is_ok());
+    }
+
+    /// A13 follow-up, Nit 3: the host's own recheck of a working directory
+    /// applies the data-directory rule too (not only the guard): a `cwd`
+    /// inside the data directory under a grant that covers it is refused
+    /// and audited, and no program starts.
+    #[tokio::test]
+    async fn the_host_recheck_refuses_a_working_directory_in_the_data_dir() {
+        use peckboard_plugin_runtime::manifest::{PathMode, PathRequest};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let data = root.join("data");
+        std::fs::create_dir_all(data.join("plugins")).unwrap();
+        let mut grant = Grant::default();
+        grant.capabilities.insert(Capability::Exec);
+        grant.paths = vec![PathRequest {
+            prefix: root.to_string_lossy().into_owned(),
+            mode: PathMode::ReadWrite,
+        }];
+        let audit = Arc::new(peckboard_plugin_runtime::MemoryAudit::new());
+        let call = ExecCall {
+            db: Db::in_memory().unwrap(),
+            data_dir: data.clone(),
+            plugin_id: "p".into(),
+            call_id: 1,
+            grant: Arc::new(grant),
+            declared_env: Arc::new(Vec::new()),
+            network_programs: Arc::new(Vec::new()),
+            requested: Arc::new(BTreeSet::new()),
+            caller: None,
+            audit: audit.clone(),
+            hook: "mcp.tool.invoke".into(),
+            import: "exec#exec".into(),
+            capability: Some("exec".into()),
+        };
+        let input = serde_json::json!({
+            "command": "true",
+            "cwd": data.join("plugins").to_string_lossy(),
+        })
+        .to_string();
+        let out = run(call, input, CancelToken::new()).await;
+        assert!(out.contains("data directory"), "{out}");
+        assert!(!out.contains("exit_code"), "a program ran: {out}");
+        let denials = audit.denials();
+        assert_eq!(denials.len(), 1, "{denials:?}");
+        assert!(denials[0].detail.contains("working directory"));
     }
 }

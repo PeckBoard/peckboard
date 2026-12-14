@@ -6,14 +6,29 @@
 //! operation uses that path, re-resolved **inside the granted prefix** with
 //! [`fs_jail`] (relative to the prefix, canonicalized, re-checked for
 //! containment; writes canonicalize the parent and refuse a symlink or
-//! non-file as the target), and then **opened beneath the prefix** with
-//! `openat2(RESOLVE_BENEATH)` on Linux ([`open_beneath`]): a directory or
-//! final component swapped for a symlink between the check and the open
-//! (for example by a program the plugin runs in the same prefix) cannot
-//! redirect it outside the grant. The opened file must be a regular file
-//! (a FIFO or device swapped in is refused without blocking: the open is
+//! non-file as the target), and then **opened beneath the prefix**
+//! ([`open_beneath`]): the parent directory is opened with
+//! `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` on Linux, its real
+//! path is read back **from the descriptor** and refused when it lies in a
+//! protected directory (Peckboard's data directory) or outside the prefix,
+//! and only then is the file opened relative to that descriptor with
+//! `O_NOFOLLOW`; the opened file's own real path is checked the same way
+//! before any byte is read or written. A directory or final component
+//! swapped for a symlink between the check and the open (for example by a
+//! program the plugin runs in the same prefix) can therefore neither
+//! redirect it outside the grant nor into the data directory, and a write
+//! never creates a file there. The opened file must be a regular file (a
+//! FIFO or device swapped in is refused without blocking: the open is
 //! non-blocking), reads stop at the cap instead of loading the whole file,
 //! and a write refuses a file with more than one hard link.
+//!
+//! Kernels before 5.6 (no `openat2`) open the parent by its canonical path
+//! instead; the descriptor checks still apply, so the data directory stays
+//! out of reach and only the "beneath the prefix" guarantee for
+//! intermediate symlinks rests on the descriptor's real path. Where no real
+//! path can be read from a descriptor (systems other than Linux and macOS)
+//! the checks fall back to the canonical path, which leaves the
+//! check-then-open window those systems always had.
 //!
 //! Requests and replies:
 //!
@@ -63,37 +78,82 @@ fn locate(grants: &[PathGrant], path: &Path, need: Need) -> Result<(PathBuf, Pat
     Ok((root, rel))
 }
 
-/// Open `file` (a path inside `root`, as [`fs_jail`] resolved it) without
-/// leaving `root`. On Linux the open is `openat2(RESOLVE_BENEATH |
-/// RESOLVE_NO_MAGICLINKS)` relative to a descriptor of `root`, so a
-/// directory or final component swapped for a symlink after the check
-/// cannot point it outside; on other systems (or kernels without
-/// `openat2`, before 5.6) the canonical path is opened. Always
-/// `O_NOFOLLOW | O_NONBLOCK`: a symlink at the final component is refused
-/// and a FIFO swapped in does not block the thread. A write opens without
-/// truncating; the caller checks the file first.
+/// Refuse a real path (read back from a descriptor) that lies outside
+/// `root` or inside a protected directory.
+fn refuse_real(real: &Path, root: &Path, protected: &[PathBuf]) -> std::io::Result<()> {
+    if !real.starts_with(root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("'{}' escapes '{}'", real.display(), root.display()),
+        ));
+    }
+    peckboard_plugin_runtime::paths::refuse_protected(real, protected)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+}
+
+/// The path the kernel has for an open descriptor: `/proc/self/fd/N` on
+/// Linux, `F_GETPATH` on macOS. `None` where neither exists.
 #[cfg(unix)]
-fn open_beneath(
+fn fd_real_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Option<PathBuf>> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map(Some)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: `buf` holds PATH_MAX bytes, as F_GETPATH requires.
+        let r = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if r < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+            &buf[..end],
+        ))))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd.as_raw_fd();
+        Ok(None)
+    }
+}
+
+/// Check an open descriptor's real path against `root` and `protected`.
+/// Without a way to read it, the canonical form of `fallback` is checked.
+#[cfg(unix)]
+fn check_fd(
+    fd: std::os::fd::BorrowedFd<'_>,
+    fallback: &Path,
     root: &Path,
-    file: &Path,
-    write: bool,
-    append: bool,
-) -> std::io::Result<std::fs::File> {
+    protected: &[PathBuf],
+) -> std::io::Result<()> {
+    match fd_real_path(fd)? {
+        Some(real) => refuse_real(&real, root, protected),
+        None => match std::fs::canonicalize(fallback) {
+            Ok(real) => refuse_real(&real, root, protected),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Open the directory `rel` (relative to `root`; empty for `root` itself)
+/// beneath `root`: `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` on
+/// Linux, else (before 5.6, other systems) its canonical path.
+#[cfg(unix)]
+fn open_dir_beneath(root: &Path, rel: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    if write {
-        flags |= libc::O_WRONLY | libc::O_CREAT;
-        if append {
-            flags |= libc::O_APPEND;
-        }
-    } else {
-        flags |= libc::O_RDONLY;
-    }
     let to_c = |p: &Path| {
         std::ffi::CString::new(p.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::other("path contains a NUL byte"))
     };
+    #[cfg(target_os = "linux")]
+    let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -106,14 +166,15 @@ fn open_beneath(
         }
         const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
         const RESOLVE_BENEATH: u64 = 0x08;
-        let rel = file
-            .strip_prefix(root)
-            .map_err(|_| std::io::Error::other("path escapes its granted prefix"))?;
-        let rel = to_c(rel)?;
-        let dir = std::fs::File::open(root)?;
+        let rel_c = if rel.as_os_str().is_empty() {
+            to_c(Path::new("."))?
+        } else {
+            to_c(rel)?
+        };
+        let base = std::fs::File::open(root)?;
         let how = OpenHow {
-            flags: flags as u64,
-            mode: if write { 0o666 } else { 0 },
+            flags: dir_flags as u64,
+            mode: 0,
             resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
         };
         // SAFETY: valid directory fd, NUL-terminated path and a fully
@@ -121,40 +182,104 @@ fn open_beneath(
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_openat2,
-                dir.as_raw_fd(),
-                rel.as_ptr(),
+                base.as_raw_fd(),
+                rel_c.as_ptr(),
                 &how as *const OpenHow,
                 std::mem::size_of::<OpenHow>(),
             )
         };
         if fd >= 0 {
             // SAFETY: a fresh fd the syscall returned, owned from here on.
-            return Ok(std::fs::File::from(unsafe {
-                OwnedFd::from_raw_fd(fd as i32)
-            }));
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) });
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::ENOSYS) {
             return Err(err);
         }
     }
-    let path = to_c(file)?;
-    // SAFETY: NUL-terminated path; the mode is read only with O_CREAT.
-    let fd = unsafe { libc::open(path.as_ptr(), flags, 0o666 as libc::c_uint) };
+    let path = to_c(&root.join(rel))?;
+    // SAFETY: NUL-terminated path.
+    let fd = unsafe { libc::open(path.as_ptr(), dir_flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: a fresh fd from open(2).
-    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-#[cfg(not(unix))]
-fn open_beneath(
-    _root: &Path,
+/// Open `file` (a path inside `root`, as [`fs_jail`] resolved it) without
+/// leaving `root` and without reaching a `protected` directory. The parent
+/// is opened beneath `root` ([`open_dir_beneath`]) and its real path, read
+/// from the descriptor, is checked first (so a write never creates a file
+/// in a protected directory); the file is then opened relative to that
+/// descriptor with `O_NOFOLLOW | O_NONBLOCK` (a symlink at the final
+/// component is refused, a FIFO swapped in does not block the thread), and
+/// its own real path is checked before it is returned. A write opens
+/// without truncating; the caller checks the file first.
+#[cfg(unix)]
+pub(in crate::plugin) fn open_beneath(
+    root: &Path,
     file: &Path,
     write: bool,
     append: bool,
+    protected: &[PathBuf],
 ) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if write {
+        flags |= libc::O_WRONLY | libc::O_CREAT;
+        if append {
+            flags |= libc::O_APPEND;
+        }
+    } else {
+        flags |= libc::O_RDONLY;
+    }
+    let rel = file
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::other("path escapes its granted prefix"))?;
+    let name = rel
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path names no file"))?;
+    let parent_rel = rel.parent().unwrap_or(Path::new(""));
+    let dir = open_dir_beneath(root, parent_rel)?;
+    // The directory the file will be opened in, as the kernel has it now.
+    check_fd(dir.as_fd(), &root.join(parent_rel), root, protected)?;
+    let name_c = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::other("path contains a NUL byte"))?;
+    // SAFETY: valid directory fd, NUL-terminated single component; the
+    // mode is read only with O_CREAT.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name_c.as_ptr(),
+            flags,
+            0o666 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh fd from openat(2).
+    let f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    // The opened file itself, before any byte moves.
+    check_fd(f.as_fd(), file, root, protected)?;
+    Ok(f)
+}
+
+#[cfg(not(unix))]
+pub(in crate::plugin) fn open_beneath(
+    root: &Path,
+    file: &Path,
+    write: bool,
+    append: bool,
+    protected: &[PathBuf],
+) -> std::io::Result<std::fs::File> {
+    // No descriptor paths here: check the canonical parent, then open.
+    if let Some(parent) = file.parent() {
+        let real = std::fs::canonicalize(parent)?;
+        refuse_real(&real, root, protected)?;
+    }
     let mut o = std::fs::OpenOptions::new();
     if write {
         o.write(true).create(true).append(append);
@@ -171,8 +296,9 @@ struct ReadRequest {
     encoding: Option<String>,
 }
 
-/// `read-path`.
-pub(crate) fn read_path_impl(grants: &[PathGrant], input: &str) -> String {
+/// `read-path`. `protected`: directories the opened file may not lie in
+/// (checked on the descriptor, [`open_beneath`]).
+pub(crate) fn read_path_impl(grants: &[PathGrant], protected: &[PathBuf], input: &str) -> String {
     let req: ReadRequest = match serde_json::from_str(input) {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
@@ -190,7 +316,7 @@ pub(crate) fn read_path_impl(grants: &[PathGrant], input: &str) -> String {
         Ok(p) => p,
         Err(e) => return error_json(e),
     };
-    let f = match open_beneath(&root, &file, false, false) {
+    let f = match open_beneath(&root, &file, false, false, protected) {
         Ok(f) => f,
         Err(e) => return error_json(format!("read failed: {e}")),
     };
@@ -236,8 +362,9 @@ struct WriteRequest {
     create_dirs: bool,
 }
 
-/// `write-path`.
-pub(crate) fn write_path_impl(grants: &[PathGrant], input: &str) -> String {
+/// `write-path`. `protected`: directories the file may not be created or
+/// written in (checked on the descriptors, [`open_beneath`]).
+pub(crate) fn write_path_impl(grants: &[PathGrant], protected: &[PathBuf], input: &str) -> String {
     let req: WriteRequest = match serde_json::from_str(input) {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
@@ -263,7 +390,7 @@ pub(crate) fn write_path_impl(grants: &[PathGrant], input: &str) -> String {
         Ok(p) => p,
         Err(e) => return error_json(e),
     };
-    let mut f = match open_beneath(&root, &file, true, req.append) {
+    let mut f = match open_beneath(&root, &file, true, req.append, protected) {
         Ok(f) => f,
         Err(e) => return error_json(format!("could not open file for writing: {e}")),
     };
@@ -301,8 +428,8 @@ struct ListRequest {
     recursive: bool,
 }
 
-/// `list-path`.
-pub(crate) fn list_path_impl(grants: &[PathGrant], input: &str) -> String {
+/// `list-path`. A directory inside a `protected` one is not listed.
+pub(crate) fn list_path_impl(grants: &[PathGrant], protected: &[PathBuf], input: &str) -> String {
     let req: ListRequest = match serde_json::from_str(input) {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
@@ -319,6 +446,9 @@ pub(crate) fn list_path_impl(grants: &[PathGrant], input: &str) -> String {
         Ok(_) => return error_json("path escapes its granted prefix"),
         Err(e) => return error_json(format!("directory not found: {e}")),
     };
+    if let Err(e) = peckboard_plugin_runtime::paths::refuse_protected(&dir, protected) {
+        return error_json(e);
+    }
     if !dir.is_dir() {
         return error_json("not a directory");
     }
@@ -396,21 +526,28 @@ mod tests {
         let f = root.join("sub/a.txt");
         let w = parse(write_path_impl(
             &g,
+            &[],
             &json!({ "path": f, "content": "hello", "create_dirs": true }).to_string(),
         ));
         assert_eq!(w["ok"], true, "{w}");
-        let r = parse(read_path_impl(&g, &json!({ "path": f }).to_string()));
+        let r = parse(read_path_impl(&g, &[], &json!({ "path": f }).to_string()));
         assert_eq!(r["content"], "hello", "{r}");
         let r = parse(read_path_impl(
             &g,
+            &[],
             &json!({ "path": f, "encoding": "base64" }).to_string(),
         ));
         assert_eq!(r["base64"], "aGVsbG8=");
-        let l = parse(list_path_impl(&g, &json!({ "path": root }).to_string()));
+        let l = parse(list_path_impl(
+            &g,
+            &[],
+            &json!({ "path": root }).to_string(),
+        ));
         assert_eq!(l["entries"][0]["name"], "sub", "{l}");
         assert_eq!(l["entries"][0]["kind"], "dir");
         let l = parse(list_path_impl(
             &g,
+            &[],
             &json!({ "path": root, "recursive": true }).to_string(),
         ));
         assert_eq!(l["entries"][0]["name"], "sub/a.txt", "{l}");
@@ -428,11 +565,13 @@ mod tests {
         let g = grants(&ro, PathMode::Read);
         let w = parse(write_path_impl(
             &g,
+            &[],
             &json!({ "path": ro.join("x"), "content": "x" }).to_string(),
         ));
         assert!(w["error"].is_string(), "{w}");
         let r = parse(read_path_impl(
             &g,
+            &[],
             &json!({ "path": outside.join("secret") }).to_string(),
         ));
         assert!(r["error"].is_string(), "{r}");
@@ -442,12 +581,14 @@ mod tests {
             std::os::unix::fs::symlink(outside.join("secret"), ro.join("late")).unwrap();
             let r = parse(read_path_impl(
                 &g,
+                &[],
                 &json!({ "path": ro.join("late") }).to_string(),
             ));
             assert!(r["error"].as_str().unwrap().contains("escapes"), "{r}");
             let rw = grants(&ro, PathMode::ReadWrite);
             let w = parse(write_path_impl(
                 &rw,
+                &[],
                 &json!({ "path": ro.join("late"), "content": "x" }).to_string(),
             ));
             assert!(w["error"].is_string(), "{w}");
@@ -477,6 +618,7 @@ mod tests {
         let started = std::time::Instant::now();
         let r = parse(read_path_impl(
             &g,
+            &[],
             &json!({ "path": big, "encoding": "base64" }).to_string(),
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
@@ -507,9 +649,9 @@ mod tests {
         // symlink to `outside` before the open.
         std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
         let raced = root.join("sub/secret");
-        let e = open_beneath(&root, &raced, false, false).unwrap_err();
+        let e = open_beneath(&root, &raced, false, false, &[]).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::EXDEV), "{e}");
-        assert!(open_beneath(&root, &raced, true, false).is_err());
+        assert!(open_beneath(&root, &raced, true, false, &[]).is_err());
         assert_eq!(
             std::fs::read_to_string(outside.join("secret")).unwrap(),
             "s"
@@ -521,11 +663,11 @@ mod tests {
         let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         // SAFETY: valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let f = open_beneath(&root, &fifo, false, false).unwrap();
+        let f = open_beneath(&root, &fifo, false, false, &[]).unwrap();
         assert!(!f.metadata().unwrap().is_file());
         drop(f);
         assert_eq!(
-            open_beneath(&root, &fifo, true, false)
+            open_beneath(&root, &fifo, true, false, &[])
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::ENXIO)
@@ -536,6 +678,7 @@ mod tests {
         let g = grants(&root, PathMode::ReadWrite);
         let w = parse(write_path_impl(
             &g,
+            &[],
             &json!({ "path": root.join("linked"), "content": "pwned" }).to_string(),
         ));
         assert!(
@@ -551,10 +694,90 @@ mod tests {
         for (content, append) in [("one", false), ("two", true), ("3", false)] {
             let w = parse(write_path_impl(
                 &g,
+                &[],
                 &json!({ "path": f, "content": content, "append": append }).to_string(),
             ));
             assert_eq!(w["ok"], true, "{w}");
         }
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "3");
+    }
+
+    /// A13 follow-up, Medium 2: the grant covers a directory that contains
+    /// the data directory. A directory the checks saw as a real directory
+    /// is swapped for a symlink into the data directory before the open
+    /// (the symlink stays inside the grant, so `RESOLVE_BENEATH` alone
+    /// allows it). The descriptor checks refuse it: no read, no write, and
+    /// no file is created in the data directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_symlink_into_the_data_dir_gets_no_read_and_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let data = home.join(".peckboard");
+        let cache = data.join("plugins/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(data.join("peckboard.db"), "DB").unwrap();
+        std::fs::create_dir_all(home.join("notes/d")).unwrap();
+        let protected = vec![data.clone()];
+        let g = grants(&home, PathMode::ReadWrite);
+
+        // The checks ran while `notes/d` was a real directory: this is the
+        // path they resolved and passed.
+        let checked_read = home.join("notes/d/peckboard.db");
+        let checked_write = home.join("notes/d/planted.cwasm");
+        // Swapped before the open.
+        std::fs::remove_dir(home.join("notes/d")).unwrap();
+        std::os::unix::fs::symlink(&data, home.join("notes/d")).unwrap();
+
+        // The open itself (what the host operation does after `fs_jail`).
+        let e = open_beneath(&home, &checked_read, false, false, &protected).unwrap_err();
+        assert!(e.to_string().contains("data directory"), "{e}");
+        let e = open_beneath(&home, &checked_write, true, false, &protected).unwrap_err();
+        assert!(e.to_string().contains("data directory"), "{e}");
+        assert!(
+            !data.join("planted.cwasm").exists(),
+            "a file was created in the data directory"
+        );
+        // Through the whole operation (fs_jail resolves the symlink to a
+        // path still inside the grant; the descriptor check refuses it).
+        let r = parse(read_path_impl(
+            &g,
+            &protected,
+            &json!({ "path": checked_read }).to_string(),
+        ));
+        assert!(r["error"].is_string(), "{r}");
+        assert!(r.get("content").is_none(), "{r}");
+        let w = parse(write_path_impl(
+            &g,
+            &protected,
+            &json!({ "path": home.join("notes/d/plugins/cache/x-y.cwasm"), "content": "native" })
+                .to_string(),
+        ));
+        assert!(w["error"].is_string(), "{w}");
+        assert!(!cache.join("x-y.cwasm").exists());
+        assert_eq!(
+            std::fs::read_to_string(data.join("peckboard.db")).unwrap(),
+            "DB"
+        );
+        let l = parse(list_path_impl(
+            &g,
+            &protected,
+            &json!({ "path": home.join("notes/d") }).to_string(),
+        ));
+        assert!(l["error"].is_string(), "{l}");
+        // Outside the data directory everything still works.
+        let ok = home.join("notes/ok.txt");
+        let w = parse(write_path_impl(
+            &g,
+            &protected,
+            &json!({ "path": ok, "content": "fine" }).to_string(),
+        ));
+        assert_eq!(w["ok"], true, "{w}");
+        let r = parse(read_path_impl(
+            &g,
+            &protected,
+            &json!({ "path": ok }).to_string(),
+        ));
+        assert_eq!(r["content"], "fine", "{r}");
     }
 }

@@ -58,10 +58,43 @@ pub(crate) fn list_project_files_impl(db: &Db, inv: &InvocationContext) -> Strin
     serde_json::json!({ "files": files, "truncated": truncated }).to_string()
 }
 
+/// Open `canon` (inside `root`, as [`fs_jail`] resolved it) beneath `root`
+/// with the descriptor checks of [`super::paths::open_beneath`] (no
+/// symlink swapped in after the check leaves the folder or reaches a
+/// `protected` directory) and read it up to [`fs_jail::MAX_READ_BYTES`].
+/// Returns the bytes read and the file's size.
+fn read_capped(root: &Path, canon: &Path, protected: &[PathBuf]) -> Result<(Vec<u8>, u64), String> {
+    let f = super::paths::open_beneath(root, canon, false, false, protected)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let size = match f.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => return Err("not a file".into()),
+        Err(e) => return Err(format!("read failed: {e}")),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&f, fs_jail::MAX_READ_BYTES as u64 + 1),
+        &mut bytes,
+    )
+    .map_err(|e| format!("read failed: {e}"))?;
+    Ok((bytes, size))
+}
+
 /// `peckboard_read_file` — read one UTF-8 text file under the caller's folder.
 /// The path must be relative and stay within the folder; content is capped at
 /// [`fs_jail::MAX_READ_BYTES`] (`truncated` flags a clipped read).
 pub(crate) fn read_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> String {
+    read_file_in(db, input, inv, &[])
+}
+
+/// [`read_file_impl`] for a plugin: the opened file may not lie in a
+/// `protected` directory (checked on the descriptor).
+pub(in crate::plugin) fn read_file_in(
+    db: &Db,
+    input: &str,
+    inv: &InvocationContext,
+    protected: &[PathBuf],
+) -> String {
     let req: ReadFileRequest = match serde_json::from_str(input) {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
@@ -74,9 +107,8 @@ pub(crate) fn read_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> S
         Ok(p) => p,
         Err(e) => return error_json(e),
     };
-    let size = std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
-    let bytes = match std::fs::read(&canon) {
-        Ok(b) => b,
+    let (bytes, size) = match read_capped(&root, &canon, protected) {
+        Ok(v) => v,
         Err(e) => return error_json(e),
     };
     let truncated = bytes.len() > fs_jail::MAX_READ_BYTES;
@@ -94,11 +126,26 @@ pub(crate) fn read_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> S
 
 /// `peckboard_read_file_base64` — read one file under the caller's folder and
 /// return its **raw bytes** base64-encoded, so binary content (images, etc.)
-/// survives intact rather than being mangled by the lossy UTF-8 decode
-/// [`fs_jail::MAX_READ_BYTES`] cap (`truncated` flags a clipped read).
-/// (relative, in-folder, symlink-escape-checked) and the same
-/// `PLUGIN_FS_MAX_READ_BYTES` cap (`truncated` flags a clipped read).
+/// survives intact rather than being mangled by a lossy UTF-8 decode. Same
+/// containment (relative, in-folder, symlink-escape-checked, opened beneath
+/// the folder) and the same [`fs_jail::MAX_READ_BYTES`] cap (`truncated`
+/// flags a clipped read). Only plugins call it (through
+/// [`read_file_base64_in`]); this form without protected directories is
+/// for tests.
+#[cfg(test)]
 pub(crate) fn read_file_base64_impl(db: &Db, input: &str, inv: &InvocationContext) -> String {
+    read_file_base64_in(db, input, inv, &[])
+}
+
+/// `peckboard_read_file_base64` for a plugin: the opened file may not lie
+/// in a `protected` directory (checked on the descriptor; see
+/// [`read_file_in`]).
+pub(in crate::plugin) fn read_file_base64_in(
+    db: &Db,
+    input: &str,
+    inv: &InvocationContext,
+    protected: &[PathBuf],
+) -> String {
     use base64::Engine as _;
     let req: ReadFileRequest = match serde_json::from_str(input) {
         Ok(r) => r,
@@ -112,9 +159,8 @@ pub(crate) fn read_file_base64_impl(db: &Db, input: &str, inv: &InvocationContex
         Ok(p) => p,
         Err(e) => return error_json(e),
     };
-    let size = std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
-    let bytes = match std::fs::read(&canon) {
-        Ok(b) => b,
+    let (bytes, size) = match read_capped(&root, &canon, protected) {
+        Ok(v) => v,
         Err(e) => return error_json(e),
     };
     let truncated = bytes.len() > fs_jail::MAX_READ_BYTES;
@@ -144,9 +190,23 @@ struct WriteFileRequest {
 /// `peckboard_write_file` — write (or append to) one UTF-8 text file under the
 /// caller's folder. The path must be relative and stay within the folder; the
 /// **parent directory** is canonicalized and re-checked for containment so a
-/// symlinked intermediate can't redirect the write outside the folder. With
-/// `create_dirs`, missing in-folder parent directories are created first.
+/// symlinked intermediate can't redirect the write outside the folder, and
+/// the file is then opened beneath the folder root with `O_NOFOLLOW` on the
+/// final component ([`super::paths::open_beneath`]). With `create_dirs`,
+/// missing in-folder parent directories are created first.
 pub(crate) fn write_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> String {
+    write_file_in(db, input, inv, &[])
+}
+
+/// [`write_file_impl`] for a plugin: the file may not be created or
+/// written in a `protected` directory (checked on the descriptors), and a
+/// file with more than one hard link is not written through.
+pub(in crate::plugin) fn write_file_in(
+    db: &Db,
+    input: &str,
+    inv: &InvocationContext,
+    protected: &[PathBuf],
+) -> String {
     let req: WriteFileRequest = match serde_json::from_str(input) {
         Ok(r) => r,
         Err(e) => return error_json(format!("invalid request: {e}")),
@@ -165,18 +225,28 @@ pub(crate) fn write_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> 
         Err(e) => return error_json(e),
     };
 
-    use std::io::Write as _;
-    let open = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(req.append)
-        .truncate(!req.append)
-        .open(&final_path);
-    let mut file = match open {
+    let mut file = match super::paths::open_beneath(&root, &final_path, true, req.append, protected)
+    {
         Ok(f) => f,
         Err(e) => return error_json(format!("could not open file for writing: {e}")),
     };
-    if let Err(e) = file.write_all(req.content.as_bytes()) {
+    match file.metadata() {
+        Ok(m) if !m.is_file() => return error_json("target is not a regular file"),
+        // A hard link would carry a plugin's write to the same file
+        // elsewhere (the data directory included).
+        #[cfg(unix)]
+        Ok(m) if !protected.is_empty() && std::os::unix::fs::MetadataExt::nlink(&m) > 1 => {
+            return error_json("target has more than one hard link; not writing through it");
+        }
+        Ok(_) => {}
+        Err(e) => return error_json(format!("could not open file for writing: {e}")),
+    }
+    if !req.append
+        && let Err(e) = file.set_len(0)
+    {
+        return error_json(format!("write failed: {e}"));
+    }
+    if let Err(e) = std::io::Write::write_all(&mut file, req.content.as_bytes()) {
         return error_json(format!("write failed: {e}"));
     }
 
@@ -198,9 +268,22 @@ pub(crate) fn write_file_impl(db: &Db, input: &str, inv: &InvocationContext) -> 
 // the granted paths and for the files scope (the caller's folder), whose
 // paths the guard never sees resolved.
 
+/// The data directory resolved for the protection checks
+/// ([`peckboard_plugin_runtime::paths::resolve_protected`]). It is absolute
+/// and canonical (boot and `PluginManager::new` make it so); should it
+/// still not resolve, the given path is kept (logged), never dropped.
+pub(in crate::plugin) fn protected_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]).unwrap_or_else(
+        |e| {
+            tracing::error!("plugin data-directory protection: {e}");
+            vec![data_dir.to_path_buf()]
+        },
+    )
+}
+
 /// Refuse `path` (resolved symlink-safely) when it is inside `data_dir`.
 pub(in crate::plugin) fn refuse_data_dir(data_dir: &Path, path: &Path) -> Result<(), String> {
-    let protected = peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
+    let protected = protected_dirs(data_dir);
     match peckboard_plugin_runtime::paths::resolve(path) {
         Ok(resolved) => peckboard_plugin_runtime::paths::refuse_protected(&resolved, &protected),
         // Unresolvable paths are refused by the operation itself.
@@ -253,7 +336,7 @@ pub(in crate::plugin) fn list_without_data_dir(
     let Ok(root) = caller_folder_root(db, inv) else {
         return out;
     };
-    let protected = peckboard_plugin_runtime::paths::resolve_protected(&[data_dir.to_path_buf()]);
+    let protected = protected_dirs(data_dir);
     if !protected.iter().any(|d| d.starts_with(&root)) {
         return out;
     }

@@ -1348,6 +1348,83 @@ async fn write_file_is_contained_and_roundtrips() {
         let _ = fs::remove_dir_all(&outside);
     }
 }
+/// A13 follow-up, Medium 2 (files scope): the caller's folder contains
+/// Peckboard's data directory. A directory the checks saw as a real one is
+/// swapped for a symlink into the data directory (still inside the folder,
+/// so the folder containment alone allows it) before the open. The
+/// descriptor checks refuse it: no read, no write, nothing created there.
+#[cfg(unix)]
+#[tokio::test]
+async fn files_scope_opens_never_reach_the_data_dir_through_a_swapped_symlink() {
+    use std::fs;
+    let db = Db::in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let data = root.join(".peckboard");
+    fs::create_dir_all(data.join("plugins/cache")).unwrap();
+    fs::write(data.join("peckboard.db"), "DB").unwrap();
+    fs::create_dir_all(root.join("notes/d")).unwrap();
+    db.create_folder(NewFolder {
+        id: "fR".into(),
+        name: "Home".into(),
+        path: root.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+    let caller = inv(Some("pR"), Some("fR"));
+    let protected = vec![data.clone()];
+
+    // The path-level check passes while `notes/d` is a real directory.
+    super::files::folder_path_allowed(&db, &caller, r#"{"path":"notes/d/x.cwasm"}"#, &data)
+        .unwrap();
+    // Swapped before the open.
+    fs::remove_dir(root.join("notes/d")).unwrap();
+    std::os::unix::fs::symlink(&data, root.join("notes/d")).unwrap();
+
+    let r = super::files::read_file_in(
+        &db,
+        r#"{"path":"notes/d/peckboard.db"}"#,
+        &caller,
+        &protected,
+    );
+    assert!(r.contains("data directory"), "read: {r}");
+    assert!(!r.contains("\"content\""), "read: {r}");
+    let r = super::files::read_file_base64_in(
+        &db,
+        r#"{"path":"notes/d/peckboard.db"}"#,
+        &caller,
+        &protected,
+    );
+    assert!(r.contains("data directory"), "base64 read: {r}");
+    let w = super::files::write_file_in(
+        &db,
+        r#"{"path":"notes/d/plugins/cache/x-y.cwasm","content":"native"}"#,
+        &caller,
+        &protected,
+    );
+    assert!(w.contains("data directory"), "write: {w}");
+    assert!(!data.join("plugins/cache/x-y.cwasm").exists());
+    let w = super::files::write_file_in(
+        &db,
+        r#"{"path":"notes/d/peckboard.db","content":"pwned"}"#,
+        &caller,
+        &protected,
+    );
+    assert!(w.contains("error"), "write: {w}");
+    assert_eq!(fs::read_to_string(data.join("peckboard.db")).unwrap(), "DB");
+
+    // Elsewhere in the folder everything still works.
+    let w = super::files::write_file_in(
+        &db,
+        r#"{"path":"notes/ok.txt","content":"fine"}"#,
+        &caller,
+        &protected,
+    );
+    assert!(w.contains("\"ok\":true"), "write: {w}");
+    let r = super::files::read_file_in(&db, r#"{"path":"notes/ok.txt"}"#, &caller, &protected);
+    assert!(r.contains("fine"), "read: {r}");
+}
 
 #[test]
 fn blocked_fetch_ips_cover_private_and_special_ranges() {

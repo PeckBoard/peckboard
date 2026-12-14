@@ -649,6 +649,69 @@ echo "sandbox=$PECKBOARD_PLUGIN_SANDBOX"
     assert!(!Path::new(&tmpdir).exists(), "temp dir must be removed");
 }
 
+/// A13 follow-up, could-not-check item: a sandboxed program cannot
+/// hard-link a file of the data directory into its private temp directory
+/// (which lies inside the data directory and is writable), nor into a
+/// granted or folder path: the data directory is outside its Landlock
+/// scope, so a write through such a link (which no prefix check would
+/// see) cannot happen.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // `serial()` is held for the whole test on purpose
+async fn a_program_cannot_hard_link_a_data_dir_file_anywhere() {
+    let _serial = serial();
+    if !sandbox_available() {
+        return;
+    }
+    let env = setup(|_| {}, no_network).await;
+    std::fs::write(env.data.join("peckboard.db"), "DB").unwrap();
+    let script = r#"
+DATA=$1; GRANTED=$2; FOLDER=$3
+check() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+check link_tmp 'ln "$DATA/peckboard.db" "$TMPDIR/db-link"'
+check link_tmp_secret 'ln "$DATA/jwt_secret" "$TMPDIR/jwt-link"'
+check link_granted 'ln "$DATA/peckboard.db" "$GRANTED/db-link"'
+check link_folder 'ln "$DATA/peckboard.db" "$FOLDER/db-link"'
+check write_through 'echo pwned >> "$TMPDIR/db-link"'
+check tmp_works 'echo t > "$TMPDIR/t" && ln "$TMPDIR/t" "$TMPDIR/t2"'
+"#;
+    let r = exec(
+        &env,
+        "sh",
+        &[
+            "-c",
+            script,
+            "sh",
+            &env.data.to_string_lossy(),
+            &env.granted.to_string_lossy(),
+            &env.folder.to_string_lossy(),
+        ],
+    )
+    .await;
+    let out = r["stdout"].as_str().unwrap().to_string();
+    eprintln!("{out}");
+    assert_eq!(r["sandbox"], "landlock", "{r}");
+    for line in [
+        "link_tmp=no",
+        "link_tmp_secret=no",
+        "link_granted=no",
+        "link_folder=no",
+        "write_through=no",
+        // Links inside the program's own temp directory still work: the
+        // refusal is about the data directory, not about links.
+        "tmp_works=yes",
+    ] {
+        assert!(out.contains(line), "expected {line}:\n{out}");
+    }
+    assert!(!env.granted.join("db-link").exists());
+    assert!(!env.folder.join("db-link").exists());
+    assert_eq!(
+        std::fs::read_to_string(env.data.join("peckboard.db")).unwrap(),
+        "DB"
+    );
+    let md = std::fs::metadata(env.data.join("peckboard.db")).unwrap();
+    assert_eq!(std::os::unix::fs::MetadataExt::nlink(&md), 1);
+}
+
 #[tokio::test]
 async fn user_environment_needs_exec_user_env() {
     let _serial = serial();

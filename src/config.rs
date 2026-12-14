@@ -106,7 +106,11 @@ impl Config {
                 .expect("no home directory")
                 .join(".peckboard")
         });
-
+        // Absolute (and canonical when it exists) from here on: the plugin
+        // runtime's data-directory protection compares resolved absolute
+        // paths, and a relative directory would protect nothing. Boot makes
+        // it canonical again once it exists (`canonical_data_dir`).
+        let data_dir = absolute_data_dir(&data_dir).unwrap_or(data_dir);
         Config {
             port: args.port,
             https_port: args.https_port,
@@ -117,6 +121,29 @@ impl Config {
             provider_send_timeout_secs: args.provider_send_timeout_secs,
         }
     }
+}
+
+/// `dir` made absolute (against the current directory) and canonical when
+/// it exists (every symlink resolved). A directory that does not exist yet
+/// stays absolute; [`canonical_data_dir`] resolves it once it is created.
+pub fn absolute_data_dir(dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(dir)?;
+    match std::fs::canonicalize(&abs) {
+        Ok(c) => Ok(c),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(abs),
+        Err(e) => Err(e),
+    }
+}
+
+/// The data directory as boot hands it to everything else (the plugin host
+/// above all): absolute and canonical. Called once it exists; an error
+/// stops the boot (the data-directory protection must never be silently
+/// off).
+pub fn canonical_data_dir(dir: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let abs = std::path::absolute(dir)
+        .map_err(|e| anyhow::anyhow!("data directory '{}': {e}", dir.display()))?;
+    std::fs::canonicalize(&abs)
+        .map_err(|e| anyhow::anyhow!("data directory '{}' cannot be resolved: {e}", abs.display()))
 }
 
 #[cfg(test)]
@@ -238,17 +265,53 @@ mod tests {
     #[test]
     fn from_args_defaults_data_dir_to_home_dot_peckboard() {
         let config = Config::from_args(bare_args());
-        assert_eq!(
-            config.data_dir,
-            dirs::home_dir().unwrap().join(".peckboard")
-        );
+        let home = dirs::home_dir().unwrap().join(".peckboard");
+        assert_eq!(config.data_dir, absolute_data_dir(&home).unwrap());
     }
 
     #[test]
     fn from_args_respects_explicit_data_dir() {
         let mut args = bare_args();
-        args.data_dir = Some(PathBuf::from("/tmp/custom-dir"));
+        args.data_dir = Some(PathBuf::from("/nonexistent-peckboard-test/custom-dir"));
         let config = Config::from_args(args);
-        assert_eq!(config.data_dir, PathBuf::from("/tmp/custom-dir"));
+        assert_eq!(
+            config.data_dir,
+            PathBuf::from("/nonexistent-peckboard-test/custom-dir")
+        );
+    }
+
+    /// A13 follow-up, Medium 1: a relative `--data-dir` becomes absolute
+    /// (against the current directory) in the config, and canonical at
+    /// boot once it exists; the plugin host gets that form.
+    #[test]
+    fn a_relative_data_dir_is_made_absolute_and_canonical() {
+        let mut args = bare_args();
+        args.data_dir = Some(PathBuf::from("pb-data-relative-test"));
+        let config = Config::from_args(args);
+        assert!(
+            config.data_dir.is_absolute(),
+            "{}",
+            config.data_dir.display()
+        );
+        assert_eq!(
+            config.data_dir,
+            std::env::current_dir()
+                .unwrap()
+                .join("pb-data-relative-test")
+        );
+        // Once it exists (through a symlink here), boot resolves it.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(
+                canonical_data_dir(&link).unwrap(),
+                std::fs::canonicalize(&real).unwrap()
+            );
+        }
+        assert!(canonical_data_dir(&tmp.path().join("missing")).is_err());
     }
 }

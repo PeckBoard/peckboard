@@ -55,8 +55,15 @@ pub async fn run_server(
     // it as the process default before anything builds a TLS config.
     crate::http_client::install_crypto_provider();
     let mint_bootstrap_token = ready.is_some();
-    let config = Config::from_args(args);
+    let mut config = Config::from_args(args);
     let addr = format!("{}:{}", config.host, config.port);
+
+    // The data directory, absolute and canonical, before anything (the
+    // database, the plugin host's protected directory, the exec sandbox)
+    // is handed it. A relative or unresolvable one would turn the plugin
+    // runtime's data-directory protection off: stop instead.
+    std::fs::create_dir_all(&config.data_dir)?;
+    config.data_dir = crate::config::canonical_data_dir(&config.data_dir)?;
 
     let db = Db::open(&config.data_dir)?;
     // Bind the agent sandbox before anything can spawn an agent-side process

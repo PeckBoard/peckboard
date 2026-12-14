@@ -21,10 +21,15 @@
 //! [`FLUSH_INTERVAL`] after the first event of a batch. Repeated identical
 //! denials of a plugin are folded into one counted row and each plugin's
 //! rows are capped (`Db::write_plugin_audit_blocking`). Every detail is
-//! passed through [`scrub_detail`] (no URL query or user information) before
-//! it is written or logged. The thread ends when the last handle to the
-//! writer (the manager and every loaded plugin) is dropped, after writing
-//! what is still queued.
+//! passed through [`clean_detail`] (no URL query or user information, at
+//! most [`peckboard_plugin_runtime::MAX_DETAIL_BYTES`] bytes) before it is
+//! written or logged. A batch whose database write fails is not silent:
+//! every required record in it (an allowed program, SSH, HTTP, path or
+//! session-control operation, which already ran) is logged at error with
+//! its fields and counted per plugin ([`AuditWriter::lost_records`],
+//! `lost_records` in the audit API). The thread ends when the last handle
+//! to the writer (the manager and every loaded plugin) is dropped, after
+//! writing what is still queued.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +37,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use peckboard_plugin_runtime::{AuditEvent, AuditSink, LogAudit, Outcome, scrub_detail};
+use peckboard_plugin_runtime::{AuditEvent, AuditSink, LogAudit, Outcome, clean_detail};
 
 use crate::db::Db;
 use crate::db::crud::{CountedAudit, PLUGIN_AUDIT_OPERATOR_HOOK, RecentDenials};
@@ -44,6 +49,13 @@ pub const BATCH_SIZE: usize = 256;
 pub const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 /// Allowed events of one plugin waiting to be written at most.
 pub const PER_PLUGIN_ALLOWED: usize = 4096;
+/// Plugin-supplied text (a guest error, a refusal reason) as it may appear
+/// in a log line: URLs scrubbed and at most
+/// [`peckboard_plugin_runtime::MAX_DETAIL_BYTES`] bytes, like an audit
+/// detail (a guest error can be megabytes long).
+pub(crate) fn log_text(text: impl std::fmt::Display) -> String {
+    clean_detail(&text.to_string())
+}
 /// Denied events of one plugin waiting to be written at most.
 pub const PER_PLUGIN_DENIED: usize = 1024;
 
@@ -80,11 +92,15 @@ struct Waiting {
 
 type Queued = Arc<Mutex<HashMap<String, Waiting>>>;
 
+/// Required records lost to a failed database write, per plugin.
+type Lost = Arc<Mutex<HashMap<String, u64>>>;
+
 /// Batched `plugin_audit` writer. Cheap to clone through its `Arc`.
 pub struct AuditWriter {
     tx: Sender<Msg>,
     queued: Queued,
     dropped: AtomicU64,
+    lost: Lost,
     /// Writes an operator record itself when the thread is gone.
     db: Option<Db>,
 }
@@ -110,12 +126,14 @@ impl AuditWriter {
             tx,
             queued: Arc::default(),
             dropped: AtomicU64::new(0),
+            lost: Arc::default(),
             db: Some(db.clone()),
         });
         let queued = writer.queued.clone();
+        let lost = writer.lost.clone();
         let spawned = std::thread::Builder::new()
             .name("plugin-audit".into())
-            .spawn(move || run(db, rx, queued));
+            .spawn(move || run(db, rx, queued, lost));
         if let Err(e) = spawned {
             tracing::error!("plugin audit writer did not start: {e}");
         }
@@ -131,6 +149,7 @@ impl AuditWriter {
                 tx,
                 queued: Arc::default(),
                 dropped: AtomicU64::new(0),
+                lost: Arc::default(),
                 db: None,
             }),
             rx,
@@ -140,6 +159,18 @@ impl AuditWriter {
     /// Events dropped because their plugin's queue was full.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Required records of plugin `id` (allowed operations, recorded before
+    /// they ran) that were queued but could not be written to the database
+    /// since the server started.
+    pub fn lost_records(&self, id: &str) -> u64 {
+        self.lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Wait until every event recorded before this call is written (at most
@@ -294,19 +325,46 @@ fn row(e: AuditEvent, count: u64) -> CountedAudit {
                 Outcome::Denied => "denied",
             }
             .into(),
-            detail: scrub_detail(&e.detail),
+            detail: clean_detail(&e.detail),
             at_ms: e.at_ms.min(i64::MAX as u64) as i64,
         },
         count: count.clamp(1, i32::MAX as u64) as i32,
     }
 }
 
-fn write(db: &Db, batch: &mut Vec<CountedAudit>, recent: &mut RecentDenials) {
+fn write(db: &Db, batch: &mut Vec<CountedAudit>, recent: &mut RecentDenials, lost: &Lost) {
     if batch.is_empty() {
         return;
     }
-    if let Err(e) = db.write_plugin_audit_blocking(batch, recent) {
+    let r = db.write_plugin_audit_blocking(batch, recent);
+    settle(r, batch, lost);
+}
+
+/// After a batch write: on failure, every required record of the batch
+/// (allowed, not an operator record) is logged at error with its fields
+/// and counted as lost for its plugin; then the batch is cleared.
+fn settle<T, E: std::fmt::Display>(r: Result<T, E>, batch: &mut Vec<CountedAudit>, lost: &Lost) {
+    if let Err(e) = r {
         tracing::warn!("writing {} plugin audit row(s) failed: {e}", batch.len());
+        let mut l = lost.lock().unwrap_or_else(|p| p.into_inner());
+        for c in batch.iter() {
+            let r = &c.row;
+            if r.outcome != "allowed" || r.hook == OPERATOR_HOOK {
+                continue;
+            }
+            tracing::error!(
+                target: "peckboard::plugin::audit",
+                plugin = %r.plugin_id,
+                call_id = r.call_id,
+                hook = %r.hook,
+                import = %r.import,
+                capability = r.capability.as_deref().unwrap_or(""),
+                detail = %r.detail,
+                at_ms = r.at_ms,
+                "required plugin audit record lost (database write failed: {e}); the operation already ran"
+            );
+            *l.entry(r.plugin_id.clone()).or_default() += 1;
+        }
     }
     batch.clear();
 }
@@ -314,7 +372,7 @@ fn write(db: &Db, batch: &mut Vec<CountedAudit>, recent: &mut RecentDenials) {
 /// The writer thread: block for the first event, then gather more until the
 /// batch is full or [`FLUSH_INTERVAL`] has passed, and write. An event's
 /// place in its plugin's queue is given back when it leaves the queue.
-fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
+fn run(db: Db, rx: Receiver<Msg>, queued: Queued, lost: Lost) {
     let mut batch: Vec<CountedAudit> = Vec::with_capacity(BATCH_SIZE);
     let mut recent = RecentDenials::default();
     loop {
@@ -332,17 +390,17 @@ fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
                     batch.push(row(e, count));
                 }
                 Msg::Operator(e, reply) => {
-                    write(&db, &mut batch, &mut recent);
+                    write(&db, &mut batch, &mut recent, &lost);
                     let r = row(e, 1);
                     let _ = reply.send(db.insert_plugin_audit_operator_blocking(&r.row));
                 }
                 Msg::Flush(done) => {
-                    write(&db, &mut batch, &mut recent);
+                    write(&db, &mut batch, &mut recent, &lost);
                     let _ = done.send(());
                 }
             }
             if batch.len() >= BATCH_SIZE {
-                write(&db, &mut batch, &mut recent);
+                write(&db, &mut batch, &mut recent, &lost);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if batch.is_empty() && left.is_zero() {
@@ -354,7 +412,7 @@ fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
                 Err(RecvTimeoutError::Disconnected) => closed = true,
             }
         }
-        write(&db, &mut batch, &mut recent);
+        write(&db, &mut batch, &mut recent, &lost);
         if closed {
             return;
         }
@@ -363,6 +421,47 @@ fn run(db: Db, rx: Receiver<Msg>, queued: Queued) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A13 follow-up, Low 3: a batch whose database write fails loses its
+    /// rows, but never silently: each required (allowed, non-operator)
+    /// record is logged at error and counted per plugin, which the audit
+    /// API reports as `lost_records`. Denials and operator records are not
+    /// counted as lost required records.
+    #[test]
+    fn a_failed_write_of_required_records_is_counted_as_lost() {
+        let (w, _rx) = AuditWriter::unstarted();
+        let mut batch = vec![
+            row(event("p1", Outcome::Allowed, 1), 1),
+            row(event("p1", Outcome::Allowed, 2), 1),
+            row(event("p1", Outcome::Denied, 3), 1),
+            row(event("p2", Outcome::Allowed, 4), 1),
+            row(operator_event("p2", "grants#decision", "granted".into()), 1),
+        ];
+        settle::<usize, _>(Err("database is locked"), &mut batch, &w.lost);
+        assert!(batch.is_empty());
+        assert_eq!(w.lost_records("p1"), 2);
+        assert_eq!(w.lost_records("p2"), 1);
+        assert_eq!(w.lost_records("p3"), 0);
+        // A successful write loses nothing.
+        let mut batch = vec![row(event("p1", Outcome::Allowed, 5), 1)];
+        settle::<usize, &str>(Ok(1), &mut batch, &w.lost);
+        assert_eq!(w.lost_records("p1"), 2);
+    }
+
+    /// A13 follow-up, Medium 3: the writer caps every stored detail at 512
+    /// bytes (a backstop behind the guard's own cap).
+    #[test]
+    fn stored_details_are_capped_at_512_bytes() {
+        let mut e = event("p", Outcome::Denied, 1);
+        e.detail = format!("setting '{}' is not declared", "x".repeat(4 * 1024 * 1024));
+        let r = row(e, 1);
+        assert!(
+            r.row.detail.len() <= peckboard_plugin_runtime::MAX_DETAIL_BYTES,
+            "{}",
+            r.row.detail.len()
+        );
+        assert!(r.row.detail.contains("[truncated, "));
+    }
     use super::*;
 
     fn event(plugin: &str, outcome: Outcome, n: u64) -> AuditEvent {

@@ -35,9 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use super::cards::{create_card_impl, list_cards_impl, update_card_impl};
 use super::exec::{mask_console_envelope, mask_full_envelope};
-use super::files::{
-    list_project_files_impl, read_file_base64_impl, read_file_impl, write_file_impl,
-};
+use super::files::{list_project_files_impl, read_file_base64_in, read_file_in, write_file_in};
 use super::http::http_request_plugin;
 use super::models::list_models_impl;
 use super::paths::{list_path_impl, read_path_impl, write_path_impl};
@@ -267,17 +265,21 @@ impl ServerHost {
         let cancel = cx.cancel.clone();
         Box::pin(async move { Ok(super::plugin_exec::run(call, input, cancel).await) })
     }
-
     /// A granted-path operation, on a blocking thread. A path inside
     /// Peckboard's data directory is refused here too (the guard already
-    /// refused it).
-    fn path_op<'a>(&'a self, input: String, f: fn(&[PathGrant], &str) -> String) -> HostFuture<'a> {
+    /// refused it), and the operation checks the opened descriptors against
+    /// it (a symlink swapped in after these checks).
+    fn path_op<'a>(
+        &'a self,
+        input: String,
+        f: fn(&[PathGrant], &[PathBuf], &str) -> String,
+    ) -> HostFuture<'a> {
         let paths = self.paths.clone();
         let data_dir = self.data_dir.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 match super::files::granted_path_allowed(&data_dir, &input) {
-                    Ok(()) => f(&paths, &input),
+                    Ok(()) => f(&paths, &super::files::protected_dirs(&data_dir), &input),
                     Err(e) => super::error_json(e),
                 }
             })
@@ -379,15 +381,21 @@ struct Op {
 }
 
 /// Run a files-scope operation unless its path in the caller's folder is
-/// inside Peckboard's data directory.
+/// inside Peckboard's data directory; the operation also checks the opened
+/// descriptors against it.
 fn outside_data_dir(
     op: &Op,
     inv: &InvocationContext,
     input: &str,
-    f: fn(&Db, &str, &InvocationContext) -> String,
+    f: fn(&Db, &str, &InvocationContext, &[PathBuf]) -> String,
 ) -> String {
     match super::files::folder_path_allowed(&op.db, inv, input, &op.data_dir) {
-        Ok(()) => f(&op.db, input, inv),
+        Ok(()) => f(
+            &op.db,
+            input,
+            inv,
+            &super::files::protected_dirs(&op.data_dir),
+        ),
         Err(e) => super::error_json(e),
     }
 }
@@ -473,17 +481,17 @@ impl HostApi for ServerHost {
     }
     fn read_file<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.scoped(cx, "read-file", move |op, inv| {
-            outside_data_dir(op, inv, &input, read_file_impl)
+            outside_data_dir(op, inv, &input, read_file_in)
         })
     }
     fn read_file_base64<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.scoped(cx, "read-file-base64", move |op, inv| {
-            outside_data_dir(op, inv, &input, read_file_base64_impl)
+            outside_data_dir(op, inv, &input, read_file_base64_in)
         })
     }
     fn write_file<'a>(&'a self, cx: &'a HostCx, input: String) -> HostFuture<'a> {
         self.scoped(cx, "write-file", move |op, inv| {
-            outside_data_dir(op, inv, &input, write_file_impl)
+            outside_data_dir(op, inv, &input, write_file_in)
         })
     }
 
