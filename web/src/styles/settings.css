@@ -1458,6 +1458,28 @@ a.wasm-plugin-repo:hover {
   background: color-mix(in srgb, var(--warning, var(--danger)) 12%, transparent);
   color: var(--text);
 }
+/* What the plugin says about itself: set apart from Peckboard's own text
+   (quoted, labelled, clamped; long words wrap on a narrow screen). */
+.consent-plugin-text {
+  margin: 12px 0 4px;
+  padding: 6px 10px;
+  border-left: 3px solid var(--border);
+  background: color-mix(in srgb, var(--text3) 8%, transparent);
+  border-radius: 0 6px 6px 0;
+}
+.consent-plugin-text-label {
+  font-size: var(--text-xs);
+  color: var(--text3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.consent-plugin-text p {
+  margin: 2px 0 0;
+  font-size: var(--text-sm);
+  font-style: italic;
+  color: var(--text2);
+  overflow-wrap: anywhere;
+}
 .consent-rebroad ul {
   margin: 4px 0 0;
   padding-left: 16px;

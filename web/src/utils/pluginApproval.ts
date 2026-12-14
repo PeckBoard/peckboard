@@ -57,6 +57,14 @@ export interface WasmPlugin {
   grant?: Grant | null
   /** `update_pending`: the grant of the previous version. */
   previous_grant?: Grant | null
+  /**
+   * `update_pending`: everything the previous version requested (the
+   * request the previous grant was decided on). "New" is `request` minus
+   * this; absent for a grant made before Peckboard recorded it.
+   */
+  previous_request?: Grant | null
+  /** `update_pending`: the previous version's declarations. */
+  previous_declarations?: Declarations | null
   declarations?: Declarations | null
   /** Present when it asks to run programs: what this system enforces. */
   enforcement?: ExecEnforcement | null

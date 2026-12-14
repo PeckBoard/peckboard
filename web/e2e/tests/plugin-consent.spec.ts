@@ -169,6 +169,9 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   )
   await expect(caps.locator('[data-param="origin:base_url"]')).toContainText('base_url')
   await expect(caps.locator('[data-param="lan"]')).toContainText('your local network')
+  // L1: the local network is broad: unticked by default, with a warning.
+  await expect(caps.locator('[data-param="lan"] input')).not.toBeChecked()
+  await expect(caps.getByTestId('consent-broad-lan')).toBeVisible()
   await expect(caps.locator('[data-param="program:git"]')).toBeVisible()
   await expect(caps.locator('[data-param="program:rg"]')).toBeVisible()
   await expect(caps.locator('[data-param="path:~/notes"]')).toBeVisible()
@@ -228,7 +231,7 @@ test('consent lists capabilities in plain words and sends a narrowed grant', asy
   expect(g.capabilities).toContain('http')
   expect(g.network.hosts).toEqual(['api.example.com'])
   expect(g.network.origin_settings).toEqual(['base_url'])
-  expect(g.network.lan).toBe(true)
+  expect(g.network.lan).toBe(false)
   expect(g.exec_programs).toEqual([])
   expect(g.paths).toEqual([{ prefix: '~/notes', mode: 'read' }])
   expect(g.ssh_hosts).toEqual([])
@@ -837,4 +840,350 @@ test('a requested path that contains the data directory says it is clipped', asy
     caps.locator('[data-param="path:~/notes"] [data-testid^="consent-path-clipped-"]'),
   ).toHaveCount(0)
   await page.screenshot({ path: 'e2e/test-results/plugin-consent-path-clipped.png' })
+})
+
+// ── A12: update rule (H2, M1), broad hosts (L1), plugin text (L2), hidden
+// fields (L5), undecidable requests (L6) ──────────────────────────────────
+
+/**
+ * H2: an update is compared with the previous REQUEST. Items the previous
+ * version asked for and the operator left unticked are not "New" and stay
+ * unticked; items granted before stay ticked; only items new in the request
+ * are listed and labelled "New".
+ */
+test('an update keeps what the operator left out unticked and marks only new items', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const previousRequest = richRequest()
+  // The operator left out `sessions-read`, the CDN host, `rg` and the LAN.
+  const previousGrant = {
+    ...richRequest(),
+    capabilities: (richRequest().capabilities as string[]).filter((c) => c !== 'sessions-read'),
+    network: { ...(richRequest().network as Json), hosts: ['api.example.com'], lan: false },
+    exec_programs: ['git'],
+    ssh_hosts: [],
+  }
+  // The new version asks for one more program.
+  const newRequest = { ...richRequest(), exec_programs: ['git', 'rg', 'curl'] }
+  const posts = await mockCatalog(page, () => [
+    plugin({
+      status: 'update_pending',
+      version: '2.0.0',
+      request: newRequest,
+      previous_request: previousRequest,
+      previous_grant: previousGrant,
+      previous_declarations: richDeclarations(),
+    }),
+  ])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await expect(dialog).toContainText('asks for more access')
+
+  const diff = dialog.getByTestId('consent-difference')
+  await expect(diff.locator('[data-diff="program:curl"]')).toBeVisible()
+  // Asked for before and refused: neither "new" nor in the difference.
+  for (const key of ['cap:sessions-read', 'host:*.cdn.example.com', 'program:rg', 'lan']) {
+    await expect(diff.locator(`[data-diff="${key}"]`)).toHaveCount(0)
+  }
+  await expect(diff.locator('li')).toHaveCount(1)
+  const caps = dialog.getByTestId('consent-capabilities')
+  await expect(dialog.locator('[data-capability="sessions-read"] .consent-new')).toHaveCount(0)
+  await expect(caps.locator('[data-param="program:curl"] .consent-new')).toBeVisible()
+  await expect(caps.locator('[data-param="program:rg"] .consent-new')).toHaveCount(0)
+
+  // The operator's earlier choices: refused stays unticked, granted stays ticked.
+  await expect(dialog.getByTestId('consent-cap-sessions-read')).not.toBeChecked()
+  await expect(caps.locator('[data-param="host:*.cdn.example.com"] input')).not.toBeChecked()
+  await expect(caps.locator('[data-param="program:rg"] input')).not.toBeChecked()
+  await expect(caps.locator('[data-param="lan"] input')).not.toBeChecked()
+  await expect(caps.locator('[data-param="host:api.example.com"] input')).toBeChecked()
+  await expect(caps.locator('[data-param="program:git"] input')).toBeChecked()
+  // The new, non-broad item starts ticked.
+  await expect(caps.locator('[data-param="program:curl"] input')).toBeChecked()
+
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect.poll(() => posts.length).toBe(1)
+  const g = posts[0].grant as {
+    capabilities: string[]
+    network: { hosts: string[]; lan: boolean }
+    exec_programs: string[]
+  }
+  expect(g.capabilities).not.toContain('sessions-read')
+  expect(g.network.hosts).toEqual(['api.example.com'])
+  expect(g.network.lan).toBe(false)
+  expect(g.exec_programs.sort()).toEqual(['curl', 'git'])
+})
+
+/**
+ * H2: an update that asks for nothing new (the server keeps such a plugin
+ * running; it reaches the dialog only because its grant held a broad item)
+ * says so, and keeps the narrowing.
+ */
+test('an update that asks for nothing new says so and keeps the narrowing', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const previousGrant = {
+    ...richRequest(),
+    capabilities: (richRequest().capabilities as string[]).filter((c) => c !== 'sessions-read'),
+  }
+  await mockCatalog(page, () => [
+    plugin({
+      status: 'update_pending',
+      version: '2.0.0',
+      previous_request: richRequest(),
+      previous_grant: previousGrant,
+      previous_declarations: richDeclarations(),
+    }),
+  ])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await expect(dialog).toContainText('needs your review')
+  const diff = dialog.getByTestId('consent-difference')
+  await expect(diff).toContainText('Nothing beyond what the previous version asked for')
+  await expect(diff.locator('[data-diff]')).toHaveCount(0)
+  await expect(dialog.getByTestId('consent-cap-sessions-read')).not.toBeChecked()
+  // The broad SSH host the previous grant held needs a fresh tick.
+  await expect(diff.getByTestId('consent-rebroad')).toContainText('SSH: any host')
+})
+
+/**
+ * M1: an update that adds no capability but new parameters, declarations
+ * or higher limits asks for more, and the difference lists each one;
+ * dropping the list of programs that may connect is an addition too.
+ */
+test('an update that adds routes, schedules, limits or widens program network lists them', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const previousRequest = {
+    ...richRequest(),
+    capabilities: [...(richRequest().capabilities as string[])],
+    exec_network_programs: ['git'],
+  }
+  const newRequest = { ...richRequest(), exec_network_programs: [] }
+  const previousDecl = { ...richDeclarations(), hooks: ['mcp.tool.invoke'], exec_env: [] }
+  const newDecl = {
+    ...richDeclarations(),
+    public_routes: ['POST /plugin-api/hook', 'GET /plugin-api/open'],
+    ui_popups: true,
+    ui_connect: ['https://api.example.com', 'https://cdn.example.com'],
+    schedules: [['sync', 60]],
+    concurrency: 8,
+    deadline_secs: 30,
+    memory_mib: 256,
+    hooks: ['mcp.tool.invoke', 'schedule.fire'],
+    exec_env: ['TOKEN'],
+  }
+  await mockCatalog(page, () => [
+    plugin({
+      status: 'update_pending',
+      version: '2.0.0',
+      request: newRequest,
+      declarations: newDecl,
+      previous_request: previousRequest,
+      previous_grant: previousRequest,
+      previous_declarations: previousDecl,
+    }),
+  ])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await expect(dialog).toContainText('asks for more access')
+  const diff = dialog.getByTestId('consent-difference')
+  for (const key of [
+    'public:GET /plugin-api/open',
+    'popups',
+    'connect:https://cdn.example.com',
+    'schedule:sync',
+    'concurrency',
+    'deadline',
+    'memory',
+    'hook:schedule.fire',
+    'env:TOKEN',
+    'every-program-network',
+  ]) {
+    await expect(diff.locator(`[data-diff="${key}"]`)).toBeVisible()
+  }
+  await expect(diff.locator('[data-diff="public:POST /plugin-api/hook"]')).toHaveCount(0)
+  await expect(diff.locator('[data-diff="schedule:sync"]')).toContainText('was every 5 min')
+})
+
+/** L1: a whole top-level domain and the local network are broad. */
+test('a host pattern covering a whole top-level domain starts unticked with a warning', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const req = {
+    ...richRequest(),
+    network: {
+      hosts: ['*.com', '*.co.uk', '*.example.com'],
+      origin_settings: [],
+      loopback: false,
+      lan: true,
+    },
+    ssh_hosts: ['*.org', 'build.example.com'],
+  }
+  const posts = await mockCatalog(page, () => [plugin({ request: req })])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const caps = dialog.getByTestId('consent-capabilities')
+  for (const h of ['*.com', '*.co.uk']) {
+    await expect(caps.locator(`[data-param="host:${h}"] input`)).not.toBeChecked()
+    await expect(
+      caps.locator(`[data-param="host:${h}"]`).getByTestId('consent-broad-host-suffix'),
+    ).toBeVisible()
+  }
+  await expect(caps.locator('[data-param="host:*.example.com"] input')).toBeChecked()
+  await expect(caps.locator('[data-param="lan"] input')).not.toBeChecked()
+  await expect(caps.getByTestId('consent-broad-lan')).toBeVisible()
+  await expect(caps.locator('[data-param="ssh:*.org"] input')).not.toBeChecked()
+  await expect(caps.getByTestId('consent-broad-ssh-suffix')).toBeVisible()
+  await expect(caps.locator('[data-param="ssh:build.example.com"] input')).toBeChecked()
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect.poll(() => posts.length).toBe(1)
+  const g = posts[0].grant as { network: { hosts: string[]; lan: boolean }; ssh_hosts: string[] }
+  expect(g.network.hosts).toEqual(['*.example.com'])
+  expect(g.network.lan).toBe(false)
+  expect(g.ssh_hosts).toEqual(['build.example.com'])
+})
+
+/**
+ * L2: the plugin's own description is cleaned of control and bidi
+ * characters, clamped, labelled as the plugin's words and shown below the
+ * permission list.
+ */
+test("the plugin's own description is clamped, cleaned and shown below the permissions", async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  // A right-to-left override (U+202E), its pop (U+202C) and a bell (U+0007).
+  const [rlo, pdf, bell] = [0x202e, 0x202c, 0x07].map((c) => String.fromCodePoint(c))
+  const description = `Asks for no access ${rlo}esrever${pdf} at all.${bell} ${'Trust me. '.repeat(60)}`
+  await mockCatalog(page, () => [plugin({ description })])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  const own = dialog.getByTestId('consent-plugin-description')
+  await expect(own).toContainText('written by the plugin, not by Peckboard')
+  const text = (await own.locator('p').textContent()) ?? ''
+  expect(Array.from(text).length).toBeLessThanOrEqual(300)
+  expect(text.endsWith(String.fromCodePoint(0x2026))).toBe(true)
+  const hidden = Array.from(text).filter((ch) => {
+    const cp = ch.codePointAt(0) ?? 0
+    return cp < 0x20 || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)
+  })
+  expect(hidden).toEqual([])
+  // Not in the intro above the permissions any more.
+  await expect(dialog.locator('.plugin-approval-intro').first()).not.toContainText('Trust me')
+  const capsBox = await dialog.getByTestId('consent-capabilities').boundingBox()
+  const ownBox = await own.boundingBox()
+  expect(capsBox && ownBox && ownBox.y > capsBox.y).toBeTruthy()
+})
+
+/**
+ * L3: the page row no longer reads as a wall.
+ */
+test('the pages row says what a page can still do', async ({ request, page }) => {
+  const token = await authenticate(request)
+  await mockCatalog(page, () => [plugin({})])
+  await loadAppAt(page, token, '/')
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await expect(dialog.getByTestId('consent-page-limits')).toContainText('This is not a wall')
+  await expect(dialog.getByTestId('consent-declarations')).toContainText(
+    'Its pages may also fetch from',
+  )
+})
+
+/**
+ * L5: reopening an approved plugin on a system with a sandbox never
+ * re-sends a hidden "allow unsandboxed"; lowering only "calls at once"
+ * shows the "allowing less" note.
+ */
+test('reopening never re-sends a hidden unsandboxed flag, and fewer calls at once is less', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const grant: Json = { ...richRequest(), allow_unsandboxed: true }
+  const posts = await mockCatalog(page, () => [
+    plugin({
+      status: 'approved',
+      grant,
+      granted: grant.capabilities,
+      enforcement: enforcement(true),
+    }),
+  ])
+  await loadAppAt(page, token, '/plugins')
+  const row = page.getByTestId('wasm-plugin-demo')
+  await expect(row).toBeVisible({ timeout: 10_000 })
+  await row.getByTestId('wasm-plugin-open-demo').click()
+  await page.getByTestId('wasm-plugin-approve-demo').click()
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByTestId('consent-allow-unsandboxed')).toHaveCount(0)
+  await expect(dialog.getByTestId('consent-narrowed')).toHaveCount(0)
+  await dialog.getByTestId('consent-concurrency').selectOption('3')
+  await expect(dialog.getByTestId('consent-narrowed')).toBeVisible()
+  await dialog.getByTestId('plugin-consent-allow').click()
+  await expect.poll(() => posts.length).toBe(1)
+  const g = posts[0].grant as { allow_unsandboxed: boolean; concurrency: number }
+  expect(g.allow_unsandboxed).toBe(false)
+  expect(g.concurrency).toBe(3)
+})
+
+/**
+ * L6: an explicit request for a plugin the catalog cannot decide (here a
+ * legacy update whose install answered with another name) is dropped, so
+ * the automatic prompt for another pending plugin still shows.
+ */
+test('an undecidable consent request does not block the automatic prompt', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  let updated = false
+  const legacy: Json = {
+    name: 'old-tool',
+    description: 'Built for the old plugin runtime; install the new version.',
+    version: '',
+    sha256: '',
+    repository: '',
+    hooks: [],
+    permissions: [],
+    granted: [],
+    status: 'legacy',
+    request: null,
+    grant: null,
+    previous_grant: null,
+    declarations: null,
+    enforcement: null,
+    embedded: false,
+    error: null,
+  }
+  await mockCatalog(page, () => (updated ? [legacy, plugin({ name: 'demo' })] : [legacy]))
+  await page.route('**/api/plugins/registry/install', async (route) => {
+    updated = true
+    await route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ plugin: { name: 'renamed-tool', status: 'pending' } }),
+    })
+  })
+  await loadAppAt(page, token, '/plugins')
+  const row = page.getByTestId('wasm-plugin-old-tool')
+  await expect(row).toBeVisible({ timeout: 10_000 })
+  await row.getByTestId('wasm-plugin-update-old-tool').click()
+  const dialog = page.getByTestId('plugin-consent')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+  await expect(dialog.getByTestId('plugin-consent-name')).toHaveText('demo')
 })

@@ -590,6 +590,8 @@ sandbox allow-scripts allow-forms allow-downloads[ allow-popups]
 
 Inline scripts and styles work; scripts, styles, fonts and anything else from another origin (a CDN) do not, and neither does `eval` / `new Function` (WebAssembly compiles). Ship what your page needs from your own routes. Your page's own policy, if it sends one, applies too; browsers enforce both. Images, fonts and media come from your own routes or `data:` / `blob:` URLs, and `fetch` reaches only PeckBoard and the `ui.connect` origins.
 
+The policy limits what a page loads and fetches; it does not stop a page from navigating its own frame (or, with `ui.popups`, a new window) to another site, which can carry data in the address. The consent screen says so, and the host frame stops answering a frame that has left your page: it answers only messages from your page's own frame with the sandbox's opaque origin (`"null"`), and once the frame navigates away it answers nothing until it is reloaded.
+
 To read the user's data, the page asks the host frame over `postMessage` instead of holding a token:
 
 ```js
@@ -795,4 +797,4 @@ A registry is a static JSON file, `registry-v2.json`, with `"schema_version": 2`
 
 `id`, `name`, `description`, `author`, `version`, `url` and `sha256` are required. `capabilities` and `hooks` are advisory, shown before download; what the operator grants comes from the manifest inside the verified component. Send `capabilities`, not the old `permissions`, and never both. `min_peckboard` refuses the install on older PeckBoard versions. `stability: "experimental"` shows an "Experimental" badge; any other value reads as stable.
 
-When the operator installs an update whose manifest requests nothing beyond the current grant, it keeps running under that grant. An update that requests something new waits until the operator accepts the difference.
+PeckBoard compares an update's manifest with the manifest of the version the operator last decided on (request against request, not against the grant). An update whose request adds nothing keeps running under the current grant, narrowed to what it still requests; what the operator left unticked stays unticked. An update that adds any item waits until the operator accepts the difference: a capability (or one that is no longer `hooks_only`), a network host, origin setting, `loopback` or `lan`, a program, an `exec.env` name, a network program, a path or a wider mode, an SSH host, a secret, a public or authed route, a hook, a schedule or a shorter interval, a `ui.connect` origin, `ui.popups`, or a higher `concurrency`, `deadline_secs` or `memory_mib`. Dropping `exec.network_programs` while keeping `exec-network` counts as an addition (every program could then connect). A grant holding a broad item never carries over: such an update always waits for the operator. Keep updates that need no new access free of new requests, and say in your release notes what a new item is for.

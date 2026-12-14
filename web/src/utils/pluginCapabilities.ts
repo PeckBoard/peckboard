@@ -62,6 +62,10 @@ export interface Declarations {
   concurrency: number
   memory_mib: number
   deadline_secs: number
+  /** Hook subscriptions (the entry's `hooks` too). Absent in old payloads. */
+  hooks?: string[]
+  /** Environment variable names passed to its programs. Absent in old payloads. */
+  exec_env?: string[]
   /**
    * Capabilities requested only so hooks receive their event details; the
    * plugin cannot call any function of them. Absent in old payloads.
@@ -376,19 +380,122 @@ export function normalizeGrant(g: Partial<Grant> | null | undefined): Grant {
   }
 }
 
+// ── Host patterns and paths (mirrors of the manifest crate's rules) ────────
+
+interface HostParts {
+  kind: 'any' | 'suffix' | 'exact'
+  host: string
+  port: string | null
+}
+
+/** Split a host pattern (`*`, `*.example.com`, `host:port`, `[v6]:port`). */
+function parseHost(pattern: string): HostParts {
+  const s = pattern.trim().toLowerCase()
+  if (s === '*') return { kind: 'any', host: '', port: null }
+  let host = s
+  let port: string | null = null
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    host = end < 0 ? s.slice(1) : s.slice(1, end)
+    const rest = end < 0 ? '' : s.slice(end + 1)
+    if (rest.startsWith(':')) port = rest.slice(1)
+  } else {
+    const i = s.lastIndexOf(':')
+    if (i >= 0 && s.indexOf(':') === i) {
+      host = s.slice(0, i)
+      port = s.slice(i + 1)
+    }
+  }
+  host = host.replace(/\.$/, '')
+  if (host.startsWith('*.')) return { kind: 'suffix', host: host.slice(2), port }
+  return { kind: 'exact', host, port }
+}
+
+/** Whether every host `narrow` matches is also matched by `wide` (`HostPattern::is_within`). */
+export function hostWithin(narrow: string, wide: string): boolean {
+  const n = parseHost(narrow)
+  const w = parseHost(wide)
+  if (w.port !== null && n.port !== w.port) return false
+  if (w.kind === 'any') return true
+  if (n.kind === 'any') return false
+  if (w.kind === 'exact') return n.kind === 'exact' && n.host === w.host
+  if (n.kind === 'exact') return n.host.length > w.host.length + 1 && n.host.endsWith(`.${w.host}`)
+  return n.host === w.host || n.host.endsWith(`.${w.host}`)
+}
+
 /**
- * What `request` asks for beyond `previous` (the update difference): new
- * capabilities and new parameters. A path counts as new unless the previous
- * grant had the same prefix with a mode at least as wide.
+ * Second-level labels that, under a two-letter country code, form a public
+ * suffix (`co.uk`, `com.au`, `ac.jp`, …). A stand-in for the public suffix
+ * list; equal to `PUBLIC_SECOND_LEVEL` in `src/plugin/update_rule.rs`.
+ */
+const PUBLIC_SECOND_LEVEL = [
+  'ac',
+  'co',
+  'com',
+  'edu',
+  'go',
+  'gob',
+  'gov',
+  'gv',
+  'ltd',
+  'mil',
+  'ne',
+  'net',
+  'nic',
+  'or',
+  'org',
+  'plc',
+  'sch',
+]
+
+/**
+ * Whether a host pattern covers everything or a whole top-level domain /
+ * public suffix: `*`, `*.com`, `*.co.uk` (any port). Broad: such a pattern
+ * starts unticked and never carries over to a new version
+ * (`is_broad_host` in `src/plugin/update_rule.rs`).
+ */
+export function isBroadHost(pattern: string): boolean {
+  const p = parseHost(pattern)
+  if (p.kind === 'any') return true
+  if (p.kind !== 'suffix') return false
+  const labels = p.host.split('.')
+  if (labels.length === 1) return true
+  return labels.length === 2 && labels[1].length === 2 && PUBLIC_SECOND_LEVEL.includes(labels[0])
+}
+
+function prefixWithin(narrow: string, wide: string): boolean {
+  const n = narrow.replace(/[/\\]+$/, '')
+  const w = wide.replace(/[/\\]+$/, '')
+  return n === w || n.startsWith(`${w}/`) || n.startsWith(`${w}\\`) || w === ''
+}
+
+/** Whether path mode `mode` allows nothing beyond `wider`. */
+export function modeWithin(mode: PathMode, wider: PathMode): boolean {
+  const read = (m: PathMode) => m !== 'write'
+  const write = (m: PathMode) => m !== 'read'
+  return (!read(mode) || read(wider)) && (!write(mode) || write(wider))
+}
+
+const pathWithin = (p: PathGrant, list: PathGrant[]) =>
+  list.some((o) => prefixWithin(p.prefix, o.prefix) && modeWithin(p.mode, o.mode))
+
+/**
+ * What `request` holds beyond `previous`, item by item: new capabilities
+ * and parameters. A host counts as new unless a pattern of `previous`
+ * covers it; a path unless a path of `previous` covers its prefix with a
+ * mode at least as wide. For an update, `previous` is the previous
+ * REQUEST (an item the operator left unticked before is not new); for
+ * "asked for but not granted", the grant.
  */
 export function grantDifference(request: Grant, previous: Grant): Grant {
   const not = <T>(list: T[], had: T[]) => list.filter((x) => !had.includes(x))
-  const covers = (old: PathMode, want: PathMode) => old === want || old === 'read-write'
+  const hosts = (list: string[], had: string[]) =>
+    list.filter((h) => !had.some((o) => hostWithin(h, o)))
   return {
     ...emptyGrant(),
     capabilities: not(request.capabilities, previous.capabilities),
     network: {
-      hosts: not(request.network.hosts, previous.network.hosts),
+      hosts: hosts(request.network.hosts, previous.network.hosts),
       origin_settings: not(request.network.origin_settings, previous.network.origin_settings),
       origin_list_settings: not(
         request.network.origin_list_settings,
@@ -399,12 +506,122 @@ export function grantDifference(request: Grant, previous: Grant): Grant {
     },
     exec_programs: not(request.exec_programs, previous.exec_programs),
     exec_network_programs: not(request.exec_network_programs, previous.exec_network_programs),
-    paths: request.paths.filter(
-      (p) => !previous.paths.some((o) => o.prefix === p.prefix && covers(o.mode, p.mode)),
-    ),
-    ssh_hosts: not(request.ssh_hosts, previous.ssh_hosts),
+    paths: request.paths.filter((p) => !pathWithin(p, previous.paths)),
+    ssh_hosts: hosts(request.ssh_hosts, previous.ssh_hosts),
     secrets: not(request.secrets, previous.secrets),
   }
+}
+
+/** One line of the update difference that is not a grant parameter. */
+export interface UpdateItem {
+  key: string
+  label: string
+  /** Shown as code after the label. */
+  code?: string
+}
+
+/**
+ * What an update adds beyond the grant shape, comparing its declarations
+ * with the previous version's (the rest of the server's rule in
+ * `src/plugin/update_rule.rs`): environment names, a capability that stops
+ * being hook-only, every program getting the network because
+ * `exec.network_programs` was dropped, routes, hooks, schedules (or a
+ * shorter interval), page origins, popups and higher limits.
+ */
+export function declarationsDifference(
+  request: Grant,
+  previousRequest: Grant,
+  decl: Declarations | null | undefined,
+  prev: Declarations | null | undefined,
+): UpdateItem[] {
+  if (!decl || !prev) return []
+  const newer = (list: string[] | undefined, had: string[] | undefined) =>
+    (list ?? []).filter((x) => !(had ?? []).includes(x))
+  const routeCovered = (r: string, had: string[]) => {
+    const [method, ...rest] = r.split(' ')
+    const path = rest.join(' ')
+    return had.some((o) => {
+      const [om, ...orest] = o.split(' ')
+      return orest.join(' ') === path && (om === method || om === '*')
+    })
+  }
+  const items: UpdateItem[] = [
+    ...newer(decl.exec_env, prev.exec_env).map((e) => ({
+      key: `env:${e}`,
+      label: 'Environment variable for its programs:',
+      code: e,
+    })),
+    ...(prev.hooks_only ?? [])
+      .filter((c) => request.capabilities.includes(c) && !(decl.hooks_only ?? []).includes(c))
+      .map((c) => ({
+        key: `hooks-only:${c}`,
+        label: `${capabilityText(c).title}: now usable, not only for event details`,
+      })),
+  ]
+  const net = 'exec-network'
+  if (
+    request.capabilities.includes(net) &&
+    previousRequest.capabilities.includes(net) &&
+    request.exec_network_programs.length === 0 &&
+    previousRequest.exec_network_programs.length > 0
+  )
+    items.push({
+      key: 'every-program-network',
+      label: 'Every program it runs may now use the network (before: only some)',
+    })
+  items.push(
+    ...decl.public_routes
+      .filter((r) => !routeCovered(r, prev.public_routes))
+      .map((r) => ({ key: `public:${r}`, label: 'Public web address:', code: r })),
+    ...decl.authed_routes
+      .filter((r) => !routeCovered(r, prev.authed_routes))
+      .map((r) => ({ key: `authed:${r}`, label: 'Signed-in web address:', code: r })),
+    ...newer(decl.hooks, prev.hooks).map((h) => ({
+      key: `hook:${h}`,
+      label: 'Reacts to:',
+      code: h,
+    })),
+  )
+  for (const [name, every] of decl.schedules) {
+    const old = prev.schedules.find(([n]) => n === name)
+    if (!old)
+      items.push({
+        key: `schedule:${name}`,
+        label: `Runs on its own ${everyText(every)}:`,
+        code: name,
+      })
+    else if (every < old[1])
+      items.push({
+        key: `schedule:${name}`,
+        label: `Runs more often, ${everyText(every)} (was ${everyText(old[1])}):`,
+        code: name,
+      })
+  }
+  items.push(
+    ...newer(decl.ui_connect, prev.ui_connect).map((o) => ({
+      key: `connect:${o}`,
+      label: 'Its pages may fetch from:',
+      code: o,
+    })),
+  )
+  if (decl.ui_popups && !prev.ui_popups)
+    items.push({ key: 'popups', label: 'Its pages may open new windows' })
+  if (decl.concurrency > prev.concurrency)
+    items.push({
+      key: 'concurrency',
+      label: `Calls at once: ${decl.concurrency} (was ${prev.concurrency})`,
+    })
+  if (decl.deadline_secs > prev.deadline_secs)
+    items.push({
+      key: 'deadline',
+      label: `Time per call: ${decl.deadline_secs} s (was ${prev.deadline_secs} s)`,
+    })
+  if (decl.memory_mib > prev.memory_mib)
+    items.push({
+      key: 'memory',
+      label: `Memory per instance: ${decl.memory_mib} MiB (was ${prev.memory_mib} MiB)`,
+    })
+  return items
 }
 
 /** Whether a grant (or a difference) contains nothing. */
@@ -424,7 +641,11 @@ export function isGrantEmpty(g: Grant): boolean {
   )
 }
 
-/** Order-independent identity of a grant, for "did the operator narrow it". */
+/**
+ * Order-independent identity of a grant, for "did the operator narrow it":
+ * every field, the operator-lowered `concurrency` and `allow_unsandboxed`
+ * included.
+ */
 export function grantKey(g: Grant): string {
   const s = (l: string[]) => [...l].sort()
   return JSON.stringify([
@@ -439,6 +660,8 @@ export function grantKey(g: Grant): string {
     s(g.paths.map((p) => `${p.prefix}\u0000${p.mode}`)),
     s(g.ssh_hosts),
     s(g.secrets),
+    g.concurrency ?? null,
+    g.allow_unsandboxed,
   ])
 }
 
@@ -446,9 +669,11 @@ export function grantKey(g: Grant): string {
  * Drop everything that hangs off a capability the grant does not hold: the
  * parameters of `http` / `exec` / `paths` / `ssh` / `secrets`, refining
  * capabilities whose parents are all gone, and the unsandboxed flag when no
- * program capability is left. What the consent dialog sends.
+ * program capability is left or the system has a sandbox (`sandbox`: the
+ * dialog then shows no such tick box, so it never sends one). What the
+ * consent dialog sends.
  */
-export function tidyGrant(g: Grant): Grant {
+export function tidyGrant(g: Grant, opts: { sandbox?: boolean } = {}): Grant {
   const caps = g.capabilities.filter((c) => {
     const parents = CAPABILITY_PARENTS[c]
     return !parents || parents.some((p) => g.capabilities.includes(p))
@@ -464,7 +689,7 @@ export function tidyGrant(g: Grant): Grant {
     ssh_hosts: has('ssh') ? g.ssh_hosts : [],
     secrets: has('secrets') ? g.secrets : [],
     concurrency: g.concurrency ?? null,
-    allow_unsandboxed: exec && g.allow_unsandboxed,
+    allow_unsandboxed: exec && g.allow_unsandboxed && !opts.sandbox,
   }
 }
 
@@ -477,14 +702,24 @@ export const HOOKS_ONLY_NOTE = '(only to receive event details; it cannot use th
  */
 export const BROAD_WARNING = {
   host: 'Broad: lets it reach any internet or local address.',
+  'host-suffix': 'Broad: covers every site under a whole top-level domain.',
+  lan: 'Broad: lets it reach every device on your local network (router, printers, other computers).',
   'exec.any': 'Broad: lets it run any program on this computer.',
   'exec-home-read':
     'Broad: its programs can read every file in your home folder, keys and passwords included.',
   'exec-network': 'Broad: its programs can connect to any internet or local address.',
   path: 'Broad: covers your whole home folder, or more.',
   ssh: 'Broad: lets it sign in over SSH to any host.',
+  'ssh-suffix': 'Broad: lets it sign in over SSH to any host under a whole top-level domain.',
   unsandboxed: 'Broad: nothing limits what its programs can do on this computer.',
 } as const
+
+/** The warning key of a broad host pattern (`undefined`: not broad). */
+export function broadHostKey(pattern: string, ssh = false): keyof typeof BROAD_WARNING | undefined {
+  if (!isBroadHost(pattern)) return undefined
+  if (pattern.trim() === '*') return ssh ? 'ssh' : 'host'
+  return ssh ? 'ssh-suffix' : 'host-suffix'
+}
 
 /** Capabilities that are broad on their own. */
 const BROAD_CAPABILITIES = ['exec.any', 'exec-home-read', 'exec-network'] as const
@@ -522,39 +757,182 @@ export function isBroadPath(prefix: string): boolean {
   return HOME_ANCESTORS.includes(bare)
 }
 
+/** What the previous version asked for and was granted (an update's starting point). */
+export interface PreviousDecision {
+  request: Grant
+  grant: Grant
+  /** The new version's `concurrency`: a lowered value above it is dropped. */
+  maxConcurrency?: number
+}
+
 /**
- * The selection a consent opens with: everything requested except the broad
- * items (network host `*`, `exec.any`, `exec-home-read`, `exec-network`
- * without named programs, a path at or above the home directory, SSH host
- * `*`, unsandboxed). On an update too: broad items are never carried over,
- * the operator ticks each one again (the server never carries a broad grant
- * over to new bytes either).
+ * The selection a consent opens with.
+ *
+ * A first consent: everything requested except the broad items (network or
+ * SSH host `*` or a whole top-level domain such as `*.com`, `lan`,
+ * `exec.any`, `exec-home-read`, `exec-network` without named programs, a
+ * path at or above the home directory, unsandboxed).
+ *
+ * An update (`previous`): item by item, what the previous version already
+ * asked for keeps the operator's decision (ticked if granted, unticked if
+ * not), and only items new in this request take the first-consent default.
+ * Broad items that never carry over (`lan` aside) start unticked even when
+ * granted before: the operator ticks each one again, as the server never
+ * carries a broad grant over to new bytes.
  */
-export function consentDefaults(request: Grant): Grant {
-  return {
+export function consentDefaults(request: Grant, previous?: PreviousDecision | null): Grant {
+  const first: Grant = {
     ...request,
     capabilities: request.capabilities.filter((c) => !isBroadCapability(c, request)),
-    network: { ...request.network, hosts: request.network.hosts.filter((h) => h !== '*') },
+    network: {
+      ...request.network,
+      hosts: request.network.hosts.filter((h) => !isBroadHost(h)),
+      lan: false,
+    },
     paths: request.paths.filter((p) => !isBroadPath(p.prefix)),
-    ssh_hosts: request.ssh_hosts.filter((h) => h !== '*'),
+    ssh_hosts: request.ssh_hosts.filter((h) => !isBroadHost(h)),
+    concurrency: null,
+    allow_unsandboxed: false,
+  }
+  if (!previous) return first
+  const { request: pr, grant: pg } = previous
+  /** Asked before: as decided then; new: the first-consent default. */
+  const keep = <T>(
+    items: T[],
+    askedBefore: (x: T) => boolean,
+    grantedBefore: (x: T) => boolean,
+    byDefault: (x: T) => boolean,
+    neverCarried: (x: T) => boolean = () => false,
+  ) => items.filter((x) => !neverCarried(x) && (askedBefore(x) ? grantedBefore(x) : byDefault(x)))
+  const inList = (list: string[]) => (x: string) => list.includes(x)
+  const hostIn = (list: string[]) => (h: string) => list.some((o) => hostWithin(h, o))
+  const n = request.network
+  const paths: PathGrant[] = []
+  for (const p of request.paths) {
+    if (isBroadPath(p.prefix)) continue
+    if (!pathWithin(p, pr.paths)) {
+      if (first.paths.some((x) => x.prefix === p.prefix)) paths.push({ ...p })
+      continue
+    }
+    const had = pg.paths.find((o) => prefixWithin(p.prefix, o.prefix))
+    if (had)
+      paths.push({ prefix: p.prefix, mode: modeWithin(had.mode, p.mode) ? had.mode : p.mode })
+  }
+  const lowered = pg.concurrency ?? null
+  return {
+    ...request,
+    capabilities: keep(
+      request.capabilities,
+      inList(pr.capabilities),
+      inList(pg.capabilities),
+      inList(first.capabilities),
+      (c) => isBroadCapability(c, request),
+    ),
+    network: {
+      hosts: keep(
+        n.hosts,
+        hostIn(pr.network.hosts),
+        hostIn(pg.network.hosts),
+        inList(first.network.hosts),
+        isBroadHost,
+      ),
+      origin_settings: keep(
+        n.origin_settings,
+        inList(pr.network.origin_settings),
+        inList(pg.network.origin_settings),
+        () => true,
+      ),
+      origin_list_settings: keep(
+        n.origin_list_settings,
+        inList(pr.network.origin_list_settings),
+        inList(pg.network.origin_list_settings),
+        () => true,
+      ),
+      loopback: n.loopback && (pr.network.loopback ? pg.network.loopback : true),
+      lan: n.lan && (pr.network.lan ? pg.network.lan : false),
+    },
+    exec_programs: keep(
+      request.exec_programs,
+      inList(pr.exec_programs),
+      inList(pg.exec_programs),
+      () => true,
+    ),
+    exec_network_programs: keep(
+      request.exec_network_programs,
+      inList(pr.exec_network_programs),
+      inList(pg.exec_network_programs),
+      () => true,
+    ),
+    paths,
+    ssh_hosts: keep(
+      request.ssh_hosts,
+      hostIn(pr.ssh_hosts),
+      hostIn(pg.ssh_hosts),
+      inList(first.ssh_hosts),
+      isBroadHost,
+    ),
+    secrets: keep(request.secrets, inList(pr.secrets), inList(pg.secrets), () => true),
+    concurrency:
+      lowered !== null &&
+      (previous.maxConcurrency === undefined || lowered < previous.maxConcurrency)
+        ? lowered
+        : null,
     allow_unsandboxed: false,
   }
 }
 
 /**
- * The broad items `grant` holds, in plain words (empty: none). `request`
- * decides whether `exec-network` is broad (no named programs).
+ * The broad items `grant` holds that never carry over to a new version, in
+ * plain words (empty: none). `request` decides whether `exec-network` is
+ * broad (no named programs).
  */
 export function broadItemsText(grant: Grant, request: Grant): string[] {
+  const host = (h: string) => (h.trim() === '*' ? 'any address' : hostText(h))
   return [
     ...grant.capabilities
       .filter((c) => isBroadCapability(c, request))
       .map((c) => capabilityText(c).title),
-    ...(grant.network.hosts.includes('*') ? ['Internet: any address'] : []),
+    ...grant.network.hosts.filter(isBroadHost).map((h) => `Internet: ${host(h)}`),
     ...grant.paths.filter((p) => isBroadPath(p.prefix)).map((p) => `Path: ${p.prefix}`),
-    ...(grant.ssh_hosts.includes('*') ? ['SSH: any host'] : []),
+    ...grant.ssh_hosts
+      .filter(isBroadHost)
+      .map((h) => `SSH: ${h.trim() === '*' ? 'any host' : hostText(h)}`),
     ...(grant.allow_unsandboxed ? ['Unsandboxed: full access'] : []),
   ]
+}
+
+/** Longest plugin description the consent dialog shows. */
+export const PLUGIN_DESCRIPTION_MAX = 300
+/** Longest plugin name the consent dialog shows. */
+export const PLUGIN_NAME_MAX = 64
+
+/**
+ * Text a plugin wrote about itself, made safe to show next to Peckboard's
+ * own: control and bidirectional-override characters removed (they could
+ * reorder or hide what follows), whitespace collapsed, at most `max`
+ * characters (an ellipsis marks a cut).
+ */
+export function pluginText(s: string | null | undefined, max: number): string {
+  const hidden = (cp: number) =>
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x61c ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x2069) ||
+    cp === 0xfeff
+  const clean = Array.from(s ?? '')
+    .map((ch) => (hidden(ch.codePointAt(0) ?? 0) ? ' ' : ch))
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const chars = Array.from(clean)
+  return chars.length > max
+    ? `${chars
+        .slice(0, max - 1)
+        .join('')
+        .trimEnd()}…`
+    : clean
 }
 
 /**

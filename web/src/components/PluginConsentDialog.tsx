@@ -9,9 +9,13 @@ import {
   ComponentChangedError,
   HOOKS_ONLY_NOTE,
   PATH_MODE_TEXT,
+  PLUGIN_DESCRIPTION_MAX,
+  PLUGIN_NAME_MAX,
+  broadHostKey,
   broadItemsText,
   capabilityText,
   consentDefaults,
+  declarationsDifference,
   everyText,
   grantDifference,
   grantKey,
@@ -23,12 +27,14 @@ import {
   networkProgramsText,
   narrowerModes,
   normalizeGrant,
+  pluginText,
   recordGrant,
   sortCapabilities,
   tidyGrant,
   type BlockedRoute,
   type Grant,
   type PathMode,
+  type UpdateItem,
 } from '../utils/pluginCapabilities'
 
 /** Statuses the dialog can decide: everything but `legacy`. */
@@ -51,27 +57,46 @@ export default function PluginConsentHost() {
   // the dialog was open; shown above the reloaded request.
   const [changed, setChanged] = useState<{ plugin: string; message: string } | null>(null)
 
-  const refresh = useCallback(() => {
-    authedFetch('/api/plugins')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then((data: { wasm_plugins?: WasmPlugin[] }) => setPlugins(data.wasm_plugins ?? []))
-      .catch(() => {
-        /* Leave the dialog closed if the catalog can't be read. */
-      })
-  }, [])
+  const refresh = useCallback(
+    (): Promise<WasmPlugin[] | null> =>
+      authedFetch('/api/plugins')
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+        .then((data: { wasm_plugins?: WasmPlugin[] }) => {
+          const list = data.wasm_plugins ?? []
+          setPlugins(list)
+          return list
+        })
+        .catch(() => {
+          /* Leave the dialog closed if the catalog can't be read. */
+          return null
+        }),
+    [],
+  )
 
   useEffect(() => {
     if (!isAdmin) return
-    refresh()
-    const onEvent = () => refresh()
+    void refresh()
+    const onEvent = () => void refresh()
     window.addEventListener('peckboard:plugin-approval', onEvent)
     return () => window.removeEventListener('peckboard:plugin-approval', onEvent)
   }, [isAdmin, refresh])
 
-  // An explicit request may name a plugin installed a moment ago.
+  // An explicit request may name a plugin installed a moment ago. When the
+  // fresh catalog has no decidable plugin of that name (an install that
+  // failed, a legacy entry, a wrong name), the request is dropped: it must
+  // not hold off the automatic prompt for every other plugin.
   useEffect(() => {
-    if (isAdmin && requested) refresh()
-  }, [isAdmin, requested, refresh])
+    if (!isAdmin || !requested) return
+    let live = true
+    void refresh().then((list) => {
+      if (!live || !list) return
+      if (!list.some((p) => p.name === requested && DECIDABLE.has(p.status) && !p.embedded))
+        close(requested)
+    })
+    return () => {
+      live = false
+    }
+  }, [isAdmin, requested, refresh, close])
 
   if (!isAdmin) return null
   const waiting = plugins.filter(
@@ -102,7 +127,7 @@ export default function PluginConsentHost() {
       }}
       onChanged={(message) => {
         setChanged({ plugin: plugin.name, message })
-        refresh()
+        void refresh()
       }}
       onDecided={(decision) => {
         // Settle it locally at once so the automatic prompt does not show
@@ -111,7 +136,7 @@ export default function PluginConsentHost() {
         setPlugins((prev) => prev.map((p) => (p.name === plugin.name ? { ...p, status } : p)))
         setChanged(null)
         close(plugin.name)
-        refresh()
+        void refresh()
       }}
     />
   )
@@ -119,12 +144,26 @@ export default function PluginConsentHost() {
 
 /**
  * The selection a dialog opens with: the grant in force when reopened for an
- * approved plugin; otherwise the request without its broad items (on an
- * update too: a broad item is never carried over, it needs a fresh tick).
+ * approved plugin (without "allow unsandboxed" where the system has a
+ * sandbox: the dialog shows no such tick box there, so it must not re-send
+ * a hidden one); for an update, the previous decision item by item (only
+ * what is new in the request takes the default, broad items need a fresh
+ * tick); otherwise the request without its broad items.
  */
 function initialGrant(p: WasmPlugin): Grant {
   const request = normalizeGrant(p.request)
-  if (p.status === 'approved' && p.grant) return normalizeGrant(p.grant)
+  if (p.status === 'approved' && p.grant) {
+    const g = normalizeGrant(p.grant)
+    return p.enforcement?.sandbox ? { ...g, allow_unsandboxed: false } : g
+  }
+  if (p.status === 'update_pending' && p.previous_grant) {
+    return consentDefaults(request, {
+      // A grant made before Peckboard recorded requests: compare with it.
+      request: normalizeGrant(p.previous_request ?? p.previous_grant),
+      grant: normalizeGrant(p.previous_grant),
+      maxConcurrency: p.declarations?.concurrency,
+    })
+  }
   return consentDefaults(request)
 }
 
@@ -175,10 +214,30 @@ export function PluginConsentDialog({
 }) {
   const request = useMemo(() => normalizeGrant(plugin.request), [plugin.request])
   const isUpdate = plugin.status === 'update_pending'
-  const diff = useMemo(
-    () => (isUpdate ? grantDifference(request, normalizeGrant(plugin.previous_grant)) : null),
-    [isUpdate, request, plugin.previous_grant],
+  // What is new in this version: the request minus the previous REQUEST
+  // (an item the operator left unticked before is not new). A grant made
+  // before Peckboard recorded requests falls back to the previous grant.
+  const previousRequest = useMemo(
+    () => normalizeGrant(plugin.previous_request ?? plugin.previous_grant),
+    [plugin.previous_request, plugin.previous_grant],
   )
+  const diff = useMemo(
+    () => (isUpdate ? grantDifference(request, previousRequest) : null),
+    [isUpdate, request, previousRequest],
+  )
+  const declDiff = useMemo(
+    () =>
+      isUpdate
+        ? declarationsDifference(
+            request,
+            previousRequest,
+            plugin.declarations,
+            plugin.previous_declarations,
+          )
+        : [],
+    [isUpdate, request, previousRequest, plugin.declarations, plugin.previous_declarations],
+  )
+  const sandbox = !!plugin.enforcement?.sandbox
   const [draft, setDraft] = useState<Grant>(() => initialGrant(plugin))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -196,9 +255,13 @@ export function PluginConsentDialog({
     setDraft((d) => ({ ...d, capabilities: toggle(d.capabilities, cap, on) }))
   const isNew = (cap: string) => !!diff?.capabilities.includes(cap)
 
+  // Allowing less than asked: any item unticked, a path narrowed, or fewer
+  // calls at once (unsandboxed is extra, never "less").
   const narrowed = useMemo(
-    () => grantKey(tidyGrant(draft)) !== grantKey(tidyGrant(request)),
-    [draft, request],
+    () =>
+      grantKey({ ...tidyGrant(draft, { sandbox }), allow_unsandboxed: false }) !==
+      grantKey(tidyGrant(request)),
+    [draft, request, sandbox],
   )
 
   const decide = async (decision: 'grant' | 'deny') => {
@@ -209,7 +272,7 @@ export function PluginConsentDialog({
         plugin.name,
         decision,
         { sha256: plugin.sha256, version: plugin.version },
-        decision === 'grant' ? tidyGrant(draft) : undefined,
+        decision === 'grant' ? tidyGrant(draft, { sandbox }) : undefined,
       )
       onDecided(decision)
     } catch (e) {
@@ -268,7 +331,7 @@ export function PluginConsentDialog({
                 {h.includes('*') && <span className="consent-param-hint">{hostText(h)}</span>}
               </>,
               !!diff?.network.hosts.includes(h),
-              h === '*' ? 'host' : undefined,
+              broadHostKey(h),
             ),
           ),
           ...n.origin_settings.map((s) =>
@@ -326,6 +389,7 @@ export function PluginConsentDialog({
               (on) => setDraft((d) => ({ ...d, network: { ...d.network, lan: on } })),
               'your local network',
               !!diff?.network.lan,
+              'lan',
             ),
           )
         return rows.length ? <ul className="consent-params">{rows}</ul> : null
@@ -456,7 +520,7 @@ export function PluginConsentDialog({
                   </>
                 ),
                 !!diff?.ssh_hosts.includes(h),
-                h === '*' ? 'ssh' : undefined,
+                broadHostKey(h, true),
               ),
             )}
           </ul>
@@ -490,7 +554,7 @@ export function PluginConsentDialog({
   // Broad items the previous version held: never carried over, ticked anew.
   const rebroad = isUpdate ? broadItemsText(normalizeGrant(plugin.previous_grant), request) : []
   const [before, after] = isUpdate
-    ? diff && isGrantEmpty(diff)
+    ? diff && isGrantEmpty(diff) && declDiff.length === 0
       ? ['Update to “', '” needs your review']
       : ['Update to “', '” asks for more access']
     : plugin.status === 'approved'
@@ -499,6 +563,10 @@ export function PluginConsentDialog({
   const blocked = decl?.routes_blocked ?? []
   const blockedOf = (surface: BlockedRoute['surface']) =>
     blocked.filter((b) => b.surface === surface)
+  // Text the plugin wrote about itself: cleaned, clamped, and shown apart
+  // from Peckboard's own words, below what it may do.
+  const name = pluginText(plugin.name, PLUGIN_NAME_MAX)
+  const description = pluginText(plugin.description, PLUGIN_DESCRIPTION_MAX)
 
   return (
     <Modal
@@ -510,19 +578,20 @@ export function PluginConsentDialog({
       <div className="plugin-consent" data-status={plugin.status}>
         <h3 className="plugin-approval-title">
           {before}
-          <span data-testid="plugin-consent-name">{plugin.name}</span>
+          <span data-testid="plugin-consent-name">{name}</span>
           {after}
         </h3>
-        <p className="plugin-approval-intro">
-          {plugin.version && <span className="consent-version">v{plugin.version}</span>}
-          {plugin.description}
-        </p>
+        {plugin.version && (
+          <p className="plugin-approval-intro">
+            <span className="consent-version">v{plugin.version}</span>
+          </p>
+        )}
         {notice && (
           <p className="consent-changed" role="status" data-testid="plugin-consent-changed">
             {notice}
           </p>
         )}
-        {isUpdate && diff && <DifferenceView diff={diff} rebroad={rebroad} />}
+        {isUpdate && diff && <DifferenceView diff={diff} extra={declDiff} rebroad={rebroad} />}
         {!isUpdate && plugin.status !== 'approved' && (
           <p className="plugin-approval-intro">
             It is installed but runs nothing until you allow it. Untick anything you do not want it
@@ -580,6 +649,15 @@ export function PluginConsentDialog({
             </ul>
           )}
         </section>
+
+        {description && (
+          <section className="consent-plugin-text" data-testid="consent-plugin-description">
+            <div className="consent-plugin-text-label">
+              In its own words (written by the plugin, not by Peckboard)
+            </div>
+            <p dir="auto">{description}</p>
+          </section>
+        )}
 
         {enforcement && (
           <section className="consent-section" data-testid="consent-enforcement">
@@ -662,10 +740,17 @@ export function PluginConsentDialog({
                 <DeclRow label="Pages">
                   {decl.ui_items} {decl.ui_items === 1 ? 'page or panel' : 'pages or panels'}
                   {decl.ui_popups && ' · may open new windows'}
+                  <p className="consent-scope" data-testid="consent-page-limits">
+                    Its pages load scripts, styles and images only from Peckboard and fetch data
+                    only from Peckboard
+                    {decl.ui_connect.length > 0 ? ' and the addresses below' : ''}. This is not a
+                    wall: a page can still send what it shows to another site by opening that site
+                    {decl.ui_popups ? ' (in the frame or a new window)' : ' in its frame'}.
+                  </p>
                 </DeclRow>
               )}
               {decl.ui_connect.length > 0 && (
-                <DeclRow label="Its pages connect to">
+                <DeclRow label="Its pages may also fetch from">
                   <CodeList items={decl.ui_connect} testId="consent-ui-connect" />
                 </DeclRow>
               )}
@@ -788,8 +873,21 @@ export function PluginConsentDialog({
   )
 }
 
-/** "What is new in this version": the update difference in plain words. */
-function DifferenceView({ diff, rebroad }: { diff: Grant; rebroad: string[] }) {
+/**
+ * "What is new in this version": the update difference in plain words,
+ * compared with what the previous version ASKED for (not with what it was
+ * granted): grant items (`diff`) and everything else it adds (`extra`:
+ * declarations, environment names, limits).
+ */
+function DifferenceView({
+  diff,
+  extra,
+  rebroad,
+}: {
+  diff: Grant
+  extra: UpdateItem[]
+  rebroad: string[]
+}) {
   const items: { key: string; text: ReactNode }[] = [
     ...sortCapabilities(diff.capabilities).map((c) => ({
       key: `cap:${c}`,
@@ -866,17 +964,34 @@ function DifferenceView({ diff, rebroad }: { diff: Grant; rebroad: string[] }) {
         </>
       ),
     })),
+    ...extra.map((x) => ({
+      key: x.key,
+      text: (
+        <>
+          {x.label}
+          {x.code !== undefined && (
+            <>
+              {' '}
+              <code>{x.code}</code>
+            </>
+          )}
+        </>
+      ),
+    })),
   ]
   return (
     <section className="consent-difference" data-testid="consent-difference">
       <h4 className="consent-heading">New in This Version</h4>
-      {isGrantEmpty(diff) ? (
-        <p className="consent-note">Nothing beyond what you allowed before.</p>
+      {items.length === 0 ? (
+        <p className="consent-note">
+          Nothing beyond what the previous version asked for. Your earlier choices are kept below.
+        </p>
       ) : (
         <>
           <p className="consent-note">
-            It stays switched off until you accept this. Everything else it asks for, you allowed
-            before.
+            It stays switched off until you accept this. What the previous version already asked for
+            keeps your earlier choice below: what you allowed stays ticked, what you left out stays
+            unticked.
           </p>
           <ul>
             {items.map((i) => (

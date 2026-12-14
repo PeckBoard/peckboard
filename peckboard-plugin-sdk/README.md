@@ -53,7 +53,7 @@ The setting is a `string_list` (each entry a URL) or a `key_value_list` (each va
 - **Network**: with `exec-network` every program may connect, unless the manifest lists `exec.network_programs` (each also in `exec.programs`): then only those programs, as far as the grant keeps them, may connect, and every other program runs with the network closed. Name the one program that needs it (`"network_programs": ["curl"]`).
 - The reply's `not_granted` lists requested `exec-*` refinements the operator did not grant (`"not granted: exec-network (programs cannot open network connections)"`).
 
-Consent leaves broad requests unticked by default: host `*`, `exec.any`, `exec-home-read`, `exec-network` without `network_programs`, a `paths` prefix at or above the home directory, SSH host `*` and "allow unsandboxed". A call that needs one of them fails with a message naming it.
+Consent leaves broad requests unticked by default: host `*` or a host pattern covering a whole top-level domain or public suffix (`*.com`, `*.co.uk`), `lan`, `exec.any`, `exec-home-read`, `exec-network` without `network_programs`, a `paths` prefix at or above the home directory, the same SSH host patterns and "allow unsandboxed". A call that needs one of them fails with a message naming it. An update that adds any item to the previous version's request (parameters, routes, hooks, schedules, page origins and higher limits included) waits for the operator; see `docs/plugin-authors.md`.
 Porting a 0.x plugin: `PORTING-GUIDE.md`.
 
 ## The Tool
