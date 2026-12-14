@@ -2236,3 +2236,59 @@ node .scratch/a12/browser/run.mjs .tooling/bin/peckboard-89333cb3   # browser ch
 ### Disk
 
 Compile checks only: server `check` and `clippy` into the shared `target` (export tree removed afterwards); `rm -rf .wt-plugin-runtime/target/debug` done under the lock. `target` 9.9G, `target-plugins` 11G, `.scratch/a12` 15M. `df -h /`: 51 GB free.
+
+## A15: A13 Follow-Up Review Findings (2026-12-14)
+
+Not pushed, no tag. Commits on `feat/plugin-runtime`, all `--no-verify` / `HUSKY=0` (coordinator rule): `6b1bbdb0` (runtime crate, manifest crate, tool, WAT fixture, `build-plugin.yml`, `docs/architecture/plugins.md`, the review file's "Status After A15"), `e6b05ab1` (server: `src/config.rs`, `src/server.rs`, `src/plugin/{audit,manager}.rs`, `src/plugin/api/{files,paths,plugin_exec,server_host,tests}.rs`, `src/routes/plugins.rs`, `tests/plugin_exec_profile.rs`, root `Cargo.lock`), then this section. `manager.rs` held an uncommitted A12 hunk (the `entry.schedules … entry.error` block moved in `load_installed`); only A15's hunks were staged (`git apply --cached` of `.scratch/a15/manager-a15.patch`, made by `.scratch/a15/split_patch.py`), so A12's hunk is still uncommitted in the tree, untouched.
+
+All 13 findings handled; per finding the fix, where and the test: `experiments/a13-followup-review.md` "Status After A15". Skipped as the card says, both verified done: Low 5 (A11: `Entry::delivers` uses `Grant::hook_delivery`, `targets()` filters on it) and the original Low 7 (A12a: `plugin-runtime-test.yml` runs on `push` to `main` and `feat/plugin-runtime` and on `pull_request`).
+
+### Behaviour and API Changes Others Need to Know
+
+- **Data directory:** `Config::from_args` makes `--data-dir` absolute (canonical if it exists); `run_server` creates it and makes it canonical (`config::canonical_data_dir`; error stops boot) before `Db::open`. `PluginManager::new` makes it absolute/canonical again. The manager's host is built with `PluginHostBuilder::try_build` (panic on a relative or unresolvable protected dir); an `empty()` manager gets no cache dir and no protected dir.
+- **Runtime crate API:** `paths::resolve_protected` → `Result<Vec<PathBuf>, String>` (relative / unresolvable = error, never dropped); `PluginHostBuilder::try_build` (new; `build` panics on such a dir; prunes the cache); `Guard::new` panics on such a dir; new exports `cap_detail`, `clean_detail`, `MAX_DETAIL_BYTES`, `prune_cache`, `CACHE_MAX_AGE`, `CACHE_MAX_BYTES`; `store::{MAX_COMPONENT_HANDLES, MAX_RANDOM_BYTES}`. New dependency `getrandom 0.4` (cache MAC key); dev-dependency `wasmparser 0.263` (feature test).
+- **Compiled cache format changed:** `PBCWASM1` + HMAC-SHA256 + serialized component; key in `<data>/plugins/cache/.cache-mac-key` (0600) and memory. Existing `.cwasm` files fail the MAC once and are recompiled and rewritten (no plugin rebuild needed). Nothing is written before the import/export/link checks pass (install `check` included). Prune at host build: unused 30 days, then LRU to 2 GiB, stale temp files after 1 h.
+- **Audit:** every detail / denial reason capped at 512 bytes (`… [truncated, N bytes]`) in the guard and in the server's `row()`; URL path segments longer than 20 characters become `…` in every audit URL; the suppressed-denials summary reads `N further denials suppressed within S s (more than 20 distinct denials), from K distinct imports: a, b` (its fold base is unchanged); `GET /api/plugins/{id}/audit` gains `lost_records` (required records lost to a failed DB write since start, each logged at error with its fields). Plugin text in manager log lines goes through `audit::log_text` (scrub + cap).
+- **Granted paths and files scope:** `open_beneath(root, file, write, append, protected)` (parent via `openat2` beneath the root, real path of parent and file descriptors checked against the root and the data dir, final component `O_NOFOLLOW`). `read_path_impl` / `write_path_impl` / `list_path_impl` take `protected` as a second argument; the files scope has `read_file_in` / `read_file_base64_in` / `write_file_in` (plugins) next to `read_file_impl` / `write_file_impl` (MCP common tools, no protected dirs; now also opened beneath the folder, reads capped at open, final symlink not followed). Plugin files-scope writes refuse a file with more than one hard link. `list-path` refuses a directory inside the data dir.
+- **Exec:** the host's `cwd` recheck and a named folder refuse the data directory (audited denial).
+- **WASM features:** manifest crate `engine_features()` (its `wasmparser` dependency gains the `features` feature); `peck-plugin check` validates with it, so a threads / shared-memory component now fails `check` (it already failed install).
+- **`Origin::parse`** stores IP hosts canonically (`[0:0::1]` → `::1`).
+- **`build-plugin.yml`:** jobs `tool` (only job that saves the `peck-plugin-tool` cache, no plugin code), `build` (plugin and dependency code; tool restored read-only via `actions/cache/restore`; artifact `<id>-unchecked`), `check` (no plugin code; tool restored read-only or installed; `check --repo repo/<working-directory>`, `inspect`, SHA-256, artifact `<id>`), `release` (`needs: [build, check]`; compares `sha256sum dist/$ID.wasm` with `needs.check.outputs.sha256` before the `.sha256` file). Reusable-workflow output `sha256` now comes from `check`. Plugins' `release.yml` need no change. Not run on GitHub (YAML parsed; no `${{ }}` inside any `run:`).
+- **Coordinator:** the manifest crate and the tool changed (feature set): include them in the next SDK tag. No WIT change, fixtures unchanged (`fixture_hash` sources untouched).
+
+### Compile-Only Checks (No Test Was Run)
+
+```sh
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+T=CARGO_TARGET_DIR=/home/infra/peckboard/.wt-plugin-runtime/target-plugins
+env $T cargo check --tests / cargo clippy --all-targets -- -D warnings / cargo fmt --check   # manifest, runtime, tool: clean
+flock /tmp/peckboard-verify.lock cargo clippy --manifest-path .wt-plugin-runtime/Cargo.toml --lib --tests --no-deps
+#   0 errors; lib test 117 warnings (unchanged); none in files A15 touched (one it introduced, unused
+#   read_file_base64_impl, fixed: #[cfg(test)]); tests/plugin_exec_profile.rs keeps its 20 pre-existing
+#   await_holding_lock (the new test carries #[allow])
+rustfmt --edition 2024 on every touched server file; prettier on the Markdown / YAML; python3 yaml.safe_load of build-plugin.yml
+```
+
+### Tests for C1b
+
+New (20):
+
+- Runtime: `paths::tests::a_relative_or_unresolvable_protected_dir_is_an_error`; `engine::tests::{a_planted_cache_file_fails_its_mac_and_is_recompiled, nothing_is_cached_before_the_checks_and_the_prune_trims}`; `engine::feature_tests::features_match_the_engine`; `store::tests::random_requests_are_capped`; `audit::tests::{long_path_segments_are_redacted, details_are_capped_at_512_bytes}`; `network::tests::ipv6_origin_settings_compare_canonically`; `tests/limits.rs::creating_guest_resource_handles_in_a_loop_fails_cleanly` (fixture `fixtures/wat/guest-resources.wat`); `tests/review_fixes.rs::{a_huge_denial_reason_is_capped_at_512_bytes, suppressed_denials_name_their_distinct_imports}`.
+- Manifest: `pattern::tests::ipv6_origin_hosts_are_canonical`, `features::tests::threads_and_gc_types_are_off`. Tool: `component::tests::validates_with_the_engine_feature_set`.
+- Server lib: `config::tests::a_relative_data_dir_is_made_absolute_and_canonical`; `plugin::api::paths::tests::a_directory_swapped_for_a_symlink_into_the_data_dir_gets_no_read_and_no_write`; `plugin::api::tests::files_scope_opens_never_reach_the_data_dir_through_a_swapped_symlink`; `plugin::api::plugin_exec::file_tests::the_host_recheck_refuses_a_working_directory_in_the_data_dir`; `plugin::audit::tests::{a_failed_write_of_required_records_is_counted_as_lost, stored_details_are_capped_at_512_bytes}`.
+- Integration: `tests/plugin_exec_profile.rs::a_program_cannot_hard_link_a_data_dir_file_anywhere` (under `serial()`).
+
+Changed: `engine::tests::{cache_files_are_private_and_untrusted_ones_are_ignored, concurrent_compiles_use_distinct_temp_files, check_compiles_stay_out_and_leases_drop_entries}` (new `compile` / `write_cache` signatures, MAC layout, key file); `config::tests::{from_args_defaults_data_dir_to_home_dot_peckboard, from_args_respects_explicit_data_dir}`; `plugin::api::paths::tests::*` (the `protected` argument); `paths::tests::the_data_directory_is_never_reachable` (`unwrap` of `resolve_protected`). Run the whole runtime suite: every load now writes the cache after the checks.
+
+Might fail (not verified): `features_match_the_engine` if a probe is judged differently by Wasmtime and `engine_features()` (fix the set, not the test); the WAT of `guest-resources.wat` (`canon resource.new` syntax) and whether its trap message reaches `CallError::Trap`; `a_program_cannot_hard_link_a_data_dir_file_anywhere` expects `tmp_works=yes` (a same-directory link in `$TMPDIR` under Landlock); the files-scope change for MCP common tools (`read_file_impl` / `write_file_impl` now open beneath the folder with `O_NOFOLLOW | O_NONBLOCK`; `write_file_is_contained_and_roundtrips` and `read_file_*` tests should still pass); any server test that builds a `PluginManager` on a relative path (now made absolute).
+
+### For C1b / Coordinator
+
+- Low 3: no retry of a failed batch and no fail-closed flag (the review suggested both); records are logged at error and counted only. A retry would need care with `RecentDenials` folding.
+- Low 7: the SDK reference check still accepts any URL containing `/<tag>/` (not in the card).
+- `list-path` and `list-project-files` still resolve by path (no descriptor check): listing reveals names only, never contents.
+- Systems without `/proc` (Linux) make every granted-path and files-scope open fail closed; non-Linux, non-macOS Unix falls back to the canonical path (documented in `src/plugin/api/paths.rs`).
+
+### Disk
+
+Server checked under the lock twice (`cargo clippy --lib --tests`); `target/debug` was already gone when the card ended (another card cleaned it). `df -h /`: 51 GB free. `target` 9.9G, `target-plugins` 11G, `.scratch` 742M (`.scratch/a15/` holds the patch script and patch; clippy logs `.scratch/a15-clippy*.log`).
