@@ -68,6 +68,16 @@ pub(crate) fn list_models_impl(
 /// How long a cached catalog is served without starting a refresh.
 const CATALOG_FRESH: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long the first listing waits for the catalog before it answers with
+/// an empty list (the build goes on in the background).
+const FIRST_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn catalog_building() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static BUILDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    BUILDING.get_or_init(Default::default)
+}
+
 struct CachedCatalog {
     /// The registry the catalog came from. A weak reference keeps the
     /// allocation (and so the address used as the key) from being reused
@@ -152,23 +162,79 @@ async fn catalog_union(
             providers
         }
         None => {
-            let providers = registry
-                .list_providers_with_models_union_except(hidden)
-                .await;
-            catalog_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    key,
-                    CachedCatalog {
-                        registry: Arc::downgrade(registry),
-                        hidden: hidden_key,
-                        at: std::time::Instant::now(),
-                        providers: providers.clone(),
-                        refreshing: false,
-                    },
-                );
-            providers
+            // First listing (or the hidden set changed): build in the
+            // background and wait a short while for it. A plugin call has a
+            // deadline (15 s by default) and the page behind it its own
+            // timeout, while a cold build can take longer than both; then
+            // the answer is an empty list now and the real one on the next
+            // call, instead of a call that never returns.
+            let start = {
+                let mut building = catalog_building().lock().unwrap_or_else(|e| e.into_inner());
+                building.insert(key)
+            };
+            if start {
+                let registry = registry.clone();
+                let hidden = hidden.clone();
+                let hidden_key = hidden_key.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("plugin-model-catalog".into())
+                    .spawn(move || {
+                        let built = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .ok()
+                            .map(|rt| {
+                                rt.block_on(
+                                    registry.list_providers_with_models_union_except(&hidden),
+                                )
+                            });
+                        if let Some(providers) = built {
+                            catalog_cache()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(
+                                    key,
+                                    CachedCatalog {
+                                        registry: Arc::downgrade(&registry),
+                                        hidden: hidden_key,
+                                        at: std::time::Instant::now(),
+                                        providers,
+                                        refreshing: false,
+                                    },
+                                );
+                        }
+                        catalog_building()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                    });
+                if spawned.is_err() {
+                    catalog_building()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return Vec::new();
+                }
+            }
+            let waited = std::time::Instant::now();
+            loop {
+                if let Some(e) = catalog_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    && e.hidden == hidden_key
+                {
+                    return e.providers.clone();
+                }
+                let building = catalog_building()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&key);
+                if !building || waited.elapsed() >= FIRST_BUILD_WAIT {
+                    return Vec::new();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
         }
     }
 }

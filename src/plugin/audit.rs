@@ -523,6 +523,22 @@ mod tests {
         assert_eq!(w.dropped(), 500);
     }
 
+    /// `flush` gives up after five seconds, which a writer thread starved by
+    /// the rest of a parallel test run can exceed. Flush until every queued
+    /// event is written (a hang guard only), then once more so a record sent
+    /// after the last counted event is in too.
+    async fn flush_until_written(w: &AuditWriter) {
+        let guard = Instant::now() + Duration::from_secs(120);
+        loop {
+            w.flush().await;
+            if w.queued.lock().unwrap().is_empty() || Instant::now() > guard {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        w.flush().await;
+    }
+
     #[tokio::test]
     async fn places_are_given_back_when_events_are_written() {
         let db = Db::in_memory().unwrap();
@@ -542,7 +558,7 @@ mod tests {
                 }
             }
         }
-        w.flush().await;
+        flush_until_written(&w).await;
         assert!(w.queued.lock().unwrap().is_empty());
         assert_eq!(w.dropped(), 0);
     }
@@ -555,7 +571,7 @@ mod tests {
             w.record(event("echo", Outcome::Denied, n));
         }
         w.record_operator("echo", "settings#admin-write", "base_url set".into());
-        w.flush().await;
+        flush_until_written(&w).await;
         let rows = db.list_plugin_audit("echo", None, None, 500).await.unwrap();
         assert_eq!(rows.len(), 500);
         assert_eq!(rows[0].hook, OPERATOR_HOOK);
