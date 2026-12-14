@@ -1,0 +1,549 @@
+{
+  "plugin": "ssh-fleet",
+  "component": "peck-plugins/ssh-fleet/dist/ssh-fleet.wasm",
+  "fixture": "scripts/plugin-smoke/fixtures/sshd.mjs",
+  "settings": {
+    "connect_timeout_secs": 5
+  },
+  "steps": [
+    {
+      "name": "page with core CSP (http.request.before)",
+      "http": {
+        "method": "GET",
+        "path": "/plugin-api/v1/ssh-fleet",
+        "auth": false
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": {
+            "$regex": "text/html"
+          },
+          "content-security-policy": {
+            "$regex": "connect-src 'self'; img-src 'self' data: blob:"
+          }
+        },
+        "body": {
+          "$regex": "<title>SSH Fleet</title>"
+        }
+      }
+    },
+    {
+      "name": "tools listed",
+      "mcp": {
+        "method": "tools/list"
+      },
+      "expect": {
+        "tools": {
+          "$contains": {
+            "name": "ssh_run_many"
+          }
+        }
+      }
+    },
+    {
+      "name": "setup: import the fixture's client key into core's vault",
+      "http": {
+        "method": "POST",
+        "path": "/api/ssh-keys",
+        "body": {
+          "name": "smoke-key",
+          "private_key": "${SSHD_KEY}"
+        }
+      },
+      "expect": {
+        "status": 200
+      },
+      "save": {
+        "KEY_ID": "body.id"
+      }
+    },
+    {
+      "name": "ssh_host_add with an inline key (store)",
+      "mcp": {
+        "tool": "ssh_host_add",
+        "arguments": {
+          "label": "loop-inline",
+          "hostname": "${SSHD_HOST}",
+          "port": "${SSHD_PORT}",
+          "username": "${SSHD_USER}",
+          "private_key": "${SSHD_KEY}",
+          "tags": ["smoke"]
+        }
+      },
+      "expect": {
+        "json": {
+          "host": {
+            "id": "h1",
+            "auth_kind": "key",
+            "has_secret": true
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_host_add with a vault key id",
+      "mcp": {
+        "tool": "ssh_host_add",
+        "arguments": {
+          "label": "loop-vault",
+          "hostname": "${SSHD_HOST}",
+          "port": "${SSHD_PORT}",
+          "username": "${SSHD_USER}",
+          "key_id": "${KEY_ID}",
+          "tags": ["smoke"]
+        }
+      },
+      "expect": {
+        "json": {
+          "host": {
+            "id": "h2",
+            "auth_kind": "key_ref",
+            "key_name": "smoke-key"
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_host_list never returns key material (ssh-keys: key names)",
+      "mcp": {
+        "tool": "ssh_host_list",
+        "arguments": {
+          "tag": "smoke"
+        }
+      },
+      "expect": {
+        "json": {
+          "count": 2,
+          "hosts": {
+            "$contains": {
+              "label": "loop-vault",
+              "key_name": "smoke-key"
+            }
+          }
+        },
+        "content": [
+          {
+            "text": {
+              "$regex": "^(?![\\s\\S]*PRIVATE KEY)"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "ssh_probe over the vault key (ssh, ssh-keys)",
+      "mcp": {
+        "tool": "ssh_probe",
+        "arguments": {
+          "host": "loop-vault"
+        }
+      },
+      "expect": {
+        "json": {
+          "host": "loop-vault",
+          "ok": true,
+          "server_fingerprint": {
+            "$regex": "^SHA256:"
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_run runs a real command on the loopback sshd (ssh, settings)",
+      "mcp": {
+        "tool": "ssh_run",
+        "arguments": {
+          "host": "loop-inline",
+          "command": "echo smoke-$((40+2))",
+          "reason": "smoke test"
+        }
+      },
+      "expect": {
+        "json": {
+          "host": "loop-inline",
+          "exit_code": 0,
+          "stdout": "smoke-42\n",
+          "timed_out": false
+        }
+      }
+    },
+    {
+      "name": "ssh_write_file over SFTP",
+      "mcp": {
+        "tool": "ssh_write_file",
+        "arguments": {
+          "host": "h1",
+          "path": "${SSHD_DIR}/note.txt",
+          "content": "hello old world\n",
+          "reason": "smoke test"
+        }
+      },
+      "expect": {
+        "json": {
+          "host": "loop-inline",
+          "bytes": 16
+        }
+      }
+    },
+    {
+      "name": "ssh_edit_file reads, replaces, writes back",
+      "mcp": {
+        "tool": "ssh_edit_file",
+        "arguments": {
+          "host": "h1",
+          "path": "${SSHD_DIR}/note.txt",
+          "find": "old",
+          "replace": "new",
+          "reason": "smoke test"
+        }
+      },
+      "expect": {
+        "json": {
+          "replacements": 1,
+          "bytes": 16
+        }
+      }
+    },
+    {
+      "name": "ssh_read_file sees the edit",
+      "mcp": {
+        "tool": "ssh_read_file",
+        "arguments": {
+          "host": "h2",
+          "path": "${SSHD_DIR}/note.txt"
+        }
+      },
+      "expect": {
+        "json": {
+          "content": "hello new world\n",
+          "size": 16
+        }
+      }
+    },
+    {
+      "name": "ssh_run_many over the tag",
+      "mcp": {
+        "tool": "ssh_run_many",
+        "arguments": {
+          "tag": "smoke",
+          "command": "echo many",
+          "reason": "smoke test"
+        }
+      },
+      "expect": {
+        "json": {
+          "count": 2,
+          "ok_count": 2
+        }
+      }
+    },
+    {
+      "name": "a slow SSH call does not freeze the plugin: two calls that wait for each other both finish (concurrency)",
+      "parallel": {
+        "calls": [
+          {
+            "mcp": {
+              "tool": "ssh_run",
+              "arguments": {
+                "host": "h1",
+                "command": "touch ${SSHD_DIR}/a-started; i=0; while [ ! -f ${SSHD_DIR}/b-done ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; test -f ${SSHD_DIR}/b-done && echo released",
+                "reason": "smoke: concurrency",
+                "timeout_secs": 20
+              }
+            }
+          },
+          {
+            "mcp": {
+              "tool": "ssh_run",
+              "arguments": {
+                "host": "h2",
+                "command": "i=0; while [ ! -f ${SSHD_DIR}/a-started ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; test -f ${SSHD_DIR}/a-started && touch ${SSHD_DIR}/b-done && echo done",
+                "reason": "smoke: concurrency",
+                "timeout_secs": 20
+              }
+            }
+          }
+        ],
+        "min_ok": 2,
+        "ok": {
+          "json": {
+            "exit_code": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "dashboard activity shows both, with session and reason (user-authority)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/ssh-fleet/activity?host=all&since=0"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "items": {
+            "$contains": {
+              "tool": "ssh_run",
+              "ok": true,
+              "reason": "smoke: concurrency",
+              "stdout_preview": {
+                "$regex": "released"
+              },
+              "session_id": {
+                "$exists": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "dashboard key picker (ssh-keys)",
+      "http": {
+        "method": "GET",
+        "path": "/api/plugin-ui/ssh-fleet/ssh-keys"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "keys": {
+            "$contains": {
+              "id": "${KEY_ID}",
+              "name": "smoke-key"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "dashboard connectivity test",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugin-ui/ssh-fleet/probe",
+        "body": {
+          "host": "h1"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "host": "loop-inline"
+        }
+      }
+    },
+    {
+      "name": "terminal picker lists the hosts (terminal.hosts.list)",
+      "http": {
+        "method": "GET",
+        "path": "/api/terminals/hosts"
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "$contains": {
+            "plugin_id": "ssh-fleet",
+            "id": "h1"
+          }
+        }
+      }
+    },
+    {
+      "name": "a core terminal on h1 accepts the host the plugin lists (the connection is resolved at attach: browser check)",
+      "http": {
+        "method": "POST",
+        "path": "/api/terminals",
+        "body": {
+          "plugin_id": "ssh-fleet",
+          "host_id": "h1"
+        }
+      },
+      "expect": {
+        "status": 201,
+        "body": {
+          "plugin_id": "ssh-fleet",
+          "host_id": "h1",
+          "name": "loop-inline"
+        }
+      },
+      "save": {
+        "TERMINAL": "body.id"
+      }
+    },
+    {
+      "name": "close the terminal",
+      "http": {
+        "method": "DELETE",
+        "path": "/api/terminals/${TERMINAL}"
+      },
+      "expect": {
+        "status": {
+          "$exists": true
+        }
+      }
+    },
+    {
+      "name": "allowed SSH calls audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "allowed",
+            "capability": "ssh",
+            "detail": {
+              "$regex": "127\\.0\\.0\\.1:"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "operator drops ssh-keys",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/ssh-fleet/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": ["settings", "ssh", "store", "user-authority"],
+            "ssh_hosts": ["*"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_run over the vault key is DENIED and recorded against the host",
+      "mcp": {
+        "tool": "ssh_run",
+        "arguments": {
+          "host": "h2",
+          "command": "true",
+          "reason": "smoke: denial"
+        }
+      },
+      "expect": {
+        "json": {
+          "error": {
+            "$regex": "^denied: .*ssh-keys"
+          }
+        }
+      }
+    },
+    {
+      "name": "inline-key host still works without ssh-keys",
+      "mcp": {
+        "tool": "ssh_run",
+        "arguments": {
+          "host": "h1",
+          "command": "echo still",
+          "reason": "smoke test"
+        }
+      },
+      "expect": {
+        "json": {
+          "exit_code": 0,
+          "stdout": "still\n"
+        }
+      }
+    },
+    {
+      "name": "operator narrows SSH to another host",
+      "http": {
+        "method": "POST",
+        "path": "/api/plugins/ssh-fleet/grants",
+        "body": {
+          "decision": "grant",
+          "grant": {
+            "capabilities": [
+              "settings",
+              "ssh",
+              "ssh-keys",
+              "store",
+              "user-authority"
+            ],
+            "ssh_hosts": ["192.0.2.10"]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "plugin": {
+            "status": "approved"
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_probe of the loopback host is DENIED (outside the granted host patterns)",
+      "mcp": {
+        "tool": "ssh_probe",
+        "arguments": {
+          "host": "h1"
+        }
+      },
+      "expect": {
+        "json": {
+          "error": {
+            "$regex": "^denied: ssh host '127\\.0\\.0\\.1:[0-9]+' is outside the granted host patterns"
+          }
+        }
+      }
+    },
+    {
+      "name": "host status shows the refusal",
+      "mcp": {
+        "tool": "ssh_host_list",
+        "arguments": {}
+      },
+      "expect": {
+        "json": {
+          "hosts": {
+            "$contains": {
+              "id": "h1",
+              "last_status": "error",
+              "last_error": {
+                "$regex": "outside the granted host patterns"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "vault-key denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "detail": {
+              "$regex": "ssh-keys"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "host-pattern denial audited",
+      "audit": {
+        "expect": {
+          "$contains": {
+            "outcome": "denied",
+            "capability": "ssh",
+            "detail": {
+              "$regex": "outside the granted host patterns"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

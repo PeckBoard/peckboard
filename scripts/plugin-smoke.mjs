@@ -22,7 +22,9 @@
 //              exporting `start()` → {url, requests, close()}: a local HTTP
 //              server standing in for the remote service the plugin talks
 //              to. Started before the server; its url is ${FIXTURE}.
-//              `requests` is the array of requests it received.
+//              `requests` is the array of requests it received. A fixture
+//              may also return `vars` ({NAME: value}): each becomes ${NAME}
+//              (for example the port and key of a local sshd).
 //   steps      run in order; each has a `name` and one of:
 //     mcp    {tool, arguments} → JSON-RPC `tools/call` on /mcp with the OAuth
 //            client's bearer. Actual = the JSON-RPC `result`, plus
@@ -798,6 +800,7 @@ class Harness {
         );
         this.fixture = await mod.start();
         this.vars.FIXTURE = this.fixture.url;
+        Object.assign(this.vars, this.fixture.vars ?? {});
         return null;
       });
     }
