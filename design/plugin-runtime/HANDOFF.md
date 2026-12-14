@@ -1750,3 +1750,14 @@ Not pushed, no tag. Docs only, no build. Commit `f3715f3c` (`HUSKY=0`, prettier 
 ### Disk
 
 No build.
+
+### Coordinator Note: Testing Cost Rule (2026-12-14, Applies to Every Card From Here On)
+
+Card C1 ran the full `scripts/verify.sh` three times to fix one test at a time. That must not happen again.
+
+- **No card runs the full `scripts/verify.sh`** (about 40 minutes and 20 GB) unless its title says "final verification". The same goes for reviewers.
+- Test what you changed: the unit-test filters and `--test` files your change touches, the e2e spec files for the screens you changed, the smoke scenarios of the plugins you rebuilt. Name them and their numbers in the handoff.
+- When something fails: fix it, then re-run ONLY the failing test file or filter. Never re-run a whole suite to confirm one fix.
+- Where a card text says "all 22 smoke scenarios" or "every test green", it means: run each once; for a failure, fix and re-run that one. Do not loop the whole set.
+- Expensive steps (server release build, all smokes) happen at most once per card, at the end, after your targeted tests pass.
+- A failure that is not from this project (known: e2e `provider-visibility.spec.ts:60` on this machine; load-sensitive tests that pass when run alone) is recorded with the evidence and left alone.
