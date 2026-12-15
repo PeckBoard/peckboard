@@ -710,6 +710,9 @@ diesel::table! {
         allow_public_address -> Bool,
         created_at -> Text,
         updated_at -> Text,
+        mic_enabled -> Bool,
+        hub_url -> Nullable<Text>,
+        hub_token -> Nullable<Text>,
     }
 }
 diesel::table! {
@@ -731,6 +734,7 @@ diesel::table! {
         origin_version -> Nullable<Text>,
         audio_output_id -> Nullable<Text>,
         speech_rate -> Double,
+        wake_phrase -> Nullable<Text>,
     }
 }
 diesel::table! {

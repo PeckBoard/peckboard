@@ -347,6 +347,7 @@ fn ensure_default(conn: &mut SqliteConnection) -> anyhow::Result<()> {
             origin_version: None,
             audio_output_id: None,
             speech_rate: DEFAULT_SPEECH_RATE,
+            wake_phrase: None,
         })
         .execute(conn)?;
     Ok(())
@@ -459,6 +460,7 @@ impl Db {
                     origin_version: origin.as_ref().map(|o| o.2.clone()),
                     audio_output_id: None,
                     speech_rate,
+                    wake_phrase: None,
                 };
                 diesel::insert_into(assistants::table)
                     .values(&row)
@@ -902,6 +904,7 @@ mod tests {
             origin_version: None,
             audio_output_id: None,
             speech_rate: DEFAULT_SPEECH_RATE,
+            wake_phrase: None,
         };
         let rows = vec![old("old-team", "Team"), old("old-zoe", "Zoë")];
         db.with_conn(move |conn| {

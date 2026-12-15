@@ -1072,6 +1072,17 @@ fn ensure_audio_outputs_schema(conn: &mut SqliteConnection) -> anyhow::Result<()
     if !output_columns.iter().any(|column| column.name == "volume") {
         sql_query("ALTER TABLE audio_outputs ADD COLUMN volume REAL NOT NULL DEFAULT 1.0 CHECK (volume >= 0.0 AND volume <= 1.0)").execute(conn)?;
     }
+    // `1797375442_speaker_mic`.
+    for (column, ddl) in [
+        ("mic_enabled", "mic_enabled BOOLEAN NOT NULL DEFAULT 0"),
+        ("hub_url", "hub_url TEXT"),
+        ("hub_token", "hub_token TEXT"),
+    ] {
+        if !output_columns.iter().any(|c| c.name == column) {
+            tracing::info!("Repairing schema: adding audio_outputs.{column}");
+            sql_query(format!("ALTER TABLE audio_outputs ADD COLUMN {ddl}")).execute(conn)?;
+        }
+    }
     let columns: Vec<PragmaColumn> = sql_query("PRAGMA table_info(assistants)").load(conn)?;
     if !columns
         .iter()
@@ -1079,6 +1090,10 @@ fn ensure_audio_outputs_schema(conn: &mut SqliteConnection) -> anyhow::Result<()
     {
         tracing::info!("Repairing schema: adding assistants.audio_output_id");
         sql_query("ALTER TABLE assistants ADD COLUMN audio_output_id TEXT REFERENCES audio_outputs(id) ON DELETE SET NULL").execute(conn)?;
+    }
+    if !columns.iter().any(|column| column.name == "wake_phrase") {
+        tracing::info!("Repairing schema: adding assistants.wake_phrase");
+        sql_query("ALTER TABLE assistants ADD COLUMN wake_phrase TEXT").execute(conn)?;
     }
     sql_query(
         "CREATE INDEX IF NOT EXISTS idx_assistants_audio_output ON assistants(audio_output_id)",

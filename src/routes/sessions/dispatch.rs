@@ -142,6 +142,20 @@ pub(crate) async fn send_user_text(
     .await
 }
 
+/// Send a transcript heard by a network speaker to `session_id` (an
+/// assistant's voice session) through the same path as [`send_user_text`],
+/// stamping the user event with `source: "voice-speaker"` and
+/// `audio_output_id`, so this turn's reply plays on that speaker. Never
+/// reachable from a request body.
+pub(crate) async fn send_speaker_turn(
+    _state: &Arc<AppState>,
+    _session_id: &str,
+    _text: String,
+    _audio_output_id: &str,
+) -> anyhow::Result<()> {
+    anyhow::bail!("send_speaker_turn not implemented yet")
+}
+
 /// POST /api/sessions/:id/message -- send a message to spawn a Claude CLI process.
 /// Appends a user event, spawns the CLI in the background (which emits its own
 /// agent-start event via the stream parser), and returns 200 immediately.

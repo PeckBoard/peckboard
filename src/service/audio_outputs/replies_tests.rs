@@ -36,6 +36,9 @@ async fn fixture() -> Db {
         allow_public_address: false,
         created_at: String::new(),
         updated_at: String::new(),
+        mic_enabled: false,
+        hub_url: None,
+        hub_token: None,
     })
     .await
     .unwrap();

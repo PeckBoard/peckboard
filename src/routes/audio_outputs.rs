@@ -127,6 +127,9 @@ async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>
         allow_public_address: body.allow_public_address,
         created_at: now.clone(),
         updated_at: now,
+        mic_enabled: false,
+        hub_url: None,
+        hub_token: None,
     };
     match state.db.create_audio_output(row).await {
         Ok(row) => (StatusCode::CREATED, Json(json!(row))).into_response(),

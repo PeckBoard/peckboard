@@ -1614,6 +1614,13 @@ pub struct AudioOutput {
     pub allow_public_address: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// Speaker microphones: core holds one hub WebSocket while this is on.
+    pub mic_enabled: bool,
+    /// Hub WebSocket (`ws://host:8080/`); `None` = port 8080 on the speaker host.
+    pub hub_url: Option<String>,
+    /// Optional hub token. Write-only: never serialized to clients.
+    #[serde(skip_serializing)]
+    pub hub_token: Option<String>,
 }
 
 /// One named voice assistant (`db::crud::assistants`). `job` is its role
@@ -1643,8 +1650,12 @@ pub struct Assistant {
     pub origin_slug: Option<String>,
     /// ...and the version installed.
     pub origin_version: Option<String>,
+    /// Deprecated since speakers became standalone: never read or written.
     pub audio_output_id: Option<String>,
     pub speech_rate: f64,
+    /// Said near a speaker, addresses this assistant. Unique (case- and
+    /// punctuation-insensitive); `None` = cannot be woken from a speaker.
+    pub wake_phrase: Option<String>,
 }
 
 /// One entry of the voice Assistant's temporary memory
