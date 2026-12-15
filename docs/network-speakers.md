@@ -33,8 +33,8 @@ can leave playback outcome uncertain.
 
 PeckBoard’s admin `GET /api/audio-outputs/{id}/status` returns
 `{"online":true,"volume":50}` for a valid HTTP status. Invalid firmware status
-returns `online:false`; TCP reachability omits `volume`. Firmware `volume` reports
-the device setting and does not change PeckBoard’s saved audio gain.
+returns `online:false`. Firmware `volume` reports the device setting and does
+not change PeckBoard’s saved audio gain.
 
 ## Optional Raw TCP
 
@@ -42,9 +42,13 @@ Configure `tcp://host:port` (`tcp_pcm`). One connection carries all clips
 of one reply in order, without headers or delimiters. Bytes are raw **s16le,
 mono**. Configure firmware with same sample rate as speaker setting:
 16,000, 22,050, 24,000, 44,100, or 48,000 Hz (default 24,000 Hz).
-Read until EOF; PeckBoard closes write side at reply end. Connection probes
-may connect and close without audio. TCP has no queue acknowledgment; successful
-write does not prove sound reached amplifier.
+Read until EOF; PeckBoard closes write side at reply end. Read only as fast as
+you play: TCP backpressure paces PeckBoard, and each clip may take its own
+playtime plus 8 seconds to send. A busy speaker closes a new connection at
+once; PeckBoard treats that as busy and retries twice before falling back to
+the browser. Reachability uses the same HTTP `GET /status` contract on
+**port 80** of the same host, never a connection to the PCM port. TCP has no
+queue acknowledgment; successful write does not prove sound reached amplifier.
 
 ## Audio and Failure Behavior
 

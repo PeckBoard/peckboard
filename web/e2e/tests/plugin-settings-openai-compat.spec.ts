@@ -243,6 +243,8 @@ test.describe('OpenAI-Compatible chat against mock-openai-api', () => {
     token: string,
     model: string,
     text: string,
+    /** Interrupt the turn once this holds (for turns that never end alone). */
+    interruptWhen?: (events: LoggedEvent[]) => boolean,
   ): Promise<{ sessionId: string; events: LoggedEvent[] }> {
     const auth = { Authorization: `Bearer ${token}` }
     const folderPath = mkdtempSync(path.join(tmpdir(), 'peckboard-e2e-oc-'))
@@ -263,19 +265,24 @@ test.describe('OpenAI-Compatible chat against mock-openai-api', () => {
       data: { text, model },
     })
     expect(send.ok(), `send failed: ${await send.text()}`).toBeTruthy()
-
     let events: LoggedEvent[] = []
+    const fetchEvents = async () => {
+      const res = await request.get(`/api/sessions/${session.id}/events?after_seq=0`, {
+        headers: auth,
+      })
+      events = (await res.json()) as LoggedEvent[]
+      return events
+    }
+    if (interruptWhen) {
+      await expect
+        .poll(async () => interruptWhen(await fetchEvents()), { timeout: 30_000 })
+        .toBe(true)
+      await request.post(`/api/sessions/${session.id}/interrupt`, { headers: auth })
+    }
     await expect
-      .poll(
-        async () => {
-          const res = await request.get(`/api/sessions/${session.id}/events?after_seq=0`, {
-            headers: auth,
-          })
-          events = (await res.json()) as LoggedEvent[]
-          return events.some((e) => e.kind === 'agent-end')
-        },
-        { timeout: 30_000 },
-      )
+      .poll(async () => (await fetchEvents()).some((e) => e.kind === 'agent-end'), {
+        timeout: 30_000,
+      })
       .toBe(true)
     return { sessionId: session.id, events }
   }
@@ -306,23 +313,32 @@ test.describe('OpenAI-Compatible chat against mock-openai-api', () => {
     const model = 'openai-compat:gpt-4-mock'
     await useMock(request, token, model)
 
-    const { events } = await runTurn(request, token, model, 'What time is it now?')
+    // Stop after six tool rounds: a model that repeats itself is not capped.
+    const { events } = await runTurn(
+      request,
+      token,
+      model,
+      'What time is it now?',
+      (evs) => evs.filter((e) => e.kind === 'agent-tool-end').length >= 6,
+    )
     const starts = events.filter((e) => e.kind === 'agent-tool-start')
     const ends = events.filter((e) => e.kind === 'agent-tool-end')
     expect(starts.length).toBeGreaterThan(0)
     expect(starts[0].data.name).toBe('get_time')
     expect(String(starts[0].data.toolUseId)).toMatch(/^openai-compat-tool-\d+$/)
     // Every call gets its result (here: an error — get_time isn't a
-    // Peckboard tool) fed back before the next round.
-    expect(ends.map((e) => e.data.toolUseId)).toEqual(starts.map((e) => e.data.toolUseId))
+    // Peckboard tool) fed back before the next round. The interrupt may land
+    // mid-call, so the last start can lack its end.
+    const endIds = ends.map((e) => e.data.toolUseId)
+    expect(endIds).toEqual(starts.slice(0, endIds.length).map((e) => e.data.toolUseId))
     expect(String(ends[0].data.error)).toContain('get_time')
     // The mock answers every request with the same tool call (it keys on the
-    // last user message), so the turn stops on the repeated-call guard and
-    // completes with a warning rather than hanging or crashing.
-    expect(starts.length).toBe(2)
-    const warning = events.find((e) => e.kind === 'system' && e.data.subtype === 'warning')
-    expect(String(warning?.data.text)).toContain('same tool call')
-    const end = events.find((e) => e.kind === 'agent-end')
-    expect(end?.data.status).toBe('complete')
+    // last user message). Repeats are not capped: every round runs until the
+    // user interrupts the turn.
+    expect(starts.length).toBeGreaterThanOrEqual(6)
+    expect(
+      events.some((e) => e.kind === 'system' && String(e.data.text).includes('same tool call')),
+    ).toBe(false)
+    expect(events.some((e) => e.kind === 'agent-end')).toBe(true)
   })
 })

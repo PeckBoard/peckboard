@@ -28,16 +28,11 @@ const HISTORY_TRIM_TARGET: usize = MAX_HISTORY_MESSAGES * 3 / 5;
 const MAX_CONTINUE_NUDGES: usize = 2;
 const CONTINUE_NUDGE: &str =
     "Continue: make that tool call now. If you're done, give your final answer instead.";
-/// No cap on tool rounds per turn: a busy model may call as many tools as
-/// the task needs. A model that repeats the exact same calls is told so
-/// (the repeat not run) from the `REPEAT_WARN_AT`th round in a row, and the
-/// turn ends at `MAX_IDENTICAL_TOOL_ROUNDS`.
-const REPEAT_WARN_AT: usize = 3;
-const MAX_IDENTICAL_TOOL_ROUNDS: usize = 5;
+/// No cap on tool rounds per turn, and no cap on repeating the same call: a
+/// busy model may call as many tools as the task needs.
 /// Reads of the same file window allowed with no file change in between; the
 /// next are refused, and the turn ends after `MAX_READ_REFUSALS` refusals.
-/// Seen: 265 read_file calls cycling through seven files in a "final review",
-/// a cycle too long for `repeat_run`.
+/// Seen: 265 read_file calls cycling through seven files in a "final review".
 const MAX_UNCHANGED_READS: usize = 3;
 const MAX_READ_REFUSALS: usize = 12;
 const REREAD_REFUSED: &str = "Not run: you have read this several times this turn and no file has \
@@ -394,7 +389,6 @@ pub fn run(payload: &Value) -> Result<(), String> {
         )?;
     }
 
-    let mut signatures: Vec<String> = Vec::new();
     let mut nudges = 0;
     let mut overflow_retried = false;
     // Tool calls that failed this turn and weren't redone successfully (the
@@ -931,67 +925,6 @@ pub fn run(payload: &Value) -> Result<(), String> {
             awaiting_done_reply = true;
             continue;
         }
-        // How many times the latest rounds repeat back to back, as one round
-        // or a short cycle (`repeat_run`). Probe P alternated a read_file and a
-        // no-op edit_file eleven times, which a one-round count never saw. A
-        // re-read after each *different* edit is no cycle.
-        signatures.push(tool_call_signature(&calls));
-        let identical_rounds = repeat_run(&signatures);
-        // Stuck-ish: the repeat isn't run, and the model is told why and to
-        // change course. Ending the turn outright on the 3rd repeat killed
-        // an hour-long build over one malformed read_file.
-        if (REPEAT_WARN_AT..MAX_IDENTICAL_TOOL_ROUNDS).contains(&identical_rounds) {
-            for c in &calls {
-                let tool_msg = json!({
-                    "role": "tool",
-                    "tool_call_id": c.wire_id,
-                    "content": format!(
-                        "Not run: this is the same call as your previous {} replies, and its \
-                         result won't change. Use what it returned, or do something different \
-                         (other arguments, another tool, or your answer).",
-                        identical_rounds - 1
-                    ),
-                });
-                messages.push(tool_msg.clone());
-                new_messages.push(tool_msg);
-            }
-            continue;
-        }
-        if identical_rounds >= MAX_IDENTICAL_TOOL_ROUNDS {
-            // Stuck, not busy: end the turn normally without running the
-            // repeat. Its calls are dropped from the stored assistant
-            // message so the history has no dangling tool references.
-            for list in [&mut messages, &mut new_messages] {
-                if let Some(obj) = list.last_mut().and_then(Value::as_object_mut) {
-                    obj.remove("tool_calls");
-                }
-            }
-            emit(
-                session_id,
-                &ProviderEvent::System {
-                    text: if keep_going {
-                        format!(
-                            "The model made the same tool call {MAX_IDENTICAL_TOOL_ROUNDS} times \
-                             in a row; it was not run and the model was asked to carry on."
-                        )
-                    } else {
-                        format!(
-                            "Turn stopped: the model made the same tool call \
-                             {MAX_IDENTICAL_TOOL_ROUNDS} times in a row. Send a message to continue."
-                        )
-                    },
-                    subtype: "warning".into(),
-                    detail: Value::Null,
-                },
-            )?;
-            if !keep_going {
-                break;
-            }
-            signatures.clear();
-            push_keep_going(&mut messages, &mut new_messages);
-            awaiting_done_reply = true;
-            continue;
-        }
         let mut round_images = Vec::new();
         if run_tool_calls(
             session_id,
@@ -1029,7 +962,6 @@ pub fn run(payload: &Value) -> Result<(), String> {
             }
             record.read_refusals = 0;
             record.reads.clear();
-            signatures.clear();
             push_keep_going(&mut messages, &mut new_messages);
             awaiting_done_reply = true;
             continue;
@@ -1500,37 +1432,6 @@ fn parse_tool_calls(session_id: &str, msg: &Value, tools: Option<&Value>) -> Vec
     }
     out
 }
-
-/// What a round asked for — each call's name + canonical arguments, ignoring
-/// the per-round wire ids — so two rounds compare equal exactly when the
-/// model repeated itself.
-fn tool_call_signature(calls: &[ToolCall]) -> String {
-    calls
-        .iter()
-        .map(|c| format!("{}\u{0}{}", c.name, c.arguments))
-        .collect::<Vec<_>>()
-        .join("\u{1}")
-}
-
-/// How many times the tail of `history` repeats back to back, for any block
-/// of up to `MAX_REPEAT_PERIOD` rounds: `… A A A` → 3, `A B C A B C A B C` → 3
-/// (seen: find, cat and ls of one config, round and round).
-fn repeat_run(history: &[String]) -> usize {
-    (1..=MAX_REPEAT_PERIOD)
-        .filter(|&period| history.len() >= period)
-        .map(|period| {
-            let block = &history[history.len() - period..];
-            history
-                .rchunks_exact(period)
-                .take_while(|c| *c == block)
-                .count()
-        })
-        .max()
-        .unwrap_or(0)
-}
-/// Longest cycle of rounds `repeat_run` looks for.
-const MAX_REPEAT_PERIOD: usize = 8;
-
 /// The `parameters` schema the server was offered for tool `name`.
 fn tool_schema<'a>(tools: Option<&'a Value>, name: &str) -> Option<&'a Value> {
     tools?.as_array()?.iter().find_map(|t| {
@@ -1548,7 +1449,7 @@ fn tool_schema<'a>(tools: Option<&'a Value>, name: &str) -> Option<&'a Value> {
 /// `["-c", "print(1)` without the closing `"]` — a number as a string, `""`
 /// for an optional number, or a bare scalar where a list of strings is
 /// expected (`args: -1`). The host then rejects the call, and the model tends
-/// to resend it unchanged until the identical-call guard ends the turn.
+/// to resend it unchanged.
 /// Coerce top-level arguments to the types the tool's schema declares; a
 /// value that can't be coerced is left for the host to reject as before.
 /// Leaked XML markup is salvaged first (`salvage_tool_markup`). Returns a
@@ -3671,58 +3572,6 @@ mod tests {
         assert!(events.iter().any(|e| e["kind"] == "completed"));
     }
 
-    /// A model repeating the exact same call is told the repeat wasn't run
-    /// from the 3rd round on, and stopped at `MAX_IDENTICAL_TOOL_ROUNDS`:
-    /// the turn completes (not crashes) with a warning, and the stored
-    /// history ends on an assistant message with no dangling `tool_calls`.
-    #[test]
-    fn repeated_identical_tool_calls_end_the_turn() {
-        let same_call = |id: &str| {
-            completion(
-                json!({
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": id,
-                        "type": "function",
-                        "function": { "name": "t", "arguments": "{\"a\":1}" },
-                    }],
-                }),
-                10,
-                1,
-            )
-        };
-        let mut host = FakeHost::new((1..=5).map(|i| same_call(&format!("c{i}"))).collect());
-        host.tool_defs = Some(json!([{ "name": "t", "input_schema": { "type": "object" } }]));
-        peck_plugin_native_host::with_host(host.host_fn(), || run(&payload())).unwrap();
-
-        // Rounds 1-2 run; 3-4 are answered "Not run" without running; the
-        // 5th ends the turn.
-        assert_eq!(host.chat_bodies.lock().unwrap().len(), 5);
-        assert_eq!(host.invoked.lock().unwrap().len(), 2);
-        let skipped = host.saved_history();
-        let not_run: Vec<_> = skipped
-            .iter()
-            .filter(|m| {
-                m["role"] == "tool" && m["content"].as_str().unwrap().starts_with("Not run")
-            })
-            .collect();
-        assert_eq!(not_run.len(), 2);
-        let events = host.events.lock().unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|e| e["kind"] == "system" && e["subtype"] == "warning")
-        );
-        assert!(events.iter().any(|e| e["kind"] == "completed"));
-        assert!(!events.iter().any(|e| e["kind"] == "crashed"));
-        drop(events);
-        let saved = host.saved_history();
-        let last = saved.last().unwrap();
-        assert_eq!(last["role"], "assistant");
-        assert!(last.get("tool_calls").is_none());
-    }
-
     #[test]
     fn image_attachments_become_data_url_parts() {
         let m = user_message(
@@ -5239,7 +5088,7 @@ mod tests {
         assert!(!search_rate_limited("dns resolution failed"));
     }
 
-    /// A review loop too long for `repeat_run`: three reads per file window,
+    /// A review loop of re-reads: three reads per file window,
     /// then refusals, and the turn stops after `MAX_READ_REFUSALS`. A file
     /// change resets the count.
     #[test]
@@ -5251,7 +5100,7 @@ mod tests {
         };
         let mut replies = Vec::new();
         for _ in 0..20 {
-            for i in 0..=MAX_REPEAT_PERIOD {
+            for i in 0..9 {
                 replies.push(read(&format!("f{i}.txt")));
             }
         }
@@ -5260,7 +5109,7 @@ mod tests {
             Some(json!([{ "name": "read_file", "input_schema": { "type": "object" } }]));
         host.settings.insert("thinking".into(), json!("off"));
         peck_plugin_native_host::with_host(host.host_fn(), || run(&payload())).unwrap();
-        let files = MAX_REPEAT_PERIOD + 1;
+        let files = 9;
         assert_eq!(host.invoked.lock().unwrap().len(), files * 3);
         // Three reads of each file, then the refusals end the turn: no further
         // requests.
@@ -5279,21 +5128,9 @@ mod tests {
         );
     }
 
-    /// Probe P's read / no-op-edit alternation counts as a repeat; an edit
-    /// loop that changes something each time does not; empty inserts are
-    /// no-op edits.
+    /// Empty inserts are no-op edits.
     #[test]
-    fn alternating_cycles_count_and_noop_edits_are_caught() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(repeat_run(&s(&["A", "A", "A"])), 3);
-        assert_eq!(repeat_run(&s(&["x", "A", "B", "A", "B", "A", "B"])), 3);
-        assert_eq!(repeat_run(&s(&["A", "B1", "A", "B2", "A", "B3"])), 1);
-        assert_eq!(repeat_run(&s(&["A", "B"])), 1);
-        assert_eq!(
-            repeat_run(&s(&["x", "A", "B", "C", "A", "B", "C", "A", "B", "C"])),
-            3
-        );
-
+    fn noop_edits_are_caught() {
         let noop = json!({ "path": "a.css", "edits": [
             { "op": "insert", "line": 91, "text": "", "column": 1, "edits": [] },
         ] });

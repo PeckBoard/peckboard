@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.2.8",
+    "date": "2026-12-15",
+    "highlights": [
+      "Network speakers: an assistant can speak its replies on a speaker on your network. Add one in Settings → Assistant → Speakers, then pick it for the assistant. Raw-audio speakers are checked through their status page, retried when busy, and long sentences no longer time out.",
+      "A card or session that names a model keeps it: switching to another model to save cost is now off unless you turn it on.",
+      "Voice assistants and the chat can manage skills, assistants, memory and teams through the same tools, with confirmation before anything is changed or deleted.",
+      "OpenAI-compatible models are no longer stopped after repeating the same tool call; interrupt the turn to stop a model that loops.",
+      "The Kokoro voice now downloads its runtime from the official package source."
+    ]
+  },
+  {
     "version": "0.2.7",
     "date": "2026-12-14",
     "highlights": [

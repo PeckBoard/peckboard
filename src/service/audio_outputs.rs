@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use reqwest::Url;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::db::models::AudioOutput;
 use crate::service::{speech_server, tts};
@@ -17,6 +17,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SEND_TIMEOUT: Duration = Duration::from_secs(8);
 const BUSY_RETRIES: usize = 2;
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Raw PCM firmware serves its JSON status over HTTP on this port.
+const PCM_STATUS_PORT: u16 = 80;
+/// How long a fresh PCM connection must stay open to count as accepted: a
+/// busy speaker closes it at once, an idle one sends nothing.
+const PCM_BUSY_PROBE: Duration = Duration::from_millis(150);
 const MAX_CLIPS: usize = 32;
 
 fn allowed_ip(ip: IpAddr) -> bool {
@@ -101,20 +106,51 @@ async fn connect(address: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
         .context("speaker connection failed")
 }
 
+/// Connect for a PCM stream. A busy speaker (another stream, or its own hub
+/// playing) accepts and closes at once; retry that like an HTTP 503. An idle
+/// speaker sends nothing, so a connection still quiet after the probe is ours.
+async fn connect_pcm(address: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
+    let mut retries = 0;
+    loop {
+        let mut stream = connect(address).await?;
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(PCM_BUSY_PROBE, stream.read(&mut probe)).await {
+            Err(_) => return Ok(stream),
+            Ok(Ok(n)) if n > 0 => return Ok(stream),
+            Ok(_) => {}
+        }
+        if retries >= BUSY_RETRIES {
+            bail!("speaker remained busy after retries");
+        }
+        retries += 1;
+        tokio::time::sleep(BUSY_RETRY_DELAY).await;
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct HttpSpeakerStatus {
     ok: bool,
     volume: u8,
 }
 
-/// Reachability probe. HTTP firmware answers GET /status with an affirmative
-/// live status and its 0–100 volume; TCP accepts a connection. Destination is
-/// resolved, validated, and pinned each time.
+/// Reachability probe. Firmware answers GET /status with an affirmative live
+/// status and its 0–100 volume: an HTTP WAV speaker on its own port, a raw
+/// PCM speaker on port 80. Never connect to the PCM port to probe: that takes
+/// the speaker's single stream slot and interrupts what it plays. Destination
+/// is resolved, validated, and pinned each time.
 pub async fn status(output: &AudioOutput) -> anyhow::Result<Option<u8>> {
-    let (mut url, address) = destination(output).await?;
+    status_with_pcm_status_port(output, PCM_STATUS_PORT).await
+}
+
+async fn status_with_pcm_status_port(
+    output: &AudioOutput,
+    pcm_status_port: u16,
+) -> anyhow::Result<Option<u8>> {
+    let (mut url, mut address) = destination(output).await?;
     if output.kind == "tcp_pcm" {
-        connect(address).await?;
-        return Ok(None);
+        let host = url.host_str().context("speaker has no host")?.to_string();
+        url = Url::parse(&format!("http://{host}:{pcm_status_port}/"))?;
+        address.set_port(pcm_status_port);
     }
     let host = url
         .host_str()
@@ -246,11 +282,15 @@ pub async fn push_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, 
     let (url, address) = destination(output).await.map_err(PushFailure::unsent)?;
     let mut acknowledged = 0;
     if output.kind == "tcp_pcm" {
-        let mut stream = connect(address).await.map_err(PushFailure::unsent)?;
+        let mut stream = connect_pcm(address).await.map_err(PushFailure::unsent)?;
         let mut written = 0;
         for wav in &rendered {
             let bytes = pcm(wav).map_err(|e| PushFailure::after(0, written, e))?;
-            tokio::time::timeout(SEND_TIMEOUT, stream.write_all(bytes))
+            // The speaker reads only as fast as it plays, so a write takes
+            // about as long as the clip itself.
+            let playtime =
+                Duration::from_secs_f64(bytes.len() as f64 / (2.0 * f64::from(output.sample_rate)));
+            tokio::time::timeout(SEND_TIMEOUT + playtime, stream.write_all(bytes))
                 .await
                 .map_err(|e| PushFailure::after(0, written + 1, e.into()))?
                 .map_err(|e| PushFailure::after(0, written + 1, e.into()))?;
@@ -702,6 +742,86 @@ mod tests {
         let speaker = row("tcp_pcm", format!("tcp://127.0.0.1:{port}"));
         assert_eq!(push_wavs(&speaker, &[first, second]).await.unwrap(), 2);
         assert_eq!(server.await.unwrap(), expected);
+    }
+
+    /// A busy PCM speaker accepts and closes at once; the reply retries and
+    /// lands whole on the next connection.
+    #[tokio::test]
+    async fn tcp_busy_close_is_retried_not_counted_as_sent() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let wav = tts::kokoro::encode_wav(&[0.1, 0.2], tts::kokoro::SAMPLE_RATE);
+        let expected = wav[44..].to_vec();
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+        let speaker = row("tcp_pcm", format!("tcp://127.0.0.1:{port}"));
+        assert_eq!(push_wavs(&speaker, &[wav]).await.unwrap(), 1);
+        assert_eq!(server.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn tcp_speaker_that_stays_busy_leaves_every_clip_unsent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..=BUSY_RETRIES {
+                drop(listener.accept().await.unwrap());
+            }
+        });
+        let speaker = row("tcp_pcm", format!("tcp://127.0.0.1:{port}"));
+        let wav = tts::kokoro::encode_wav(&[0.1], tts::kokoro::SAMPLE_RATE);
+        let failure = push_wavs(&speaker, &[wav]).await.unwrap_err();
+        assert_eq!(failure.acknowledged_clips, 0);
+        assert_eq!(failure.ambiguous_clips, 0);
+        assert_eq!(
+            failure.error.to_string(),
+            "speaker remained busy after retries"
+        );
+        server.await.unwrap();
+    }
+
+    /// A PCM speaker's status comes from its HTTP /status endpoint; the
+    /// probe never touches the PCM port.
+    #[tokio::test]
+    async fn tcp_status_reads_http_status_without_touching_pcm_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pcm = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pcm_port = pcm.local_addr().unwrap().port();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = http.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let n = stream.read(&mut request).await.unwrap();
+            let body = br#"{"ok":true,"volume":60,"name":"roundspk-dac4","fw":"0.2.0","pcm_port":8081,"pcm_rate":24000,"busy":false}"#;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let speaker = row("tcp_pcm", format!("tcp://127.0.0.1:{pcm_port}"));
+        assert_eq!(
+            status_with_pcm_status_port(&speaker, http_port)
+                .await
+                .unwrap(),
+            Some(60)
+        );
+        assert!(server.await.unwrap().starts_with("GET /status "));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), pcm.accept())
+                .await
+                .is_err(),
+            "status must not connect to the PCM port"
+        );
     }
     #[tokio::test]
     async fn offline_speaker_returns_zero_sent_for_browser_fallback() {
