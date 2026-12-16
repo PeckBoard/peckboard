@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.2.9",
+    "date": "2026-12-16",
+    "highlights": [
+      "Talk to your assistants through a network speaker: turn on the speaker's microphone in Settings → Assistant → Speakers, give each assistant a wake phrase (in its settings), then say the phrase followed by your request. That assistant answers on the speaker that heard you, and its colour lights the speaker's ring.",
+      "Speakers are no longer tied to one assistant: any assistant can answer on any speaker. Typed chat and the in-app voice assistant answer in the browser. After a reply you have about 8 seconds to answer without saying the wake phrase again.",
+      "The speaker microphone is off until you turn it on. While it is on, everything said near the speaker goes to your speech server to listen for wake phrases."
+    ]
+  },
+  {
     "version": "0.2.8",
     "date": "2026-12-15",
     "highlights": [
