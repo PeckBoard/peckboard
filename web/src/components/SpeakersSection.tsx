@@ -20,6 +20,14 @@ export default function SpeakersSection() {
   return admin ? <SpeakerSettings /> : null
 }
 
+/** The mic chip: what the speaker's microphone is doing right now. */
+function micLabel(mic: Speaker['mic']): string {
+  if (!mic) return 'Mic on'
+  if (mic.problem) return 'Mic problem'
+  if (mic.hub === 'connected') return 'Listening'
+  return 'Mic connecting…'
+}
+
 function SpeakerSettings() {
   const { speakers, loaded, error, load, remove, test } = useSpeakersStore()
   const kokoro = useKokoroStatus((s) => s.state)
@@ -138,11 +146,23 @@ function SpeakerSettings() {
                     ? 'Offline'
                     : 'Not checked'}
                 {speaker.mic_enabled && (
-                  <span className="speaker-mic-chip" data-testid={`speaker-mic-on-${speaker.id}`}>
-                    Mic on
+                  <span
+                    className={`speaker-mic-chip${speaker.mic?.problem ? ' warn' : ''}`}
+                    data-testid={`speaker-mic-on-${speaker.id}`}
+                  >
+                    {micLabel(speaker.mic)}
                   </span>
                 )}
               </span>
+              {speaker.mic_enabled && speaker.mic?.problem && (
+                <span
+                  className="speaker-mic-problem"
+                  role="status"
+                  data-testid={`speaker-mic-problem-${speaker.id}`}
+                >
+                  {speaker.mic.problem}
+                </span>
+              )}
             </div>
           )}
           renderActions={(speaker) => (

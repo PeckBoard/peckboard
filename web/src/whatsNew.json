@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.10",
+    "date": "2026-12-16",
+    "highlights": [
+      "A speaker with its microphone on now shows what it is doing in Settings → Assistant → Speakers: Listening, connecting, or the problem in plain words, for example when your speech server has no speech-to-text model installed. The problem clears by itself once it is fixed."
+    ]
+  },
+  {
     "version": "0.2.9",
     "date": "2026-12-16",
     "highlights": [

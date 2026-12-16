@@ -98,6 +98,8 @@ for (const width of [1280, 380])
       page,
       request,
     }, testInfo) => {
+      // Waits for the mic health refresh (up to ~20 s).
+      test.setTimeout(90_000)
       const auth = await authenticate(request)
       const tcpName = `Mic ${width} ${theme}`
       const wav = await request.post('/api/audio-outputs', {
@@ -167,13 +169,20 @@ for (const width of [1280, 380])
           has_hub_token: true,
         })
         expect(saved).not.toHaveProperty('hub_token')
-        await expect(page.getByTestId(`speaker-mic-on-${saved.id}`)).toHaveText('Mic on')
+        await expect(page.getByTestId(`speaker-mic-on-${saved.id}`)).toBeVisible()
+        // Nothing answers on ws://127.0.0.1:9/: the row says why the mic is
+        // not listening (the list refreshes every 10 s), not just "Mic on".
+        await expect(page.getByTestId(`speaker-mic-problem-${saved.id}`)).toContainText(
+          "Can't reach the speaker's hub",
+          { timeout: 25_000 },
+        )
+        await expect(page.getByTestId(`speaker-mic-on-${saved.id}`)).toHaveText('Mic problem')
         await section.screenshot({ path: testInfo.outputPath(`mic-row-${width}-${theme}.png`) })
         await noHorizontalScroll(page)
 
         // Persists across reload; the token is never shown, only that one is set.
         await page.reload()
-        await expect(page.getByTestId(`speaker-mic-on-${saved.id}`)).toHaveText('Mic on')
+        await expect(page.getByTestId(`speaker-mic-on-${saved.id}`)).toBeVisible()
         await page.getByTestId(`speaker-row-${saved.id}`).click()
         await expect(dialog.getByRole('switch', { name: 'Microphone' })).toBeChecked()
         await expect(dialog.getByTestId('speaker-hub-url')).toHaveValue('ws://127.0.0.1:9/')

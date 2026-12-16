@@ -127,6 +127,7 @@ pub(crate) async fn run(
         match hub::connect(&link.output).await {
             Ok(ws) => {
                 tracing::info!(speaker = %link.output.name, "speaker mic: hub connected");
+                super::health::hub(link.id(), "connected", None);
                 warned = false;
                 backoff = cfg.backoff_min;
                 // Ring commands queued while offline are stale.
@@ -135,10 +136,16 @@ pub(crate) async fn run(
                     Exit::Stop => break 'outer,
                     Exit::Dropped => {
                         tracing::info!(speaker = %link.output.name, "speaker mic: hub link dropped");
+                        super::health::hub(link.id(), "connecting", None);
                     }
                 }
             }
             Err(e) => {
+                super::health::hub(
+                    link.id(),
+                    "failed",
+                    Some(format!("Can't reach the speaker's hub: {e:#}")),
+                );
                 if warned {
                     tracing::debug!(speaker = %link.output.name, "speaker mic: hub connect failed: {e:#}");
                 } else {
@@ -351,10 +358,19 @@ enum Target {
 }
 
 async fn handle(link: &Arc<Link>, heard: Heard) {
+    super::health::heard(link.id());
     let text = match link.backend.transcribe(heard.phrase.pcm).await {
-        Ok(t) => t,
+        Ok(t) => {
+            super::health::ok(link.id(), super::health::Step::Speech);
+            t
+        }
         Err(e) => {
             tracing::warn!(speaker = %link.output.name, "speaker mic: transcription failed: {e:#}");
+            super::health::problem(
+                link.id(),
+                super::health::Step::Speech,
+                format!("Speech-to-text failed: {e:#}"),
+            );
             String::new()
         }
     };
@@ -366,6 +382,11 @@ async fn handle(link: &Arc<Link>, heard: Heard) {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!("speaker mic: loading assistants failed: {e:#}");
+            super::health::problem(
+                link.id(),
+                super::health::Step::Turn,
+                format!("Couldn't load assistants: {e:#}"),
+            );
             Vec::new()
         }
     };
@@ -441,6 +462,11 @@ async fn submit(link: &Arc<Link>, target: Target, request: String) {
                 Ok(s) => (s, color),
                 Err(e) => {
                     tracing::warn!(assistant = %a.name, "speaker mic: no voice session: {e:#}");
+                    super::health::problem(
+                        link.id(),
+                        super::health::Step::Turn,
+                        format!("Couldn't open {}'s conversation: {e:#}", a.name),
+                    );
                     link.led(Led::Idle);
                     return;
                 }
@@ -455,11 +481,18 @@ async fn submit(link: &Arc<Link>, target: Target, request: String) {
     }
     if let Err(e) = link.backend.submit(&session, request, link.id()).await {
         tracing::warn!(speaker = %link.output.name, "speaker mic: turn not sent: {e:#}");
+        super::health::problem(
+            link.id(),
+            super::health::Step::Turn,
+            format!("Couldn't send what was heard to the assistant: {e:#}"),
+        );
         let mut st = link.state();
         if st.busy.as_ref().is_some_and(|(s, _)| *s == session) {
             st.busy = None;
         }
         drop(st);
         link.led(Led::Idle);
+    } else {
+        super::health::ok(link.id(), super::health::Step::Turn);
     }
 }

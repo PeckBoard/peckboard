@@ -295,16 +295,25 @@ async fn output(state: &AppState, id: &str) -> Result<AudioOutput, Response> {
     }
 }
 
+/// Reachability, plus `mic`: the microphone's health (hub state and the
+/// latest problem, e.g. a speech server without a speech-to-text model) while
+/// its mic is on, else `null`.
 async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let row = match output(&state, &id).await {
         Ok(row) => row,
         Err(r) => return r,
     };
-    match audio_outputs::status(&row).await {
-        Ok(Some(volume)) => Json(json!({"online": true, "volume": volume})).into_response(),
-        Ok(None) => Json(json!({"online": true})).into_response(),
-        Err(e) => Json(json!({"online": false, "error": e.to_string()})).into_response(),
-    }
+    let mic = row
+        .mic_enabled
+        .then(|| crate::service::speaker_mic::health::get(&row.id))
+        .flatten();
+    let mut body = match audio_outputs::status(&row).await {
+        Ok(Some(volume)) => json!({"online": true, "volume": volume}),
+        Ok(None) => json!({"online": true}),
+        Err(e) => json!({"online": false, "error": e.to_string()}),
+    };
+    body["mic"] = json!(mic);
+    Json(body).into_response()
 }
 
 async fn test(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -487,6 +496,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["online"], false);
+        // Mic off: no microphone health.
+        assert_eq!(body["mic"], serde_json::Value::Null);
         let (status, body) = call(
             &app,
             &token,

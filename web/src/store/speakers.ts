@@ -19,10 +19,21 @@ export interface SpeakerDraft {
   hub_token?: string
 }
 
+/** The speaker microphone's health while its mic is on (from the server). */
+export interface MicHealth {
+  hub: 'connecting' | 'connected' | 'failed'
+  /** The latest problem in plain words, e.g. no speech-to-text model. */
+  problem: string | null
+  problem_at: string | null
+  last_heard_at: string | null
+}
+
 export interface Speaker extends Omit<SpeakerDraft, 'hub_token'> {
   id: string
   reachable: boolean | null
   last_error?: string | null
+  /** Mic health; null when the mic is off or the server is older. */
+  mic?: MicHealth | null
   /** A hub token is stored (the token itself is never returned). */
   has_hub_token: boolean
 }
@@ -73,8 +84,14 @@ export const useSpeakersStore = create<SpeakersState>((set, get) => ({
               online: boolean
               volume?: number
               error?: string
+              mic?: MicHealth | null
             }>('/' + encodeURIComponent(speaker.id) + '/status')
-            return { ...speaker, reachable: status.online, last_error: status.error ?? null }
+            return {
+              ...speaker,
+              reachable: status.online,
+              last_error: status.error ?? null,
+              mic: status.mic ?? null,
+            }
           } catch {
             return { ...speaker, reachable: null, last_error: null }
           }

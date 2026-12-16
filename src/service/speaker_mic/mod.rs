@@ -16,6 +16,7 @@
 //! speaker, following the `audio_outputs` table.
 
 mod coordinator;
+pub mod health;
 mod hub;
 mod link;
 mod vad;
@@ -158,6 +159,7 @@ fn reconcile(
     outputs: Vec<AudioOutput>,
 ) {
     let mut wanted: HashMap<String, AudioOutput> = HashMap::new();
+    let mut refused_now: HashSet<String> = HashSet::new();
     for o in outputs {
         if !o.mic_enabled || o.kind != "tcp_pcm" {
             continue;
@@ -167,10 +169,22 @@ fn reconcile(
             if refused.insert(format!("{}\n{}\n{:?}", o.id, o.address, o.hub_url)) {
                 tracing::warn!(speaker = %o.name, "speaker mic: hub address refused: {e:#}");
             }
+            health::hub(&o.id, "failed", Some(format!("Hub address refused: {e:#}")));
+            refused_now.insert(o.id.clone());
             continue;
         }
         wanted.insert(o.id.clone(), o);
     }
+    // A speaker whose mic was turned off (or deleted) while its hub address
+    // was refused has no link to clear its health; forget it here.
+    refused.retain(|key| {
+        let id = key.split('\n').next().unwrap_or_default();
+        let keep = refused_now.contains(id);
+        if !keep && !wanted.contains_key(id) {
+            health::clear(id);
+        }
+        keep
+    });
     let stale: Vec<String> = running
         .iter()
         .filter(|(id, r)| wanted.get(*id).is_none_or(|o| LinkKey::of(o) != r.key))
@@ -186,6 +200,7 @@ fn reconcile(
             continue;
         }
         tracing::info!(speaker = %o.name, "speaker mic: listening");
+        health::hub(&id, "connecting", None);
         let (tx, rx) = mpsc::unbounded_channel();
         let key = LinkKey::of(&o);
         let task = tokio::spawn(link::run(
@@ -203,6 +218,7 @@ fn reconcile(
 /// Stop a link: it turns the mics off and closes; abort it if it hangs.
 fn stop(id: &str, r: Running) {
     tracing::info!(speaker = %id, "speaker mic: stopped listening");
+    health::clear(id);
     {
         let mut map = links();
         if map.get(id).is_some_and(|tx| tx.same_channel(&r.tx)) {

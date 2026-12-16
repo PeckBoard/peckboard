@@ -131,6 +131,8 @@ struct Fake {
     /// Transcript by the phrase's peak sample.
     script: Mutex<HashMap<u16, String>>,
     stt_delay: Duration,
+    /// When set, every transcription fails with this error.
+    stt_error: Mutex<Option<String>>,
     submits: Mutex<Vec<(String, String, String)>>,
 }
 
@@ -144,6 +146,9 @@ impl Backend for Fake {
     }
     async fn transcribe(&self, pcm: Vec<i16>) -> anyhow::Result<String> {
         tokio::time::sleep(self.stt_delay).await;
+        if let Some(e) = self.stt_error.lock().unwrap().clone() {
+            anyhow::bail!(e);
+        }
         let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         Ok(self
             .script
@@ -315,6 +320,52 @@ async fn speaker_mic_no_match_idles_and_bare_wake_waits_for_the_request() {
     manager.abort();
 }
 
+/// A speech server without a speech-to-text model: the speaker's mic health
+/// says so (the settings row shows it), and clears once transcription works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speaker_mic_health_shows_a_failing_speech_server() {
+    let hub = FakeHub::start(false).await;
+    let out = speaker(&hub.url);
+    let fake = Arc::new(Fake::default());
+    *fake.outputs.lock().unwrap() = vec![out.clone()];
+    *fake.stt_error.lock().unwrap() =
+        Some("speech server: No speech-to-text model is installed".into());
+    fake.script.lock().unwrap().insert(1000, "hello".into());
+    let manager = spawn(&fake);
+    until("mic on", || hub.count(&hub::mic_on()) == 1).await;
+    until("hub connected", || {
+        health::get(&out.id).is_some_and(|h| h.hub == "connected")
+    })
+    .await;
+
+    hub.say(1000);
+    until("the speech problem", || {
+        health::get(&out.id).is_some_and(|h| h.problem.is_some())
+    })
+    .await;
+    let h = health::get(&out.id).unwrap();
+    assert_eq!(h.problem_step, Some(health::Step::Speech));
+    assert!(
+        h.problem
+            .as_deref()
+            .unwrap()
+            .contains("No speech-to-text model"),
+        "{h:?}"
+    );
+    assert!(h.last_heard_at.is_some());
+
+    *fake.stt_error.lock().unwrap() = None;
+    hub.say(1000);
+    until("the problem cleared", || {
+        health::get(&out.id).is_some_and(|h| h.problem.is_none())
+    })
+    .await;
+
+    // Mic off: the speaker has no mic health any more.
+    fake.outputs.lock().unwrap()[0].mic_enabled = false;
+    until("health cleared", || health::get(&out.id).is_none()).await;
+    manager.abort();
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn speaker_mic_louder_speaker_takes_the_turn() {
     let loud = FakeHub::start(false).await;

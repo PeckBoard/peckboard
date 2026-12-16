@@ -54,6 +54,14 @@
   font-weight: 600;
   white-space: nowrap;
 }
+.speaker-mic-chip.warn {
+  background: color-mix(in srgb, var(--danger, #c44444) 18%, transparent);
+}
+.speaker-mic-problem {
+  color: var(--danger, #c44444);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .speaker-token-set {
   display: flex;
   align-items: center;
