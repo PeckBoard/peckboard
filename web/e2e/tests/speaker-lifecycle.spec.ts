@@ -59,9 +59,7 @@ test.afterAll(async ({ request }) => {
     for (const id of createdOutputIds)
       expect((await request.delete(`/api/audio-outputs/${id}`, { headers })).ok()).toBeTruthy()
     for (const id of usedSessionIds)
-      expect(
-        (await request.post(`/api/sessions/${id}/clear`, { headers })).ok(),
-      ).toBeTruthy()
+      expect((await request.post(`/api/sessions/${id}/clear`, { headers })).ok()).toBeTruthy()
   }
   receiver.closeAllConnections()
   await new Promise<void>((resolve) => receiver.close(() => resolve()))

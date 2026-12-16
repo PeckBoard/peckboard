@@ -251,8 +251,9 @@ for (const width of [1280, 380])
         )!
         expect(mine.wake_phrase).toBe('Good morning lighthouse')
 
-        // The server refuses a phrase another assistant took meanwhile, and
-        // the dialog shows why under the field.
+        // Another assistant takes a phrase while the dialog is open. Either
+        // the dialog already knows (live roster update: Save disabled) or the
+        // server refuses it on Save; both show why under the field.
         await editAssistant(page)
         expect(
           (
@@ -263,7 +264,8 @@ for (const width of [1280, 380])
           ).ok(),
         ).toBeTruthy()
         await field.fill('Evening lantern call')
-        await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+        const save = dialog.getByRole('button', { name: 'Save', exact: true })
+        if (await save.isEnabled()) await save.click({ timeout: 2_000 }).catch(() => {})
         await expect(dialog.getByTestId('assistant-wake-phrase-error')).toContainText('Juniper')
         await expect(dialog).toBeVisible()
         await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()

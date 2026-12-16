@@ -68,9 +68,9 @@ test('Add Card modal defaults auto-switch OFF and persists the choice', async ({
   await modal.getByTestId('card-form-more-options').click()
   await expect(modal.getByTestId('card-autoswitch')).not.toBeChecked()
   await modal.locator('input.form-input').first().fill('Autoswitch default card')
-  await modal.locator('input.form-input').first().fill('Autoswitch default card')
   await modal.getByTestId('card-form-add-backlog').click()
   await expect(modal).toBeHidden({ timeout: 10_000 })
+
   // Card 2: tick the toggle before creating.
   await page.getByRole('button', { name: 'Add Card' }).click()
   modal = page.locator('.modal').filter({ hasText: 'New Card' })
@@ -78,8 +78,6 @@ test('Add Card modal defaults auto-switch OFF and persists the choice', async ({
   await modal.getByTestId('card-form-more-options').click()
   await modal.getByTestId('card-autoswitch').check()
   await modal.locator('input.form-input').first().fill('Autoswitch on card')
-  await modal.getByTestId('card-autoswitch').uncheck()
-  await modal.locator('input.form-input').first().fill('Autoswitch off card')
   await modal.getByTestId('card-form-add-backlog').click()
   await expect(modal).toBeHidden({ timeout: 10_000 })
 
@@ -87,14 +85,14 @@ test('Add Card modal defaults auto-switch OFF and persists the choice', async ({
   expect(listRes.ok(), await listRes.text()).toBeTruthy()
   const cards = (await listRes.json()) as Array<{
     title: string
+    model_autoswitch: boolean | null
+  }>
   const defaultCard = cards.find((c) => c.title === 'Autoswitch default card')
   const onCard = cards.find((c) => c.title === 'Autoswitch on card')
   expect(defaultCard, 'default card present').toBeTruthy()
   expect(onCard, 'on card present').toBeTruthy()
   expect(defaultCard!.model_autoswitch ?? false).toBe(false)
   expect(onCard!.model_autoswitch).toBe(true)
-  expect(onCard!.model_autoswitch).toBe(true)
-  expect(offCard!.model_autoswitch).toBe(false)
 })
 
 test('Settings System Prompts page creates and lists a prompt', async ({
