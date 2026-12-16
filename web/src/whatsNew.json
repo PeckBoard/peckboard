@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.15",
+    "date": "2026-12-16",
+    "highlights": [
+      "A weekly usage limit no longer blocks an account until its stated reset when the provider resets it early: Peckboard tries the account again every hour and carries on as soon as it works. Limits saved by an older version are re-checked when Peckboard starts."
+    ]
+  },
+  {
     "version": "0.2.14",
     "date": "2026-12-16",
     "highlights": [

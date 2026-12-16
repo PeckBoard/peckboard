@@ -34,6 +34,22 @@ pub const FAILURE_EVENT_KIND: &str = "provider-unavailable";
 /// Never hold longer than this, whatever the error claims. A weekly cap
 /// can name a reset up to a week out.
 const MAX_HOLD_DAYS: i64 = 8;
+/// A hold this long (a weekly cap) is re-checked every
+/// [`RECHECK_MINUTES`]: the hold lapses then, the next turn tries the
+/// account, and a still-limited account records the hold again. Providers
+/// reset caps early (a plan change, a goodwill reset), and nothing else
+/// would notice before the stated reset days later.
+const RECHECK_HOLDS_OVER_HOURS: i64 = 6;
+const RECHECK_MINUTES: i64 = 60;
+
+/// When a hold noted at `noted` and ending at `until` stops blocking.
+fn recheck_at(noted: DateTime<Utc>, until: DateTime<Utc>) -> DateTime<Utc> {
+    if until - noted > Duration::hours(RECHECK_HOLDS_OVER_HOURS) {
+        (noted + Duration::minutes(RECHECK_MINUTES)).min(until)
+    } else {
+        until
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FailureRecord {
@@ -71,6 +87,10 @@ pub struct Hold {
     pub until: DateTime<Utc>,
     /// The provider's own words.
     pub reason: String,
+    /// When the hold stops blocking: `until`, or sooner for a long hold
+    /// that is re-checked (see [`recheck_at`]).
+    #[serde(skip)]
+    pub recheck_at: DateTime<Utc>,
 }
 
 #[derive(Default)]
@@ -123,6 +143,8 @@ struct HoldRow {
     limited_until: String,
     #[diesel(sql_type = diesel::sql_types::Text)]
     reason: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    noted_at: String,
 }
 
 impl RateLimits {
@@ -144,7 +166,7 @@ impl RateLimits {
                     .bind::<diesel::sql_types::Text, _>(cutoff)
                     .execute(conn)?;
                 let rows: Vec<HoldRow> = diesel::sql_query(
-                    "SELECT key, model, limited_until, reason FROM provider_limits",
+                    "SELECT key, model, limited_until, reason, noted_at FROM provider_limits",
                 )
                 .load(conn)?;
                 Ok(rows)
@@ -157,23 +179,37 @@ impl RateLimits {
                 return;
             }
         };
-        let mut holds = self.holds.lock().unwrap();
-        for row in rows {
-            let Ok(until) = DateTime::parse_from_rfc3339(&row.limited_until) else {
-                continue;
-            };
-            let until = until.with_timezone(&Utc);
-            if until > now {
-                tracing::info!(account = %row.key, until = %until, "Provider limit hold still in force");
-                holds.insert(
-                    row.key,
-                    Hold {
-                        model: row.model,
-                        until,
-                        reason: row.reason,
-                    },
-                );
+        let mut lapsed = Vec::new();
+        {
+            let mut holds = self.holds.lock().unwrap();
+            for row in rows {
+                let Ok(until) = DateTime::parse_from_rfc3339(&row.limited_until) else {
+                    continue;
+                };
+                let until = until.with_timezone(&Utc);
+                let noted = DateTime::parse_from_rfc3339(&row.noted_at)
+                    .map(|t| t.with_timezone(&Utc))
+                    .unwrap_or(now);
+                let recheck = recheck_at(noted, until);
+                if recheck > now {
+                    tracing::info!(account = %row.key, until = %until, "Provider limit hold still in force");
+                    holds.insert(
+                        row.key,
+                        Hold {
+                            model: row.model,
+                            until,
+                            reason: row.reason,
+                            recheck_at: recheck,
+                        },
+                    );
+                } else {
+                    tracing::info!(account = %row.key, until = %until, "Long provider limit hold due for a re-check; letting the next turn try");
+                    lapsed.push(row.key);
+                }
             }
+        }
+        for key in lapsed {
+            self.persist(key);
         }
     }
 
@@ -244,6 +280,7 @@ impl RateLimits {
             model: model_id.unwrap_or("").to_string(),
             until,
             reason: reason.trim().chars().take(300).collect(),
+            recheck_at: recheck_at(now, until),
         };
         self.holds.lock().unwrap().insert(key.clone(), hold);
         self.persist(key);
@@ -341,7 +378,7 @@ impl RateLimits {
             let mut holds = self.holds.lock().unwrap();
             for key in [hold_key(model_id), account_key(model_id)] {
                 match holds.get(&key) {
-                    Some(hold) if hold.until > now => {
+                    Some(hold) if hold.recheck_at > now => {
                         found.get_or_insert_with(|| hold.clone());
                     }
                     Some(_) => {
@@ -379,7 +416,7 @@ impl RateLimits {
             .lock()
             .unwrap()
             .values()
-            .filter(|h| h.until > now)
+            .filter(|h| h.recheck_at > now)
             .cloned()
             .collect();
         holds.sort_by(|a, b| a.until.cmp(&b.until).then(a.model.cmp(&b.model)));
@@ -1122,5 +1159,66 @@ mod provider_reset_tests {
             limits.note(Some("codex:m@c"), "429 retry after 30 minutes", now),
             now + Duration::minutes(30)
         );
+    }
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+
+    /// A weekly cap is re-checked hourly, so an early provider reset is
+    /// noticed; a short (5-hour) cap is held to its stated reset.
+    #[test]
+    fn a_long_hold_lapses_for_a_recheck_and_a_short_one_does_not() {
+        let limits = RateLimits::default();
+        let now = Utc::now();
+        let week = now + Duration::days(3);
+        let until = limits.note(
+            Some("codex:m@a"),
+            &format!("usage limit, reset_at {}", week.to_rfc3339()),
+            now,
+        );
+        assert_eq!(until, week, "the stated reset is kept for display");
+        assert!(limits.is_limited(Some("codex:m@a"), now + Duration::minutes(59)));
+        assert!(!limits.is_limited(Some("codex:m@a"), now + Duration::minutes(61)));
+        assert!(limits.active(now + Duration::minutes(61)).is_empty());
+        // Still limited: the failed trial turn records the hold again.
+        let later = now + Duration::minutes(61);
+        limits.note(
+            Some("codex:m@a"),
+            &format!("usage limit, reset_at {}", week.to_rfc3339()),
+            later,
+        );
+        assert!(limits.is_limited(Some("codex:m@a"), later + Duration::minutes(59)));
+
+        limits.note(Some("codex:m@b"), "rate limit resets in 5 hours", now);
+        assert!(limits.is_limited(Some("codex:m@b"), now + Duration::hours(4)));
+    }
+
+    /// A hold stored days ago by a build without re-checks is re-checked at
+    /// boot instead of blocking until its stated reset.
+    #[tokio::test]
+    async fn a_stale_long_hold_is_rechecked_at_boot() {
+        let db = Db::in_memory().unwrap();
+        let now = Utc::now();
+        let (until, noted) = (
+            (now + Duration::days(3)).to_rfc3339(),
+            (now - Duration::days(1)).to_rfc3339(),
+        );
+        db.with_conn(move |conn| {
+            diesel::sql_query(
+                "INSERT INTO provider_limits (key, model, limited_until, reason, noted_at) \
+                 VALUES ('codex@a', 'codex:m@a', ?1, 'usage limit', ?2)",
+            )
+            .bind::<diesel::sql_types::Text, _>(until)
+            .bind::<diesel::sql_types::Text, _>(noted)
+            .execute(conn)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let limits = RateLimits::default();
+        limits.load(&db).await;
+        assert!(!limits.is_limited(Some("codex:m@a"), now));
     }
 }
