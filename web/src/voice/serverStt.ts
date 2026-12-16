@@ -192,6 +192,15 @@ let micAt = -Infinity
 /** A frame older than this no longer counts as the live level. */
 const MIC_LEVEL_STALE_MS = 400
 
+/** When the microphone last carried speech: louder than VOICED_RMS and
+ *  well above the room's steady level (`noiseFloor`, which follows a fan,
+ *  a TV or a test tone within a second or two), so steady background never
+ *  counts as the user still talking. */
+let voicedAt = -Infinity
+let noiseFloor = 0.01
+/** Speech is this many times the noise floor. */
+const VOICED_OVER_FLOOR = 3
+
 function noteMicFrame(frame: ArrayBuffer): void {
   const pcm = new Int16Array(frame)
   let sum = 0
@@ -201,6 +210,29 @@ function noteMicFrame(frame: ArrayBuffer): void {
   }
   micRms = pcm.length > 0 ? Math.sqrt(sum / pcm.length) : 0
   micAt = performance.now()
+  if (micRms >= VOICED_RMS && micRms >= noiseFloor * VOICED_OVER_FLOOR) voicedAt = micAt
+  // The floor drops at once to quieter frames and rises slowly (~5 s) to
+  // louder steady sound; 100 ms frames.
+  noiseFloor = micRms < noiseFloor ? micRms : noiseFloor + (micRms - noiseFloor) * 0.02
+  noiseFloor = Math.max(noiseFloor, 0.001)
+}
+
+/** The user was audibly speaking within the last `ms` (server recognition
+ *  only): the end-of-turn timer must not send while they still talk, even
+ *  if the recognizer is between sessions and has reported nothing yet. */
+export function serverMicVoicedWithin(ms: number): boolean {
+  return performance.now() - voicedAt < ms
+}
+
+/** Frames captured while no session takes them (between sessions, or while
+ *  one waits for its final transcript): the next session gets them first,
+ *  so words spoken across a session change are not lost. */
+let gapFrames: ArrayBuffer[] = []
+const MAX_GAP_FRAMES = 30
+
+function holdGapFrame(frame: ArrayBuffer): void {
+  gapFrames.push(frame)
+  if (gapFrames.length > MAX_GAP_FRAMES) gapFrames.shift()
 }
 
 /** The microphone's raw level (RMS, 0..1) while server recognition is
@@ -243,13 +275,15 @@ async function openCapture(): Promise<Capture> {
         cap.onFrame = null
         cap.onLost = null
         micAt = -Infinity
+        gapFrames = []
         for (const t of stream.getTracks()) t.stop()
         void audio.close().catch(() => {})
       },
     }
     const deliver = (frame: ArrayBuffer) => {
       noteMicFrame(frame)
-      cap.onFrame?.(frame)
+      if (cap.onFrame) cap.onFrame(frame)
+      else holdGapFrame(frame)
     }
     const source = audio.createMediaStreamSource(stream)
     let node: AudioNode
@@ -493,7 +527,13 @@ export function startServerListening(opts: RecognitionOptions, cb: RecognitionCa
     lastServerAt: performance.now(),
     voicedSinceServer: 0,
     sendFrame: (frame) => {
-      if (s.done || s.ending) return
+      if (s.done) return
+      // Waiting for this session's final transcript: the words go to the
+      // next session instead of being dropped.
+      if (s.ending) {
+        holdGapFrame(frame)
+        return
+      }
       if (!s.ready) {
         s.queue.push(frame)
         if (s.queue.length > MAX_QUEUED_FRAMES) s.queue.shift()
@@ -553,7 +593,12 @@ export function startServerListening(opts: RecognitionOptions, cb: RecognitionCa
   voiceLog('recognition start (speech server)', { continuous: s.continuous })
   acquireCapture().then(
     (cap) => {
-      if (!s.done) cap.onFrame = s.sendFrame
+      if (s.done) return
+      // Speech captured since the last session ended comes first.
+      const held = gapFrames
+      gapFrames = []
+      for (const f of held) s.sendFrame(f)
+      cap.onFrame = s.sendFrame
     },
     (e: unknown) => {
       console.warn('[voice] speech server recognition: microphone unavailable:', e)

@@ -262,7 +262,9 @@ const UNFINISHED_TAIL = new Set(
     'is are was were be been being am will would can could should shall ' +
     'may might must do does did have has had ' +
     // Verbs and adverbs that wait for what comes next ("I also want …").
-    'want wanna need gonna also just'
+    'want wanna need gonna also just ' +
+    // Verbs that wait for an object ("can you tell …", "please turn …").
+    'tell ask show give send let get put turn set'
   ).split(' '),
 )
 const UNFINISHED_PHRASES = ['you know', 'i mean', 'kind of', 'sort of']
@@ -325,12 +327,16 @@ export function looksUnfinished(text: string): boolean {
   const t = text.trim()
   if (!t) return false
   if (/(,|-|–|—|\.\.\.|…)\s*$/.test(t)) return true
-  if (endsSentence(t)) return false
   const words = speechWords(t)
+  const tail = words.slice(-2).join(' ')
+  const openTail = UNFINISHED_TAIL.has(words[words.length - 1]) || UNFINISHED_PHRASES.includes(tail)
+  // Speech servers put a period after every phrase, even a cut-off one
+  // ("turn off the."): after an open word a period is theirs, not the
+  // user's. A question or exclamation mark still ends the sentence.
+  if (endsSentence(t)) return /\.["')\]]*\s*$/.test(t) && openTail
   if (COMPLETE_SHORT_REPLIES.has(words.join(' '))) return false
   if (words.length <= 2) return true
-  const tail = words.slice(-2).join(' ')
-  return UNFINISHED_TAIL.has(words[words.length - 1]) || UNFINISHED_PHRASES.includes(tail)
+  return openTail
 }
 
 /** Default silence after a finished-looking utterance before it is sent

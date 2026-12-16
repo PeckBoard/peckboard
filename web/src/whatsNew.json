@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.14",
+    "date": "2026-12-16",
+    "highlights": [
+      "The voice assistant no longer cuts you off when you pause mid-sentence with speech-server recognition: words spoken while it changes phrases are kept, it waits while the microphone still hears you, and a phrase like “turn off the.” waits for the rest."
+    ]
+  },
+  {
     "version": "0.2.13",
     "date": "2026-12-16",
     "highlights": [

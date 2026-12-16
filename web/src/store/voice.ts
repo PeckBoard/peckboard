@@ -22,6 +22,7 @@ import {
   useKokoroDevicePrefs,
 } from '../voice/kokoro'
 import {
+  serverMicVoicedWithin,
   serverSttProblem,
   wantsServerRecognition,
   STALLED,
@@ -517,6 +518,12 @@ const SPEAKING_KEEPALIVE_MS = 3000
 const SPEAKING_REPORT_MS = 1000
 /** A hypothesis with no update for this long no longer holds speech. */
 const STALE_INTERIM_MS = 8000
+/** Speech-level mic sound this recent means the user is still talking. */
+const VOICE_HOLD_MS = 600
+/** How often a held end of turn checks the microphone again. */
+const VOICE_HOLD_RECHECK_MS = 300
+/** Longest an end of turn waits on mic sound alone (noisy rooms). */
+const VOICE_HOLD_MAX_MS = 8000
 /** "Panel visible" heartbeat period; the server's watched window is 75s. */
 const PRESENCE_INTERVAL_MS = 30_000
 /** A lone word held over the assistant's voice joins the utterance if more
@@ -1028,7 +1035,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
 
   /** End of speech: send everything heard since the last send as ONE
    *  utterance, then speak anything held back while the user talked. */
+  /** When the end-of-turn timer started waiting out live mic sound. */
+  let voiceHoldSince: number | null = null
+
   const flushUtterance = () => {
+    voiceHoldSince = null
     clearSendTimer()
     clearKeepalive()
     const text = utteranceParts.join(' ').trim()
@@ -1083,6 +1094,19 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       sendTimer = setTimeout(endOfTurn, STALE_INTERIM_MS - age)
       return
     }
+    // Server recognition hears words only after it transcribes them (and
+    // restarts between phrases): if the microphone still hears the user,
+    // they are talking — wait, for at most VOICE_HOLD_MAX_MS so a noisy
+    // room can't hold the turn forever.
+    if (wantsServerRecognition() && serverMicVoicedWithin(VOICE_HOLD_MS)) {
+      voiceHoldSince ??= Date.now()
+      if (Date.now() - voiceHoldSince < VOICE_HOLD_MAX_MS) {
+        sendTimer = setTimeout(endOfTurn, VOICE_HOLD_RECHECK_MS)
+        return
+      }
+      voiceLog('sending although the microphone still hears sound (held too long)')
+    }
+    voiceHoldSince = null
     if (interim) {
       utteranceParts.push(interim)
       set({ interim: '' })
@@ -1145,6 +1169,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     const interrupting = audible || userOverSpeech
     // Still talking: never send (or speak) mid-utterance.
     clearSendTimer()
+    voiceHoldSince = null
     if (lastHeardAt - lastSpeakingReport >= SPEAKING_REPORT_MS) {
       lastSpeakingReport = lastHeardAt
       reportActivity('speaking')

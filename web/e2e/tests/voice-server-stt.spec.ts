@@ -254,6 +254,51 @@ test('speech-server recognition streams the mic and sends a recognized utterance
   }
 })
 
+test('a pause after a cut-off phrase does not send it: the rest joins the same message', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const voice = await request.post('/api/voice/session', {
+    headers: { Authorization: `Bearer ${token}` },
+    data: { model: 'mock:echo' },
+  })
+  expect(voice.ok(), `voice session failed: ${await voice.text()}`).toBeTruthy()
+  await setSpeechServer(request, token, 'http://127.0.0.1:9')
+  try {
+    await primePage(page, token)
+    await page.goto('/')
+    await openVoicePanel(page)
+    await expect(page.getByTestId('voice-status')).toHaveText('Listening')
+    await expect
+      .poll(() => stub(page, '__sttAudioBytes'), { timeout: 10_000 })
+      .toBeGreaterThan(3200)
+
+    // Speech servers punctuate every phrase, even a cut-off one: "the."
+    // must still wait for the rest.
+    const first = 'Tell Infra to turn off the.'
+    await page.evaluate((t) => {
+      const w = window as unknown as StubWindow
+      w.__sttEmit({ type: 'partial', text: 'Tell Infra to turn off the' })
+      w.__sttEmit({ type: 'final', final_kind: 'utterance', text: t })
+    }, first)
+    // A pause well past the 2.5 s end-of-turn wait.
+    await page.waitForTimeout(3_200)
+    await expect(page.getByTestId('voice-line-user').filter({ hasText: 'Tell Infra' })).toHaveCount(
+      0,
+    )
+    await page.evaluate(() => {
+      const w = window as unknown as StubWindow
+      w.__sttEmit({ type: 'partial', text: 'lights in the kitchen' })
+      w.__sttEmit({ type: 'final', final_kind: 'utterance', text: 'lights in the kitchen.' })
+    })
+    const line = page.getByTestId('voice-line-user').filter({ hasText: 'Tell Infra' })
+    await expect(line).toHaveCount(1, { timeout: 15_000 })
+    await expect(line).toContainText('lights in the kitchen')
+  } finally {
+    await setSpeechServer(request, token, '')
+  }
+})
 test('a speech-server recognizer that stops answering is reopened without a mic toggle', async ({
   request,
   page,
