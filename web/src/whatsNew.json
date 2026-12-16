@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.2.12",
+    "date": "2026-12-16",
+    "highlights": [
+      "Network speakers can play music streamed from this server, such as a Spotify Connect bridge. When an assistant answers on that speaker, the music pauses for the reply and then carries on where it stopped."
+    ]
+  },
+  {
     "version": "0.2.11",
     "date": "2026-12-16",
     "highlights": [

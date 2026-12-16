@@ -3,6 +3,7 @@
 
 pub mod replies;
 pub mod routing;
+pub mod stream_in;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Weak};
@@ -311,17 +312,52 @@ impl PushFailure {
 
 /// One speaker plays one stream at a time (it keeps a short line of waiting
 /// streams and refuses more), so everything sent to a speaker — replies from
-/// several sessions, the settings Test — takes its turn here, in arrival
-/// order (tokio's mutex is fair).
-fn playback_queue(output_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    type Queues = std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+/// several sessions, the settings Test, streamed music — takes its turn here,
+/// in arrival order (tokio's mutex is fair). `waiting` counts replies queued
+/// behind the holder: long-running music yields the speaker to them.
+pub(crate) struct SpeakerQueue {
+    turn: tokio::sync::Mutex<()>,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl SpeakerQueue {
+    /// Replies waiting for the speaker right now.
+    pub(crate) fn replies_waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take the speaker for one reply, counted as waiting until it has it.
+    async fn reply_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiting);
+        self.turn.lock().await
+    }
+
+    /// Take the speaker for streamed music (not counted as a waiting reply).
+    pub(crate) async fn music_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+}
+
+pub(crate) fn playback_queue(output_id: &str) -> Arc<SpeakerQueue> {
+    type Queues = std::sync::Mutex<HashMap<String, Weak<SpeakerQueue>>>;
     static QUEUES: LazyLock<Queues> = LazyLock::new(Default::default);
     let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
     queues.retain(|_, queue| queue.strong_count() > 0);
     if let Some(queue) = queues.get(output_id).and_then(Weak::upgrade) {
         return queue;
     }
-    let queue = Arc::new(tokio::sync::Mutex::new(()));
+    let queue = Arc::new(SpeakerQueue {
+        turn: tokio::sync::Mutex::new(()),
+        waiting: std::sync::atomic::AtomicUsize::new(0),
+    });
     queues.insert(output_id.to_owned(), Arc::downgrade(&queue));
     queue
 }
@@ -335,7 +371,7 @@ pub async fn push_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, 
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(PushFailure::unsent)?;
     let queue = playback_queue(&output.id);
-    let _turn = queue.lock().await;
+    let _turn = queue.reply_turn().await;
     let (url, address) = destination(output).await.map_err(PushFailure::unsent)?;
     let mut acknowledged = 0;
     if output.kind == "tcp_pcm" {

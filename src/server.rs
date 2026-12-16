@@ -516,6 +516,7 @@ pub async fn run_server(
     // PECKBOARD_NO_RESUME=1: it would listen on the real speakers.
     if !no_resume {
         crate::service::speaker_mic::start(state.clone());
+        crate::service::audio_outputs::stream_in::start(state.clone());
     }
 
     // Teams: keep each team's membership up to date and notice join
