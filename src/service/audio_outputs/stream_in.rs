@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::{connect_pcm, destination, playback_queue};
+use super::{connect_pcm, destination, media_port, playback_queue, sample_volume};
 use crate::db::Db;
 use crate::db::models::AudioOutput;
 use crate::state::AppState;
@@ -31,6 +31,8 @@ const IDLE: Duration = Duration::from_secs(3);
 /// Longest wait for the speaker to take one chunk (it reads at play speed).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEADER: usize = 256;
+/// How often a playing stream re-reads the speaker's volume and equalizer.
+const SETTINGS_REFRESH: Duration = Duration::from_secs(1);
 
 /// Where the input socket lives for a data directory.
 pub fn socket_path(data_dir: &Path) -> PathBuf {
@@ -127,7 +129,7 @@ pub(crate) async fn play<R: AsyncRead + Unpin>(db: &Db, mut input: R) -> anyhow:
         bail!("{} is not a TCP PCM speaker", output.name);
     }
     tracing::info!(speaker = %output.name, rate = header.rate, channels = header.channels, "speaker audio stream started");
-    let result = stream_to_speaker(&output, input, header.rate, header.channels).await;
+    let result = stream_to_speaker(&output, input, header.rate, header.channels, Some(db)).await;
     tracing::info!(speaker = %output.name, "speaker audio stream finished");
     result
 }
@@ -143,23 +145,44 @@ enum Session {
 }
 
 /// Play `input` (s16le, `rate` Hz, `channels`) on `output`, yielding the
-/// speaker to replies and releasing it while the source is quiet.
+/// speaker to replies and releasing it while the source is quiet. With `db`,
+/// the speaker's volume and equalizer are re-read about once a second, so a
+/// change in Settings is heard while the music plays.
 pub(crate) async fn stream_to_speaker<R: AsyncRead + Unpin>(
     output: &AudioOutput,
     mut input: R,
     rate: u32,
     channels: u16,
+    db: Option<&Db>,
 ) -> anyhow::Result<()> {
+    let mut settings = (output.volume, super::eq::EqSettings::of(output));
+    let mut refreshed = std::time::Instant::now();
     let queue = playback_queue(&output.id);
-    let mut conv = Converter::new(rate, output.sample_rate as u32, channels, output.volume);
+    let mut conv = Converter::new(
+        rate,
+        output.sample_rate as u32,
+        channels,
+        sample_volume(output).await,
+    );
+    let mut eq =
+        super::eq::Equalizer::new(super::eq::EqSettings::of(output), output.sample_rate as u32);
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 8192];
+    // Music goes to the speaker's media port when it has one (it then
+    // shows its music light show); asked once per stream.
+    let media = media_port(output).await;
     loop {
         let _turn = queue.music_turn().await;
-        let (_, address) = destination(output).await?;
+        let (_, mut address) = destination(output).await?;
+        if let Some(port) = media {
+            address.set_port(port);
+        }
         let mut tcp = connect_pcm(address).await?;
         let mut out = Vec::new();
         conv.push(&std::mem::take(&mut pending), &mut out);
+        if let Some(eq) = eq.as_mut() {
+            eq.process(&mut out);
+        }
         let ended = loop {
             if !out.is_empty() {
                 tokio::time::timeout(WRITE_TIMEOUT, tcp.write_all(&out))
@@ -171,10 +194,30 @@ pub(crate) async fn stream_to_speaker<R: AsyncRead + Unpin>(
             if queue.replies_waiting() > 0 {
                 break Session::Yield;
             }
+            if let Some(db) = db
+                && refreshed.elapsed() >= SETTINGS_REFRESH
+            {
+                refreshed = std::time::Instant::now();
+                if let Ok(Some(row)) = db.get_audio_output(&output.id).await {
+                    let now = (row.volume, super::eq::EqSettings::of(&row));
+                    if now != settings {
+                        conv.volume = sample_volume(&row).await.clamp(0.0, 1.0) as f32;
+                        if now.1 != settings.1 {
+                            eq = super::eq::Equalizer::new(now.1, output.sample_rate as u32);
+                        }
+                        settings = now;
+                    }
+                }
+            }
             match tokio::time::timeout(IDLE, input.read(&mut buf)).await {
                 Err(_) => break Session::Idle,
                 Ok(Ok(0)) => break Session::Ended,
-                Ok(Ok(n)) => conv.push(&buf[..n], &mut out),
+                Ok(Ok(n)) => {
+                    conv.push(&buf[..n], &mut out);
+                    if let Some(eq) = eq.as_mut() {
+                        eq.process(&mut out);
+                    }
+                }
                 Ok(Err(e)) => return Err(e.into()),
             }
         };
@@ -279,6 +322,9 @@ mod tests {
             mic_enabled: false,
             hub_url: None,
             hub_token: None,
+            eq_bass_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_treble_db: 0.0,
         }
     }
 
@@ -312,6 +358,47 @@ mod tests {
         assert_eq!(last, 1000);
     }
 
+    /// A volume change in Settings is heard while the music plays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speaker_stream_follows_a_volume_change_while_playing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            let _ = s.read_to_end(&mut all).await;
+            all
+        });
+        let db = crate::db::Db::in_memory().unwrap();
+        let out = speaker(port);
+        db.create_audio_output(out.clone()).await.unwrap();
+        let (mut source, input) = tokio::io::duplex(64 * 1024);
+        let music = {
+            let (out, db) = (out.clone(), db.clone());
+            tokio::spawn(async move { stream_to_speaker(&out, input, 24_000, 1, Some(&db)).await })
+        };
+        let chunk: Vec<u8> = 1000i16.to_le_bytes().repeat(1_200);
+        for i in 0..60 {
+            if i == 20 {
+                let mut row = out.clone();
+                row.volume = 0.5;
+                assert!(db.update_audio_output(row).await.unwrap());
+            }
+            source.write_all(&chunk).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(source);
+        music.await.unwrap().unwrap();
+        let all = received.await.unwrap();
+        let sample = |i: usize| i16::from_le_bytes([all[2 * i], all[2 * i + 1]]);
+        assert_eq!(sample(10), 1000, "full volume at first");
+        assert_eq!(
+            sample(all.len() / 2 - 10),
+            500,
+            "half volume after the change"
+        );
+    }
+
     /// Music plays on the speaker; a reply takes the speaker, plays whole on
     /// its own stream, and the music continues on a new stream afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -319,27 +406,43 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        // The fake speaker: one stream at a time, recording each.
-        tokio::spawn(async move {
-            loop {
-                let (mut s, _) = listener.accept().await.unwrap();
-                let mut all = Vec::new();
-                let _ = s.read_to_end(&mut all).await;
-                if got_tx.send(all).is_err() {
-                    break;
+        let playing = Arc::new(tokio::sync::Notify::new());
+        // The fake speaker: one stream at a time, recording each; it says
+        // when the first audio arrives.
+        {
+            let playing = playing.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let mut all = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if all.is_empty() {
+                                    playing.notify_one();
+                                }
+                                all.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                    }
+                    if got_tx.send(all).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         let out = speaker(port);
         let (mut source, input) = tokio::io::duplex(64 * 1024);
         let music = {
             let out = out.clone();
-            tokio::spawn(async move { stream_to_speaker(&out, input, 24_000, 1).await })
+            tokio::spawn(async move { stream_to_speaker(&out, input, 24_000, 1, None).await })
         };
         // Music: a steady 500.
         let chunk: Vec<u8> = 500i16.to_le_bytes().repeat(2_400);
         let feeder = tokio::spawn(async move {
-            for _ in 0..40 {
+            for _ in 0..80 {
                 if source.write_all(&chunk).await.is_err() {
                     return;
                 }
@@ -347,9 +450,11 @@ mod tests {
             }
             drop(source);
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // A reply arrives mid-music.
+        // Once music is playing, a reply arrives.
+        tokio::time::timeout(Duration::from_secs(5), playing.notified())
+            .await
+            .expect("music reaches the speaker");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let wav = tts::kokoro::encode_wav(&[0.25; 480], 24_000);
         let reply_pcm = wav[44..].to_vec();
         assert_eq!(push_wavs(&out, &[wav]).await.unwrap(), 1);

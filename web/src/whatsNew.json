@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.2.13",
+    "date": "2026-12-16",
+    "highlights": [
+      "Speakers have an equalizer: bass, mid and treble with presets (Flat, Bass boost, Voice, Bright) and a Play sample button to hear it before saving. Settings → Assistant → Speakers, open a speaker.",
+      "Each speaker row has a volume slider that works while something is playing. Speakers that set their own volume change at once.",
+      "Music sent to a speaker with a media port plays there, so the speaker can show its music light show."
+    ]
+  },
+  {
     "version": "0.2.12",
     "date": "2026-12-16",
     "highlights": [

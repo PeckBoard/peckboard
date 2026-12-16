@@ -214,6 +214,9 @@ mod tests {
             mic_enabled: true,
             hub_url: hub.map(Into::into),
             hub_token: None,
+            eq_bass_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_treble_db: 0.0,
         }
     }
 

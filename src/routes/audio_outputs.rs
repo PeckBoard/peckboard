@@ -29,6 +29,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::patch(update).delete(remove),
         )
         .route("/api/audio-outputs/{id}/status", get(status))
+        .route("/api/audio-outputs/{id}/volume", post(set_volume))
         .route("/api/audio-outputs/{id}/test", post(test))
         .route_layer(middleware::from_fn(require_admin));
     admin
@@ -88,6 +89,18 @@ fn checked_mic(row: &AudioOutput) -> Result<(), Response> {
         ));
     }
     Ok(())
+}
+
+/// Equalizer gains are finite and within ±12 dB.
+fn checked_eq(row: &AudioOutput) -> Result<(), Response> {
+    if audio_outputs::eq::EqSettings::of(row).is_valid() {
+        Ok(())
+    } else {
+        Err(error(
+            StatusCode::BAD_REQUEST,
+            "equalizer gains must be from -12 to 12 dB",
+        ))
+    }
 }
 
 /// Trimmed; blank means "not set".
@@ -154,6 +167,13 @@ struct CreateBody {
     /// Write-only: never returned (see `has_hub_token`).
     #[serde(default)]
     hub_token: Option<String>,
+    /// Equalizer gains in dB, -12..=12 (0 = flat).
+    #[serde(default)]
+    eq_bass_db: f64,
+    #[serde(default)]
+    eq_mid_db: f64,
+    #[serde(default)]
+    eq_treble_db: f64,
 }
 
 async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>) -> Response {
@@ -190,8 +210,14 @@ async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>
         mic_enabled: body.mic_enabled,
         hub_url: blank_none(body.hub_url),
         hub_token: blank_none(body.hub_token),
+        eq_bass_db: body.eq_bass_db,
+        eq_mid_db: body.eq_mid_db,
+        eq_treble_db: body.eq_treble_db,
     };
     if let Err(r) = checked_mic(&row) {
+        return r;
+    }
+    if let Err(r) = checked_eq(&row) {
         return r;
     }
     match state.db.create_audio_output(row).await {
@@ -215,6 +241,9 @@ struct UpdateBody {
     /// Null or blank clears it; absent keeps the stored token.
     #[serde(default, deserialize_with = "nullable")]
     hub_token: Option<Option<String>>,
+    eq_bass_db: Option<f64>,
+    eq_mid_db: Option<f64>,
+    eq_treble_db: Option<f64>,
 }
 
 async fn update(
@@ -257,7 +286,19 @@ async fn update(
     if let Some(token) = body.hub_token {
         row.hub_token = blank_none(token);
     }
+    if let Some(db) = body.eq_bass_db {
+        row.eq_bass_db = db;
+    }
+    if let Some(db) = body.eq_mid_db {
+        row.eq_mid_db = db;
+    }
+    if let Some(db) = body.eq_treble_db {
+        row.eq_treble_db = db;
+    }
     if let Err(r) = checked_mic(&row) {
+        return r;
+    }
+    if let Err(r) = checked_eq(&row) {
         return r;
     }
     if let Err(r) = checked_audio(row.sample_rate, row.volume) {
@@ -269,11 +310,49 @@ async fn update(
         return error(StatusCode::BAD_REQUEST, e);
     }
     row.updated_at = chrono::Utc::now().to_rfc3339();
+    let volume_changed = body.volume.is_some();
     match state.db.update_audio_output(row.clone()).await {
-        Ok(true) => Json(speaker_json(&row)).into_response(),
+        Ok(true) => {
+            if volume_changed {
+                // Best effort: a speaker that sets its own volume follows now.
+                let _ = audio_outputs::set_device_volume(&row, row.volume).await;
+            }
+            Json(speaker_json(&row)).into_response()
+        }
         Ok(false) => error(StatusCode::NOT_FOUND, "speaker not found"),
         Err(e) => error(StatusCode::CONFLICT, e),
     }
+}
+
+#[derive(Deserialize)]
+struct VolumeBody {
+    volume: f64,
+}
+
+/// Live volume (the speaker row's slider): saved, and on a speaker that sets
+/// its own volume applied at once to whatever is playing. `device` says
+/// which happened; without it the new volume applies to the next audio.
+async fn set_volume(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<VolumeBody>,
+) -> Response {
+    let mut row = match output(&state, &id).await {
+        Ok(row) => row,
+        Err(r) => return r,
+    };
+    if let Err(r) = checked_audio(row.sample_rate, body.volume) {
+        return r;
+    }
+    row.volume = body.volume;
+    row.updated_at = chrono::Utc::now().to_rfc3339();
+    if let Err(e) = state.db.update_audio_output(row.clone()).await {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let device = audio_outputs::set_device_volume(&row, row.volume)
+        .await
+        .unwrap_or(false);
+    Json(json!({"volume": row.volume, "device": device})).into_response()
 }
 
 async fn remove(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -316,11 +395,51 @@ async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> R
     Json(body).into_response()
 }
 
-async fn test(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let row = match output(&state, &id).await {
+/// Optional Test body: `sample: "music"` plays a short music-like clip
+/// instead of speech (to hear the equalizer), and `eq` previews unsaved
+/// equalizer gains for this one playback.
+#[derive(Deserialize, Default)]
+struct TestBody {
+    #[serde(default)]
+    sample: Option<String>,
+    #[serde(default)]
+    eq: Option<EqPreview>,
+}
+
+#[derive(Deserialize)]
+struct EqPreview {
+    bass_db: f64,
+    mid_db: f64,
+    treble_db: f64,
+}
+
+async fn test(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<TestBody>>,
+) -> Response {
+    let mut row = match output(&state, &id).await {
         Ok(row) => row,
         Err(r) => return r,
     };
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(eq) = body.eq {
+        row.eq_bass_db = eq.bass_db;
+        row.eq_mid_db = eq.mid_db;
+        row.eq_treble_db = eq.treble_db;
+        if let Err(r) = checked_eq(&row) {
+            return r;
+        }
+    }
+    if body.sample.as_deref() == Some("music") {
+        let wav = audio_outputs::eq::sample_wav(24_000);
+        return match audio_outputs::push_media_wavs(&row, &[wav]).await {
+            Ok(_) => Json(json!({"ok": true})).into_response(),
+            Err(failure) => {
+                Json(json!({"ok": false, "error": failure.error.to_string()})).into_response()
+            }
+        };
+    }
     // The browser suite supplies deterministic PCM through the local VoiceStudio fixture.
     let voice = (std::env::var("PECKBOARD_E2E_SPEAKER_TEST_FIXTURE").as_deref() == Ok("1"))
         .then_some("studio:speaker-fixture");

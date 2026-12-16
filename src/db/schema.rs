@@ -713,6 +713,9 @@ diesel::table! {
         mic_enabled -> Bool,
         hub_url -> Nullable<Text>,
         hub_token -> Nullable<Text>,
+        eq_bass_db -> Double,
+        eq_mid_db -> Double,
+        eq_treble_db -> Double,
     }
 }
 diesel::table! {

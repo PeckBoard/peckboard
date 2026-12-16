@@ -43,6 +43,9 @@ async fn fixture(sid: &str) -> Db {
         mic_enabled: false,
         hub_url: None,
         hub_token: None,
+        eq_bass_db: 0.0,
+        eq_mid_db: 0.0,
+        eq_treble_db: 0.0,
     })
     .await
     .unwrap();

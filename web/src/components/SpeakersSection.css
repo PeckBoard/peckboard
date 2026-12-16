@@ -95,3 +95,39 @@
 .speaker-help code {
   overflow-wrap: anywhere;
 }
+.speaker-eq {
+  border: 1px solid var(--border, color-mix(in srgb, var(--text-secondary) 30%, transparent));
+  border-radius: 8px;
+  padding: 8px 12px 12px;
+  margin: 12px 0;
+  min-width: 0;
+}
+.speaker-eq legend {
+  padding: 0 4px;
+}
+.speaker-eq-band .form-hint {
+  display: block;
+  margin-top: 2px;
+}
+.speaker-eq-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.speaker-row-volume {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 280px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.speaker-row-volume .speaker-volume {
+  flex: 1;
+  min-width: 0;
+}
+.speaker-row-volume-value {
+  min-width: 3ch;
+  text-align: right;
+}

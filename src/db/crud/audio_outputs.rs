@@ -54,6 +54,9 @@ impl Db {
                     audio_outputs::mic_enabled.eq(row.mic_enabled),
                     audio_outputs::hub_url.eq(&row.hub_url),
                     audio_outputs::hub_token.eq(&row.hub_token),
+                    audio_outputs::eq_bass_db.eq(row.eq_bass_db),
+                    audio_outputs::eq_mid_db.eq(row.eq_mid_db),
+                    audio_outputs::eq_treble_db.eq(row.eq_treble_db),
                 ))
                 .execute(conn)?;
             Ok(count > 0)

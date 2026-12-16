@@ -1621,6 +1621,11 @@ pub struct AudioOutput {
     /// Optional hub token. Write-only: never serialized to clients.
     #[serde(skip_serializing)]
     pub hub_token: Option<String>,
+    /// Equalizer gains in dB, -12..=12 (0 = flat): low shelf 120 Hz, peak
+    /// 1 kHz, high shelf 4 kHz (`service::audio_outputs::eq`).
+    pub eq_bass_db: f64,
+    pub eq_mid_db: f64,
+    pub eq_treble_db: f64,
 }
 
 /// One named voice assistant (`db::crud::assistants`). `job` is its role

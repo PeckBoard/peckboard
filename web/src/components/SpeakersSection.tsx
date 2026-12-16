@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { authedFetch, useAuthStore } from '../store/auth'
 import {
   SPEAKER_SAMPLE_RATES,
@@ -6,6 +6,7 @@ import {
   type Speaker,
   type SpeakerDraft,
   type SpeakerFormat,
+  type EqGains,
 } from '../store/speakers'
 import { prepareKokoro, useKokoroStatus } from '../voice/kokoro'
 import List from './List'
@@ -154,6 +155,7 @@ function SpeakerSettings() {
                   </span>
                 )}
               </span>
+              <RowVolume speaker={speaker} />
               {speaker.mic_enabled && speaker.mic?.problem && (
                 <span
                   className="speaker-mic-problem"
@@ -274,6 +276,11 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
   const [volume, setVolume] = useState(speaker?.volume ?? 1)
   const [allowPublic, setAllowPublic] = useState(speaker?.allow_public_address ?? false)
   const [micEnabled, setMicEnabled] = useState(speaker?.mic_enabled ?? false)
+  const [eq, setEq] = useState<EqGains>({
+    bass_db: speaker?.eq_bass_db ?? 0,
+    mid_db: speaker?.eq_mid_db ?? 0,
+    treble_db: speaker?.eq_treble_db ?? 0,
+  })
   const [hubUrl, setHubUrl] = useState(speaker?.hub_url ?? '')
   const [hubToken, setHubToken] = useState('')
   const [tokenCleared, setTokenCleared] = useState(false)
@@ -310,6 +317,9 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
       volume,
       allow_public_address: allowPublic,
       mic_enabled: format === 'tcp_pcm' && micEnabled,
+      eq_bass_db: eq.bass_db,
+      eq_mid_db: eq.mid_db,
+      eq_treble_db: eq.treble_db,
       hub_url: format === 'tcp_pcm' ? hubUrl.trim() : '',
       ...(format === 'tcp_pcm' && hubToken
         ? { hub_token: hubToken }
@@ -478,6 +488,7 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
             onChange={(e) => setVolume(Number(e.target.value))}
           />
         </div>
+        <SpeakerEqualizer speakerId={speaker?.id ?? null} value={eq} onChange={setEq} />
         <label className="settings-row settings-row-toggle">
           <input
             type="checkbox"
@@ -506,5 +517,196 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
         </div>
       </form>
     </Modal>
+  )
+}
+
+/** Equalizer presets; any other combination shows as Custom. */
+const EQ_PRESETS: { id: string; label: string; gains: EqGains }[] = [
+  { id: 'flat', label: 'Flat', gains: { bass_db: 0, mid_db: 0, treble_db: 0 } },
+  { id: 'bass', label: 'Bass boost', gains: { bass_db: 6, mid_db: 0, treble_db: -1 } },
+  { id: 'voice', label: 'Voice', gains: { bass_db: -3, mid_db: 3, treble_db: 2 } },
+  { id: 'bright', label: 'Bright', gains: { bass_db: 0, mid_db: 0, treble_db: 5 } },
+]
+
+const EQ_BANDS: { key: keyof EqGains; label: string; hint: string }[] = [
+  { key: 'bass_db', label: 'Bass', hint: 'around 120 Hz and below' },
+  { key: 'mid_db', label: 'Mid', hint: 'around 1 kHz' },
+  { key: 'treble_db', label: 'Treble', hint: '4 kHz and above' },
+]
+
+function formatDb(db: number): string {
+  return db > 0 ? `+${db} dB` : `${db} dB`
+}
+
+/** Bass / mid / treble for one speaker, with presets and a sample to hear
+ *  unsaved settings on the speaker itself. */
+function SpeakerEqualizer({
+  speakerId,
+  value,
+  onChange,
+}: {
+  speakerId: string | null
+  value: EqGains
+  onChange: (value: EqGains) => void
+}) {
+  const testSample = useSpeakersStore((s) => s.testSample)
+  const [playing, setPlaying] = useState(false)
+  const [result, setResult] = useState<string | null>(null)
+  const preset =
+    EQ_PRESETS.find(
+      (p) =>
+        p.gains.bass_db === value.bass_db &&
+        p.gains.mid_db === value.mid_db &&
+        p.gains.treble_db === value.treble_db,
+    )?.id ?? 'custom'
+  const play = () => {
+    if (!speakerId) return
+    setPlaying(true)
+    setResult(null)
+    void testSample(speakerId, value)
+      .then((r) =>
+        setResult(r.ok ? 'Sample sent to the speaker.' : (r.error ?? 'Sample could not play.')),
+      )
+      .catch((e: unknown) => setResult(e instanceof Error ? e.message : 'Sample could not play.'))
+      .finally(() => setPlaying(false))
+  }
+  return (
+    <fieldset className="speaker-eq" data-testid="speaker-eq">
+      <legend className="form-label">Equalizer</legend>
+      <div className="form-field">
+        <label className="form-label" htmlFor="speaker-eq-preset">
+          Preset
+        </label>
+        <select
+          id="speaker-eq-preset"
+          className="form-input"
+          value={preset}
+          onChange={(e) => {
+            const next = EQ_PRESETS.find((p) => p.id === e.target.value)
+            if (next) onChange({ ...next.gains })
+          }}
+          data-testid="speaker-eq-preset"
+        >
+          {EQ_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+          {preset === 'custom' && <option value="custom">Custom</option>}
+        </select>
+      </div>
+      {EQ_BANDS.map((band) => (
+        <div className="form-field speaker-eq-band" key={band.key}>
+          <label className="form-label" htmlFor={`speaker-eq-${band.key}`}>
+            {band.label} —{' '}
+            <span data-testid={`speaker-eq-${band.key}-value`}>{formatDb(value[band.key])}</span>
+          </label>
+          <input
+            id={`speaker-eq-${band.key}`}
+            className="speaker-volume"
+            type="range"
+            min={-12}
+            max={12}
+            step={1}
+            value={value[band.key]}
+            onChange={(e) => onChange({ ...value, [band.key]: Number(e.target.value) })}
+            aria-describedby={`speaker-eq-${band.key}-hint`}
+            data-testid={`speaker-eq-${band.key}`}
+          />
+          <span className="form-hint" id={`speaker-eq-${band.key}-hint`}>
+            {band.hint}
+          </span>
+        </div>
+      ))}
+      <p className="form-hint">
+        Applies to everything Peckboard plays on this speaker. Big boosts lower the overall level a
+        little so the speaker does not crackle; a small speaker cannot add deep bass it does not
+        have.
+      </p>
+      <div className="speaker-eq-actions">
+        <button
+          type="button"
+          className="btn-secondary btn-sm"
+          onClick={play}
+          disabled={!speakerId || playing}
+          data-testid="speaker-eq-play"
+        >
+          {playing ? 'Playing…' : 'Play sample'}
+        </button>
+        {!speakerId && <span className="form-hint">Save the speaker first to hear a sample.</span>}
+        {result && (
+          <span className="form-hint" role="status" data-testid="speaker-eq-result">
+            {result}
+          </span>
+        )}
+      </div>
+    </fieldset>
+  )
+}
+
+/** Volume right on the speaker row, so it can be changed while something
+ *  plays. Sends at most about ten changes a second; the last one always
+ *  goes out. */
+function RowVolume({ speaker }: { speaker: Speaker }) {
+  const setVolume = useSpeakersStore((s) => s.setVolume)
+  const [value, setValue] = useState(speaker.volume)
+  const [error, setError] = useState<string | null>(null)
+  const pending = useRef<number | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastSent = useRef(0)
+  useEffect(() => {
+    if (timer.current === null) setValue(speaker.volume)
+  }, [speaker.volume])
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current)
+    },
+    [],
+  )
+  const send = () => {
+    timer.current = null
+    const v = pending.current
+    if (v === null) return
+    pending.current = null
+    lastSent.current = Date.now()
+    void setVolume(speaker.id, v)
+      .then(() => setError(null))
+      .catch((e: unknown) =>
+        setError(e instanceof Error ? e.message : "Couldn't change the volume."),
+      )
+  }
+  const change = (v: number) => {
+    setValue(v)
+    pending.current = v
+    if (timer.current) return
+    const wait = Math.max(0, 100 - (Date.now() - lastSent.current))
+    timer.current = setTimeout(send, wait)
+  }
+  const stop = (e: { stopPropagation: () => void }) => e.stopPropagation()
+  return (
+    <span className="speaker-row-volume" onClick={stop} onPointerDown={stop} onKeyDown={stop}>
+      <input
+        type="range"
+        className="speaker-volume"
+        min={0}
+        max={1}
+        step={0.01}
+        value={value}
+        onChange={(e) => change(Number(e.target.value))}
+        aria-label={`Volume of ${speaker.name}`}
+        data-testid={`speaker-row-volume-${speaker.id}`}
+      />
+      <span
+        className="speaker-row-volume-value"
+        data-testid={`speaker-row-volume-value-${speaker.id}`}
+      >
+        {Math.round(value * 100)}%
+      </span>
+      {error && (
+        <span className="form-error" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
   )
 }

@@ -1077,6 +1077,19 @@ fn ensure_audio_outputs_schema(conn: &mut SqliteConnection) -> anyhow::Result<()
         ("mic_enabled", "mic_enabled BOOLEAN NOT NULL DEFAULT 0"),
         ("hub_url", "hub_url TEXT"),
         ("hub_token", "hub_token TEXT"),
+        // speaker_eq
+        (
+            "eq_bass_db",
+            "eq_bass_db REAL NOT NULL DEFAULT 0 CHECK (eq_bass_db >= -12 AND eq_bass_db <= 12)",
+        ),
+        (
+            "eq_mid_db",
+            "eq_mid_db REAL NOT NULL DEFAULT 0 CHECK (eq_mid_db >= -12 AND eq_mid_db <= 12)",
+        ),
+        (
+            "eq_treble_db",
+            "eq_treble_db REAL NOT NULL DEFAULT 0 CHECK (eq_treble_db >= -12 AND eq_treble_db <= 12)",
+        ),
     ] {
         if !output_columns.iter().any(|c| c.name == column) {
             tracing::info!("Repairing schema: adding audio_outputs.{column}");

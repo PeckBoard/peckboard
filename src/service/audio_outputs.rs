@@ -1,6 +1,7 @@
 //! Network speaker transport. Resolve and pin each destination before every
 //! connection: stored addresses can change DNS answers after configuration.
 
+pub mod eq;
 pub mod replies;
 pub mod routing;
 pub mod stream_in;
@@ -138,8 +139,21 @@ async fn destination(output: &AudioOutput) -> anyhow::Result<(Url, SocketAddr)> 
     Ok((url, address))
 }
 
+/// Kernel send buffer for speaker audio. The speaker reads only as fast as
+/// it plays, so whatever sits in this buffer is audio already committed:
+/// keeping it small (~0.3 s at 24 kHz mono) makes a volume, equalizer or
+/// pause change audible quickly instead of seconds later.
+const PCM_SEND_BUFFER: u32 = 16 * 1024;
+
 async fn connect(address: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
-    tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(address))
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    // Best effort: an OS that refuses keeps its default.
+    let _ = socket.set_send_buffer_size(PCM_SEND_BUFFER);
+    tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(address))
         .await
         .context("speaker connection timed out")?
         .context("speaker connection failed")
@@ -170,6 +184,11 @@ async fn connect_pcm(address: SocketAddr) -> anyhow::Result<tokio::net::TcpStrea
 struct HttpSpeakerStatus {
     ok: bool,
     volume: u8,
+    /// Raw-PCM firmware 0.2.4+: a second PCM port for media. Same stream
+    /// format and queue as the PCM port; the speaker shows its music light
+    /// show for streams sent there.
+    #[serde(default)]
+    pcm_media_port: Option<u16>,
 }
 
 /// Reachability probe. Firmware answers GET /status with an affirmative live
@@ -185,6 +204,105 @@ async fn status_with_pcm_status_port(
     output: &AudioOutput,
     pcm_status_port: u16,
 ) -> anyhow::Result<Option<u8>> {
+    Ok(Some(fetch_status(output, pcm_status_port).await?.volume))
+}
+
+/// Speakers whose firmware takes `POST /volume` (roundspk 0.2.5+): Peckboard
+/// then sets the device volume and sends full-scale audio, so the two volume
+/// stages don't multiply. Learned from the last attempt; absent = unknown.
+fn device_volume_known() -> std::sync::MutexGuard<'static, HashMap<String, bool>> {
+    static KNOWN: LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+        LazyLock::new(Default::default);
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Set a raw-PCM speaker's own volume (0.0..=1.0 → 0..=100; the firmware's
+/// curve is already perceptual). Applies within ~20 ms to whatever plays.
+/// `Ok(false)` when the firmware has no volume endpoint.
+pub async fn set_device_volume(output: &AudioOutput, volume: f64) -> anyhow::Result<bool> {
+    set_device_volume_at(output, volume, PCM_STATUS_PORT).await
+}
+
+async fn set_device_volume_at(
+    output: &AudioOutput,
+    volume: f64,
+    port: u16,
+) -> anyhow::Result<bool> {
+    if output.kind != "tcp_pcm" {
+        return Ok(false);
+    }
+    let (url, mut address) = destination(output).await?;
+    let host = url
+        .host_str()
+        .context("speaker has no host")?
+        .trim_matches(&['[', ']'][..])
+        .to_string();
+    address.set_port(port);
+    let target = Url::parse(&format!(
+        "http://{}:{port}/volume",
+        url.host_str().unwrap_or(&host)
+    ))?;
+    let client = crate::http_client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(3))
+        .no_proxy()
+        .resolve(&host, address)
+        .build()?;
+    let level = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let response = client
+        .post(target)
+        .json(&serde_json::json!({ "volume": level }))
+        .send()
+        .await?;
+    let supported = match response.status().as_u16() {
+        200..=299 => true,
+        404 | 405 => false,
+        code => bail!("speaker volume returned HTTP {code}"),
+    };
+    device_volume_known().insert(output.id.clone(), supported);
+    Ok(supported)
+}
+
+/// The gain Peckboard applies to the samples it sends: full scale when the
+/// speaker sets its own volume (synced on first use), else the saved volume.
+pub(crate) async fn sample_volume(output: &AudioOutput) -> f64 {
+    if output.kind != "tcp_pcm" {
+        return output.volume;
+    }
+    let known = device_volume_known().get(&output.id).copied();
+    let device = match known {
+        Some(device) => device,
+        None => {
+            let device = set_device_volume(output, output.volume)
+                .await
+                .unwrap_or(false);
+            // Unreachable counts as "no device volume" until a volume change
+            // in Settings tries again.
+            device_volume_known().insert(output.id.clone(), device);
+            device
+        }
+    };
+    if device { 1.0 } else { output.volume }
+}
+
+/// The speaker's media PCM port, when its firmware has one (raw-PCM
+/// speakers only); `None` means send media to the normal PCM port.
+pub(crate) async fn media_port(output: &AudioOutput) -> Option<u16> {
+    if output.kind != "tcp_pcm" {
+        return None;
+    }
+    fetch_status(output, PCM_STATUS_PORT)
+        .await
+        .ok()
+        .and_then(|s| s.pcm_media_port)
+        .filter(|p| *p != 0)
+}
+
+async fn fetch_status(
+    output: &AudioOutput,
+    pcm_status_port: u16,
+) -> anyhow::Result<HttpSpeakerStatus> {
     let (mut url, mut address) = destination(output).await?;
     if output.kind == "tcp_pcm" {
         let host = url.host_str().context("speaker has no host")?.to_string();
@@ -232,7 +350,7 @@ async fn status_with_pcm_status_port(
     if status.volume > 100 {
         bail!("speaker status volume must be between 0 and 100");
     }
-    Ok(Some(status.volume))
+    Ok(status)
 }
 
 fn pcm(wav: &[u8]) -> anyhow::Result<&[u8]> {
@@ -365,16 +483,43 @@ pub(crate) fn playback_queue(output_id: &str) -> Arc<SpeakerQueue> {
 /// Push complete reply in order. TCP keeps one connection for every clip.
 /// On failure, distinguish clips acknowledged, possibly delivered, and untouched.
 pub async fn push_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, PushFailure> {
-    let rendered = wavs
+    push_wavs_to(output, wavs, false).await
+}
+
+/// [`push_wavs`] for music: on a raw-PCM speaker with a media port
+/// (firmware 0.2.4+), sent there so the speaker shows its music light show.
+pub async fn push_media_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, PushFailure> {
+    push_wavs_to(output, wavs, true).await
+}
+
+async fn push_wavs_to(
+    output: &AudioOutput,
+    wavs: &[Vec<u8>],
+    media: bool,
+) -> Result<usize, PushFailure> {
+    let gain = sample_volume(output).await;
+    let mut rendered = wavs
         .iter()
-        .map(|wav| render_wav(wav, output.sample_rate, output.volume))
+        .map(|wav| render_wav(wav, output.sample_rate, gain))
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(PushFailure::unsent)?;
+    // One equalizer for the whole reply, so clips join without clicks.
+    if let Some(mut eq) = eq::Equalizer::new(eq::EqSettings::of(output), output.sample_rate as u32)
+    {
+        for wav in &mut rendered {
+            if wav.len() > 44 {
+                eq.process(&mut wav[44..]);
+            }
+        }
+    }
     let queue = playback_queue(&output.id);
     let _turn = queue.reply_turn().await;
-    let (url, address) = destination(output).await.map_err(PushFailure::unsent)?;
+    let (url, mut address) = destination(output).await.map_err(PushFailure::unsent)?;
     let mut acknowledged = 0;
     if output.kind == "tcp_pcm" {
+        if media && let Some(port) = media_port(output).await {
+            address.set_port(port);
+        }
         let mut stream = connect_pcm(address).await.map_err(PushFailure::unsent)?;
         let mut written = 0;
         for wav in &rendered {
@@ -621,6 +766,9 @@ mod tests {
             mic_enabled: false,
             hub_url: None,
             hub_token: None,
+            eq_bass_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_treble_db: 0.0,
         }
     }
 
@@ -952,6 +1100,70 @@ mod tests {
 
     /// A PCM speaker's status comes from its HTTP /status endpoint; the
     /// probe never touches the PCM port.
+    #[tokio::test]
+    async fn device_volume_is_set_over_http_and_switches_to_full_scale() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = http.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for status in ["200 OK", "404 Not Found"] {
+                let (mut stream, _) = http.accept().await.unwrap();
+                let mut request = vec![0u8; 2048];
+                let n = stream.read(&mut request).await.unwrap();
+                seen.push(String::from_utf8_lossy(&request[..n]).into_owned());
+                let body = r#"{"ok":true,"volume":40}"#;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let mut speaker = row("tcp_pcm", "tcp://127.0.0.1:9".into());
+        speaker.id = format!("device-volume-{port}");
+        speaker.volume = 0.4;
+        assert!(set_device_volume_at(&speaker, 0.4, port).await.unwrap());
+        // Peckboard now sends full scale; the speaker applies the volume.
+        assert_eq!(sample_volume(&speaker).await, 1.0);
+        // Older firmware without /volume: Peckboard scales the samples.
+        assert!(!set_device_volume_at(&speaker, 0.4, port).await.unwrap());
+        assert_eq!(sample_volume(&speaker).await, 0.4);
+        let seen = server.await.unwrap();
+        assert!(seen[0].starts_with("POST /volume "), "{}", seen[0]);
+        assert!(seen[0].ends_with(r#"{"volume":40}"#), "{}", seen[0]);
+    }
+
+    #[tokio::test]
+    async fn tcp_status_reports_the_media_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for body in [
+                &br#"{"ok":true,"volume":60,"pcm_port":8081,"pcm_media_port":8082}"#[..],
+                &br#"{"ok":true,"volume":60,"pcm_port":8081}"#[..],
+            ] {
+                let (mut stream, _) = http.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await.unwrap();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
+        });
+        let speaker = row("tcp_pcm", "tcp://127.0.0.1:9".into());
+        let first = fetch_status(&speaker, http_port).await.unwrap();
+        assert_eq!(first.pcm_media_port, Some(8082));
+        // Older firmware: no media port, music goes to the PCM port.
+        let second = fetch_status(&speaker, http_port).await.unwrap();
+        assert_eq!(second.pcm_media_port, None);
+    }
+
     #[tokio::test]
     async fn tcp_status_reads_http_status_without_touching_pcm_port() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
