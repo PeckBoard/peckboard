@@ -1537,6 +1537,19 @@
   min-width: 0;
   flex: 1;
 }
+.assistant-wake-warning {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: color-mix(in srgb, var(--warning) 60%, var(--text));
+}
+.assistant-wake-led {
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  margin-right: 0.35em;
+  border-radius: 50%;
+  vertical-align: -0.05em;
+}
 .assistant-color-row {
   display: flex;
   flex-wrap: wrap;

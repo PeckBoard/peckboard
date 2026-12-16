@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { openVoicePanel, voiceTypeInput } from './voice-harness'
 
-// The normal matrix drives Test and reply transport with a local PCM fixture.
-// Run the Kokoro waveform check with PECKBOARD_E2E_REAL_SPEAKER_TTS=1 and prepared TTS.
+// The normal matrix drives Test with a local PCM fixture. Replies reach a
+// speaker only for turns spoken at it (backend tests cover that path); typed
+// chat stays in the browser. Run the Kokoro waveform check with
+// PECKBOARD_E2E_REAL_SPEAKER_TTS=1 and prepared TTS.
 const realSpeakerTts = process.env.PECKBOARD_E2E_REAL_SPEAKER_TTS === '1'
 type Auth = {
   token: string
@@ -108,45 +110,6 @@ async function outcome(request: APIRequestContext, auth: Auth, text: string) {
       !auth.previousReplyIds.includes(event.data.reply_id) &&
       event.data.clips.join(' ').includes(text),
   )?.data
-}
-
-async function persistedOutcome(request: APIRequestContext, auth: Auth, text: string) {
-  await expect.poll(() => outcome(request, auth, text), { timeout: 30_000 }).toBeTruthy()
-  return (await outcome(request, auth, text))!
-}
-
-async function expectFallback(
-  request: APIRequestContext,
-  auth: Auth,
-  result: ReplyOutcome,
-  response: import('@playwright/test').Response,
-  remaining: string[],
-) {
-  expect(response.ok()).toBeTruthy()
-  expect(response.request().postDataJSON()).toEqual({
-    assistant_id: auth.assistantId,
-    reply_id: result.reply_id,
-  })
-  expect(await response.json()).toMatchObject({
-    granted: true,
-    remaining,
-    played_clips: result.played_clips,
-    ambiguous_clips: result.ambiguous_clips,
-  })
-  // Claim receipt survives the response; retries must never authorize more speech.
-  const retry = await request.post('/api/voice/audio-outputs/fallback', {
-    headers: auth.headers,
-    data: { assistant_id: auth.assistantId, reply_id: result.reply_id },
-  })
-  expect(retry.ok()).toBeTruthy()
-  expect(await retry.json()).toMatchObject({ granted: false, remaining: [] })
-}
-
-function fallbackResponse(page: Page) {
-  return page.waitForResponse(
-    (response) => new URL(response.url()).pathname === '/api/voice/audio-outputs/fallback',
-    { timeout: 30_000 },
-  )
 }
 
 async function prime(page: Page, token: string, theme = 'dark') {
@@ -323,7 +286,7 @@ test.afterAll(async ({ request }) => {
 
 for (const width of [1280, 380])
   for (const theme of ['light', 'dark']) {
-    test(`speaker add, test, assign, reply and delete reset — ${width}px ${theme}`, async ({
+    test(`speaker add, test, typed reply stays in browser, delete — ${width}px ${theme}`, async ({
       page,
       request,
     }, testInfo) => {
@@ -390,51 +353,43 @@ for (const width of [1280, 380])
         })
         busyAfter = Number.POSITIVE_INFINITY
         received.length = 0
+        // Speakers are standalone: the assistant dialog has no speaker
+        // picker, and a reply to typed chat plays in this browser only.
         await openVoicePanel(page)
         await editAssistant(page)
-        await expect(page.getByTestId('assistant-audio-output')).toHaveJSProperty(
-          'tagName',
-          'SELECT',
-        )
-        await page.getByTestId('assistant-audio-output').selectOption(speaker.id)
-        await page
-          .getByTestId('assistant-dialog')
-          .getByRole('button', { name: 'Save', exact: true })
-          .click()
-        await expect(page.getByTestId('assistant-dialog')).toBeHidden()
-        const roster = await request.get('/api/assistants', { headers: auth.headers })
-        const assistants = (await roster.json()).assistants
-        expect(
-          assistants.find((a: { id: string }) => a.id === auth.assistantId).audio_output_id,
-        ).toBe(speaker.id)
-        await page.getByTestId('assistant-transcript-toggle').click()
-        const firstSentence = `First speaker sentence for ${name}.`
-        await voiceTypeInput(page).fill(`${firstSentence} Second speaker sentence.`)
-        await voiceTypeInput(page).press('Enter')
-        const result = await persistedOutcome(request, auth, firstSentence)
-        expect(result).toMatchObject({
-          assistant_id: auth.assistantId,
-          clips: [firstSentence, 'Second speaker sentence.'],
-          played: true,
-          played_clips: 2,
-          ambiguous_clips: 0,
-        })
-        expect(received).toHaveLength(2)
-        expect(received.every((wav) => wav.subarray(0, 4).toString() === 'RIFF')).toBe(true)
-        expect(legacyPosts).toEqual([])
-        await expect(page.getByTestId('voice-status')).toHaveText('Ready')
-        expect(await spoken(page)).toEqual([])
-        await editAssistant(page)
-        const deletion = await request.delete(`/api/audio-outputs/${speaker.id}`, {
-          headers: auth.headers,
-        })
-        expect(deletion.ok()).toBeTruthy()
-        await expect(page.getByTestId('assistant-audio-output')).toHaveValue('', { timeout: 15000 })
-        await expect(page.getByRole('status').filter({ hasText: 'Speaker removed' })).toBeVisible()
+        await expect(page.getByTestId('assistant-wake-phrase')).toBeVisible()
+        await expect(page.getByTestId('assistant-audio-output')).toHaveCount(0)
         await page
           .getByTestId('assistant-dialog')
           .getByRole('button', { name: 'Cancel', exact: true })
           .click()
+        expect(
+          (
+            await request.patch(`/api/assistants/${auth.assistantId}`, {
+              headers: auth.headers,
+              data: { voice: null },
+            })
+          ).ok(),
+        ).toBeTruthy()
+        await page.getByTestId('assistant-transcript-toggle').click()
+        const sentence = `Typed reply for ${name} stays in the browser.`
+        await voiceTypeInput(page).fill(sentence)
+        await voiceTypeInput(page).press('Enter')
+        await expect.poll(() => spoken(page), { timeout: 20_000 }).toContain(sentence)
+        expect(received).toHaveLength(0)
+        expect(await outcome(request, auth, sentence)).toBeUndefined()
+        expect(legacyPosts).toEqual([])
+
+        await page.goto('/settings/assistant')
+        const listRow = section.locator('.list-view-row', { has: row })
+        await listRow.getByRole('button', { name: 'Row menu' }).click()
+        await page.getByRole('menuitem', { name: 'Delete' }).click()
+        await page.getByRole('button', { name: 'Delete speaker' }).click()
+        await expect(page.getByTestId(`speaker-row-${speaker.id}`)).toHaveCount(0)
+        const after = await request.get('/api/audio-outputs', { headers: auth.headers })
+        expect(
+          ((await after.json()).audio_outputs as Speaker[]).some((s) => s.id === speaker.id),
+        ).toBe(false)
       } finally {
         await request
           .delete(`/api/audio-outputs/${speaker.id}`, { headers: auth.headers })
@@ -443,127 +398,24 @@ for (const width of [1280, 380])
     })
   }
 
-test('assistant speech rate is saved and sent to speaker synthesis', async ({ page, request }) => {
+test('assistant speech rate is saved', async ({ page, request }) => {
   const auth = await authenticate(request)
-  const created = await request.post('/api/audio-outputs', {
-    headers: auth.headers,
-    data: {
-      name: 'Rate speaker',
-      kind: 'http_wav',
-      address: `http://127.0.0.1:${port}/play`,
-      sample_rate: 24000,
-      volume: 1,
-    },
-  })
-  expect(created.ok()).toBeTruthy()
-  const speaker = await created.json()
   await prime(page, auth.token)
-  try {
-    await page.goto('/assistant')
-    await expect(page.getByTestId('assistant-page')).toBeVisible()
-    await editAssistant(page)
-    await page.getByTestId('assistant-audio-output').selectOption(speaker.id)
-    await page.getByTestId('assistant-speech-rate').fill('1.4')
-    await expect(page.getByTestId('assistant-speech-rate-value')).toHaveText('1.4×')
-    await page
-      .getByTestId('assistant-dialog')
-      .getByRole('button', { name: 'Save', exact: true })
-      .click()
-    await expect(page.getByTestId('assistant-dialog')).toBeHidden()
-
-    const roster = await request.get('/api/assistants', { headers: auth.headers })
-    const selected = (await roster.json()).assistants.find(
-      (assistant: { id: string }) => assistant.id === auth.assistantId,
-    )
-    expect(selected.audio_output_id).toBe(speaker.id)
-    expect(selected.speech_rate).toBe(1.4)
-
-    await page.getByTestId('assistant-transcript-toggle').click()
-    const firstSentence = 'Assistant rate reaches speaker.'
-    await voiceTypeInput(page).fill(`${firstSentence} Second rate sentence.`)
-    await voiceTypeInput(page).press('Enter')
-    const result = await persistedOutcome(request, auth, firstSentence)
-    expect(result).toMatchObject({ played: true, played_clips: 2, ambiguous_clips: 0 })
-    expect(synthesisSpeeds).toHaveLength(2)
-    for (const speed of synthesisSpeeds) expect(speed).toBeCloseTo(1.4, 5)
-    expect(received).toHaveLength(2)
-    expect(await spoken(page)).toEqual([])
-  } finally {
-    await request.delete(`/api/audio-outputs/${speaker.id}`, { headers: auth.headers })
-  }
-})
-
-test('persisted 503 failure falls back rejected and untouched clips; synthesis failure explains fallback', async ({
-  page,
-  request,
-}) => {
-  const auth = await authenticate(request)
-  const created = await request.post('/api/audio-outputs', {
-    headers: auth.headers,
-    data: {
-      name: 'Fallback speaker',
-      kind: 'http_wav',
-      address: `http://127.0.0.1:${port}/play`,
-      sample_rate: 24000,
-      volume: 1,
-    },
-  })
-  expect(created.ok()).toBeTruthy()
-  const speaker = await created.json()
-  const assign = await request.patch(`/api/assistants/${auth.assistantId}`, {
-    headers: auth.headers,
-    data: { audio_output_id: speaker.id },
-  })
-  expect(assign.ok()).toBeTruthy()
-  const { legacyPosts } = await prime(page, auth.token)
-  try {
-    await page.goto('/')
-    await openVoicePanel(page)
-    busyAfter = 1
-    const partialClaim = fallbackResponse(page)
-    await voiceTypeInput(page).fill(
-      'Already on speaker. Rejected by receiver. Browser fallback sentence.',
-    )
-    await voiceTypeInput(page).press('Enter')
-    const partial = await persistedOutcome(request, auth, 'Already on speaker.')
-    expect(partial).toMatchObject({ played: false, played_clips: 1, ambiguous_clips: 0 })
-    expect(received).toHaveLength(1)
-    expect(playAttempts).toBe(4)
-    await expectFallback(request, auth, partial, await partialClaim, [
-      'Rejected by receiver.',
-      'Browser fallback sentence.',
-    ])
-    await expect(page.getByTestId('voice-notice')).toContainText(
-      'Speaker offline — used browser voice',
-    )
-    await expect
-      .poll(() => spoken(page))
-      .toEqual(['Rejected by receiver.', 'Browser fallback sentence.'])
-
-    failSynthesis = true
-    const synthesisClaim = fallbackResponse(page)
-    await voiceTypeInput(page).fill('Synthesis fallback sentence.')
-    await voiceTypeInput(page).press('Enter')
-    const failed = await persistedOutcome(request, auth, 'Synthesis fallback sentence.')
-    expect(failed).toMatchObject({ played: false, played_clips: 0, ambiguous_clips: 0 })
-    await expectFallback(request, auth, failed, await synthesisClaim, [
-      'Synthesis fallback sentence.',
-    ])
-    await expect(page.getByTestId('voice-notice')).toContainText(
-      /Speech synthesis unavailable.*used browser voice/,
-    )
-    await expect
-      .poll(() => spoken(page))
-      .toEqual([
-        'Rejected by receiver.',
-        'Browser fallback sentence.',
-        'Synthesis fallback sentence.',
-      ])
-    expect(playAttempts).toBe(4)
-    expect(legacyPosts).toEqual([])
-  } finally {
-    await request.delete(`/api/audio-outputs/${speaker.id}`, { headers: auth.headers })
-  }
+  await page.goto('/assistant')
+  await expect(page.getByTestId('assistant-page')).toBeVisible()
+  await editAssistant(page)
+  await page.getByTestId('assistant-speech-rate').fill('1.4')
+  await expect(page.getByTestId('assistant-speech-rate-value')).toHaveText('1.4×')
+  await page
+    .getByTestId('assistant-dialog')
+    .getByRole('button', { name: 'Save', exact: true })
+    .click()
+  await expect(page.getByTestId('assistant-dialog')).toBeHidden()
+  const roster = await request.get('/api/assistants', { headers: auth.headers })
+  const selected = (await roster.json()).assistants.find(
+    (assistant: { id: string }) => assistant.id === auth.assistantId,
+  )
+  expect(selected.speech_rate).toBe(1.4)
 })
 
 test('speaker settings stay hidden from non-admins', async ({ page, request }) => {
@@ -576,9 +428,6 @@ test('speaker settings stay hidden from non-admins', async ({ page, request }) =
   await page.goto('/settings/assistant')
   await expect(page.getByTestId('voice-model-section')).toBeVisible()
   await expect(page.getByTestId('speakers-section')).toHaveCount(0)
-  await openVoicePanel(page)
-  await editAssistant(page)
-  await expect(page.getByTestId('assistant-audio-output')).toHaveCount(0)
 })
 
 test('speaker form preserves API errors and shows Kokoro unavailable explanation', async ({
@@ -611,10 +460,7 @@ test('speaker form preserves API errors and shows Kokoro unavailable explanation
   await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Outside speaker')
 })
 
-test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', async ({
-  page,
-  request,
-}, testInfo) => {
+test('real Kokoro Test WAV and volume reach firmware', async ({ page, request }, testInfo) => {
   test.skip(
     !realSpeakerTts,
     'Requires prepared Kokoro assets on isolated server; normal suite never downloads models',
@@ -632,7 +478,7 @@ test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', asy
   received.length = 0
   playAttempts = 0
   busyAfter = Number.POSITIVE_INFINITY
-  const { legacyPosts } = await prime(page, auth.token)
+  await prime(page, auth.token)
   await page.goto('/settings/assistant')
   await page.getByTestId('speaker-add').click()
   const dialog = page.getByTestId('speaker-dialog')
@@ -672,79 +518,6 @@ test('real Kokoro Test, reply WAV, volume and busy fallback reach firmware', asy
     expect(peak, 'Test must contain audible speech, not silent test_wav').toBeGreaterThan(100)
     expect(largestDifference, 'Exact Test phrase and saved half volume').toBeLessThan(4)
     await testInfo.attach('hello-from-peckboard.wav', { body: actual, contentType: 'audio/wav' })
-    await openVoicePanel(page)
-    await editAssistant(page)
-    await page.getByTestId('assistant-audio-output').selectOption(speaker.id)
-    await page
-      .getByTestId('assistant-dialog')
-      .getByRole('button', { name: 'Save', exact: true })
-      .click()
-    await expect(page.getByTestId('assistant-dialog')).toBeHidden()
-    await page.getByTestId('assistant-transcript-toggle').click()
-
-    // Hold firmware ACK after persisted reply starts playback. Browser must
-    // stay silent while delivery is pending as well as after acceptance.
-    received.length = 0
-    holdPlayback = true
-    await voiceTypeInput(page).fill('Speaker success sentence.')
-    await voiceTypeInput(page).press('Enter')
-    await expect.poll(() => received.length, { timeout: 30_000 }).toBe(1)
-    expect(received[0].subarray(44).some((b) => b !== 0)).toBe(true)
-    expect(await spoken(page)).toEqual([])
-    expect(await outcome(request, auth, 'Speaker success sentence.')).toBeUndefined()
-    holdPlayback = false
-    releasePlayback!()
-    releasePlayback = null
-    const success = await persistedOutcome(request, auth, 'Speaker success sentence.')
-    expect(success).toMatchObject({ played: true, played_clips: 1, ambiguous_clips: 0 })
-    await expect(page.getByTestId('voice-status')).toHaveText('Ready')
-    expect(await spoken(page)).toEqual([])
-
-    // Firmware accepts first clip, then returns 503 without queueing second.
-    // PeckBoard retries the rejected clip, then uses browser fallback for it and later clips.
-    received.length = 0
-    playAttempts = 0
-    busyAfter = 1
-    const partialClaim = fallbackResponse(page)
-    await voiceTypeInput(page).fill(
-      'Accepted on speaker. Rejected by receiver. Only browser should say this.',
-    )
-    await voiceTypeInput(page).press('Enter')
-    await expect(page.getByTestId('voice-notice')).toContainText(
-      'Speaker offline — used browser voice',
-      { timeout: 30_000 },
-    )
-    await expect
-      .poll(() => spoken(page))
-      .toEqual(['Rejected by receiver.', 'Only browser should say this.'])
-    expect(received).toHaveLength(1)
-    const partial = await persistedOutcome(request, auth, 'Accepted on speaker.')
-    expect(partial).toMatchObject({ played: false, played_clips: 1, ambiguous_clips: 0 })
-    expect(partial.clips).toEqual([
-      'Accepted on speaker.',
-      'Rejected by receiver.',
-      'Only browser should say this.',
-    ])
-    await expectFallback(request, auth, partial, await partialClaim, [
-      'Rejected by receiver.',
-      'Only browser should say this.',
-    ])
-    expect(playAttempts).toBe(4)
-
-    received.length = 0
-    receiver.closeAllConnections()
-    await new Promise<void>((resolve) => receiver.close(() => resolve()))
-    const offlineClaim = fallbackResponse(page)
-    await voiceTypeInput(page).fill('Entire offline reply.')
-    await voiceTypeInput(page).press('Enter')
-    await expect
-      .poll(() => spoken(page), { timeout: 30_000 })
-      .toEqual(['Rejected by receiver.', 'Only browser should say this.', 'Entire offline reply.'])
-    const offline = await persistedOutcome(request, auth, 'Entire offline reply.')
-    expect(offline).toMatchObject({ played: false, played_clips: 0, ambiguous_clips: 0 })
-    await expectFallback(request, auth, offline, await offlineClaim, ['Entire offline reply.'])
-    expect(received).toHaveLength(0)
-    expect(legacyPosts).toEqual([])
   } finally {
     holdPlayback = false
     releasePlayback?.()

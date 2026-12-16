@@ -511,6 +511,12 @@ pub async fn run_server(
     if !no_resume {
         crate::service::website::live::spawn(state.clone());
     }
+    // Speaker microphones: one hub link per mic-enabled speaker; a wake
+    // phrase heard there becomes a turn for that assistant. Skipped with
+    // PECKBOARD_NO_RESUME=1: it would listen on the real speakers.
+    if !no_resume {
+        crate::service::speaker_mic::start(state.clone());
+    }
 
     // Teams: keep each team's membership up to date and notice join
     // requests (`team-update` WS event). Skipped with PECKBOARD_NO_RESUME=1

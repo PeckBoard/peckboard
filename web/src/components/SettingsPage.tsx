@@ -440,7 +440,7 @@ const SECTION_INDEX: {
     page: 'assistant',
     section: 'Speakers',
     anchor: 'speakers',
-    keywords: 'network speaker audio output wav pcm volume',
+    keywords: 'network speaker audio output wav pcm volume microphone mic wake phrase hub',
     adminOnly: true,
   },
   {

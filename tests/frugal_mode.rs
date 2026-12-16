@@ -241,7 +241,7 @@ async fn switch_downgrades_and_records_event_and_prompt() {
         .create_system_prompt("implement", "Focus.", None)
         .await
         .unwrap();
-    let sid = seed_worker(&state, "mock:happy-path", true, None).await;
+    let sid = seed_worker(&state, "mock:happy-path", true, Some(true)).await;
     let reg = McpToolRegistry::new();
 
     let out = reg
@@ -294,7 +294,7 @@ async fn switch_refused_when_toggle_off() {
 #[tokio::test]
 async fn switch_refused_cross_provider() {
     let state = build_state().await;
-    let sid = seed_worker(&state, "mock:happy-path", true, None).await;
+    let sid = seed_worker(&state, "mock:happy-path", true, Some(true)).await;
     let reg = McpToolRegistry::new();
     let err = reg
         .handle_tool_call(
@@ -310,7 +310,7 @@ async fn switch_refused_cross_provider() {
 #[tokio::test]
 async fn switch_cap_blocks_flip_flopping() {
     let state = build_state().await;
-    let sid = seed_worker(&state, "mock:happy-path", true, None).await;
+    let sid = seed_worker(&state, "mock:happy-path", true, Some(true)).await;
     let reg = McpToolRegistry::new();
 
     // Three switches are allowed; each toggles between tiers.
@@ -379,7 +379,7 @@ async fn switch_compact_signals_handover_and_defers_model() {
         .await
         .unwrap();
     // Cheaper model finished; upgrade back UP to the stronger one to review.
-    let sid = seed_worker(&state, "mock:echo", true, None).await;
+    let sid = seed_worker(&state, "mock:echo", true, Some(true)).await;
     let reg = McpToolRegistry::new();
 
     let out = reg

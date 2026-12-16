@@ -103,6 +103,10 @@ pub(super) struct SendMessageRequest {
     /// `voice-typed`), stored on the `user` event so a phantom utterance
     /// can be traced back to its origin. Any other value is ignored.
     source: Option<String>,
+    /// The network speaker that heard this turn (`send_speaker_turn`). Set
+    /// by the server only: never read from a request body.
+    #[serde(skip)]
+    speaker: Option<String>,
 }
 
 /// The `source` values a client may stamp on its own message. Server-side
@@ -137,6 +141,7 @@ pub(crate) async fn send_user_text(
             model: None,
             effort: None,
             source: None,
+            speaker: None,
         }),
     )
     .await
@@ -146,14 +151,76 @@ pub(crate) async fn send_user_text(
 /// assistant's voice session) through the same path as [`send_user_text`],
 /// stamping the user event with `source: "voice-speaker"` and
 /// `audio_output_id`, so this turn's reply plays on that speaker. Never
-/// reachable from a request body.
+/// reachable from a request body. Sent as the session's owner (else the
+/// first admin), like other server-made turns. `Err` when the turn was
+/// refused (no such session, sealed, handover in progress, dispatch failed).
 pub(crate) async fn send_speaker_turn(
-    _state: &Arc<AppState>,
-    _session_id: &str,
-    _text: String,
-    _audio_output_id: &str,
+    state: &Arc<AppState>,
+    session_id: &str,
+    text: String,
+    audio_output_id: &str,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("send_speaker_turn not implemented yet")
+    use anyhow::Context;
+    let session = state
+        .db
+        .get_session(session_id)
+        .await?
+        .context("session not found")?;
+    let user = server_user(state, session.user_id.as_deref()).await?;
+    // Started or queued behind a running turn: either way it is in the chat.
+    let _sent = send_message(
+        State(state.clone()),
+        Path(session_id.to_string()),
+        Extension(user),
+        None,
+        axum::http::HeaderMap::new(),
+        Json(SendMessageRequest {
+            text,
+            attachment_ids: None,
+            model: None,
+            effort: None,
+            source: None,
+            speaker: Some(audio_output_id.to_string()),
+        }),
+    )
+    .await
+    .map_err(|(status, Json(body))| {
+        anyhow::anyhow!(
+            "speaker turn refused ({status}): {}",
+            body["error"].as_str().unwrap_or("unknown error")
+        )
+    })?;
+    // As the browser reports for a sent utterance: the assistant owes a
+    // reply, so the relay gate holds relays until it has answered.
+    crate::service::voice_gate::note_activity(
+        session_id,
+        crate::service::voice_gate::Activity::Sent,
+    );
+    Ok(())
+}
+
+/// Who a server-made turn is sent as: the session's owner, or without one
+/// (or a deleted one) the first admin.
+async fn server_user(state: &AppState, owner: Option<&str>) -> anyhow::Result<AuthUser> {
+    let user = match owner {
+        Some(id) => state.db.get_user(id).await?,
+        None => None,
+    };
+    let user = match user {
+        Some(u) => u,
+        None => state
+            .db
+            .list_users()
+            .await?
+            .into_iter()
+            .find(|u| u.role == "admin")
+            .ok_or_else(|| anyhow::anyhow!("there is no admin user yet"))?,
+    };
+    Ok(AuthUser {
+        user_id: user.id,
+        role: user.role,
+        session_id: String::new(),
+    })
 }
 
 /// POST /api/sessions/:id/message -- send a message to spawn a Claude CLI process.
@@ -167,7 +234,14 @@ pub(super) async fn send_message(
     headers: axum::http::HeaderMap,
     Json(body): Json<SendMessageRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let voice_source = client_voice_source(body.source.as_deref());
+    // A server-made speaker turn is stamped `voice-speaker`; a client may
+    // only claim its own voice sources.
+    let speaker = body.speaker.clone();
+    let voice_source = if speaker.is_some() {
+        Some("voice-speaker")
+    } else {
+        client_voice_source(body.source.as_deref())
+    };
     if let Some(source) = voice_source {
         // Voice sends carry who sent them, so an utterance the user never
         // said can be tied to a client.
@@ -456,6 +530,9 @@ pub(super) async fn send_message(
     if let Some(source) = voice_source {
         user_data["source"] = serde_json::json!(source);
     }
+    if let Some(ref output) = speaker {
+        user_data["audio_output_id"] = serde_json::json!(output);
+    }
     if let Some(ref ids) = attachment_ids {
         user_data["attachmentIds"] = serde_json::json!(ids);
     }
@@ -566,6 +643,7 @@ pub(super) async fn send_message(
                     .iter()
                     .map(|(aid, _)| aid.clone())
                     .collect(),
+                audio_output_id: speaker,
             },
             &state.db,
             &state.broadcaster,
@@ -1357,5 +1435,203 @@ mod resolve_effective_model_tests {
         // A client can't pass its text off as a server-side relay.
         assert_eq!(client_voice_source(Some("voice-relay")), None);
         assert_eq!(client_voice_source(None), None);
+    }
+}
+
+#[cfg(test)]
+mod speaker_turn_tests {
+    use super::*;
+    use crate::auth::middleware::tests::{seed_authenticated_user, test_state};
+    use crate::db::models::{NewFolder, NewSession};
+    use crate::service::audio_outputs::replies::test_hook;
+    use serde_json::{Value, json};
+
+    /// An admin, a folder and the default assistant's voice session (fresh
+    /// id: the turn route is process-wide state) running `model`.
+    async fn voice_state(dir: &std::path::Path, model: &str) -> (Arc<AppState>, String) {
+        let state = test_state(dir);
+        crate::provider::test_double::register_mock_provider(&state.provider_registry).await;
+        seed_authenticated_user(&state, "admin").await;
+        state
+            .db
+            .create_folder(NewFolder {
+                id: "f".into(),
+                name: "f".into(),
+                path: dir.to_string_lossy().into_owned(),
+                created_at: "now".into(),
+            })
+            .await
+            .unwrap();
+        let sid = uuid::Uuid::new_v4().to_string();
+        state
+            .db
+            .create_session(NewSession {
+                id: sid.clone(),
+                name: "Assistant".into(),
+                folder_id: "f".into(),
+                model: Some(model.into()),
+                expert_kind: Some(crate::service::voice_relay::VOICE_EXPERT_KIND.into()),
+                is_expert: true,
+                created_at: "now".into(),
+                last_activity: "now".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let assistant = state.db.default_assistant().await.unwrap();
+        state
+            .db
+            .set_assistant_session(&assistant.id, Some(&sid))
+            .await
+            .unwrap();
+        (state, sid)
+    }
+
+    async fn events_of(state: &AppState, sid: &str, kind: &str) -> Vec<Value> {
+        state
+            .db
+            .list_events_by_session(sid, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| serde_json::from_str(&e.data).unwrap())
+            .collect()
+    }
+
+    fn admin() -> AuthUser {
+        AuthUser {
+            user_id: "u1".into(),
+            role: "admin".into(),
+            session_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_request_body_cannot_name_a_speaker() {
+        let body: SendMessageRequest = serde_json::from_value(json!({
+            "text": "hi", "speaker": "spk", "source": "voice-speaker",
+        }))
+        .unwrap();
+        assert_eq!(body.speaker, None);
+        assert_eq!(client_voice_source(body.source.as_deref()), None);
+    }
+
+    /// A turn a speaker heard is a `voice-speaker` user turn tagged with the
+    /// speaker; its reply is stamped for that speaker and finishes its turn
+    /// there. A typed turn after it answers in the browser.
+    #[tokio::test]
+    async fn a_speaker_turn_is_answered_on_its_speaker_and_a_typed_one_in_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, sid) = voice_state(dir.path(), "mock:echo").await;
+
+        send_speaker_turn(&state, &sid, "what time is it".into(), "spk-a")
+            .await
+            .unwrap();
+        let users = events_of(&state, &sid, "user").await;
+        assert_eq!(users[0]["text"], "what time is it");
+        assert_eq!(users[0]["source"], "voice-speaker");
+        assert_eq!(users[0]["audio_output_id"], "spk-a");
+        let texts = events_of(&state, &sid, "agent-text").await;
+        assert_eq!(texts[0]["audio_output_id"], "spk-a");
+        // The speaker row does not exist here, so nothing was spoken.
+        assert_eq!(
+            test_hook::finished(&sid),
+            vec![("spk-a".to_string(), false)]
+        );
+
+        let _ = send_user_text(&state, &sid, admin(), "typed".into())
+            .await
+            .unwrap();
+        let users = events_of(&state, &sid, "user").await;
+        assert!(users[1].get("source").is_none());
+        assert!(users[1].get("audio_output_id").is_none());
+        let texts = events_of(&state, &sid, "agent-text").await;
+        assert_eq!(texts[1]["audio_output_id"], Value::Null);
+        assert_eq!(test_hook::finished(&sid).len(), 1);
+        crate::service::audio_outputs::routing::begin_turn(&sid, None);
+        crate::service::voice_gate::forget(&sid);
+    }
+
+    /// Two speakers talk while the assistant is busy: each turn waits in the
+    /// queue, goes out on its own (never merged) and answers on its speaker.
+    #[tokio::test]
+    async fn queued_turns_from_two_speakers_keep_their_own_speakers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, sid) = voice_state(dir.path(), "mock:block").await;
+        let _ = send_user_text(&state, &sid, admin(), "busy".into())
+            .await
+            .unwrap();
+        assert!(state.session_manager.is_running(&sid).await);
+        send_speaker_turn(&state, &sid, "kitchen".into(), "spk-a")
+            .await
+            .unwrap();
+        send_speaker_turn(&state, &sid, "office".into(), "spk-b")
+            .await
+            .unwrap();
+        assert_eq!(state.db.list_queued_messages(&sid).await.unwrap().len(), 2);
+
+        state.session_manager.cancel_and_wait(&sid).await;
+        let drain = || {
+            let state = state.clone();
+            let sid = sid.clone();
+            async move {
+                state
+                    .session_manager
+                    .drain_queued(
+                        &sid,
+                        &state.db,
+                        &state.broadcaster,
+                        SpawnConfig {
+                            model: "mock:echo".into(),
+                            ..Default::default()
+                        },
+                        &state.config.data_dir,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(drain().await);
+        // The first speaker's turn went alone; the second still waits.
+        let left = state.db.list_queued_messages(&sid).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "office");
+        assert!(drain().await);
+        assert!(
+            state
+                .db
+                .list_queued_messages(&sid)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let texts: Vec<(String, Value)> = events_of(&state, &sid, "agent-text")
+            .await
+            .into_iter()
+            .map(|t| {
+                (
+                    t["text"].as_str().unwrap().to_owned(),
+                    t["audio_output_id"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("kitchen".to_string(), json!("spk-a")),
+                ("office".to_string(), json!("spk-b")),
+            ]
+        );
+        let users = events_of(&state, &sid, "user").await;
+        assert_eq!(users[1]["audio_output_id"], "spk-a");
+        assert_eq!(users[2]["audio_output_id"], "spk-b");
+        assert_eq!(
+            test_hook::finished(&sid),
+            vec![("spk-a".to_string(), false), ("spk-b".to_string(), false)]
+        );
+        crate::service::audio_outputs::routing::begin_turn(&sid, None);
+        crate::service::voice_gate::forget(&sid);
     }
 }

@@ -146,6 +146,7 @@ fn test_state(dir: &std::path::Path) -> Arc<AppState> {
         push_service: peckboard::service::push::PushService::new(dir),
         remote_access,
         tls: Arc::new(TlsState::new()),
+        folder_watch: peckboard::service::folder_files::watch::FolderWatch::new(),
     })
 }
 

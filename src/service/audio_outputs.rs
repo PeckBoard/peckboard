@@ -2,7 +2,10 @@
 //! connection: stored addresses can change DNS answers after configuration.
 
 pub mod replies;
+pub mod routing;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -71,6 +74,41 @@ pub fn validate_address(kind: &str, address: &str, allow_public: bool) -> anyhow
         && !host.eq_ignore_ascii_case("localhost")
     {
         bail!("speaker hostname must end in .local unless an admin enables allow_public_address");
+    }
+    Ok(url)
+}
+
+/// Check a speaker's hub WebSocket URL (`ws://host:port/path`) before storing
+/// it, under the same private-address policy as [`validate_address`]. The
+/// hub token travels separately, so credentials, query and fragment are
+/// refused.
+pub fn validate_hub_url(address: &str, allow_public: bool) -> anyhow::Result<Url> {
+    let url = Url::parse(address.trim()).context("invalid hub URL")?;
+    if url.scheme() != "ws"
+        || url.host_str().is_none()
+        || url.password().is_some()
+        || !url.username().is_empty()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("hub URL must be a ws:// URL without credentials, query, or fragment");
+    }
+    let host = url
+        .host_str()
+        .context("hub URL has no host")?
+        .trim_matches(&['[', ']'][..]);
+    if !allow_public
+        && let Ok(ip) = host.parse::<IpAddr>()
+        && !allowed_ip(ip)
+    {
+        bail!("public hub address refused; an admin may enable allow_public_address");
+    }
+    if !allow_public
+        && host.parse::<IpAddr>().is_err()
+        && !host.ends_with(".local")
+        && !host.eq_ignore_ascii_case("localhost")
+    {
+        bail!("hub hostname must end in .local unless an admin enables allow_public_address");
     }
     Ok(url)
 }
@@ -271,6 +309,23 @@ impl PushFailure {
     }
 }
 
+/// One speaker plays one stream at a time (it keeps a short line of waiting
+/// streams and refuses more), so everything sent to a speaker — replies from
+/// several sessions, the settings Test — takes its turn here, in arrival
+/// order (tokio's mutex is fair).
+fn playback_queue(output_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    type Queues = std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+    static QUEUES: LazyLock<Queues> = LazyLock::new(Default::default);
+    let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    queues.retain(|_, queue| queue.strong_count() > 0);
+    if let Some(queue) = queues.get(output_id).and_then(Weak::upgrade) {
+        return queue;
+    }
+    let queue = Arc::new(tokio::sync::Mutex::new(()));
+    queues.insert(output_id.to_owned(), Arc::downgrade(&queue));
+    queue
+}
+
 /// Push complete reply in order. TCP keeps one connection for every clip.
 /// On failure, distinguish clips acknowledged, possibly delivered, and untouched.
 pub async fn push_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, PushFailure> {
@@ -279,6 +334,8 @@ pub async fn push_wavs(output: &AudioOutput, wavs: &[Vec<u8>]) -> Result<usize, 
         .map(|wav| render_wav(wav, output.sample_rate, output.volume))
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(PushFailure::unsent)?;
+    let queue = playback_queue(&output.id);
+    let _turn = queue.lock().await;
     let (url, address) = destination(output).await.map_err(PushFailure::unsent)?;
     let mut acknowledged = 0;
     if output.kind == "tcp_pcm" {
@@ -444,6 +501,74 @@ mod tests {
         assert!(validate_address("http_wav", "http://8.8.8.8:1234/audio", true).is_ok());
         assert!(validate_address("http_wav", "http://[::1]:9000/play", false).is_ok());
         assert!(validate_address("http_wav", "http://speaker.example/audio", false).is_err());
+    }
+
+    #[test]
+    fn hub_url_is_a_private_ws_url_unless_public_is_allowed() {
+        assert!(validate_hub_url("ws://192.168.1.10:8080/", false).is_ok());
+        assert!(validate_hub_url("ws://speaker.local:8080/hub", false).is_ok());
+        assert!(validate_hub_url("ws://[::1]:8080/", false).is_ok());
+        assert!(validate_hub_url("ws://8.8.8.8:8080/", false).is_err());
+        assert!(validate_hub_url("ws://8.8.8.8:8080/", true).is_ok());
+        assert!(validate_hub_url("ws://hub.example:8080/", false).is_err());
+        for bad in [
+            "http://192.168.1.10:8080/",
+            "wss://192.168.1.10:8080/",
+            "ws://user:pw@192.168.1.10:8080/",
+            "ws://192.168.1.10:8080/?token=x",
+            "ws://192.168.1.10:8080/#x",
+            "not a url",
+        ] {
+            assert!(validate_hub_url(bad, true).is_err(), "{bad}");
+        }
+    }
+
+    /// Two replies for one speaker take turns: the second stream starts only
+    /// after the first is complete (the speaker plays one stream at a time).
+    #[tokio::test]
+    async fn one_speaker_streams_one_reply_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let streaming = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (streaming, most) = (streaming.clone(), most.clone());
+            tokio::spawn(async move {
+                let mut readers = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (streaming, most) = (streaming.clone(), most.clone());
+                    readers.push(tokio::spawn(async move {
+                        let mut received = vec![0u8; 1];
+                        assert_eq!(stream.read(&mut received).await.unwrap(), 1);
+                        let now = streaming.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        // A slow reader: a stream sent alongside would start now.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        stream.read_to_end(&mut received).await.unwrap();
+                        streaming.fetch_sub(1, Ordering::SeqCst);
+                        received
+                    }));
+                }
+                let mut received = Vec::new();
+                for reader in readers {
+                    received.push(reader.await.unwrap());
+                }
+                received
+            })
+        };
+        let mut speaker = row("tcp_pcm", format!("tcp://127.0.0.1:{port}"));
+        speaker.id = "one-reply-at-a-time".into();
+        let wav = tts::kokoro::encode_wav(&[0.1; 2400], tts::kokoro::SAMPLE_RATE);
+        let (a, b) = tokio::join!(
+            push_wavs(&speaker, std::slice::from_ref(&wav)),
+            push_wavs(&speaker, std::slice::from_ref(&wav)),
+        );
+        assert_eq!((a.unwrap(), b.unwrap()), (1, 1));
+        assert_eq!(server.await.unwrap(), vec![wav[44..].to_vec(); 2]);
+        assert_eq!(most.load(Ordering::SeqCst), 1, "streams overlapped");
     }
 
     fn row(kind: &str, address: String) -> AudioOutput {
@@ -891,6 +1016,8 @@ mod tests {
 
     #[tokio::test]
     async fn reply_completion_routes_audio_without_browser_clients() {
+        // Own session id: the turn route is process-wide state.
+        const SID: &str = "voice-routes";
         use crate::db::{
             Db,
             models::{NewFolder, NewSession},
@@ -907,7 +1034,7 @@ mod tests {
         .await
         .unwrap();
         db.create_session(NewSession {
-            id: "voice".into(),
+            id: SID.into(),
             name: "Assistant".into(),
             folder_id: "f".into(),
             expert_kind: Some("voice".into()),
@@ -917,20 +1044,19 @@ mod tests {
         .await
         .unwrap();
         let assistant = db.default_assistant().await.unwrap();
-        db.set_assistant_session(&assistant.id, Some("voice"))
+        db.set_assistant_session(&assistant.id, Some(SID))
             .await
             .unwrap();
         db.create_audio_output(row("http_wav", "http://127.0.0.1:1/play".into()))
             .await
             .unwrap();
-        db.set_assistant_audio_output(&assistant.id, Some("test"))
-            .await
-            .unwrap();
+        // A turn heard by speaker "test".
+        routing::begin_turn(SID, Some("test"));
         let broadcaster = Broadcaster::new(); // No WS/browser subscribers.
         emit_event(
             &db,
             &broadcaster,
-            "voice",
+            SID,
             ProviderEvent::Started {
                 model: "mock:echo".into(),
                 conversation_id: None,
@@ -941,7 +1067,7 @@ mod tests {
         emit_event(
             &db,
             &broadcaster,
-            "voice",
+            SID,
             ProviderEvent::Text {
                 text: "Server reply.".into(),
                 parent_tool_use_id: None,
@@ -951,7 +1077,7 @@ mod tests {
         emit_event(
             &db,
             &broadcaster,
-            "voice",
+            SID,
             ProviderEvent::Completed {
                 conversation_id: None,
                 result_meta: serde_json::json!({}),
@@ -959,7 +1085,7 @@ mod tests {
         )
         .await;
         let result = db
-            .latest_event_of_kinds("voice", &["audio-output-result"])
+            .latest_event_of_kinds(SID, &["audio-output-result"])
             .await
             .unwrap();
         assert!(
@@ -967,14 +1093,14 @@ mod tests {
             "server completion must produce speaker outcome with zero browser clients"
         );
         let end = db
-            .latest_event_of_kinds("voice", &["agent-end"])
+            .latest_event_of_kinds(SID, &["agent-end"])
             .await
             .unwrap()
             .unwrap();
         // Repeated completion delivery must reuse its durable receipt.
         replies::complete(&db, &broadcaster, &end).await.unwrap();
         let outcomes: Vec<_> = db
-            .list_events_by_session("voice", None)
+            .list_events_by_session(SID, None)
             .await
             .unwrap()
             .into_iter()
@@ -986,8 +1112,8 @@ mod tests {
         assert!(data["error"].as_str().unwrap().contains("Kokoro"));
         let reply = data["reply_id"].as_str().unwrap();
         let (a, b) = tokio::join!(
-            replies::claim_fallback(&db, "voice", reply),
-            replies::claim_fallback(&db, "voice", reply),
+            replies::claim_fallback(&db, SID, reply),
+            replies::claim_fallback(&db, SID, reply),
         );
         let claims = [a.unwrap().unwrap(), b.unwrap().unwrap()];
         assert_eq!(claims.iter().filter(|v| v["granted"] == true).count(), 1);
@@ -1000,7 +1126,7 @@ mod tests {
             1
         );
         assert_eq!(
-            replies::claim_fallback(&db, "voice", reply)
+            replies::claim_fallback(&db, SID, reply)
                 .await
                 .unwrap()
                 .unwrap()["granted"],
@@ -1016,7 +1142,7 @@ mod tests {
         emit_event(
             &db,
             &broadcaster,
-            "voice",
+            SID,
             ProviderEvent::Text {
                 text: "Subagent narration must stay silent.".into(),
                 parent_tool_use_id: Some("child".into()),
@@ -1026,7 +1152,7 @@ mod tests {
         emit_event(
             &db,
             &broadcaster,
-            "voice",
+            SID,
             ProviderEvent::Text {
                 text: "Next reply.".into(),
                 parent_tool_use_id: None,
@@ -1036,7 +1162,7 @@ mod tests {
         emit_event(
             &db,
             &broadcaster,
-            "voice",
+            SID,
             ProviderEvent::Completed {
                 conversation_id: None,
                 result_meta: serde_json::json!({}),
@@ -1044,12 +1170,20 @@ mod tests {
         )
         .await;
         let next = db
-            .latest_event_of_kinds("voice", &["audio-output-result"])
+            .latest_event_of_kinds(SID, &["audio-output-result"])
             .await
             .unwrap()
             .unwrap();
         let next: serde_json::Value = serde_json::from_str(&next.data).unwrap();
         assert_ne!(next["reply_id"], data["reply_id"]);
         assert_eq!(next["clips"], serde_json::json!(["Next reply."]));
+        // Each owned reply finished its speaker turn once (nothing was
+        // spoken: Kokoro is unavailable here); the repeated completion,
+        // which owned nothing, did not.
+        assert_eq!(
+            replies::test_hook::finished(SID),
+            vec![("test".to_string(), false), ("test".to_string(), false)]
+        );
+        routing::begin_turn(SID, None);
     }
 }

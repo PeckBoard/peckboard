@@ -44,6 +44,23 @@
 .speaker-dot.offline {
   background: var(--danger, #c44444);
 }
+.speaker-mic-chip {
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.speaker-token-set {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
 .speaker-volume {
   width: 100%;
   accent-color: var(--accent);

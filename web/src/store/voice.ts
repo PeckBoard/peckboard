@@ -179,8 +179,9 @@ export interface AssistantInfo {
   color: string | null
   icon: string | null
   template: string | null
-  /** Network speaker id; null/absent keeps browser audio. */
-  audio_output_id?: string | null
+  /** Said near a network speaker with its microphone on, wakes this
+   *  assistant there; `null`/absent = speakers never wake it. */
+  wake_phrase?: string | null
   /** `null` until the assistant was first opened. */
   session_id: string | null
   is_default: boolean
@@ -225,8 +226,9 @@ export interface AssistantDraft {
   color: string | null
   template?: string | null
   /** The preset the form was filled from, so later versions are offered. */
+  /** `null` clears it. Sent only when it changed. */
+  wake_phrase?: string | null
   from_preset?: { source_id: string | null; name: string; version: string | null }
-  audio_output_id?: string | null
   is_default?: boolean
 }
 
@@ -547,10 +549,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const ignoredSpeakerReplies = new Set<string>()
   let browserFallback = false
   let speakerRequest: AbortController | null = null
-  const activeSpeaker = () => {
-    const { assistants, assistantId } = get()
-    return assistants.find((a) => a.id === assistantId)?.audio_output_id
-  }
   /** The voice replies are spoken in: the active assistant's own voice,
    *  else this browser's chosen one. */
   const activeVoice = () => {
@@ -904,7 +902,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     stopThinking('new utterance')
     fillerUsed = false
     // Still speaking the last reply: that is feedback enough.
-    if (activeSpeaker()) return
     if (speakingNow || queuedSpeechCount() > 0) return
     const { prefs } = get()
     const out = thinkingOut()
@@ -1362,9 +1359,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         // A built-in subagent's narration isn't the assistant talking.
         if (ev.data.parent_tool_use_id || ev.data.parentToolUseId) break
         const chunk = typeof ev.data.text === 'string' ? ev.data.text : ''
-        const routed = Object.hasOwn(ev.data, 'audio_output_id')
-          ? Boolean(ev.data.audio_output_id)
-          : Boolean(activeSpeaker())
+        // The server stamps the speaker a turn's reply plays on (a turn
+        // spoken at a network speaker); null or absent plays here.
+        const routed = Boolean(ev.data.audio_output_id)
         if (routed) {
           speakerReply ??= ev.id
           if (muteTurn) ignoredSpeakerReplies.add(speakerReply)

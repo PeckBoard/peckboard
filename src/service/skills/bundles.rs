@@ -1713,6 +1713,7 @@ pub async fn install_with(
                 icon: overrides.icon,
                 template: Some(plan.name.clone()),
                 speech_rate: overrides.speech_rate.unwrap_or(DEFAULT_SPEECH_RATE),
+                wake_phrase: None,
             },
             Some((
                 plan.source_id.clone(),

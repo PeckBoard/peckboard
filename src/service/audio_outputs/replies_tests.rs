@@ -1,8 +1,12 @@
 use super::*;
 use crate::db::models::{AudioOutput, NewFolder, NewSession};
 use crate::provider::{agent::emit_event, stream::ProviderEvent};
+use crate::service::audio_outputs::routing;
 
-async fn fixture() -> Db {
+/// An assistant session `sid` and an HTTP speaker `speaker` that refuses
+/// connections. Each test uses its own session id: the turn route is
+/// process-wide state.
+async fn fixture(sid: &str) -> Db {
     let db = Db::in_memory().unwrap();
     db.create_folder(NewFolder {
         id: "f".into(),
@@ -13,7 +17,7 @@ async fn fixture() -> Db {
     .await
     .unwrap();
     db.create_session(NewSession {
-        id: "voice".into(),
+        id: sid.into(),
         name: "Assistant".into(),
         folder_id: "f".into(),
         expert_kind: Some("voice".into()),
@@ -23,7 +27,7 @@ async fn fixture() -> Db {
     .await
     .unwrap();
     let assistant = db.default_assistant().await.unwrap();
-    db.set_assistant_session(&assistant.id, Some("voice"))
+    db.set_assistant_session(&assistant.id, Some(sid))
         .await
         .unwrap();
     db.create_audio_output(AudioOutput {
@@ -42,15 +46,51 @@ async fn fixture() -> Db {
     })
     .await
     .unwrap();
-    db.set_assistant_audio_output(&assistant.id, Some("speaker"))
-        .await
-        .unwrap();
     db
+}
+
+async fn text(db: &Db, broadcaster: &Broadcaster, sid: &str, text: &str) {
+    emit_event(
+        db,
+        broadcaster,
+        sid,
+        ProviderEvent::Text {
+            text: text.into(),
+            parent_tool_use_id: None,
+        },
+    )
+    .await;
+}
+
+async fn completed(db: &Db, broadcaster: &Broadcaster, sid: &str) {
+    emit_event(
+        db,
+        broadcaster,
+        sid,
+        ProviderEvent::Completed {
+            conversation_id: None,
+            result_meta: json!({}),
+        },
+    )
+    .await;
+}
+
+/// `audio_output_id` stamped on every event of `kind`, oldest first.
+async fn stamps(db: &Db, sid: &str, kind: &str) -> Vec<Value> {
+    db.list_events_by_session(sid, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| serde_json::from_str::<Value>(&e.data).unwrap()["audio_output_id"].clone())
+        .collect()
 }
 
 #[tokio::test]
 async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
-    let db = fixture().await;
+    const SID: &str = "replies-oversized";
+    let db = fixture(SID).await;
+    routing::begin_turn(SID, Some("speaker"));
     let broadcaster = Broadcaster::new();
     let mut frames = broadcaster.subscribe_all();
     // Exceeds the normal WS event budget, including multibyte characters.
@@ -62,7 +102,7 @@ async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
     emit_event(
         &db,
         &broadcaster,
-        "voice",
+        SID,
         ProviderEvent::Text {
             text: text.clone(),
             parent_tool_use_id: None,
@@ -72,25 +112,16 @@ async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
     emit_event(
         &db,
         &broadcaster,
-        "voice",
+        SID,
         ProviderEvent::Text {
             text: "Child narration stays silent.".into(),
             parent_tool_use_id: Some("child".into()),
         },
     )
     .await;
-    emit_event(
-        &db,
-        &broadcaster,
-        "voice",
-        ProviderEvent::Completed {
-            conversation_id: None,
-            result_meta: json!({}),
-        },
-    )
-    .await;
+    completed(&db, &broadcaster, SID).await;
     let end = db
-        .latest_event_of_kinds("voice", &["agent-end"])
+        .latest_event_of_kinds(SID, &["agent-end"])
         .await
         .unwrap()
         .unwrap();
@@ -100,7 +131,7 @@ async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
     a.unwrap();
     b.unwrap();
 
-    let events = db.list_events_by_session("voice", None).await.unwrap();
+    let events = db.list_events_by_session(SID, None).await.unwrap();
     let receipts: Vec<_> = events
         .iter()
         .filter(|e| e.kind.starts_with("audio-output-"))
@@ -143,8 +174,8 @@ async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
             .is_none()
     );
     let (a, b) = tokio::join!(
-        claim_fallback(&db, "voice", reply),
-        claim_fallback(&db, "voice", reply)
+        claim_fallback(&db, SID, reply),
+        claim_fallback(&db, SID, reply)
     );
     let claims = [a.unwrap().unwrap(), b.unwrap().unwrap()];
     assert_eq!(claims.iter().filter(|v| v["granted"] == true).count(), 1);
@@ -153,10 +184,10 @@ async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
     assert_eq!(remaining.len(), 50_001);
     assert_eq!(remaining.join(" "), text);
     assert_eq!(
-        claim_fallback(&db, "voice", reply).await.unwrap().unwrap()["granted"],
+        claim_fallback(&db, SID, reply).await.unwrap().unwrap()["granted"],
         false
     );
-    let receipts = db.list_events_by_session("voice", None).await.unwrap();
+    let receipts = db.list_events_by_session(SID, None).await.unwrap();
     assert_eq!(
         receipts
             .iter()
@@ -164,14 +195,16 @@ async fn oversized_reply_has_bounded_receipts_and_one_complete_fallback() {
             .count(),
         3
     );
+    routing::begin_turn(SID, None);
 }
 
 #[tokio::test]
 async fn legacy_receipts_keep_unsent_only_single_owner_fallback() {
-    let db = fixture().await;
+    const SID: &str = "replies-legacy";
+    let db = fixture(SID).await;
     receipt(
         &db,
-        "voice",
+        SID,
         "old-reply",
         "audio-output-result",
         json!({
@@ -181,18 +214,146 @@ async fn legacy_receipts_keep_unsent_only_single_owner_fallback() {
     )
     .await
     .unwrap();
-    let first = claim_fallback(&db, "voice", "old-reply")
+    let first = claim_fallback(&db, SID, "old-reply")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first["remaining"], json!(["Unsent."]));
     assert_eq!(
-        claim_fallback(&db, "voice", "old-reply")
+        claim_fallback(&db, SID, "old-reply")
             .await
             .unwrap()
             .unwrap()["granted"],
         false
     );
+}
+
+/// A turn heard by a speaker stamps that speaker on its events and plays
+/// there; a typed turn stamps null and leaves the reply to the browser.
+#[tokio::test]
+async fn a_speaker_turn_answers_on_its_speaker_and_a_typed_turn_in_the_browser() {
+    const SID: &str = "replies-routing";
+    let db = fixture(SID).await;
+    let broadcaster = Broadcaster::new();
+
+    routing::begin_turn(SID, Some("speaker"));
+    emit_event(
+        &db,
+        &broadcaster,
+        SID,
+        ProviderEvent::Started {
+            model: "mock:echo".into(),
+            conversation_id: None,
+            metadata: json!({}),
+        },
+    )
+    .await;
+    text(&db, &broadcaster, SID, "Heard you.").await;
+    completed(&db, &broadcaster, SID).await;
+
+    routing::begin_turn(SID, None);
+    text(&db, &broadcaster, SID, "Typed answer.").await;
+    completed(&db, &broadcaster, SID).await;
+
+    assert_eq!(
+        stamps(&db, SID, "agent-start").await,
+        vec![json!("speaker")]
+    );
+    assert_eq!(
+        stamps(&db, SID, "agent-text").await,
+        vec![json!("speaker"), Value::Null]
+    );
+    assert_eq!(
+        stamps(&db, SID, "agent-end").await,
+        vec![json!("speaker"), Value::Null]
+    );
+    // Only the speaker turn went to the speaker (and failed: no TTS here).
+    let results: Vec<Value> = db
+        .list_events_by_session(SID, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "audio-output-result")
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["played"], false);
+    assert_eq!(
+        test_hook::finished(SID),
+        vec![("speaker".to_string(), false)]
+    );
+}
+
+/// A speaker turn that ends with nothing to say, or crashes, still tells
+/// its speaker the turn is over.
+#[tokio::test]
+async fn a_speaker_turn_with_nothing_to_say_still_finishes() {
+    const SID: &str = "replies-silent";
+    let db = fixture(SID).await;
+    let broadcaster = Broadcaster::new();
+    routing::begin_turn(SID, Some("speaker"));
+    // A turn that ends without a word (only tool calls)...
+    completed(&db, &broadcaster, SID).await;
+    // ...and one that crashes.
+    emit_event(
+        &db,
+        &broadcaster,
+        SID,
+        ProviderEvent::Crashed {
+            reason: "boom".into(),
+            error_kind: crate::provider::stream::CrashKind::Unknown,
+            exit_code: None,
+            stderr: None,
+        },
+    )
+    .await;
+    routing::begin_turn(SID, None);
+    assert_eq!(
+        test_hook::finished(SID),
+        vec![
+            ("speaker".to_string(), false),
+            ("speaker".to_string(), false)
+        ]
+    );
+    assert!(
+        db.list_events_by_session(SID, None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| !e.kind.starts_with("audio-output-"))
+    );
+}
+
+/// Text after a message queued mid-turn still answers this turn: the queued
+/// message waits for a turn of its own.
+#[tokio::test]
+async fn a_message_queued_mid_turn_does_not_cut_the_reply() {
+    const SID: &str = "replies-queued-mid-turn";
+    let db = fixture(SID).await;
+    let broadcaster = Broadcaster::new();
+    text(&db, &broadcaster, SID, "First half.").await;
+    db.append_event(SID, "user", json!({"text": "next question"}))
+        .await
+        .unwrap();
+    text(&db, &broadcaster, SID, " Second half.").await;
+    completed(&db, &broadcaster, SID).await;
+    let end = db
+        .latest_event_of_kinds(SID, &["agent-end"])
+        .await
+        .unwrap()
+        .unwrap();
+    let texts: Vec<String> = reply_text(&db, &end)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| {
+            serde_json::from_str::<Value>(&e.data).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(texts, ["First half.", " Second half."]);
 }
 
 #[test]

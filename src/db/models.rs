@@ -1650,7 +1650,9 @@ pub struct Assistant {
     pub origin_slug: Option<String>,
     /// ...and the version installed.
     pub origin_version: Option<String>,
-    /// Deprecated since speakers became standalone: never read or written.
+    /// Deprecated since speakers became standalone: never read or written,
+    /// and not sent to clients.
+    #[serde(skip_serializing)]
     pub audio_output_id: Option<String>,
     pub speech_rate: f64,
     /// Said near a speaker, addresses this assistant. Unique (case- and

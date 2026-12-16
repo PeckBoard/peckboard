@@ -544,7 +544,7 @@ async fn a_team_shares_an_assistant_preset() {
     assert_eq!(items[0]["installed"], false);
     assert_eq!(items[0]["job"], Value::Null);
     // The skill catalog of the same repo lists the skill only.
-    let catalog = skills::search(&db, &data_dir, None, Some(&mate_team.id))
+    let catalog = skills::search(&db, &data_dir, None, Some(&mate_team.id), None, None)
         .await
         .unwrap();
     let names: Vec<&str> = catalog["items"]

@@ -20,6 +20,10 @@ pub struct UserMessage {
     /// the durable queue can persist a mid-turn send without copying the
     /// bytes into SQLite — delivery re-resolves ids to bytes.
     pub attachment_ids: Vec<String>,
+    /// The network speaker whose microphone heard this turn; its reply plays
+    /// there (`service::audio_outputs::routing`). Set only by the server's
+    /// speaker path, never from a request body. `None` = browser.
+    pub audio_output_id: Option<String>,
 }
 
 /// One attached file. Bytes are owned so the provider doesn't have to
@@ -36,8 +40,7 @@ impl UserMessage {
     pub fn from_text(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            attachments: Vec::new(),
-            attachment_ids: Vec::new(),
+            ..Default::default()
         }
     }
 }

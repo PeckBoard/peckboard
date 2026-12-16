@@ -34,7 +34,7 @@ async function loadAt(page: Page, token: string, route: string) {
   await page.goto(route)
 }
 
-test('Add Card modal defaults auto-switch ON and persists the choice', async ({
+test('Add Card modal defaults auto-switch OFF and persists the choice', async ({
   request,
   page,
   baseURL,
@@ -60,21 +60,24 @@ test('Add Card modal defaults auto-switch ON and persists the choice', async ({
 
   await loadAt(page, token, `/projects/${project.id}`)
 
-  // Card 1: leave the toggle untouched — it must default ON.
+  // Card 1: leave the toggle untouched — it must default OFF (a card that
+  // names a model keeps it unless someone opts in).
   await page.getByRole('button', { name: 'Add Card' }).click()
   let modal = page.locator('.modal').filter({ hasText: 'New Card' })
   await expect(modal).toBeVisible({ timeout: 10_000 })
   await modal.getByTestId('card-form-more-options').click()
-  await expect(modal.getByTestId('card-autoswitch')).toBeChecked()
+  await expect(modal.getByTestId('card-autoswitch')).not.toBeChecked()
+  await modal.locator('input.form-input').first().fill('Autoswitch default card')
   await modal.locator('input.form-input').first().fill('Autoswitch default card')
   await modal.getByTestId('card-form-add-backlog').click()
   await expect(modal).toBeHidden({ timeout: 10_000 })
-
-  // Card 2: uncheck the toggle before creating.
+  // Card 2: tick the toggle before creating.
   await page.getByRole('button', { name: 'Add Card' }).click()
   modal = page.locator('.modal').filter({ hasText: 'New Card' })
   await expect(modal).toBeVisible({ timeout: 10_000 })
   await modal.getByTestId('card-form-more-options').click()
+  await modal.getByTestId('card-autoswitch').check()
+  await modal.locator('input.form-input').first().fill('Autoswitch on card')
   await modal.getByTestId('card-autoswitch').uncheck()
   await modal.locator('input.form-input').first().fill('Autoswitch off card')
   await modal.getByTestId('card-form-add-backlog').click()
@@ -84,12 +87,12 @@ test('Add Card modal defaults auto-switch ON and persists the choice', async ({
   expect(listRes.ok(), await listRes.text()).toBeTruthy()
   const cards = (await listRes.json()) as Array<{
     title: string
-    model_autoswitch: boolean | null
-  }>
-  const onCard = cards.find((c) => c.title === 'Autoswitch default card')
-  const offCard = cards.find((c) => c.title === 'Autoswitch off card')
-  expect(onCard, 'default card present').toBeTruthy()
-  expect(offCard, 'off card present').toBeTruthy()
+  const defaultCard = cards.find((c) => c.title === 'Autoswitch default card')
+  const onCard = cards.find((c) => c.title === 'Autoswitch on card')
+  expect(defaultCard, 'default card present').toBeTruthy()
+  expect(onCard, 'on card present').toBeTruthy()
+  expect(defaultCard!.model_autoswitch ?? false).toBe(false)
+  expect(onCard!.model_autoswitch).toBe(true)
   expect(onCard!.model_autoswitch).toBe(true)
   expect(offCard!.model_autoswitch).toBe(false)
 })

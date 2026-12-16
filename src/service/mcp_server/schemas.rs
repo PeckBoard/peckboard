@@ -2438,7 +2438,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
             },
             McpToolDef {
                 name: "assistant_list".into(),
-                description: "Voice assistant only: list the user's named voice assistants, their jobs, colours, ids, and which one is default. Assistants are not chat sessions: manage them with assistant_create, assistant_update, and assistant_delete, never create_session.".into(),
+                description: "Voice assistant only: list the user's named voice assistants, their jobs, colours, wake phrases, ids, and which one is default. Assistants are not chat sessions: manage them with assistant_create, assistant_update, and assistant_delete, never create_session.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {},
@@ -2447,7 +2447,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
             },
             McpToolDef {
                 name: "audio_output_list".into(),
-                description: "Voice assistant only: list network speaker outputs available for assistant_create or assistant_update. Browser output is always available; name an output by id or name, or say browser to clear it.".into(),
+                description: "Voice assistant only: list the network speakers. Speakers are not assigned to assistants: someone near a speaker says an assistant's wake phrase, and that turn's reply plays on the speaker that heard it.".into(),
                 input_schema: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
             },
             McpToolDef {
@@ -2459,7 +2459,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         "name": { "type": "string", "description": "New assistant name." },
                         "job": { "type": "string", "description": "What this assistant handles." },
                         "colour": { "type": "string", "description": "Optional orb colour." },
-                        "audio_output": { "type": "string", "description": "Optional network speaker id or name from audio_output_list; browser keeps playback on this device." },
+                        "wake_phrase": { "type": "string", "description": "Optional phrase (2-60 characters) that addresses this assistant when said near a network speaker. Unique across assistants." },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -2481,7 +2481,7 @@ pub(super) fn tool_definitions() -> Vec<McpToolDef> {
                         "name": { "type": "string", "description": "New assistant name." },
                         "job": { "type": "string", "description": "New job." },
                         "colour": { "type": "string", "description": "New orb colour." },
-                        "audio_output": { "type": "string", "description": "Network speaker id or name from audio_output_list, or browser to clear it." },
+                        "wake_phrase": { "type": "string", "description": "New wake phrase (2-60 characters, unique across assistants) said near a network speaker to address it; empty text removes it." },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },

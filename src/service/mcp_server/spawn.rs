@@ -141,6 +141,7 @@ impl AppExpertDispatcher {
             text,
             attachments,
             attachment_ids,
+            audio_output_id: None,
         };
         // Queue while busy: an agent-to-agent message never interrupts
         // the target's in-flight work. The user event is already recorded,

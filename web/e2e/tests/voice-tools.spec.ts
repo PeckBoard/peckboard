@@ -14,6 +14,7 @@ import { openVoicePanel, voiceTypeInput } from './voice-harness'
  * right away. Deleting another voice assistant is the deliberate exception
  * covered in assistant-mcp-tools.spec.ts.
  */
+const E2E_USER = 'e2e-user'
 const E2E_PASS = 'e2e-password-1234'
 
 type Auth = { Authorization: string }

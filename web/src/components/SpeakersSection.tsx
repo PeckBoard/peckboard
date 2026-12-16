@@ -84,8 +84,10 @@ function SpeakerSettings() {
         </button>
       </div>
       <p className="form-hint">
-        Send an assistant’s replies to a network speaker. Choose its Audio output when editing the
-        assistant. If playback fails, this browser speaks instead.
+        Talk to an assistant through a network speaker: turn on the speaker&rsquo;s microphone and
+        say the assistant&rsquo;s wake phrase near it. The reply plays on that speaker, which lights
+        up in the assistant&rsquo;s colour. Replies to typed chat and browser voice stay in the
+        browser.
       </p>
       {kokoro !== 'ready' && (
         <div className="speakers-notice" role="status" data-testid="speaker-kokoro-status">
@@ -135,6 +137,11 @@ function SpeakerSettings() {
                   : speaker.reachable === false
                     ? 'Offline'
                     : 'Not checked'}
+                {speaker.mic_enabled && (
+                  <span className="speaker-mic-chip" data-testid={`speaker-mic-on-${speaker.id}`}>
+                    Mic on
+                  </span>
+                )}
               </span>
             </div>
           )}
@@ -162,7 +169,7 @@ function SpeakerSettings() {
           emptyState={
             <EmptyState
               title="No speakers yet"
-              body="Add a speaker that accepts audio from Peckboard, then assign it to an assistant."
+              body="Add a speaker that accepts audio from Peckboard, then turn on its microphone to talk to assistants through it."
             />
           }
         />
@@ -190,6 +197,11 @@ function SpeakerSettings() {
           requires the live HTTP status contract or a successful TCP connection; it does not confirm
           the speaker is audible.
         </p>
+        <p>
+          Microphone (TCP PCM only): Peckboard connects to the speaker&rsquo;s hub, by default{' '}
+          <code>ws://&lt;speaker host&gt;:8080/</code>, and listens for wake phrases. Everything
+          said near the speaker while its microphone is on is sent to your speech server.
+        </p>
       </details>
       {editing && (
         <SpeakerDialog
@@ -200,7 +212,7 @@ function SpeakerSettings() {
       {deleting && (
         <ConfirmDialog
           title={`Delete ${deleting.name}?`}
-          message="Assistants using this speaker will return to browser audio."
+          message="Peckboard stops sending replies to it and stops listening to its microphone."
           confirmLabel="Delete speaker"
           danger
           busy={busyDelete}
@@ -241,6 +253,10 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
   const [sampleRate, setSampleRate] = useState(speaker?.sample_rate ?? 24000)
   const [volume, setVolume] = useState(speaker?.volume ?? 1)
   const [allowPublic, setAllowPublic] = useState(speaker?.allow_public_address ?? false)
+  const [micEnabled, setMicEnabled] = useState(speaker?.mic_enabled ?? false)
+  const [hubUrl, setHubUrl] = useState(speaker?.hub_url ?? '')
+  const [hubToken, setHubToken] = useState('')
+  const [tokenCleared, setTokenCleared] = useState(false)
   const [busy, setBusy] = useState(false)
   const [touched, setTouched] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -251,7 +267,12 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
       : ''
   const destination = addressParts(address)
   const addressError = destination ? '' : 'Enter a host and port, such as 192.168.1.50:8080'
-  const reason = nameError || addressError
+  const hubError =
+    format === 'tcp_pcm' && hubUrl.trim() && !/^ws:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/.test(hubUrl.trim())
+      ? 'Enter a ws:// address, such as ws://192.168.1.50:8080/'
+      : ''
+  const reason = nameError || addressError || hubError
+  const host = destination?.replace(/:\d+$/, '') ?? '<speaker host>'
   const submit = (e: FormEvent) => {
     e.preventDefault()
     setTouched(true)
@@ -268,6 +289,13 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
       sample_rate: format === 'tcp_pcm' ? sampleRate : 24000,
       volume,
       allow_public_address: allowPublic,
+      mic_enabled: format === 'tcp_pcm' && micEnabled,
+      hub_url: format === 'tcp_pcm' ? hubUrl.trim() : '',
+      ...(format === 'tcp_pcm' && hubToken
+        ? { hub_token: hubToken }
+        : format === 'tcp_pcm' && tokenCleared
+          ? { hub_token: '' }
+          : {}),
     }
     void save(speaker?.id ?? null, draft)
       .then(onClose)
@@ -324,23 +352,96 @@ function SpeakerDialog({ speaker, onClose }: { speaker: Speaker | null; onClose:
           </select>
         </div>
         {format === 'tcp_pcm' && (
-          <div className="form-field">
-            <label className="form-label" htmlFor="speaker-sample-rate">
-              Sample rate
+          <>
+            <div className="form-field">
+              <label className="form-label" htmlFor="speaker-sample-rate">
+                Sample rate
+              </label>
+              <select
+                id="speaker-sample-rate"
+                className="form-input"
+                value={sampleRate}
+                onChange={(e) => setSampleRate(Number(e.target.value))}
+              >
+                {SPEAKER_SAMPLE_RATES.map((rate) => (
+                  <option key={rate} value={rate}>
+                    {rate.toLocaleString()} Hz
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="settings-row settings-row-toggle">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={micEnabled}
+                onChange={(e) => setMicEnabled(e.target.checked)}
+                data-testid="speaker-mic-toggle"
+              />
+              <span>Microphone</span>
             </label>
-            <select
-              id="speaker-sample-rate"
-              className="form-input"
-              value={sampleRate}
-              onChange={(e) => setSampleRate(Number(e.target.value))}
-            >
-              {SPEAKER_SAMPLE_RATES.map((rate) => (
-                <option key={rate} value={rate}>
-                  {rate.toLocaleString()} Hz
-                </option>
-              ))}
-            </select>
-          </div>
+            <p className="form-hint">
+              Off by default. When on, everything said near this speaker goes to your speech server
+              so assistants can hear their wake phrase.
+            </p>
+            <div className="form-field">
+              <label className="form-label" htmlFor="speaker-hub-url">
+                Hub address (optional)
+              </label>
+              <input
+                id="speaker-hub-url"
+                className="form-input"
+                value={hubUrl}
+                onChange={(e) => setHubUrl(e.target.value)}
+                placeholder={`ws://${host}:8080/`}
+                autoCapitalize="none"
+                spellCheck={false}
+                data-testid="speaker-hub-url"
+              />
+              <FieldError message={hubError} testId="speaker-hub-url-error" />
+            </div>
+            <div className="form-field">
+              <label className="form-label" htmlFor="speaker-hub-token">
+                Hub token (optional)
+              </label>
+              {speaker?.has_hub_token && !tokenCleared && !hubToken && (
+                <div className="speaker-token-set" data-testid="speaker-hub-token-set">
+                  <span>Token set</span>
+                  <button
+                    type="button"
+                    className="form-link-btn"
+                    onClick={() => setTokenCleared(true)}
+                    data-testid="speaker-hub-token-clear"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+              {tokenCleared && !hubToken && (
+                <div className="speaker-token-set" role="status">
+                  <span>The token is removed when you save.</span>
+                  <button
+                    type="button"
+                    className="form-link-btn"
+                    onClick={() => setTokenCleared(false)}
+                  >
+                    Undo
+                  </button>
+                </div>
+              )}
+              <input
+                id="speaker-hub-token"
+                className="form-input"
+                type="password"
+                autoComplete="new-password"
+                value={hubToken}
+                onChange={(e) => setHubToken(e.target.value)}
+                placeholder={speaker?.has_hub_token ? 'Type a new token to replace it' : ''}
+                data-testid="speaker-hub-token"
+              />
+              <p className="form-hint">Only if the hub asks for one. It is never shown again.</p>
+            </div>
+          </>
         )}
         <div className="form-field">
           <label className="form-label" htmlFor="speaker-volume">

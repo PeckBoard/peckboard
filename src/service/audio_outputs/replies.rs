@@ -116,6 +116,8 @@ impl ReplyClaim {
 
 /// Snapshot only this reply, including providers that reuse a process and emit
 /// no new agent-start. The first top-level text event is its canonical identity.
+/// A `user` event is no boundary: a message sent mid-turn waits in the queue
+/// for a turn of its own, so text after it still answers this turn.
 async fn reply_text(db: &Db, end: &Event) -> anyhow::Result<Vec<Event>> {
     let session = end.session_id.clone();
     let seq = end.seq;
@@ -123,13 +125,7 @@ async fn reply_text(db: &Db, end: &Event) -> anyhow::Result<Vec<Event>> {
         let boundary: Option<i32> = events::table
             .filter(events::session_id.eq(&session))
             .filter(events::seq.lt(seq))
-            .filter(events::kind.eq_any([
-                "user",
-                "agent-start",
-                "agent-end",
-                "agent-crashed",
-                "interrupt",
-            ]))
+            .filter(events::kind.eq_any(["agent-start", "agent-end", "agent-crashed", "interrupt"]))
             .select(diesel::dsl::max(events::seq))
             .first(conn)?;
         Ok(events::table
@@ -211,7 +207,52 @@ fn broadcast(broadcaster: &Broadcaster, event: &Event) {
     });
 }
 
+/// The speaker that heard a turn learns its reply is over (`spoke`: audio
+/// may have reached it). Tests observe the calls through [`test_hook`].
+pub fn finish_speaker_turn(audio_output_id: &str, session_id: &str, spoke: bool) {
+    #[cfg(test)]
+    test_hook::record(audio_output_id, session_id, spoke);
+    crate::service::speaker_mic::turn_finished(audio_output_id, session_id, spoke);
+}
+
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::sync::Mutex;
+
+    static CALLS: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(output: &str, session: &str, spoke: bool) {
+        CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((
+            output.to_owned(),
+            session.to_owned(),
+            spoke,
+        ));
+    }
+
+    /// `(audio_output_id, spoke)` of every finished speaker turn of `session`.
+    pub(crate) fn finished(session: &str) -> Vec<(String, bool)> {
+        CALLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, s, _)| s == session)
+            .map(|(o, _, spoke)| (o.clone(), *spoke))
+            .collect()
+    }
+}
+
+fn stamped_output(data: &Value) -> Option<String> {
+    data.get("audio_output_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 /// Called directly after persistence of agent-end, even with no WS subscribers.
+/// Plays the reply on the speaker stamped on it, which is the speaker that
+/// heard the turn; an unstamped or null reply belongs to the browser. A
+/// speaker turn always ends with [`finish_speaker_turn`] once its reply was
+/// delivered or failed (or had nothing to say), unless another claimant
+/// already owns the reply.
 pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow::Result<()> {
     let Some(assistant) = db.assistant_for_session(&end.session_id).await? else {
         return Ok(());
@@ -221,18 +262,40 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
         .iter()
         .filter_map(|event| top_level_data(event).map(|data| (event, data)))
         .collect();
-    let Some((first, first_data)) = top.first() else {
-        return Ok(());
-    };
-    // Routing is stamped on text at emission. Later setting changes must not
-    // make browsers and the server choose different outputs for this reply.
-    let output_id = if first_data.get("audio_output_id").is_some() {
-        first_data["audio_output_id"].as_str()
-    } else {
-        assistant.audio_output_id.as_deref()
+    // Routing is stamped at emission. Later setting changes must not make
+    // browsers and the server choose different outputs for this reply.
+    let output_id = match top.first() {
+        Some((_, data)) => stamped_output(data),
+        None => top_level_data(end).as_ref().and_then(stamped_output),
     };
     let Some(output_id) = output_id else {
         return Ok(());
+    };
+    match play(db, broadcaster, end, &assistant, &top, &output_id).await {
+        Ok(Some(spoke)) => {
+            finish_speaker_turn(&output_id, &end.session_id, spoke);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) => {
+            finish_speaker_turn(&output_id, &end.session_id, false);
+            Err(error)
+        }
+    }
+}
+
+/// Deliver one speaker reply. `Some(spoke)` when this call owned the reply,
+/// `None` when another claimant did.
+async fn play(
+    db: &Db,
+    broadcaster: &Broadcaster,
+    end: &Event,
+    assistant: &crate::db::models::Assistant,
+    top: &[(&Event, Value)],
+    output_id: &str,
+) -> anyhow::Result<Option<bool>> {
+    let Some((first, _)) = top.first() else {
+        return Ok(Some(false));
     };
     let text: String = top
         .iter()
@@ -240,12 +303,12 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
         .collect();
     let clips = clips(&text);
     if clips.is_empty() {
-        return Ok(());
+        return Ok(Some(false));
     }
     let Some(claim) =
         ReplyClaim::acquire(db, broadcaster, &end.session_id, &first.id, &clips).await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let activity = SpeakerActivity::start(&claim.session_id);
     let delivery = deliver(
@@ -270,6 +333,8 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
             ),
         ),
     };
+    // Audio may have reached the speaker: acknowledged or possibly delivered.
+    let spoke = played_clips.saturating_add(ambiguous_clips) > 0;
     let mut data = json!({
         "reply_id": claim.reply_id, "assistant_id": assistant.id, "end_id": end.id,
         "clip_count": clips.len(), "played": played, "played_clips": played_clips,
@@ -288,7 +353,7 @@ pub async fn complete(db: &Db, broadcaster: &Broadcaster, end: &Event) -> anyhow
     {
         broadcast(broadcaster, &result);
     }
-    Ok(())
+    Ok(Some(spoke))
 }
 
 async fn deliver(

@@ -1,10 +1,11 @@
-//! Admin-managed network speakers. Assistants reference these by id.
+//! Admin-managed network speakers. Standalone devices: a reply plays on the
+//! speaker whose microphone heard the turn (`service::audio_outputs::routing`).
 
 use diesel::prelude::*;
 
 use crate::db::Db;
 use crate::db::models::AudioOutput;
-use crate::db::schema::{assistants, audio_outputs};
+use crate::db::schema::audio_outputs;
 
 impl Db {
     pub async fn list_audio_outputs(&self) -> anyhow::Result<Vec<AudioOutput>> {
@@ -50,6 +51,9 @@ impl Db {
                     audio_outputs::sample_rate.eq(row.sample_rate),
                     audio_outputs::volume.eq(row.volume),
                     audio_outputs::updated_at.eq(&row.updated_at),
+                    audio_outputs::mic_enabled.eq(row.mic_enabled),
+                    audio_outputs::hub_url.eq(&row.hub_url),
+                    audio_outputs::hub_token.eq(&row.hub_token),
                 ))
                 .execute(conn)?;
             Ok(count > 0)
@@ -61,22 +65,6 @@ impl Db {
         let id = id.to_string();
         self.with_conn(move |conn| {
             let count = diesel::delete(audio_outputs::table.find(id)).execute(conn)?;
-            Ok(count > 0)
-        })
-        .await
-    }
-
-    pub async fn set_assistant_audio_output(
-        &self,
-        assistant_id: &str,
-        output_id: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let assistant_id = assistant_id.to_string();
-        let output_id = output_id.map(str::to_string);
-        self.with_conn(move |conn| {
-            let count = diesel::update(assistants::table.find(assistant_id))
-                .set(assistants::audio_output_id.eq(output_id))
-                .execute(conn)?;
             Ok(count > 0)
         })
         .await

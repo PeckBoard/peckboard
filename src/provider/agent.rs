@@ -335,35 +335,24 @@ pub async fn emit_event(
         _ => data,
     };
 
-    // The persisted stream tells every browser which replies the server owns.
+    // The persisted stream tells every browser which replies the server owns:
+    // an assistant's turn heard by a speaker answers on that speaker
+    // (`audio_output_id` = its id), every other turn in the browser (null).
+    // The route is the dispatched turn's (`audio_outputs::routing`), so a
+    // turn queued behind another keeps its own speaker. The turn's end is
+    // stamped too: a reply with no text still finishes its speaker turn.
     let mut data = data;
+    let mut speaker_turn = None;
     if matches!(
         &event,
-        ProviderEvent::Started { .. } | ProviderEvent::Text { .. }
-    ) && let Ok(Some(assistant)) = db.assistant_for_session(session_id).await
+        ProviderEvent::Started { .. }
+            | ProviderEvent::Text { .. }
+            | ProviderEvent::Completed { .. }
+            | ProviderEvent::Crashed { .. }
+    ) && let Ok(Some(_)) = db.assistant_for_session(session_id).await
     {
-        let mut output = serde_json::json!(assistant.audio_output_id);
-        if matches!(&event, ProviderEvent::Text { .. })
-            && let Ok(Some(previous)) = db
-                .latest_event_of_kinds(
-                    session_id,
-                    &[
-                        "agent-text",
-                        "agent-start",
-                        "agent-end",
-                        "agent-crashed",
-                        "user",
-                        "interrupt",
-                    ],
-                )
-                .await
-            && matches!(previous.kind.as_str(), "agent-text" | "agent-start")
-            && let Ok(previous) = serde_json::from_str::<serde_json::Value>(&previous.data)
-            && let Some(pinned) = previous.get("audio_output_id")
-        {
-            output = pinned.clone();
-        }
-        data["audio_output_id"] = output;
+        speaker_turn = crate::service::audio_outputs::routing::turn_output(session_id);
+        data["audio_output_id"] = serde_json::json!(speaker_turn);
     }
     match db.append_event(session_id, &kind, data).await {
         Ok(db_event) => {
@@ -545,6 +534,13 @@ pub async fn emit_event(
                         "crashed",
                         Some(reason.as_str()),
                     );
+                    // Nothing will be said: the speaker that heard the
+                    // turn stops waiting for it.
+                    if let Some(output) = speaker_turn.as_deref() {
+                        crate::service::audio_outputs::replies::finish_speaker_turn(
+                            output, session_id, false,
+                        );
+                    }
                 }
                 ProviderEvent::ControlRequest {
                     request_type,

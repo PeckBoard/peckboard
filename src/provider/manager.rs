@@ -685,6 +685,7 @@ impl SessionManager {
                 text,
                 attachments: message.attachments,
                 attachment_ids: message.attachment_ids,
+                audio_output_id: message.audio_output_id,
             }
         } else {
             message
@@ -975,6 +976,15 @@ impl SessionManager {
             plugins: self.plugins.clone(),
         };
 
+        // A fresh turn answers on the speaker that heard it, anything else
+        // in the browser; a message folded into a running turn leaves that
+        // turn's route alone. Before the send, like the gate below.
+        if !self.is_running(session_id).await || self.is_lingering(session_id).await {
+            crate::service::audio_outputs::routing::begin_turn(
+                session_id,
+                ctx.message.audio_output_id.as_deref(),
+            );
+        }
         // Before the send: a fast turn may end before it returns.
         let relays = crate::service::voice_gate::note_dispatch(session_id, &replay.text);
         self.last_dispatched
@@ -1280,6 +1290,9 @@ impl SessionManager {
                     user_event_appended,
                 })
                 .await?;
+            if let Some(output) = message.audio_output_id.as_deref() {
+                crate::service::audio_outputs::routing::note_queued(session_id, queued.id, output);
+            }
             broadcaster.broadcast(WsEvent {
                 event_type: "queue".into(),
                 session_id: session_id.to_string(),
@@ -1423,7 +1436,17 @@ impl SessionManager {
             return Ok(false);
         }
 
-        let queued = db.list_queued_messages(session_id).await?;
+        let mut queued = db.list_queued_messages(session_id).await?;
+        // A turn a speaker heard goes out on its own, so its reply goes back
+        // to that speaker; the rows behind it wait for the next drain (the
+        // completion listener drains again when this turn ends).
+        let speakers: Vec<Option<String>> = queued
+            .iter()
+            .map(|q| crate::service::audio_outputs::routing::queued_output(session_id, q.id))
+            .collect();
+        queued.truncate(crate::service::audio_outputs::routing::next_batch_len(
+            &speakers,
+        ));
         if queued.is_empty() {
             return Ok(false);
         }
@@ -1441,6 +1464,7 @@ impl SessionManager {
         // dispatch returns above and leaves the rows queued.
         for queued_id in queued_ids {
             let _ = db.delete_queued_message_by_id(session_id, queued_id).await;
+            crate::service::audio_outputs::routing::forget_queued(session_id, queued_id);
             broadcaster.broadcast(WsEvent {
                 event_type: "queue".into(),
                 session_id: session_id.to_string(),
@@ -1493,6 +1517,7 @@ impl SessionManager {
         let queued_id = queued.id;
         self.deliver_queued_rows(&lock, vec![queued], db, broadcaster, config, data_dir)
             .await?;
+        crate::service::audio_outputs::routing::forget_queued(session_id, queued_id);
         // The caller already removed the row; announce the drain now that
         // dispatch actually succeeded.
         broadcaster.broadcast(WsEvent {
@@ -1550,6 +1575,10 @@ impl SessionManager {
                     .model
                     .as_deref()
                     .is_none_or(|m| model_fits_run(m, run_model.as_deref(), provider.id()))
+                // A speaker's turn needs a turn of its own: its reply
+                // plays on that speaker.
+                && crate::service::audio_outputs::routing::queued_output(session_id, row.id)
+                    .is_none()
         });
         if !deliverable {
             return Vec::new();
@@ -1626,6 +1655,11 @@ impl SessionManager {
         let failover_attempts =
             crate::provider::limit_recovery::queued_failover_attempts(db, &session_id, &queued)
                 .await?;
+        // Drains hand a speaker row over alone (see `drain_queued_locked`).
+        let audio_output_id = match queued.as_slice() {
+            [row] => crate::service::audio_outputs::routing::queued_output(&session_id, row.id),
+            _ => None,
+        };
         let mut texts = Vec::with_capacity(queued.len());
         let mut attachment_ids: Vec<String> = Vec::new();
         for row in queued {
@@ -1709,6 +1743,7 @@ impl SessionManager {
                 text: texts.join("\n\n"),
                 attachments,
                 attachment_ids,
+                audio_output_id,
             },
             db,
             broadcaster,

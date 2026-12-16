@@ -160,6 +160,115 @@ async fn auth_session_alive(state: &AppState, jti: &str) -> bool {
         .is_some()
 }
 
+type Upstream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open `server`'s streaming-transcription socket. `Err` carries the plain
+/// sentence to show and, for a setup problem, the client `code`.
+async fn connect_upstream(
+    server: &SpeechServer,
+) -> Result<Upstream, (String, Option<&'static str>)> {
+    let mut req = stream_url(server)
+        .into_client_request()
+        .map_err(|e| (format!("invalid speech server URL: {e}"), None))?;
+    if let Some(key) = &server.api_key
+        && let Ok(v) = format!("Bearer {key}").parse()
+    {
+        req.headers_mut().insert("authorization", v);
+    }
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_UPSTREAM_MESSAGE))
+        .max_frame_size(Some(MAX_UPSTREAM_MESSAGE));
+    let upstream = timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(req, Some(config), false),
+    )
+    .await;
+    match upstream {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(res))) => {
+            let status = res.status().as_u16();
+            let msg = match status {
+                401 | 403 => "the speech server rejected the API key".to_string(),
+                404 => "the speech server has no streaming transcription endpoint".to_string(),
+                s => format!("the speech server answered HTTP {s}"),
+            };
+            // A key or endpoint problem fails every reconnect the same way.
+            let code = matches!(status, 401 | 403 | 404).then_some(STT_UNAVAILABLE);
+            Err((msg, code))
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "speech server stt connect failed");
+            Err((format!("couldn't reach the speech server: {e}"), None))
+        }
+        Err(_) => Err(("the speech server didn't answer in time".to_string(), None)),
+    }
+}
+
+/// How long one server-side transcription may take, audio upload included.
+const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Transcribe one finished phrase server-side (speaker microphones,
+/// `service::speaker_mic`): open the speech server's stream, send `pcm`
+/// (signed 16-bit mono at [`STT_RATE`]), end it, and return the transcript —
+/// the whole-session summary when the server sends one, else the utterance
+/// finals joined. Empty when nothing was recognised.
+pub async fn transcribe_pcm(db: &crate::db::Db, pcm: &[i16]) -> anyhow::Result<String> {
+    let server = speech_server::load(db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no speech server is configured"))?;
+    let ws = connect_upstream(&server)
+        .await
+        .map_err(|(msg, _)| anyhow::anyhow!(msg))?;
+    timeout(TRANSCRIBE_TIMEOUT, transcribe_on(ws, pcm))
+        .await
+        .map_err(|_| anyhow::anyhow!("the speech server didn't finish the transcript in time"))?
+}
+
+async fn transcribe_on(ws: Upstream, pcm: &[i16]) -> anyhow::Result<String> {
+    let (mut tx, mut rx) = ws.split();
+    // 100 ms per frame, like the browser streams.
+    for chunk in pcm.chunks(STT_RATE as usize / 10) {
+        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+        tx.send(UpMessage::Binary(bytes.into())).await?;
+    }
+    let end = json!({ "type": "input_audio.end" }).to_string();
+    tx.send(UpMessage::Text(end.into())).await?;
+    let mut utterances: Vec<String> = Vec::new();
+    let mut summary = None;
+    while let Some(msg) = rx.next().await {
+        let text = match msg {
+            Ok(UpMessage::Text(text)) => text,
+            Ok(UpMessage::Close(_)) | Err(_) => break,
+            Ok(_) => continue,
+        };
+        let (out, done) = map_upstream(&text);
+        let Some(out) = out else { continue };
+        match out["type"].as_str() {
+            Some("error") => {
+                anyhow::bail!("{}", out["error"].as_str().unwrap_or("speech server error"))
+            }
+            Some("final") => {
+                let t = out["text"].as_str().unwrap_or("").to_string();
+                if out["final_kind"] == "summary" {
+                    summary = Some(t);
+                    break;
+                }
+                if !t.is_empty() {
+                    utterances.push(t);
+                }
+            }
+            _ => {}
+        }
+        if done {
+            break;
+        }
+    }
+    let _ = tx.close().await;
+    Ok(summary
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| utterances.join(" ")))
+}
 async fn handle_stt_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -207,57 +316,10 @@ async fn handle_stt_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     };
 
-    let mut req = match stream_url(&server).into_client_request() {
-        Ok(r) => r,
-        Err(e) => {
-            fail(
-                &mut sender,
-                &format!("invalid speech server URL: {e}"),
-                None,
-            )
-            .await;
-            return;
-        }
-    };
-    if let Some(key) = &server.api_key
-        && let Ok(v) = format!("Bearer {key}").parse()
-    {
-        req.headers_mut().insert("authorization", v);
-    }
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_UPSTREAM_MESSAGE))
-        .max_frame_size(Some(MAX_UPSTREAM_MESSAGE));
-    let upstream = timeout(
-        CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async_with_config(req, Some(config), false),
-    )
-    .await;
-    let upstream = match upstream {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(res))) => {
-            let status = res.status().as_u16();
-            let msg = match status {
-                401 | 403 => "the speech server rejected the API key".to_string(),
-                404 => "the speech server has no streaming transcription endpoint".to_string(),
-                s => format!("the speech server answered HTTP {s}"),
-            };
-            // A key or endpoint problem fails every reconnect the same way.
-            let code = matches!(status, 401 | 403 | 404).then_some(STT_UNAVAILABLE);
+    let upstream = match connect_upstream(&server).await {
+        Ok(ws) => ws,
+        Err((msg, code)) => {
             fail(&mut sender, &msg, code).await;
-            return;
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "speech server stt connect failed");
-            fail(
-                &mut sender,
-                &format!("couldn't reach the speech server: {e}"),
-                None,
-            )
-            .await;
-            return;
-        }
-        Err(_) => {
-            fail(&mut sender, "the speech server didn't answer in time", None).await;
             return;
         }
     };
@@ -523,5 +585,20 @@ mod tests {
         assert_eq!(next_json(&mut ws).await.unwrap()["final_kind"], "summary");
         // The upstream closed after the end: a clean close, no error.
         assert!(next_json(&mut ws).await.is_none());
+    }
+
+    /// Server-side transcription (speaker microphones): the phrase goes up
+    /// as PCM, the summary final comes back; unconfigured is an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transcribe_pcm_returns_the_summary_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        assert!(transcribe_pcm(&state.db, &[0i16; 1600]).await.is_err());
+        let url = fake_stream_server().await;
+        speech_server::save(&state.db, Some(&url), Some("k1"), None)
+            .await
+            .unwrap();
+        let text = transcribe_pcm(&state.db, &[0i16; 1600]).await.unwrap();
+        assert_eq!(text, "Turn on the lights.");
     }
 }

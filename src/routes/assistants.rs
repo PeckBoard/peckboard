@@ -124,6 +124,7 @@ fn internal(e: impl ToString) -> Response {
 fn assistant_err(e: AssistantError) -> Response {
     let status = match &e {
         AssistantError::NameTaken(_)
+        | AssistantError::WakePhraseTaken(_)
         | AssistantError::ReservedName(_)
         | AssistantError::LimitReached(_)
         | AssistantError::IsDefault(_) => StatusCode::CONFLICT,
@@ -297,8 +298,9 @@ pub(crate) struct CreateBody {
     icon: Option<String>,
     #[serde(default)]
     template: Option<String>,
-    #[serde(default, alias = "audio_output")]
-    audio_output_id: Option<String>,
+    /// Said near a speaker, addresses this assistant. Blank = none.
+    #[serde(default)]
+    wake_phrase: Option<String>,
     /// The preset the form was filled from, so its later versions can be
     /// offered.
     #[serde(default)]
@@ -319,9 +321,6 @@ pub(crate) async fn create(
     Extension(user): Extension<AuthUser>,
     Json(body): Json<CreateBody>,
 ) -> Response {
-    if let Err(r) = validate_audio_output_id(&state, body.audio_output_id.as_deref()).await {
-        return r;
-    }
     if let Some(p) = &body.from_preset {
         return create_from_preset(&state, &user, &body, p).await;
     }
@@ -333,21 +332,12 @@ pub(crate) async fn create(
         icon: body.icon,
         template: body.template,
         speech_rate: body.speech_rate,
+        wake_phrase: body.wake_phrase,
     };
     let mut created = match state.db.create_assistant(new).await {
         Ok(a) => a,
         Err(e) => return assistant_err(e),
     };
-    if let Some(id) = body.audio_output_id.as_deref() {
-        if let Err(e) = state
-            .db
-            .set_assistant_audio_output(&created.id, Some(id))
-            .await
-        {
-            return internal(e);
-        }
-        created.audio_output_id = Some(id.to_string());
-    }
     // Its conversation exists from the start, so a hand-off or a scheduled
     // task can reach it before anyone opened it. Not being able to make it
     // yet (no folder) doesn't stop the assistant: the first open makes it.
@@ -387,6 +377,14 @@ async fn create_from_preset(
     body: &CreateBody,
     p: &FromPreset,
 ) -> Response {
+    // Refuse a taken wake phrase before anything is installed.
+    if let Err(e) = state
+        .db
+        .check_wake_phrase_free(body.wake_phrase.as_deref(), None)
+        .await
+    {
+        return assistant_err(e);
+    }
     let input = bundles::InstallInput {
         source_id: p.source_id.clone().filter(|s| !s.is_empty()),
         name: p.name.clone(),
@@ -414,15 +412,17 @@ async fn create_from_preset(
         },
         None => return internal("the install returned no assistant"),
     };
-    if let Some(id) = body.audio_output_id.as_deref() {
-        if let Err(e) = state
-            .db
-            .set_assistant_audio_output(&created.id, Some(id))
-            .await
-        {
-            return internal(e);
-        }
-        created.audio_output_id = Some(id.to_string());
+    if body.wake_phrase.is_some() {
+        let patch = AssistantPatch {
+            wake_phrase: Some(body.wake_phrase.clone()),
+            ..Default::default()
+        };
+        created = match state.db.update_assistant(&created.id, patch).await {
+            Ok(Some(a)) => a,
+            Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
+            Err(e) => return assistant_err(e),
+        };
+        notify_roster_changed(state).await;
     }
     let mut out = to_json(state, &created).await;
     let warnings: Vec<&str> = done["warnings"]
@@ -440,17 +440,6 @@ fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Stri
     Option::<String>::deserialize(d).map(Some)
 }
 
-async fn validate_audio_output_id(state: &AppState, id: Option<&str>) -> Result<(), Response> {
-    if let Some(id) = id {
-        match state.db.get_audio_output(id).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(err(StatusCode::BAD_REQUEST, "no such audio output")),
-            Err(e) => return Err(internal(e)),
-        }
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 pub(crate) struct UpdateBody {
     #[serde(default)]
@@ -465,8 +454,9 @@ pub(crate) struct UpdateBody {
     color: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable")]
     icon: Option<Option<String>>,
-    #[serde(default, alias = "audio_output", deserialize_with = "nullable")]
-    audio_output_id: Option<Option<String>>,
+    /// Present-and-null or blank clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    wake_phrase: Option<Option<String>>,
     #[serde(default)]
     position: Option<i32>,
     /// Only `true` is meaningful: make this one the default.
@@ -479,11 +469,6 @@ pub(crate) async fn update(
     Path(id): Path<String>,
     Json(body): Json<UpdateBody>,
 ) -> Response {
-    if let Some(Some(id)) = &body.audio_output_id {
-        if let Err(r) = validate_audio_output_id(&state, Some(id)).await {
-            return r;
-        }
-    }
     let patch = AssistantPatch {
         name: body.name,
         job: body.job,
@@ -492,22 +477,13 @@ pub(crate) async fn update(
         icon: body.icon,
         position: body.position,
         speech_rate: body.speech_rate,
+        wake_phrase: body.wake_phrase,
     };
     let mut updated = match state.db.update_assistant(&id, patch).await {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such assistant"),
         Err(e) => return assistant_err(e),
     };
-    if let Some(id) = body.audio_output_id {
-        if let Err(e) = state
-            .db
-            .set_assistant_audio_output(&updated.id, id.as_deref())
-            .await
-        {
-            return internal(e);
-        }
-        updated.audio_output_id = id;
-    }
     if body.is_default == Some(true) && !updated.is_default {
         // Same lock as delete: an assistant can't become the default
         // between delete's check and its row removal.

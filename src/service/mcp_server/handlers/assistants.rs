@@ -21,12 +21,12 @@ impl McpToolRegistry {
                 "job": a.job,
                 "colour": a.color,
                 "is_default": a.is_default,
-                "audio_output_id": a.audio_output_id,
+                "wake_phrase": a.wake_phrase,
                 "session_id": a.session_id,
             })).collect::<Vec<_>>(),
         }))
     }
-    /// `audio_output_list` — speaker choices for voice assistants.
+    /// `audio_output_list` — the network speakers (standalone devices).
     pub(crate) async fn handle_audio_output_list(
         &self,
         ctx: &ToolCallContext,
@@ -56,8 +56,8 @@ impl McpToolRegistry {
         if let Some(colour) = optional_string(&args, "colour")? {
             body["color"] = colour.into();
         }
-        if let Some(output) = requested_audio_output(&ctx.db, &args).await? {
-            body["audio_output_id"] = output;
+        if let Some(phrase) = optional_string(&args, "wake_phrase")? {
+            body["wake_phrase"] = phrase.into();
         }
         if let Some(preset) = preset {
             body["from_preset"] = preset;
@@ -91,12 +91,16 @@ impl McpToolRegistry {
         if let Some(colour) = optional_string(&args, "colour")? {
             body.insert("color".into(), colour.into());
         }
-        if let Some(output) = requested_audio_output(&ctx.db, &args).await? {
-            body.insert("audio_output_id".into(), output);
+        // Empty text clears the wake phrase.
+        if let Some(value) = args.get("wake_phrase") {
+            let phrase = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("wake_phrase must be text"))?;
+            body.insert("wake_phrase".into(), phrase.trim().into());
         }
         let skills = requested_skills(&ctx.db, &args).await?;
         if body.is_empty() && skills.is_none() {
-            anyhow::bail!("give at least one of name, job, colour, skills, or audio_output");
+            anyhow::bail!("give at least one of name, job, colour, skills, or wake_phrase");
         }
         Ok(json!({
             "_assistant_action": {
@@ -224,20 +228,4 @@ pub(crate) async fn resolve_assistant(
         })
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no assistant has id or name \"{selector}\""))
-}
-
-async fn requested_audio_output(db: &crate::db::Db, args: &Value) -> anyhow::Result<Option<Value>> {
-    let Some(selector) = optional_string(args, "audio_output")? else {
-        return Ok(None);
-    };
-    if selector.eq_ignore_ascii_case("browser") {
-        return Ok(Some(Value::Null));
-    }
-    let output = db
-        .list_audio_outputs()
-        .await?
-        .into_iter()
-        .find(|output| output.id == selector || output.name.eq_ignore_ascii_case(&selector))
-        .ok_or_else(|| anyhow::anyhow!("no audio output has id or name \"{selector}\""))?;
-    Ok(Some(Value::String(output.id)))
 }

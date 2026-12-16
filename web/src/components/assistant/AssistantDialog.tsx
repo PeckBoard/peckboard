@@ -25,8 +25,7 @@ import { getAssistantSkills, type AssistantSkills } from '../../store/memoryItem
 import { bundleRef, getBundlePlan, type BundlePlan } from '../../store/assistantBundles'
 import BundleInstallConfirm from './BundleInstallConfirm'
 import PublishAssistantWizard from './PublishAssistantWizard'
-import { useAuthStore } from '../../store/auth'
-import { useSpeakersStore } from '../../store/speakers'
+import { checkWakePhrase, WAKE_PHRASE_MAX } from './wakePhrase'
 
 const MIN_SPEECH_RATE = 0.5
 const MAX_SPEECH_RATE = 2
@@ -98,34 +97,6 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   const deleteAssistant = useVoiceStore((s) => s.deleteAssistant)
   const prefs = useVoiceStore((s) => s.prefs)
   const loadAssistants = useVoiceStore((s) => s.loadAssistants)
-  const admin = useAuthStore((s) => s.user?.role === 'admin')
-  const speakers = useSpeakersStore((s) => s.speakers)
-  const speakersLoaded = useSpeakersStore((s) => s.loaded)
-  const speakersError = useSpeakersStore((s) => s.error)
-  const loadSpeakers = useSpeakersStore((s) => s.load)
-  const [audioOutput, setAudioOutput] = useState(assistant?.audio_output_id ?? '')
-  const [speakersRefreshed, setSpeakersRefreshed] = useState(false)
-  // A deleted output becomes browser audio, including while this dialog is open.
-  const selectedOutput =
-    speakersRefreshed &&
-    speakersLoaded &&
-    !speakersError &&
-    !speakers.some((s) => s.id === audioOutput)
-      ? ''
-      : audioOutput
-  useEffect(() => {
-    if (!admin) return
-    let active = true
-    void loadSpeakers().then(() => {
-      if (active) setSpeakersRefreshed(true)
-    })
-    const timer = setInterval(() => void loadSpeakers(), 10000)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }, [admin, loadSpeakers])
-
   const [name, setName] = useState(
     assistant?.name ??
       (startFrom?.name && !nameProblem(startFrom.name, assistants) ? startFrom.name : ''),
@@ -150,6 +121,9 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // What the server said about a name it refused, until the name is edited.
+  const [wakePhrase, setWakePhrase] = useState(assistant?.wake_phrase ?? '')
+  // What the server said about a wake phrase it refused, until it is edited.
+  const [refusedWake, setRefusedWake] = useState<{ phrase: string; message: string } | null>(null)
   const [refusedName, setRefusedName] = useState<{ name: string; message: string } | null>(null)
   const [limitErr, setLimitErr] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -195,9 +169,12 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
   const nameErr =
     nameProblem(name, others) || (refusedName?.name === name.trim() ? refusedName.message : '')
   const jobErr = job.length > MAX_JOB ? `Use ${MAX_JOB} characters or fewer` : ''
+  const wakeTrim = wakePhrase.trim().replace(/\s+/g, ' ')
+  const wakeCheck = checkWakePhrase(wakeTrim, others)
+  const wakeErr = wakeCheck.error || (refusedWake?.phrase === wakeTrim ? refusedWake.message : '')
   // `reason` blocks saving until the field is fixed; the limit does not (an
   // assistant may have been deleted elsewhere since), it is only stated.
-  const reason = nameErr || jobErr
+  const reason = nameErr || wakeErr || jobErr
 
   /** Fill the form from a gallery card or a preset picked in the browser.
    *  The assistant records the preset's slug (a built-in has only its id). */
@@ -273,7 +250,8 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       job: job.trim(),
       voice: voice || null,
       speech_rate: speechRate,
-      ...(admin ? { audio_output_id: selectedOutput || null } : {}),
+      // Sent only when changed: an unchanged phrase is not re-checked.
+      ...(wakeTrim !== (assistant?.wake_phrase ?? '') ? { wake_phrase: wakeTrim || null } : {}),
       color,
       ...(assistant ? {} : { template, ...(fromPreset ? { from_preset: fromPreset } : {}) }),
       ...(makeDefault ? { is_default: true } : {}),
@@ -282,7 +260,9 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
       setBusy(false)
       if (!err) onClose()
       // The server's reason goes where the user can act on it: a refused
-      // name under the name field, the limit on the reason line.
+      // name or wake phrase under its field, the limit on the reason line.
+      else if (err.code?.startsWith('wake_phrase') || /wake phrase/i.test(err.message))
+        setRefusedWake({ phrase: wakeTrim, message: err.message })
       else if (err.code === 'name_taken' || err.code === 'reserved_name' || err.code === 'invalid')
         setRefusedName({ name: draft.name, message: err.message })
       else if (err.code === 'limit_reached') setLimitErr(err.message)
@@ -472,6 +452,43 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
           </div>
 
           <div className="form-field">
+            <label className="form-label" htmlFor="assistant-wake-phrase">
+              Wake phrase
+            </label>
+            <input
+              id="assistant-wake-phrase"
+              className="form-input"
+              value={wakePhrase}
+              maxLength={WAKE_PHRASE_MAX}
+              onChange={(e) => setWakePhrase(e.target.value)}
+              placeholder={`Hey ${name.trim() || 'Nova'}`}
+              spellCheck={false}
+              data-testid="assistant-wake-phrase"
+            />
+            <p className="form-hint">
+              Say it near a network speaker with its microphone on to talk to this assistant there.
+              The speaker&rsquo;s light shows this assistant&rsquo;s colour{' '}
+              <span
+                className="assistant-wake-led"
+                style={{ background: color }}
+                aria-hidden="true"
+                data-testid="assistant-wake-led"
+              />
+              when it wakes. Leave empty and speakers won&rsquo;t wake it.
+            </p>
+            <FieldError message={wakeErr} testId="assistant-wake-phrase-error" />
+            {!wakeErr && wakeCheck.warning && (
+              <p
+                className="assistant-wake-warning"
+                role="status"
+                data-testid="assistant-wake-phrase-warning"
+              >
+                {wakeCheck.warning}
+              </p>
+            )}
+          </div>
+
+          <div className="form-field">
             <label className="form-label" htmlFor="assistant-job">
               Job
             </label>
@@ -605,41 +622,6 @@ export default function AssistantDialog({ assistant, startFrom, onClose }: Props
               Used by this assistant in the browser and on network speakers.
             </p>
           </div>
-          {admin && (
-            <div className="form-field">
-              <label className="form-label" htmlFor="assistant-audio-output">
-                Audio output
-              </label>
-              <select
-                id="assistant-audio-output"
-                className="form-input"
-                value={selectedOutput}
-                onChange={(e) => setAudioOutput(e.target.value)}
-                data-testid="assistant-audio-output"
-              >
-                <option value="">Browser (this device)</option>
-                {speakers.map((speaker) => (
-                  <option key={speaker.id} value={speaker.id}>
-                    {speaker.name}
-                    {speaker.reachable === false ? ' — offline' : ''}
-                  </option>
-                ))}
-                {selectedOutput && !speakers.some((s) => s.id === selectedOutput) && (
-                  <option value={selectedOutput}>Saved speaker (unavailable)</option>
-                )}
-              </select>
-              <p className="form-hint">
-                Network speakers use Kokoro. If playback fails, this browser speaks instead. Manage
-                speakers in Settings → Assistant → Speakers.
-              </p>
-              {audioOutput && !selectedOutput && (
-                <p className="form-hint" role="status">
-                  Speaker removed — using browser audio.
-                </p>
-              )}
-              {speakersError && <FieldError message={speakersError} />}
-            </div>
-          )}
           <div className="form-field">
             <span className="form-label" id="assistant-color-label">
               Colour

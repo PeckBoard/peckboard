@@ -37,6 +37,8 @@ pub struct NewAssistant {
     pub icon: Option<String>,
     pub template: Option<String>,
     pub speech_rate: f64,
+    /// Said near a speaker, addresses this assistant (`None` = not set).
+    pub wake_phrase: Option<String>,
 }
 
 impl Default for NewAssistant {
@@ -49,6 +51,7 @@ impl Default for NewAssistant {
             icon: None,
             template: None,
             speech_rate: DEFAULT_SPEECH_RATE,
+            wake_phrase: None,
         }
     }
 }
@@ -64,6 +67,8 @@ pub struct AssistantPatch {
     pub icon: Option<Option<String>>,
     pub position: Option<i32>,
     pub speech_rate: Option<f64>,
+    /// `Some(None)` or a blank phrase clears it.
+    pub wake_phrase: Option<Option<String>>,
 }
 /// Why an assistant write was refused. The routes map each kind to a status
 /// and pass [`AssistantError::code`] on, so the UI can put the message under
@@ -73,6 +78,9 @@ pub enum AssistantError {
     /// Another assistant has the name, or one that sounds the same.
     #[error("{0}")]
     NameTaken(String),
+    /// Another assistant answers to the same wake phrase.
+    #[error("{0}")]
+    WakePhraseTaken(String),
     /// The name is a word the call-by-name matcher listens for.
     #[error("{0}")]
     ReservedName(String),
@@ -95,6 +103,7 @@ impl AssistantError {
     pub fn code(&self) -> &'static str {
         match self {
             AssistantError::NameTaken(_) => "name_taken",
+            AssistantError::WakePhraseTaken(_) => "wake_phrase_taken",
             AssistantError::ReservedName(_) => "reserved_name",
             AssistantError::LimitReached(_) => "limit_reached",
             AssistantError::IsDefault(_) => "is_default",
@@ -275,6 +284,77 @@ fn validate_speech_rate(rate: f64) -> Result<f64, AssistantError> {
         )))
     }
 }
+
+/// Wake phrases are 2-60 characters.
+pub const MIN_WAKE_PHRASE_CHARS: usize = 2;
+pub const MAX_WAKE_PHRASE_CHARS: usize = 60;
+
+/// The form a wake phrase is compared in, here and by the speaker
+/// listener (`service::speaker_mic::wake`): lower-case words, apostrophes
+/// joining a word ("what's" → "whats"), any other punctuation splitting
+/// words, single spaces. "Hey, Nova!" and "hey   nova" are the same phrase,
+/// and so are "Nova-Bot" and "nova bot".
+pub fn normalize_wake_phrase(phrase: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in phrase.chars() {
+        if c.is_alphanumeric() {
+            cur.extend(c.to_lowercase());
+        } else if matches!(c, '\'' | '\u{2019}') {
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words.join(" ")
+}
+
+/// A wake phrase as stored: trimmed with its spaces collapsed; blank means
+/// "not set".
+fn validate_wake_phrase(raw: Option<&str>) -> Result<Option<String>, AssistantError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let phrase = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if phrase.is_empty() {
+        return Ok(None);
+    }
+    let len = phrase.chars().count();
+    if !(MIN_WAKE_PHRASE_CHARS..=MAX_WAKE_PHRASE_CHARS).contains(&len) {
+        return Err(AssistantError::Invalid(format!(
+            "wake phrase must be {MIN_WAKE_PHRASE_CHARS}-{MAX_WAKE_PHRASE_CHARS} characters"
+        )));
+    }
+    if normalize_wake_phrase(&phrase).chars().count() < MIN_WAKE_PHRASE_CHARS {
+        return Err(AssistantError::Invalid(
+            "wake phrase needs at least two letters or digits".into(),
+        ));
+    }
+    Ok(Some(phrase))
+}
+
+/// No two assistants answer to the same wake phrase.
+fn check_wake_phrase(
+    all: &[Assistant],
+    phrase: Option<&str>,
+    except_id: Option<&str>,
+) -> Result<(), AssistantError> {
+    let Some(phrase) = phrase else { return Ok(()) };
+    let wanted = normalize_wake_phrase(phrase);
+    if let Some(other) = all.iter().find(|a| {
+        Some(a.id.as_str()) != except_id
+            && a.wake_phrase
+                .as_deref()
+                .is_some_and(|p| normalize_wake_phrase(p) == wanted)
+    }) {
+        return Err(AssistantError::WakePhraseTaken(format!(
+            "{} already answers to the wake phrase \"{phrase}\"",
+            other.name
+        )));
+    }
+    Ok(())
+}
+
 /// Trimmed, with blank meaning "not set".
 fn clean(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -431,6 +511,7 @@ impl Db {
         let name = validate_name(&new.name)?;
         let speech_rate = validate_speech_rate(new.speech_rate)?;
         let job = validate_job(&new.job)?;
+        let wake_phrase = validate_wake_phrase(new.wake_phrase.as_deref())?;
         self.with_conn(move |conn| {
             Ok(conn.transaction::<_, AssistantError, _>(|conn| {
                 ensure_default(conn)?;
@@ -441,6 +522,7 @@ impl Db {
                     )));
                 }
                 check_name(&all, &name, None)?;
+                check_wake_phrase(&all, wake_phrase.as_deref(), None)?;
                 let at = now();
                 let row = Assistant {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -460,7 +542,7 @@ impl Db {
                     origin_version: origin.as_ref().map(|o| o.2.clone()),
                     audio_output_id: None,
                     speech_rate,
-                    wake_phrase: None,
+                    wake_phrase,
                 };
                 diesel::insert_into(assistants::table)
                     .values(&row)
@@ -484,6 +566,19 @@ impl Db {
         }
         check_name(&all, &name, None)?;
         Ok(name)
+    }
+
+    /// Whether `phrase` could be given to an assistant now (`except_id` =
+    /// the one being edited): the wake-phrase checks without writing.
+    /// Returns the phrase as it would be stored (`None` = blank).
+    pub async fn check_wake_phrase_free(
+        &self,
+        phrase: Option<&str>,
+        except_id: Option<&str>,
+    ) -> Result<Option<String>, AssistantError> {
+        let phrase = validate_wake_phrase(phrase)?;
+        check_wake_phrase(&self.list_assistants().await?, phrase.as_deref(), except_id)?;
+        Ok(phrase)
     }
 
     /// A name for a new assistant that nobody has: `wanted`, else `wanted 2`,
@@ -543,6 +638,10 @@ impl Db {
     ) -> Result<Option<Assistant>, AssistantError> {
         let speech_rate = patch.speech_rate.map(validate_speech_rate).transpose()?;
         let name = patch.name.as_deref().map(validate_name).transpose()?;
+        let wake_phrase = patch
+            .wake_phrase
+            .map(|p| validate_wake_phrase(p.as_deref()))
+            .transpose()?;
         let job = patch.job.as_deref().map(validate_job).transpose()?;
         let id = id.to_string();
         self.with_conn(move |conn| {
@@ -574,6 +673,12 @@ impl Db {
                 if let Some(speech_rate) = speech_rate {
                     row.speech_rate = speech_rate;
                 }
+                if let Some(wake_phrase) = wake_phrase
+                    && wake_phrase != row.wake_phrase
+                {
+                    check_wake_phrase(&load_all(conn)?, wake_phrase.as_deref(), Some(&id))?;
+                    row.wake_phrase = wake_phrase;
+                }
                 row.updated_at = now();
                 diesel::update(assistants::table.find(&id))
                     .set((
@@ -584,6 +689,7 @@ impl Db {
                         assistants::icon.eq(&row.icon),
                         assistants::position.eq(row.position),
                         assistants::speech_rate.eq(row.speech_rate),
+                        assistants::wake_phrase.eq(&row.wake_phrase),
                         assistants::updated_at.eq(&row.updated_at),
                     ))
                     .execute(conn)?;
@@ -940,5 +1046,99 @@ mod tests {
             db.update_assistant("old-team", edit(Some("team"))).await,
             Err(AssistantError::ReservedName(_))
         ));
+    }
+
+    #[test]
+    fn wake_phrases_compare_without_case_punctuation_or_spacing() {
+        assert_eq!(normalize_wake_phrase("  Hey,   NOVA! "), "hey nova");
+        assert_eq!(normalize_wake_phrase("O'Neil-Bot"), "oneil bot");
+        assert_eq!(validate_wake_phrase(Some("   ")).unwrap(), None);
+        assert_eq!(validate_wake_phrase(None).unwrap(), None);
+        assert_eq!(
+            validate_wake_phrase(Some("  hey   nova "))
+                .unwrap()
+                .as_deref(),
+            Some("hey nova")
+        );
+        for bad in ["x", "!!", &"a".repeat(61)] {
+            assert!(
+                matches!(
+                    validate_wake_phrase(Some(bad)),
+                    Err(AssistantError::Invalid(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// No two assistants answer to the same wake phrase; the refusal names
+    /// the assistant that has it, and an assistant may keep its own.
+    #[tokio::test]
+    async fn wake_phrases_are_unique_across_assistants() {
+        let db = Db::in_memory().unwrap();
+        let nova = db
+            .create_assistant(NewAssistant {
+                name: "Nova".into(),
+                wake_phrase: Some("Hey Nova".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(nova.wake_phrase.as_deref(), Some("Hey Nova"));
+        let taken = db
+            .create_assistant(NewAssistant {
+                name: "Orion".into(),
+                wake_phrase: Some("hey, nova!".into()),
+                ..Default::default()
+            })
+            .await;
+        match taken {
+            Err(AssistantError::WakePhraseTaken(msg)) => assert!(msg.contains("Nova"), "{msg}"),
+            other => panic!("expected WakePhraseTaken, got {other:?}"),
+        }
+        assert_eq!(db.list_assistants().await.unwrap().len(), 2);
+        let orion = db.create_assistant(named("Orion")).await.unwrap();
+        let phrase = |p: Option<&str>| AssistantPatch {
+            wake_phrase: Some(p.map(Into::into)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            db.update_assistant(&orion.id, phrase(Some("HEY NOVA")))
+                .await,
+            Err(AssistantError::WakePhraseTaken(_))
+        ));
+        // Its own phrase, re-saved in another spelling, is fine.
+        let same = db
+            .update_assistant(&nova.id, phrase(Some("hey nova")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.wake_phrase.as_deref(), Some("hey nova"));
+        assert_eq!(
+            db.check_wake_phrase_free(Some("Hey Nova"), Some(&nova.id))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Hey Nova")
+        );
+        // Cleared, the phrase is free for another.
+        db.update_assistant(&nova.id, phrase(Some(" ")))
+            .await
+            .unwrap()
+            .unwrap();
+        let orion = db
+            .update_assistant(&orion.id, phrase(Some("Hey Nova")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orion.wake_phrase.as_deref(), Some("Hey Nova"));
+        assert_eq!(
+            db.get_assistant(&nova.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .wake_phrase,
+            None
+        );
     }
 }

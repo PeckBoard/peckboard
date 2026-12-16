@@ -54,9 +54,60 @@ fn checked_name(name: &str) -> Result<String, Response> {
     Ok(name.to_string())
 }
 
+/// A speaker as clients see it: the row (never its hub token) plus
+/// `has_hub_token`.
+fn speaker_json(row: &AudioOutput) -> serde_json::Value {
+    let mut value = json!(row);
+    value["has_hub_token"] = row.hub_token.is_some().into();
+    value
+}
+
+/// Speaker microphone settings, checked together after a create or patch:
+/// the microphone needs a raw-PCM speaker; the hub URL is a `ws://` URL
+/// under the speaker's address policy; the token is at most 512 characters.
+fn checked_mic(row: &AudioOutput) -> Result<(), Response> {
+    if row.mic_enabled && row.kind != "tcp_pcm" {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "the microphone needs a tcp_pcm speaker",
+        ));
+    }
+    if let Some(url) = row.hub_url.as_deref()
+        && let Err(e) = audio_outputs::validate_hub_url(url, row.allow_public_address)
+    {
+        return Err(error(StatusCode::BAD_REQUEST, e));
+    }
+    if row
+        .hub_token
+        .as_deref()
+        .is_some_and(|t| t.chars().count() > 512)
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "hub token must be at most 512 characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Trimmed; blank means "not set".
+fn blank_none(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Present-and-null clears a field; absent leaves it alone.
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
 async fn list(State(state): State<Arc<AppState>>) -> Response {
     match state.db.list_audio_outputs().await {
-        Ok(outputs) => Json(json!({"audio_outputs": outputs})).into_response(),
+        Ok(outputs) => Json(json!({
+            "audio_outputs": outputs.iter().map(speaker_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -94,6 +145,15 @@ struct CreateBody {
     volume: f64,
     #[serde(default)]
     allow_public_address: bool,
+    /// Listen through the speaker's microphone (tcp_pcm only).
+    #[serde(default)]
+    mic_enabled: bool,
+    /// Hub WebSocket; blank = port 8080 on the speaker's host.
+    #[serde(default)]
+    hub_url: Option<String>,
+    /// Write-only: never returned (see `has_hub_token`).
+    #[serde(default)]
+    hub_token: Option<String>,
 }
 
 async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>) -> Response {
@@ -127,12 +187,15 @@ async fn create(State(state): State<Arc<AppState>>, Json(body): Json<CreateBody>
         allow_public_address: body.allow_public_address,
         created_at: now.clone(),
         updated_at: now,
-        mic_enabled: false,
-        hub_url: None,
-        hub_token: None,
+        mic_enabled: body.mic_enabled,
+        hub_url: blank_none(body.hub_url),
+        hub_token: blank_none(body.hub_token),
     };
+    if let Err(r) = checked_mic(&row) {
+        return r;
+    }
     match state.db.create_audio_output(row).await {
-        Ok(row) => (StatusCode::CREATED, Json(json!(row))).into_response(),
+        Ok(row) => (StatusCode::CREATED, Json(speaker_json(&row))).into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
@@ -145,6 +208,13 @@ struct UpdateBody {
     sample_rate: Option<i32>,
     volume: Option<f64>,
     allow_public_address: Option<bool>,
+    mic_enabled: Option<bool>,
+    /// Null or blank clears it.
+    #[serde(default, deserialize_with = "nullable")]
+    hub_url: Option<Option<String>>,
+    /// Null or blank clears it; absent keeps the stored token.
+    #[serde(default, deserialize_with = "nullable")]
+    hub_token: Option<Option<String>>,
 }
 
 async fn update(
@@ -178,6 +248,18 @@ async fn update(
     if let Some(volume) = body.volume {
         row.volume = volume;
     }
+    if let Some(mic) = body.mic_enabled {
+        row.mic_enabled = mic;
+    }
+    if let Some(url) = body.hub_url {
+        row.hub_url = blank_none(url);
+    }
+    if let Some(token) = body.hub_token {
+        row.hub_token = blank_none(token);
+    }
+    if let Err(r) = checked_mic(&row) {
+        return r;
+    }
     if let Err(r) = checked_audio(row.sample_rate, row.volume) {
         return r;
     }
@@ -188,7 +270,7 @@ async fn update(
     }
     row.updated_at = chrono::Utc::now().to_rfc3339();
     match state.db.update_audio_output(row.clone()).await {
-        Ok(true) => Json(json!(row)).into_response(),
+        Ok(true) => Json(speaker_json(&row)).into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, "speaker not found"),
         Err(e) => error(StatusCode::CONFLICT, e),
     }
@@ -335,12 +417,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speaker_api_keeps_browser_default_and_clears_deleted_output() {
+    async fn speakers_are_standalone_with_write_only_hub_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
         let token = seed_authenticated_user(&state, "admin").await;
         let assistant = state.db.default_assistant().await.unwrap();
-        assert_eq!(assistant.audio_output_id, None);
         let app = router(state.clone())
             .merge(crate::routes::assistants::router(state.clone()))
             .with_state(state.clone());
@@ -417,34 +498,143 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], false);
 
+        // Speakers are not assigned to assistants any more: an old client's
+        // field is ignored, and the assistant shows no speaker.
         let (status, body) = call(
             &app,
             &token,
             "PATCH",
             &format!("/api/assistants/{}", assistant.id),
-            json!({"audio_output_id": id}),
+            json!({"audio_output_id": id, "job": "Helps."}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["audio_output_id"], id);
+        assert!(body.get("audio_output_id").is_none(), "{body}");
+        let row = state
+            .db
+            .get_assistant(&assistant.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.audio_output_id, None);
+        // Assistants are woken by their wake phrase, unique across them.
+        let (status, body) = call(
+            &app,
+            &token,
+            "PATCH",
+            &format!("/api/assistants/{}", assistant.id),
+            json!({"wake_phrase": "  Hey   Peck "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["wake_phrase"], "Hey Peck");
+        let (status, body) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/assistants",
+            json!({"name": "Nova", "wake_phrase": "hey, peck!"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "wake_phrase_taken");
+        assert!(body["error"].as_str().unwrap().contains(&assistant.name));
+        let (status, body) = call(
+            &app,
+            &token,
+            "PATCH",
+            &format!("/api/assistants/{}", assistant.id),
+            json!({"wake_phrase": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // The microphone: on, with a hub and a token the API never returns.
+        let path = format!("/api/audio-outputs/{id}");
+        let (status, mic) = call(
+            &app,
+            &token,
+            "PATCH",
+            &path,
+            json!({"mic_enabled": true, "hub_url": " ws://127.0.0.1:8080/ ", "hub_token": "s3cret"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mic}");
+        assert_eq!(mic["mic_enabled"], true);
+        assert_eq!(mic["hub_url"], "ws://127.0.0.1:8080/");
+        assert_eq!(mic["has_hub_token"], true);
+        assert!(mic.get("hub_token").is_none());
+        assert!(!mic.to_string().contains("s3cret"));
+        let stored = state.db.get_audio_output(id).await.unwrap().unwrap();
+        assert_eq!(stored.hub_token.as_deref(), Some("s3cret"));
+        let (_, listed) = call(&app, &token, "GET", "/api/audio-outputs", json!({})).await;
+        assert_eq!(listed["audio_outputs"][0]["has_hub_token"], true);
+        assert!(!listed.to_string().contains("s3cret"));
+        // Absent keeps the token; other edits don't touch it.
+        let (_, kept) = call(&app, &token, "PATCH", &path, json!({"volume": 0.5})).await;
+        assert_eq!(kept["has_hub_token"], true);
+
+        for (patch, why) in [
+            (json!({"hub_url": "ws://8.8.8.8:8080/"}), "public hub"),
+            (json!({"hub_url": "http://127.0.0.1:8080/"}), "not ws"),
+            (
+                json!({"hub_url": "ws://u:p@127.0.0.1:8080/"}),
+                "credentials",
+            ),
+            (
+                json!({"kind": "http_wav", "address": "http://127.0.0.1:9/play"}),
+                "mic on an http_wav speaker",
+            ),
+        ] {
+            let (status, body) = call(&app, &token, "PATCH", &path, patch).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {body}");
+        }
+        // The admin override allows a public hub, like a public speaker.
         let (status, _) = call(
             &app,
             &token,
-            "DELETE",
-            &format!("/api/audio-outputs/{id}"),
-            json!({}),
+            "PATCH",
+            &path,
+            json!({"allow_public_address": true, "hub_url": "ws://8.8.8.8:8080/"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        // Blank clears the hub URL and the token.
+        let (status, cleared) = call(
+            &app,
+            &token,
+            "PATCH",
+            &path,
+            json!({"hub_url": "", "hub_token": "", "allow_public_address": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cleared["hub_url"], Value::Null);
+        assert_eq!(cleared["has_hub_token"], false);
         assert_eq!(
             state
                 .db
-                .get_assistant(&assistant.id)
+                .get_audio_output(id)
                 .await
                 .unwrap()
                 .unwrap()
-                .audio_output_id,
+                .hub_token,
             None
         );
+        let (status, _) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/audio-outputs",
+            json!({
+                "name": "Hall", "kind": "http_wav", "address": "http://127.0.0.1:9/play",
+                "mic_enabled": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(&app, &token, "DELETE", &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
