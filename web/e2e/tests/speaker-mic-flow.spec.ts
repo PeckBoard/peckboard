@@ -201,7 +201,7 @@ test('a speaker with a microphone: wake phrase, reply on the speaker, follow-up,
     await expect(page.getByTestId(`speaker-mic-on-${row.id}`)).toHaveText('Listening')
 
     // Turning the microphone off turns the speaker's mics off.
-    await page.getByTestId(`speaker-row-${row.id}`).click()
+    await page.getByTestId(`speaker-row-${row.id}`).locator('.speaker-name').click()
     await dialog.getByRole('switch', { name: 'Microphone' }).uncheck()
     await dialog.getByRole('button', { name: 'Save speaker' }).click()
     await expect(dialog).toBeHidden()

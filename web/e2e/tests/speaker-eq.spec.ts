@@ -82,7 +82,7 @@ for (const width of [1280, 380])
             )?.volume
           })
           .toBe(0.4)
-        await page.getByTestId(`speaker-row-${row.id}`).click()
+        await page.getByTestId(`speaker-row-${row.id}`).locator('.speaker-name').click()
         const eq = dialog.getByTestId('speaker-eq')
         await expect(eq.getByTestId('speaker-eq-preset')).toHaveValue('flat')
 
@@ -123,7 +123,7 @@ for (const width of [1280, 380])
         expect(saved).toMatchObject({ eq_bass_db: 6, eq_mid_db: 0, eq_treble_db: 3 })
 
         await page.reload()
-        await page.getByTestId(`speaker-row-${row.id}`).click()
+        await page.getByTestId(`speaker-row-${row.id}`).locator('.speaker-name').click()
         await expect(dialog.getByTestId('speaker-eq-bass_db-value')).toHaveText('+6 dB')
         await expect(dialog.getByTestId('speaker-eq-treble_db-value')).toHaveText('+3 dB')
       } finally {

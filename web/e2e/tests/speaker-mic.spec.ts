@@ -129,7 +129,7 @@ for (const width of [1280, 380])
         await section.scrollIntoViewIfNeeded()
 
         // HTTP WAV: no microphone switch.
-        await page.getByTestId(`speaker-row-${wavSpeaker.id}`).click()
+        await page.getByTestId(`speaker-row-${wavSpeaker.id}`).locator('.speaker-name').click()
         const dialog = page.getByTestId('speaker-dialog')
         await expect(dialog).toBeVisible()
         await expect(dialog.getByTestId('speaker-mic-toggle')).toHaveCount(0)
@@ -183,7 +183,7 @@ for (const width of [1280, 380])
         // Persists across reload; the token is never shown, only that one is set.
         await page.reload()
         await expect(page.getByTestId(`speaker-mic-on-${saved.id}`)).toBeVisible()
-        await page.getByTestId(`speaker-row-${saved.id}`).click()
+        await page.getByTestId(`speaker-row-${saved.id}`).locator('.speaker-name').click()
         await expect(dialog.getByRole('switch', { name: 'Microphone' })).toBeChecked()
         await expect(dialog.getByTestId('speaker-hub-url')).toHaveValue('ws://127.0.0.1:9/')
         await expect(dialog.getByTestId('speaker-hub-token')).toHaveValue('')
