@@ -20,6 +20,7 @@ import VoicePromptEditor from './VoicePromptEditor'
 import AssistantMemorySection from './AssistantMemorySection'
 import { useAssistantSettings } from '../store/assistantSettings'
 import SpeakersSection from './SpeakersSection'
+import { END_OF_TURN_MAX_MS, END_OF_TURN_MIN_MS } from '../voice/text'
 
 /** Recognition languages offered in the picker. The browser default (`''`)
  *  follows the page/OS language. */
@@ -253,7 +254,28 @@ export default function VoiceSettingsSection() {
             </select>
           </label>
           <label className="settings-row voice-settings-row">
-            <span className="settings-label">Wait for me to finish (mid-sentence pause)</span>
+            <span className="settings-label">Wait after I stop talking</span>
+            <input
+              type="range"
+              className="voice-settings-slider"
+              data-testid="voice-end-of-turn"
+              min={END_OF_TURN_MIN_MS}
+              max={END_OF_TURN_MAX_MS}
+              step={100}
+              value={prefs.endOfTurnMs}
+              onChange={(e) => setPrefs({ endOfTurnMs: Number(e.target.value) })}
+              aria-label="Silence before the assistant answers"
+            />
+            <span className="voice-settings-value" data-testid="voice-end-of-turn-value">
+              {(prefs.endOfTurnMs / 1000).toFixed(1)}s
+            </span>
+          </label>
+          <p className="form-hint voice-settings-hint">
+            How long you can pause before the assistant answers. Raise it if it cuts you off
+            mid-sentence; lower it for quicker replies.
+          </p>
+          <label className="settings-row voice-settings-row">
+            <span className="settings-label">Wait longer when I sound unfinished</span>
             <input
               type="range"
               className="voice-settings-slider"

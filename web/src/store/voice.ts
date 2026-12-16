@@ -32,6 +32,9 @@ import {
   closeOpenHint,
   echoOverlap,
   endOfTurnDelay,
+  END_OF_TURN_MS,
+  END_OF_TURN_MIN_MS,
+  END_OF_TURN_MAX_MS,
   hasOpenHint,
   INTERRUPT_MARKER,
   isRelayText,
@@ -89,6 +92,8 @@ export interface VoicePrefs {
   lang: string
   /** Open the always-on microphone as soon as the voice panel opens. */
   autoListen: boolean
+  /** Silence (ms) after a finished-sounding sentence before it is sent. */
+  endOfTurnMs: number
   /** Longest pause (ms) waited out when the user stops mid-sentence. */
   maxPauseMs: number
   /** A soft looping cue plays while the reply is awaited. */
@@ -107,6 +112,7 @@ const DEFAULT_PREFS: VoicePrefs = {
   pitch: 1,
   lang: '',
   autoListen: true,
+  endOfTurnMs: END_OF_TURN_MS,
   maxPauseMs: 5000,
   thinkingCue: true,
   thinkingFiller: true,
@@ -125,6 +131,12 @@ function loadPrefs(): VoicePrefs {
       lang: typeof parsed.lang === 'string' ? parsed.lang : DEFAULT_PREFS.lang,
       autoListen:
         typeof parsed.autoListen === 'boolean' ? parsed.autoListen : DEFAULT_PREFS.autoListen,
+      endOfTurnMs: clamp(
+        Number(parsed.endOfTurnMs),
+        END_OF_TURN_MIN_MS,
+        END_OF_TURN_MAX_MS,
+        DEFAULT_PREFS.endOfTurnMs,
+      ),
       maxPauseMs: clamp(Number(parsed.maxPauseMs), 2000, 10000, DEFAULT_PREFS.maxPauseMs),
       thinkingCue:
         typeof parsed.thinkingCue === 'boolean' ? parsed.thinkingCue : DEFAULT_PREFS.thinkingCue,
@@ -1045,7 +1057,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     const text = [heard, get().interim].join(' ').trim()
     if (!text) return
     set({ heard, turnUnfinished: looksUnfinished(text) })
-    sendTimer = setTimeout(endOfTurn, endOfTurnDelay(text, get().prefs.maxPauseMs))
+    const { maxPauseMs, endOfTurnMs } = get().prefs
+    sendTimer = setTimeout(endOfTurn, endOfTurnDelay(text, maxPauseMs, endOfTurnMs))
     // Pausing, the user still holds the floor: keep the server's relay
     // gate held (a "speaking" report lapses on its own after a few seconds).
     if (!keepaliveTimer) {

@@ -929,8 +929,9 @@ test('a mid-sentence pause waits for the rest; the finished sentence goes as one
   await expect(page.getByTestId('voice-line-user').filter({ hasText: full })).toHaveCount(1, {
     timeout: 5_000,
   })
-  // Complete-looking, it goes after the short gap, not the long wait.
-  expect(Date.now() - resumedAt).toBeLessThan(3_500)
+  // Complete-looking, it goes after the end-of-turn wait (2.5 s, +0.5 s
+  // unpunctuated), not the 5 s wait for an unfinished sentence.
+  expect(Date.now() - resumedAt).toBeLessThan(4_500)
   await expect.poll(() => userTexts(request, token, voice.session_id)).toContain(full)
   expect(await userTexts(request, token, voice.session_id)).not.toContain(fragment)
 })
@@ -1042,6 +1043,33 @@ test('a relay arriving during a mid-sentence pause is not spoken; the user still
     .toBe(true)
 })
 
+test('a short pause after a finished-sounding sentence does not end the turn', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const voice = await setVoiceModel(request, token, 'mock:echo')
+  await primePage(page, token)
+  await page.goto('/')
+  await openListening(page)
+
+  // A complete-looking sentence, then a pause longer than the old 1.3 s cut-off.
+  await say(page, 'Tell me about the weather.')
+  await page.waitForTimeout(1_800)
+  expect(
+    (await userTexts(request, token, voice.session_id)).some((t) => t.startsWith('Tell me')),
+  ).toBe(false)
+  await say(page, 'in Paris tomorrow.')
+  // One turn with both parts, sent once the user is quiet for the default 2.5 s.
+  await expect
+    .poll(
+      async () =>
+        (await userTexts(request, token, voice.session_id)).filter((t) => t.includes('weather')),
+      { timeout: 10_000 },
+    )
+    .toEqual([expect.stringMatching(/Tell me about the weather\.? in Paris tomorrow/)])
+})
+
 test('Settings → Assistant persists the chosen voice across reloads', async ({ request, page }) => {
   const token = await authenticate(request)
   await primePage(page, token)
@@ -1062,6 +1090,10 @@ test('Settings → Assistant persists the chosen voice across reloads', async ({
   await page.getByTestId('voice-auto-listen').uncheck()
   await page.getByTestId('voice-max-pause').fill('3000')
   await expect(page.getByTestId('voice-max-pause-value')).toHaveText('3.0s')
+  // The wait after a finished-sounding sentence defaults to 2.5 s.
+  await expect(page.getByTestId('voice-end-of-turn-value')).toHaveText('2.5s')
+  await page.getByTestId('voice-end-of-turn').fill('4000')
+  await expect(page.getByTestId('voice-end-of-turn-value')).toHaveText('4.0s')
 
   // Test voice speaks a sample right away.
   await page.getByTestId('voice-test').click()
@@ -1074,6 +1106,8 @@ test('Settings → Assistant persists the chosen voice across reloads', async ({
   await expect(page.getByTestId('voice-rate')).toHaveValue('1.5')
   await expect(page.getByTestId('voice-auto-listen')).not.toBeChecked()
   await expect(page.getByTestId('voice-max-pause')).toHaveValue('3000')
+  await expect(page.getByTestId('voice-end-of-turn')).toHaveValue('4000')
+  await expect(page.getByTestId('voice-end-of-turn-value')).toHaveText('4.0s')
 
   // The model section reads the voice session's model from the backend.
   await expect(page.getByTestId('voice-model')).toBeVisible()

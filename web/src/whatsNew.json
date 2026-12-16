@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.11",
+    "date": "2026-12-16",
+    "highlights": [
+      "The voice assistant waits longer before answering, so a short pause mid-sentence no longer cuts you off: 2.5 seconds instead of 1.3 after a sentence that sounds finished.",
+      "You can change it in Settings → Assistant → Voice with the new “Wait after I stop talking” slider (0.8 to 6 seconds)."
+    ]
+  },
+  {
     "version": "0.2.10",
     "date": "2026-12-16",
     "highlights": [

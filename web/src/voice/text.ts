@@ -333,16 +333,27 @@ export function looksUnfinished(text: string): boolean {
   return UNFINISHED_TAIL.has(words[words.length - 1]) || UNFINISHED_PHRASES.includes(tail)
 }
 
-/** Silence after a finished-looking utterance before it is sent. */
-export const END_OF_TURN_MS = 1300
+/** Default silence after a finished-looking utterance before it is sent
+ *  (the `endOfTurnMs` voice pref; 1.3 s cut people off mid-sentence). */
+export const END_OF_TURN_MS = 2500
+/** Range of the `endOfTurnMs` pref. */
+export const END_OF_TURN_MIN_MS = 800
+export const END_OF_TURN_MAX_MS = 6000
 /** Extra wait when the recognizer gave no sentence-final punctuation (it
  *  often doesn't), without anything else suggesting an unfinished thought. */
 export const UNPUNCTUATED_EXTRA_MS = 500
 
-/** How long to wait in silence before sending `text` as the user's turn. */
-export function endOfTurnDelay(text: string, maxPauseMs: number): number {
-  if (looksUnfinished(text)) return Math.max(END_OF_TURN_MS, maxPauseMs)
-  return endsSentence(text) ? END_OF_TURN_MS : END_OF_TURN_MS + UNPUNCTUATED_EXTRA_MS
+/** How long to wait in silence before sending `text` as the user's turn:
+ *  `endOfTurnMs` after a finished-looking sentence (a little more when the
+ *  recognizer gave no punctuation), up to `maxPauseMs` when it looks cut
+ *  off — never less than `endOfTurnMs`. */
+export function endOfTurnDelay(
+  text: string,
+  maxPauseMs: number,
+  endOfTurnMs: number = END_OF_TURN_MS,
+): number {
+  if (looksUnfinished(text)) return Math.max(endOfTurnMs, maxPauseMs)
+  return endsSentence(text) ? endOfTurnMs : endOfTurnMs + UNPUNCTUATED_EXTRA_MS
 }
 
 /** A relayed question's ids, as `answer_question` (and snoozing) need them. */
