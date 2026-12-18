@@ -166,6 +166,10 @@ fn admin_router() -> Router<Arc<AppState>> {
             "/api/settings/memory",
             get(get_memory_settings).put(set_memory_settings),
         )
+        .route(
+            "/api/settings/speaker-listening",
+            get(get_speaker_listening).put(set_speaker_listening),
+        )
         .route("/api/settings/tls", get(get_tls))
         .route(
             "/api/settings/tls/cert",
@@ -1158,6 +1162,37 @@ async fn set_memory_settings(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
         )),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )),
+    }
+}
+
+/// GET /api/settings/speaker-listening → the speaker listening settings
+/// plus their bounds.
+async fn get_speaker_listening(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    use crate::service::speaker_mic::settings as s;
+    let v = s::load(&state.db).await;
+    Json(serde_json::json!({
+        "end_silence_ms": v.end_silence_ms,
+        "follow_up_secs": v.follow_up_secs,
+        "end_on_wrap_up": v.end_on_wrap_up,
+        "end_silence_min_ms": s::END_SILENCE_MIN_MS,
+        "end_silence_max_ms": s::END_SILENCE_MAX_MS,
+        "follow_up_max_secs": s::FOLLOW_UP_MAX_SECS,
+    }))
+}
+
+/// PUT /api/settings/speaker-listening `{end_silence_ms, follow_up_secs,
+/// end_on_wrap_up}` → the stored (clamped) settings. Speakers pick them up
+/// within a few seconds.
+async fn set_speaker_listening(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<crate::service::speaker_mic::settings::Listening>,
+) -> impl IntoResponse {
+    match crate::service::speaker_mic::settings::save(&state.db, body).await {
+        Ok(v) => Ok(Json(v)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),

@@ -134,6 +134,9 @@ struct Fake {
     /// When set, every transcription fails with this error.
     stt_error: Mutex<Option<String>>,
     submits: Mutex<Vec<(String, String, String)>>,
+    /// Listening settings; `None` = production defaults with an 0.8 s end
+    /// of phrase (what `FakeHub::say` sends).
+    listening: Mutex<Option<settings::Listening>>,
 }
 
 #[async_trait::async_trait]
@@ -167,6 +170,16 @@ impl Backend for Fake {
             .unwrap()
             .push((session_id.into(), text, output_id.into()));
         Ok(())
+    }
+    async fn listening(&self) -> settings::Listening {
+        self.listening
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(settings::Listening {
+                end_silence_ms: 800,
+                ..Default::default()
+            })
     }
 }
 
@@ -202,6 +215,7 @@ fn test_config() -> Config {
         backoff_min: Duration::from_millis(30),
         backoff_max: Duration::from_millis(100),
         await_request: Duration::from_secs(2),
+        continue_wait: Duration::from_millis(400),
         ..Config::default()
     }
 }
@@ -286,7 +300,7 @@ async fn speaker_mic_no_match_idles_and_bare_wake_waits_for_the_request() {
         s.insert(900, "What's the weather like?".into());
         s.insert(1000, "Max.".into());
         s.insert(1100, "set a timer".into());
-        s.insert(1200, "never mind".into());
+        s.insert(1200, "what about tomorrow".into());
     }
     let manager = spawn(&fake);
     until("mic on", || hub.count(&hub::mic_on()) == 1).await;
@@ -317,7 +331,7 @@ async fn speaker_mic_no_match_idles_and_bare_wake_waits_for_the_request() {
     hub.say(1200);
     until("the follow-up turn", || fake.submits().len() == 2).await;
     assert_eq!(fake.submits()[1].0, "sess-max");
-    assert_eq!(fake.submits()[1].1, "never mind");
+    assert_eq!(fake.submits()[1].1, "what about tomorrow");
     let leds = hub.leds();
     assert_eq!(leds[3], wake_led("#112233"), "{leds:?}");
     manager.abort();
@@ -442,5 +456,114 @@ async fn speaker_mic_token_ping_reconnect_and_mic_off() {
     until("refused", || hub2.conns.load(Ordering::SeqCst) >= 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(hub2.count(&hub::mic_on()), 0);
+    manager.abort();
+}
+
+/// "Nope, that's it" after a reply ends the conversation: nothing is sent,
+/// the ring goes idle, and the next phrase needs the wake phrase again.
+/// With the setting off it is an ordinary follow-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speaker_mic_wrap_up_ends_the_conversation() {
+    let hub = FakeHub::start(false).await;
+    let out = speaker(&hub.url);
+    let fake = Arc::new(Fake::default());
+    *fake.outputs.lock().unwrap() = vec![out.clone()];
+    *fake.assistants.lock().unwrap() = vec![assistant("nova", Some("Nova"), Some("#FF8800"))];
+    {
+        let mut s = fake.script.lock().unwrap();
+        s.insert(1000, "Nova, what's the weather?".into());
+        s.insert(1100, "Nope, that's it.".into());
+        s.insert(1200, "And tomorrow?".into());
+        s.insert(1300, "Thanks, bye.".into());
+    }
+    let manager = spawn(&fake);
+    until("mic on", || hub.count(&hub::mic_on()) == 1).await;
+
+    hub.say(1000);
+    until("the turn", || fake.submits().len() == 1).await;
+    turn_finished(&out.id, "sess-nova", false);
+    until("idle", || hub.leds().len() == 3).await;
+
+    // The wrap-up: not sent, conversation over.
+    hub.say(1100);
+    until("idle again", || hub.leds().len() == 4).await;
+    assert_eq!(hub.leds()[3], led("idle"));
+    hub.say(1200);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(fake.submits().len(), 1, "{:?}", fake.submits());
+
+    // Setting off: a wrap-up is just another follow-up.
+    *fake.listening.lock().unwrap() = Some(settings::Listening {
+        end_silence_ms: 800,
+        end_on_wrap_up: false,
+        ..Default::default()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hub.say(1000);
+    until("the second turn", || fake.submits().len() == 2).await;
+    turn_finished(&out.id, "sess-nova", false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hub.say(1300);
+    until("the wrap-up sent", || fake.submits().len() == 3).await;
+    assert_eq!(fake.submits()[2].1, "Thanks, bye.");
+    manager.abort();
+}
+
+/// A pause after "can you tell" doesn't cut the request in half: the next
+/// phrase is joined to it. A cut-off phrase nobody continues is still sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speaker_mic_joins_a_request_split_by_a_pause() {
+    let hub = FakeHub::start(false).await;
+    let out = speaker(&hub.url);
+    let fake = Arc::new(Fake::default());
+    *fake.outputs.lock().unwrap() = vec![out.clone()];
+    *fake.assistants.lock().unwrap() = vec![assistant("nova", Some("Nova"), Some("#FF8800"))];
+    {
+        let mut s = fake.script.lock().unwrap();
+        s.insert(1000, "Nova, can you tell".into());
+        s.insert(1100, "me the weather.".into());
+        s.insert(1200, "Nova, turn off the.".into());
+    }
+    let manager = spawn(&fake);
+    until("mic on", || hub.count(&hub::mic_on()) == 1).await;
+
+    hub.say(1000);
+    hub.say(1100);
+    until("the turn", || fake.submits().len() == 1).await;
+    assert_eq!(fake.submits()[0].1, "can you tell me the weather.");
+    turn_finished(&out.id, "sess-nova", false);
+
+    hub.say(1200);
+    until("the cut-off turn", || fake.submits().len() == 2).await;
+    assert_eq!(fake.submits()[1].1, "turn off the.");
+    manager.abort();
+}
+
+/// Follow-up window 0: after a reply only the wake phrase works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speaker_mic_follow_up_can_be_turned_off() {
+    let hub = FakeHub::start(false).await;
+    let out = speaker(&hub.url);
+    let fake = Arc::new(Fake::default());
+    *fake.listening.lock().unwrap() = Some(settings::Listening {
+        end_silence_ms: 800,
+        follow_up_secs: 0,
+        ..Default::default()
+    });
+    *fake.outputs.lock().unwrap() = vec![out.clone()];
+    *fake.assistants.lock().unwrap() = vec![assistant("nova", Some("Nova"), Some("#FF8800"))];
+    {
+        let mut s = fake.script.lock().unwrap();
+        s.insert(1000, "Nova, what's the weather?".into());
+        s.insert(1100, "And tomorrow?".into());
+    }
+    let manager = spawn(&fake);
+    until("mic on", || hub.count(&hub::mic_on()) == 1).await;
+    hub.say(1000);
+    until("the turn", || fake.submits().len() == 1).await;
+    turn_finished(&out.id, "sess-nova", false);
+    hub.say(1100);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(fake.submits().len(), 1);
     manager.abort();
 }

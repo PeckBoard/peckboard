@@ -13,6 +13,7 @@ import List from './List'
 import Modal from './Modal'
 import FieldError from './FieldError'
 import ConfirmDialog from './ConfirmDialog'
+import SpeakerListeningSettings from './SpeakerListeningSettings'
 import EmptyState from './EmptyState'
 import './SpeakersSection.css'
 
@@ -201,6 +202,7 @@ function SpeakerSettings() {
           {testResult}
         </p>
       )}
+      <SpeakerListeningSettings />
       <details className="speaker-help">
         <summary>Speaker firmware requirements</summary>
         <p>

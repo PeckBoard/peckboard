@@ -264,7 +264,9 @@ const UNFINISHED_TAIL = new Set(
     // Verbs and adverbs that wait for what comes next ("I also want …").
     'want wanna need gonna also just ' +
     // Verbs that wait for an object ("can you tell …", "please turn …").
-    'tell ask show give send let get put turn set'
+    'tell ask show give send let get put turn set ' +
+    // "... but not" / "do not": the rest is still coming.
+    'not'
   ).split(' '),
 )
 const UNFINISHED_PHRASES = ['you know', 'i mean', 'kind of', 'sort of']

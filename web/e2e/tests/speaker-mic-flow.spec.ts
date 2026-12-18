@@ -109,6 +109,12 @@ test('a speaker with a microphone: wake phrase, reply on the speaker, follow-up,
 }, testInfo) => {
   test.setTimeout(180_000)
   const auth = await setup(request)
+  // A short follow-up window, so the test can wait it out.
+  const listening = await request.put('/api/settings/speaker-listening', {
+    headers: auth.headers,
+    data: { end_silence_ms: 1800, follow_up_secs: 6, end_on_wrap_up: true },
+  })
+  expect(listening.ok()).toBeTruthy()
   await openSettings(page, auth.token)
   const section = page.getByTestId('speakers-section')
   const dialog = page.getByTestId('speaker-dialog')

@@ -5,9 +5,9 @@
 //! handled) is *pending*. A claim goes through at once when no other speaker
 //! is pending; otherwise it waits (at most [`Coordinator::window`]) for the
 //! other pending speakers to claim too or to finish without a match, then
-//! the loudest claim wins. A claim for an assistant that was just won
-//! elsewhere (within the window) is the same utterance heard twice: it
-//! loses.
+//! the loudest claim wins. A claim for an assistant that was just won by
+//! ANOTHER speaker (within the window) is the same utterance heard twice:
+//! it loses. The winning speaker itself may claim again at once.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -32,8 +32,8 @@ enum Contest {
         waiting_for: HashSet<String>,
         entrants: Vec<Entrant>,
     },
-    /// Won by a speaker at `at`.
-    Decided { at: Instant },
+    /// Won by speaker `by` at `at`.
+    Decided { at: Instant, by: String },
 }
 
 #[derive(Default)]
@@ -113,13 +113,19 @@ impl Coordinator {
                     });
                     rx
                 }
-                Some(Contest::Decided { at }) if now.duration_since(*at) < self.window => {
+                Some(Contest::Decided { at, by })
+                    if *by != output_id && now.duration_since(*at) < self.window =>
+                {
                     return false;
                 }
                 _ if others.is_empty() => {
-                    inner
-                        .contests
-                        .insert(assistant_id.to_string(), Contest::Decided { at: now });
+                    inner.contests.insert(
+                        assistant_id.to_string(),
+                        Contest::Decided {
+                            at: now,
+                            by: output_id.to_string(),
+                        },
+                    );
                     return true;
                 }
                 _ => {
@@ -166,10 +172,7 @@ impl Coordinator {
             if !waiting_for.is_empty() && Instant::now() < *deadline {
                 continue;
             }
-            let Some(Contest::Open { entrants, .. }) = contests.insert(
-                assistant_id.clone(),
-                Contest::Decided { at: Instant::now() },
-            ) else {
+            let Some(Contest::Open { entrants, .. }) = contests.remove(&assistant_id) else {
                 return;
             };
             let winner = entrants
@@ -177,6 +180,15 @@ impl Coordinator {
                 .enumerate()
                 .max_by(|a, b| a.1.rms.total_cmp(&b.1.rms))
                 .map(|(i, _)| i);
+            if let Some(w) = winner {
+                contests.insert(
+                    assistant_id.clone(),
+                    Contest::Decided {
+                        at: Instant::now(),
+                        by: entrants[w].output_id.clone(),
+                    },
+                );
+            }
             for (i, e) in entrants.into_iter().enumerate() {
                 tracing::debug!(output = %e.output_id, rms = e.rms, won = Some(i) == winner, "speaker mic: arbitration");
                 let _ = e.tx.send(Some(i) == winner);
@@ -198,6 +210,10 @@ mod tests {
         assert!(c.claim("nova", "a", 100.0).await);
         c.end("a");
         assert!(!c.claim("nova", "b", 900.0).await);
+        // The winner saying the wake phrase again is a new request.
+        c.begin("a");
+        assert!(c.claim("nova", "a", 100.0).await);
+        c.end("a");
 
         // Two speakers mid-phrase: the louder wins, whoever claims first.
         let c = Coordinator::new(Duration::from_millis(500));

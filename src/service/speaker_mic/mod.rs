@@ -8,9 +8,12 @@
 //! - [`start`]: boot entry point, skipped under `PECKBOARD_NO_RESUME`.
 //! - [`turn_finished`]: the reply path reports the end of a speaker turn's
 //!   reply, which opens the follow-up window and sets the ring back.
+//! - [`settings`]: the listening settings (pause that ends a phrase,
+//!   follow-up window, wrap-up phrases end the conversation).
 //!
 //! Layout: [`hub`] speaks the speaker's hub protocol, [`vad`] cuts phrases
-//! out of the mic stream, [`wake`] matches wake phrases, [`coordinator`]
+//! out of the mic stream, [`wake`] matches wake phrases, [`turn_end`] spots
+//! unfinished sentences and wrap-ups, [`coordinator`]
 //! picks the louder speaker when two hear the same phrase, and [`link`]
 //! runs one speaker. The manager here keeps one link per mic-enabled
 //! speaker, following the `audio_outputs` table.
@@ -19,11 +22,13 @@ mod coordinator;
 pub mod health;
 mod hub;
 mod link;
+pub mod settings;
+mod turn_end;
 mod vad;
 mod wake;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -45,6 +50,10 @@ pub(crate) trait Backend: Send + Sync + 'static {
     async fn session_for(&self, assistant: &Assistant) -> anyhow::Result<String>;
     /// Send `text` heard on `output_id` to `session_id` as a speaker turn.
     async fn submit(&self, session_id: &str, text: String, output_id: &str) -> anyhow::Result<()>;
+    /// The listening settings; read every speaker-list poll.
+    async fn listening(&self) -> settings::Listening {
+        settings::Listening::default()
+    }
 }
 
 /// Timings; [`Config::default`] is production.
@@ -54,8 +63,9 @@ pub(crate) struct Config {
     pub poll: Duration,
     pub backoff_min: Duration,
     pub backoff_max: Duration,
-    /// Follow-up window, in 32 ms mic frames.
-    pub follow_up_frames: u32,
+    /// After a phrase that sounds cut off ("turn off the"), how long the
+    /// next phrase may take to start and still be joined to it.
+    pub continue_wait: Duration,
     /// After a bare wake phrase, how long the request may take to start.
     pub await_request: Duration,
     /// Longest wait for another speaker hearing the same wake phrase.
@@ -70,7 +80,7 @@ impl Default for Config {
             poll: Duration::from_secs(5),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
-            follow_up_frames: 8_000 / vad::FRAME_MS,
+            continue_wait: Duration::from_millis(2500),
             await_request: Duration::from_secs(6),
             arbitration: Duration::from_millis(1500),
             frame_gap: Duration::from_millis(500),
@@ -139,11 +149,22 @@ struct Running {
 /// Follow the speaker list forever, one link per mic-enabled TCP speaker.
 pub(crate) async fn run_manager(backend: Arc<dyn Backend>, cfg: Config) {
     let coord = Coordinator::new(cfg.arbitration);
+    let listening = Arc::new(RwLock::new(backend.listening().await));
     let mut running: HashMap<String, Running> = HashMap::new();
     let mut refused: HashSet<String> = HashSet::new();
     loop {
+        let now = backend.listening().await;
+        *listening.write().unwrap_or_else(|e| e.into_inner()) = now;
         match backend.outputs().await {
-            Ok(outputs) => reconcile(&backend, &coord, &cfg, &mut running, &mut refused, outputs),
+            Ok(outputs) => reconcile(
+                &backend,
+                &coord,
+                &listening,
+                &cfg,
+                &mut running,
+                &mut refused,
+                outputs,
+            ),
             Err(e) => tracing::warn!("speaker mic: loading speakers failed: {e:#}"),
         }
         tokio::time::sleep(cfg.poll).await;
@@ -153,6 +174,7 @@ pub(crate) async fn run_manager(backend: Arc<dyn Backend>, cfg: Config) {
 fn reconcile(
     backend: &Arc<dyn Backend>,
     coord: &Arc<Coordinator>,
+    listening: &Arc<RwLock<settings::Listening>>,
     cfg: &Config,
     running: &mut HashMap<String, Running>,
     refused: &mut HashSet<String>,
@@ -207,6 +229,7 @@ fn reconcile(
             o,
             backend.clone(),
             coord.clone(),
+            listening.clone(),
             cfg.clone(),
             rx,
         ));
@@ -265,6 +288,10 @@ impl Backend for StateBackend {
 
     async fn submit(&self, session_id: &str, text: String, output_id: &str) -> anyhow::Result<()> {
         crate::routes::sessions::send_speaker_turn(&self.0, session_id, text, output_id).await
+    }
+
+    async fn listening(&self) -> settings::Listening {
+        settings::load(&self.0.db).await
     }
 }
 

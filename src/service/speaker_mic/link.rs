@@ -3,7 +3,7 @@
 //! turn and acts on it (wake match → arbitration → turn; request after a
 //! bare wake phrase; follow-up without one).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -12,8 +12,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::coordinator::Coordinator;
 use super::hub::{self, HubStream, Led};
+use super::settings::Listening;
 use super::vad::{Phrase, Vad, VadEvent};
-use super::{Backend, Config, wake};
+use super::{Backend, Config, turn_end, wake};
 use crate::db::models::{Assistant, AudioOutput};
 
 /// Commands to a running link.
@@ -79,6 +80,7 @@ pub(crate) struct Link {
     backend: Arc<dyn Backend>,
     coord: Arc<Coordinator>,
     cfg: Config,
+    listening: Arc<RwLock<Listening>>,
     shared: Mutex<Shared>,
     led_tx: mpsc::UnboundedSender<Led>,
 }
@@ -100,6 +102,13 @@ impl Link {
     fn led(&self, led: Led) {
         let _ = self.led_tx.send(led);
     }
+
+    fn listening(&self) -> Listening {
+        self.listening
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// Run `output`'s link until [`LinkCmd::Stop`] (or every sender is gone).
@@ -107,6 +116,7 @@ pub(crate) async fn run(
     output: AudioOutput,
     backend: Arc<dyn Backend>,
     coord: Arc<Coordinator>,
+    listening: Arc<RwLock<Listening>>,
     cfg: Config,
     mut cmd_rx: mpsc::UnboundedReceiver<LinkCmd>,
 ) {
@@ -117,6 +127,7 @@ pub(crate) async fn run(
         backend,
         coord,
         cfg: cfg.clone(),
+        listening,
         shared: Mutex::new(Shared::default()),
         led_tx,
     });
@@ -173,8 +184,10 @@ pub(crate) async fn run(
     worker.abort();
 }
 
-/// The reply to a turn on this speaker is done: open the follow-up window.
+/// The reply to a turn on this speaker is done: open the follow-up window
+/// (unless the settings turned it off: then only the wake phrase works).
 fn turn_finished(link: &Link, session_id: String, spoke: bool) {
+    let frames = link.listening().follow_up_frames();
     let mut st = link.state();
     if st.busy.as_ref().is_some_and(|(s, _)| *s == session_id) {
         st.busy = None;
@@ -184,10 +197,10 @@ fn turn_finished(link: &Link, session_id: String, spoke: bool) {
         .as_ref()
         .filter(|(s, _)| *s == session_id)
         .map(|(_, c)| c.clone());
-    st.follow_up = Some(FollowUp {
+    st.follow_up = (frames > 0).then(|| FollowUp {
         session_id,
         color: color.filter(|_| spoke),
-        frames_left: link.cfg.follow_up_frames,
+        frames_left: frames,
         opened: Instant::now(),
         frames_seen: 0,
         gap_seen: false,
@@ -227,6 +240,7 @@ async fn session(
                         {
                             break Exit::Dropped;
                         }
+                        vad.set_end_frames(link.listening().end_frames());
                         match vad.push(frame) {
                             Some(VadEvent::Start) => {
                                 started = Instant::now();
@@ -342,24 +356,96 @@ fn expire(link: &Link, speaking: bool) -> Option<Led> {
     None
 }
 
-/// Transcribe and handle phrases one at a time, in order.
+/// Transcribe and handle phrases one at a time, in order. A phrase that
+/// sounds cut off ("can you tell me") waits for the next one and is
+/// joined to it, so a pause mid-sentence doesn't send half a request.
 async fn work(link: Arc<Link>, mut rx: mpsc::UnboundedReceiver<Heard>) {
-    while let Some(heard) = rx.recv().await {
-        handle(&link, heard).await;
-        link.state().in_flight -= 1;
-        link.coord.end(link.id());
+    let mut pending: Option<Heard> = None;
+    loop {
+        let mut heard = match pending.take() {
+            Some(h) => h,
+            None => match rx.recv().await {
+                Some(h) => h,
+                None => return,
+            },
+        };
+        let mut text = transcribe(&link, &mut heard.phrase).await;
+        let assistants = load_assistants(&link).await;
+        let mut joined = 1usize;
+        while !text.trim().is_empty()
+            && turn_end::looks_unfinished(&text)
+            && routable(&link, &text, &assistants)
+        {
+            let Some(mut next) =
+                next_phrase(&link, &mut rx, &mut pending, heard.ended, joined).await
+            else {
+                break;
+            };
+            joined += 1;
+            let more = transcribe(&link, &mut next.phrase).await;
+            if !more.trim().is_empty() {
+                text = format!("{} {}", text.trim_end(), more.trim());
+            }
+            heard.ended = next.ended;
+        }
+        handle(&link, &heard, text, &assistants).await;
+        let mut st = link.state();
+        st.in_flight = st.in_flight.saturating_sub(joined);
+        drop(st);
+        for _ in 0..joined {
+            link.coord.end(link.id());
+        }
     }
 }
 
-/// Where a request goes.
-enum Target {
-    Assistant(Box<Assistant>),
-    Session { session_id: String, color: String },
+/// A cut-off phrase is worth waiting on: it would go somewhere (a wake
+/// phrase with a request, an awaited request, or a follow-up). A bare wake
+/// phrase has its own wait ([`Shared::awaiting`]).
+fn routable(link: &Link, text: &str, assistants: &[Assistant]) -> bool {
+    if let Some((_, request)) = wake::match_wake(text, assistants) {
+        return !request.is_empty();
+    }
+    let st = link.state();
+    st.awaiting.is_some() || st.follow_up.is_some()
 }
 
-async fn handle(link: &Arc<Link>, heard: Heard) {
+/// The next phrase when it starts within `continue_wait` of `ended` (or is
+/// already being spoken then); a later one is left in `pending`.
+async fn next_phrase(
+    link: &Link,
+    rx: &mut mpsc::UnboundedReceiver<Heard>,
+    pending: &mut Option<Heard>,
+    ended: Instant,
+    joined: usize,
+) -> Option<Heard> {
+    let deadline = ended + link.cfg.continue_wait;
+    loop {
+        match rx.try_recv() {
+            Ok(h) if h.started <= deadline => return Some(h),
+            Ok(h) => {
+                *pending = Some(h);
+                return None;
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => return None,
+            Err(mpsc::error::TryRecvError::Empty) => {}
+        }
+        // Phrases started but not yet handed over: one is being spoken.
+        let speaking = link.state().in_flight > joined;
+        if !speaking && Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+/// The phrase's transcript (empty when speech-to-text failed).
+async fn transcribe(link: &Link, phrase: &mut Phrase) -> String {
     super::health::heard(link.id());
-    let text = match link.backend.transcribe(heard.phrase.pcm).await {
+    match link
+        .backend
+        .transcribe(std::mem::take(&mut phrase.pcm))
+        .await
+    {
         Ok(t) => {
             super::health::ok(link.id(), super::health::Step::Speech);
             t
@@ -373,12 +459,11 @@ async fn handle(link: &Arc<Link>, heard: Heard) {
             );
             String::new()
         }
-    };
-    if wake::normalize(&text).is_empty() {
-        return;
     }
-    tracing::debug!(speaker = %link.output.name, rms = heard.phrase.mean_rms, "speaker mic: heard {text:?}");
-    let assistants = match link.backend.assistants().await {
+}
+
+async fn load_assistants(link: &Link) -> Vec<Assistant> {
+    match link.backend.assistants().await {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!("speaker mic: loading assistants failed: {e:#}");
@@ -389,8 +474,41 @@ async fn handle(link: &Arc<Link>, heard: Heard) {
             );
             Vec::new()
         }
-    };
-    if let Some((assistant, request)) = wake::match_wake(&text, &assistants) {
+    }
+}
+
+/// Where a request goes.
+enum Target {
+    Assistant(Box<Assistant>),
+    Session { session_id: String, color: String },
+}
+
+/// The user wrapped up ("that's it", "thanks, bye") and the settings say
+/// that ends the conversation: stop listening without the wake phrase.
+fn wraps_up(link: &Link, request: &str) -> bool {
+    link.listening().end_on_wrap_up && turn_end::is_wrap_up(request)
+}
+
+/// End the conversation on this speaker: no follow-up, no awaited request,
+/// ring off (unless a reply is still on its way).
+fn end_conversation(link: &Link, text: &str) {
+    tracing::info!(speaker = %link.output.name, "speaker mic: conversation ended by {text:?}");
+    let mut st = link.state();
+    st.follow_up = None;
+    st.awaiting = None;
+    let busy = st.busy.is_some();
+    drop(st);
+    if !busy {
+        link.led(Led::Idle);
+    }
+}
+
+async fn handle(link: &Arc<Link>, heard: &Heard, text: String, assistants: &[Assistant]) {
+    if wake::normalize(&text).is_empty() {
+        return;
+    }
+    tracing::debug!(speaker = %link.output.name, rms = heard.phrase.mean_rms, "speaker mic: heard {text:?}");
+    if let Some((assistant, request)) = wake::match_wake(&text, assistants) {
         let assistant = assistant.clone();
         if !link
             .coord
@@ -401,6 +519,10 @@ async fn handle(link: &Arc<Link>, heard: Heard) {
             if link.state().busy.is_none() {
                 link.led(Led::Idle);
             }
+            return;
+        }
+        if !request.is_empty() && wraps_up(link, &request) {
+            end_conversation(link, &request);
             return;
         }
         let color = hub::ring_color(assistant.color.as_deref());
@@ -443,6 +565,7 @@ async fn handle(link: &Arc<Link>, heard: Heard) {
         }
     };
     match target {
+        Some(_) if wraps_up(link, &text) => end_conversation(link, &text),
         Some(target) => submit(link, target, text.trim().to_string()).await,
         None => {
             if link.state().busy.is_none() {

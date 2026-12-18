@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.2.16",
+    "date": "2026-12-18",
+    "highlights": [
+      "Speakers no longer cut you off mid-sentence: they wait 1.8 seconds of quiet (was 0.8) before treating what you said as finished, and when you stop on a word like \"the\", \"and\" or \"but not\" they wait for the rest and join it into one request.",
+      "Saying \"that's it\", \"nope, that's all\", \"thanks, bye\" or \"never mind\" ends the conversation on a speaker: it stops listening until you say the wake phrase again.",
+      "New Settings → Assistant → Speakers → Listening: how long to wait after you stop talking, how long a speaker keeps listening after a reply (now 12 seconds; Off = always use the wake phrase), and whether wrapping up ends the conversation.",
+      "Saying the wake phrase again right after a request on the same speaker is no longer ignored."
+    ]
+  },
+  {
     "version": "0.2.15",
     "date": "2026-12-16",
     "highlights": [

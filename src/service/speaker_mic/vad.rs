@@ -23,7 +23,8 @@ const MIN_THRESHOLD: f32 = 150.0;
 const START_FRAMES: u32 = 3;
 /// Frames kept from before the start (~320 ms).
 const PREROLL_FRAMES: usize = 10;
-/// Quiet frames that end a phrase (~0.8 s).
+/// Quiet frames that end a phrase by default (~0.8 s); the speaker's
+/// listening settings usually set more ([`Vad::set_end_frames`]).
 const END_FRAMES: u32 = 25;
 /// Longest phrase (~15 s).
 const MAX_FRAMES: usize = 15_000 / FRAME_MS as usize;
@@ -51,6 +52,7 @@ pub(crate) struct Vad {
     frames: Vec<Vec<i16>>,
     voiced_rms: f64,
     voiced: u32,
+    end_frames: u32,
 }
 
 impl Default for Vad {
@@ -78,7 +80,13 @@ impl Vad {
             frames: Vec::new(),
             voiced_rms: 0.0,
             voiced: 0,
+            end_frames: END_FRAMES,
         }
+    }
+
+    /// Quiet frames that end a phrase from now on.
+    pub(crate) fn set_end_frames(&mut self, n: u32) {
+        self.end_frames = n.max(1);
     }
 
     /// A phrase is being captured.
@@ -131,7 +139,7 @@ impl Vad {
         } else {
             self.below += 1;
         }
-        if self.below >= END_FRAMES || self.frames.len() >= MAX_FRAMES {
+        if self.below >= self.end_frames || self.frames.len() >= MAX_FRAMES {
             return self.flush().map(VadEvent::End);
         }
         None
