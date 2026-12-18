@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.2.17",
+    "date": "2026-12-18",
+    "highlights": [
+      "While the Assistant looks something up, it now tells you what it's doing, like \"Searching for weather in Berlin tomorrow\" or \"Reading bbc.co.uk\". It only speaks when it has something specific to say: at most three short lines a turn, never the same thing twice, and never over you or its own reply.",
+      "The Assistant also says what it's about to check before a lookup that may take a while.",
+      "Turn it off in Settings → Voice: \"Say what it's working on during long waits\" (natural voices)."
+    ]
+  },
+  {
     "version": "0.2.16",
     "date": "2026-12-18",
     "highlights": [

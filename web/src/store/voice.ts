@@ -4,6 +4,7 @@ import { authedFetch } from './auth'
 import type { AssistantPreset } from './assistantPresets'
 import type { DeleteOptions } from './assistantVersions'
 import { useWsStore } from './ws'
+import { useSessionsStore } from './sessions'
 import {
   getSpeechEngine,
   isMacWebView,
@@ -59,10 +60,12 @@ import {
   prepareFillers,
   startThinkingCue,
   stopThinkingCue,
+  synthesizeClip,
   thinkingOutputReady,
   type FillerPlayback,
   type ThinkingOutput,
 } from '../voice/thinking'
+import { activityLine, type ActivityLine } from '../voice/activity'
 import { mediaAudible, pauseAllMedia } from '../media/playback'
 import { setActiveAssistantId } from '../voice/activeAssistant'
 import { addressedAssistant, addressedEveryone } from '../voice/assistantName'
@@ -101,6 +104,9 @@ export interface VoicePrefs {
   thinkingCue: boolean
   /** A short spoken filler ("One sec.") when the reply is slow to start. */
   thinkingFiller: boolean
+  /** During a long turn, say what the assistant is working on (from its
+   *  tool calls: "Searching for …"). */
+  thinkingUpdates: boolean
   /** Live captions under the Assistant page's orb. */
   captions: boolean
 }
@@ -117,6 +123,7 @@ const DEFAULT_PREFS: VoicePrefs = {
   maxPauseMs: 5000,
   thinkingCue: true,
   thinkingFiller: true,
+  thinkingUpdates: true,
   captions: true,
 }
 
@@ -145,6 +152,10 @@ function loadPrefs(): VoicePrefs {
         typeof parsed.thinkingFiller === 'boolean'
           ? parsed.thinkingFiller
           : DEFAULT_PREFS.thinkingFiller,
+      thinkingUpdates:
+        typeof parsed.thinkingUpdates === 'boolean'
+          ? parsed.thinkingUpdates
+          : DEFAULT_PREFS.thinkingUpdates,
       captions: typeof parsed.captions === 'boolean' ? parsed.captions : DEFAULT_PREFS.captions,
     }
   } catch {
@@ -476,6 +487,28 @@ let fillerNow: FillerPlayback | null = null
 /** This turn already had its filler. */
 let fillerUsed = false
 
+// Activity updates (see `voice/activity.ts`).
+/** No line sooner than this after the send. */
+const ACTIVITY_MIN_WAIT_MS = FILLER_DELAY_MS
+/** Quiet time needed after any of the assistant's audio before a line. */
+const ACTIVITY_GAP_MS = 8000
+/** Re-check while something is audible. */
+const ACTIVITY_RECHECK_MS = 1000
+const ACTIVITY_MAX_PER_TURN = 3
+/** The newest line not said yet (a later tool call replaces it). */
+let activityPending: ActivityLine | null = null
+let activityTimer: ReturnType<typeof setTimeout> | null = null
+/** A line is being synthesized: the filler stands aside for it. */
+let activitySynthesizing = false
+/** Bumped when the turn's updates stop: drops a line still synthesizing. */
+let activityGen = 0
+let activityCount = 0
+/** Kinds already said this turn ("web", "files", …): each once. */
+let activityKinds = new Set<string>()
+let turnSentAt = 0
+/** When the assistant's audio (reply, filler, line) last ended this turn. */
+let lastAudibleAt = 0
+
 // Live stream plumbing.
 let liveListener: ((ev: Event) => void) | null = null
 let historyRequestId = 0
@@ -767,6 +800,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       onError: reportSpeakError,
       onEnd: () => {
         if (gen !== speakGen) return
+        lastAudibleAt = Date.now()
         stopThinking('reply utterance ended', false)
         speakingNow = false
         currentUtterance = null
@@ -913,13 +947,17 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const stopThinking = (reason: string, withFiller = true) => {
     clearFillerTimer()
     stopThinkingCue(reason)
-    if (withFiller) fillerNow?.stop()
+    if (withFiller) {
+      fillerNow?.stop()
+      stopActivity()
+    }
   }
 
   /** An utterance was sent: cue now, a filler if the reply is slow. */
   const startThinking = () => {
     stopThinking('new utterance')
     fillerUsed = false
+    resetActivity()
     // Still speaking the last reply: that is feedback enough.
     if (speakingNow || queuedSpeechCount() > 0) return
     const { prefs } = get()
@@ -937,6 +975,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
   const sayFiller = () => {
     fillerTimer = null
     if (!get().panelOpen || !awaitingReply || fillerUsed || fillerNow) return
+    // A specific activity line is about to play: it says more than "One sec."
+    if (activityPending || activitySynthesizing) {
+      fillerUsed = true
+      return
+    }
     if (speakingNow || queuedSpeechCount() > 0 || userCapturing()) return
     const out = thinkingOut()
     const pick = thinkingOutputReady(out) ? pickFiller(activeVoice()) : null
@@ -951,9 +994,115 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     pauseAllMedia()
     fillerNow = playFiller(out, filler, pick.clip, () => {
       fillerNow = null
+      lastAudibleAt = Date.now()
       rememberSpoken(filler.text)
       // A reply that arrived meanwhile starts now, never over the filler.
       pump()
+    })
+    refreshStatus()
+  }
+
+  // ── Activity updates (what the assistant is working on) ──
+  const clearActivityTimer = () => {
+    if (activityTimer) clearTimeout(activityTimer)
+    activityTimer = null
+  }
+
+  /** The turn's updates are over: drop the pending line and any in flight. */
+  const stopActivity = () => {
+    clearActivityTimer()
+    activityPending = null
+    activitySynthesizing = false
+    activityGen++
+  }
+
+  /** A new utterance was sent: a fresh budget of lines. */
+  const resetActivity = () => {
+    stopActivity()
+    activityCount = 0
+    activityKinds = new Set()
+    turnSentAt = Date.now()
+    lastAudibleAt = 0
+  }
+
+  /** The turn may still have lines: the panel is open, updates are on, and
+   *  the reply is awaited and not muted. */
+  const activityAllowedNow = () =>
+    get().panelOpen && get().prefs.thinkingUpdates && awaitingReply && !muteTurn
+
+  /** `activityAllowedNow`, and this turn still has a line left. */
+  const activityAllowed = () => activityAllowedNow() && activityCount < ACTIVITY_MAX_PER_TURN
+
+  /** Ms until a line may play: after the send's short wait, and a quiet
+   *  gap after the assistant's last audio. */
+  const activityWaitMs = () => {
+    if (assistantAudible() || userCapturing()) return ACTIVITY_RECHECK_MS
+    const now = Date.now()
+    return Math.max(
+      0,
+      turnSentAt + ACTIVITY_MIN_WAIT_MS - now,
+      lastAudibleAt ? lastAudibleAt + ACTIVITY_GAP_MS - now : 0,
+    )
+  }
+
+  const scheduleActivity = () => {
+    clearActivityTimer()
+    if (activityPending) activityTimer = setTimeout(() => void sayActivity(), activityWaitMs())
+  }
+
+  const sessionName = (id: string) =>
+    useSessionsStore.getState().sessions.find((s) => s.id === id)?.name
+
+  /** A top-level tool call started: remember what it is doing. */
+  const noteActivity = (data: Record<string, unknown>) => {
+    if (!activityAllowed()) return
+    const name = typeof data.name === 'string' ? data.name : ''
+    const line = activityLine(name, data.input, sessionName)
+    if (!line || activityKinds.has(line.kind)) return
+    activityPending = line
+    if (!activitySynthesizing) scheduleActivity()
+  }
+
+  /** Say the pending line when the gap allows; never over anyone. */
+  const sayActivity = async () => {
+    activityTimer = null
+    const line = activityPending
+    if (!line) return
+    if (!activityAllowed() || activityKinds.has(line.kind)) {
+      activityPending = null
+      return
+    }
+    if (fillerNow || activityWaitMs() > 0) {
+      scheduleActivity()
+      return
+    }
+    const voice = activeVoice()
+    const out = thinkingOut()
+    activityPending = null
+    if (!isServerVoice(voice) || !thinkingOutputReady(out)) {
+      voiceLog('activity line: none (needs a Kokoro voice with audio unlocked)')
+      return
+    }
+    activityKinds.add(line.kind)
+    activityCount++
+    activitySynthesizing = true
+    const gen = activityGen
+    const clip = await synthesizeClip(voice, out, line.text)
+    if (gen !== activityGen) return
+    activitySynthesizing = false
+    // The reply or the user may have started while it was synthesized.
+    if (!clip || !activityAllowedNow() || fillerNow || assistantAudible() || userCapturing()) {
+      if (activityPending) scheduleActivity()
+      return
+    }
+    stopThinkingCue('activity line started')
+    pauseAllMedia()
+    fillerNow = playFiller(out, { text: line.text, spoken: line.text }, clip, () => {
+      fillerNow = null
+      lastAudibleAt = Date.now()
+      rememberSpoken(line.text)
+      pump()
+      if (activityPending) scheduleActivity()
     })
     refreshStatus()
   }
@@ -1427,6 +1576,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         }
         // What the agent says after the tool starts a fresh first sentence.
         turnFirstQueued = false
+        // A long turn says what it is working on (a subagent's tools aside).
+        if (
+          ev.kind === 'agent-tool-start' &&
+          !(ev.data.parent_tool_use_id || ev.data.parentToolUseId)
+        )
+          noteActivity(ev.data)
         break
       }
       case 'agent-end': {
@@ -1439,6 +1594,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           speakBuffer = ''
           mergeBuffer = ''
         }
+        stopActivity()
         agentRunning = false
         awaitingReply = false
         muteTurn = false
@@ -1482,6 +1638,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         awaitingReply = false
         muteTurn = false
         stopThinking('turn parked on a usage limit', false)
+        stopActivity()
         const until = typeof ev.data.until === 'string' ? ev.data.until : ''
         turnFailed = turnFailed ?? 'usage limit'
         limitErrorShown = `${turnFailureText({ kind: 'limit', reason: '' }, activeName(), until)} ${limitParkedText(ev.data)}`

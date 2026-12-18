@@ -323,6 +323,17 @@ export default function VoiceSettingsSection() {
           <label className="settings-row settings-row-toggle">
             <input
               type="checkbox"
+              data-testid="voice-thinking-updates"
+              checked={prefs.thinkingUpdates}
+              onChange={(e) => setPrefs({ thinkingUpdates: e.target.checked })}
+            />
+            <span className="settings-label">
+              Say what it&rsquo;s working on during long waits (natural voices)
+            </span>
+          </label>
+          <label className="settings-row settings-row-toggle">
+            <input
+              type="checkbox"
               data-testid="voice-captions"
               checked={prefs.captions}
               onChange={(e) => setPrefs({ captions: e.target.checked })}

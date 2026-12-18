@@ -398,3 +398,90 @@ test('with both toggles off, no cue and no filler play', async ({ request, page 
   await expect(page.getByTestId('voice-thinking-cue')).not.toBeChecked({ timeout: 10_000 })
   await expect(page.getByTestId('voice-thinking-filler')).not.toBeChecked()
 })
+
+// ── Activity lines: what the assistant is working on (mock:lookup) ──
+
+const ACTIVITY_TEXT = 'Searching for weather in Berlin tomorrow.'
+/** An activity line's clip length (plus the pre-roll). */
+const ACTIVITY_S = 1.5
+const isActivity = (c: Clip) => Math.abs(c.dur - (ACTIVITY_S + PREROLL_S)) < 0.05
+
+/** Kokoro stub that also records every text sent for synthesis. */
+async function stubKokoroLines(page: Page): Promise<string[]> {
+  const texts: string[] = []
+  const ready = { state: 'ready', progress: 1, error: null }
+  await page.route('**/api/voice/tts/prepare', (r) => r.fulfill({ json: ready }))
+  await page.route('**/api/voice/tts/status', (r) => r.fulfill({ json: ready }))
+  await page.route('**/api/voice/tts', (r) => {
+    const text = String((r.request().postDataJSON() as { text?: string }).text ?? '')
+    const plain = text.replace(/\[([^\]]*)\]\(\/[^/]*\/\)/g, '$1')
+    texts.push(plain)
+    const i = FILLER_TEXTS.indexOf(plain)
+    const seconds = i >= 0 ? 0.6 + 0.1 * i : plain === ACTIVITY_TEXT ? ACTIVITY_S : REPLY_S
+    return r.fulfill({ status: 200, contentType: 'audio/wav', body: wav(seconds) })
+  })
+  return texts
+}
+
+test('a slow lookup says what it is searching for, once, in place of the filler', async ({
+  request,
+  page,
+}) => {
+  const token = await authenticate(request)
+  const voice = await setVoiceModel(request, token, 'mock:lookup')
+  await primePage(page, token)
+  const texts = await stubKokoroLines(page)
+  await openPanel(page)
+
+  await say(page, 'What is the weather sleep:7')
+  // The line, then the reply.
+  await expect
+    .poll(async () => (await clips(page)).some((c) => fillerIndex(c) === -1 && !isActivity(c)), {
+      timeout: 25_000,
+    })
+    .toBe(true)
+  await page.waitForTimeout(500)
+  const all = await clips(page)
+  const lines = all.filter(isActivity)
+  expect(lines, JSON.stringify(all)).toHaveLength(1)
+  // The specific line replaced "One sec.": no generic filler this turn.
+  expect(
+    all.filter((c) => !isActivity(c) && fillerIndex(c) >= 0),
+    JSON.stringify(all),
+  ).toHaveLength(0)
+  const reply = all.find((c) => !isActivity(c) && fillerIndex(c) === -1)!
+  expect(lines[0].end, 'line ended').not.toBeNull()
+  expect(lines[0].end!).toBeLessThanOrEqual(reply.start + 20)
+  // The second search (same kind) and the unknown tool stayed silent.
+  expect(texts.filter((t) => t.startsWith('Searching for'))).toEqual([ACTIVITY_TEXT])
+  expect(texts.some((t) => t.includes('Berlin forecast'))).toBe(false)
+
+  // Lines never reach the transcript or the session.
+  await expect(page.getByTestId('voice-panel')).not.toContainText(ACTIVITY_TEXT)
+  const res = await request.get(`/api/sessions/${voice.session_id}/events?limit=500`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(JSON.stringify(await res.json())).not.toContain(ACTIVITY_TEXT)
+})
+
+test('with activity updates off, a slow lookup gets only the filler', async ({ request, page }) => {
+  const token = await authenticate(request)
+  await setVoiceModel(request, token, 'mock:lookup')
+  await primePage(page, token, { thinkingUpdates: false })
+  const texts = await stubKokoroLines(page)
+  await openPanel(page)
+
+  await say(page, 'What is the weather sleep:5')
+  await expect
+    .poll(async () => (await clips(page)).some((c) => fillerIndex(c) === -1 && !isActivity(c)), {
+      timeout: 25_000,
+    })
+    .toBe(true)
+  const all = await clips(page)
+  expect(all.filter(isActivity), JSON.stringify(all)).toHaveLength(0)
+  expect(all.filter((c) => !isActivity(c) && fillerIndex(c) >= 0)).toHaveLength(1)
+  expect(texts).not.toContain(ACTIVITY_TEXT)
+
+  await page.goto('/settings/voice')
+  await expect(page.getByTestId('voice-thinking-updates')).not.toBeChecked({ timeout: 10_000 })
+})

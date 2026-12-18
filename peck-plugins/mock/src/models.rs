@@ -75,6 +75,12 @@ pub fn seed_models() -> serde_json::Value {
             "tier": 1
         },
         {
+            "id": "lookup",
+            "display_name": "Mock: slow web lookup, then a reply",
+            "capabilities": ["mock", "tools"],
+            "tier": 1
+        },
+        {
             "id": "mcp",
             "display_name": "Mock: run mcp blocks from the message",
             "capabilities": ["mock", "tools", "reasoning"],

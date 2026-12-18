@@ -165,9 +165,39 @@ function startElementCue(el: HTMLAudioElement): { stop: () => void } {
 }
 
 // ── Fillers ──
-
 /** A synthesized filler: decoded for Web Audio, or a WAV for `<audio>`. */
-type FillerClip = AudioBuffer | { wav: Blob; seconds: number }
+export type FillerClip = AudioBuffer | { wav: Blob; seconds: number }
+
+/** Synthesize `text` with Kokoro for playback on `out`; `null` on failure
+ *  (Kokoro not ready, network). Throws nothing. */
+export async function synthesizeClip(
+  voiceURI: string,
+  out: ThinkingOutput,
+  text: string,
+): Promise<FillerClip | null> {
+  try {
+    const res = await authedFetch('/api/voice/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        voice: serverVoiceId(voiceURI),
+        speed: useKokoroDevicePrefs.getState().speed,
+      }),
+    })
+    if (!res.ok) {
+      voiceLog(`thinking: synthesis HTTP ${res.status} for ${JSON.stringify(text)}`)
+      return null
+    }
+    const wav = withWakePreroll(await res.arrayBuffer(), FIRST_CLIP_PREROLL_MS)
+    return isElement(out)
+      ? { wav: new Blob([wav], { type: 'audio/wav' }), seconds: wavSeconds(wav) }
+      : await out.decodeAudioData(wav)
+  } catch (e) {
+    voiceLog('thinking: synthesis failed', e)
+    return null
+  }
+}
 
 /** Synthesized fillers for one voice + speed (`key`). */
 let cacheKey = ''
@@ -194,35 +224,17 @@ export function prepareFillers(voiceURI: string, out: ThinkingOutput | null): vo
     cache.clear()
   }
   if (preparing || cache.size === FILLERS.length) return
-  const speed = useKokoroDevicePrefs.getState().speed
   preparing = (async () => {
     // One at a time: the fillers mustn't crowd out a reply's synthesis.
     for (const f of FILLERS) {
       if (cacheKey !== key) return
       if (cache.has(f.text)) continue
-      try {
-        const res = await authedFetch('/api/voice/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: f.spoken,
-            voice: serverVoiceId(voiceURI),
-            speed,
-          }),
-        })
-        if (!res.ok) {
-          voiceLog(`thinking filler: synthesis HTTP ${res.status}; skipping fillers for now`)
-          return
-        }
-        const wav = withWakePreroll(await res.arrayBuffer(), FIRST_CLIP_PREROLL_MS)
-        const clip: FillerClip = isElement(out)
-          ? { wav: new Blob([wav], { type: 'audio/wav' }), seconds: wavSeconds(wav) }
-          : await out.decodeAudioData(wav)
-        if (cacheKey === key) cache.set(f.text, clip)
-      } catch (e) {
-        voiceLog('thinking filler: synthesis failed', e)
+      const clip = await synthesizeClip(voiceURI, out, f.spoken)
+      if (!clip) {
+        voiceLog('thinking filler: skipping fillers for now')
         return
       }
+      if (cacheKey === key) cache.set(f.text, clip)
     }
   })().finally(() => {
     preparing = null

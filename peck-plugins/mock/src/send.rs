@@ -303,6 +303,7 @@ impl Ctx<'_> {
             "subagent-background" => self.subagent_background()?,
             "subagent-bg-child" => self.subagent_bg_child()?,
             "slow" => self.slow()?,
+            "lookup" => self.lookup()?,
             "thinking" => self.thinking()?,
             "tool-orphan-crash" => return self.tool_orphan_crash(),
             "crash" => return self.crash(),
@@ -635,6 +636,32 @@ impl Ctx<'_> {
             return Ok(());
         }
         self.emit_text("slow child done")
+    }
+
+    /// A voice-style slow lookup: a web search, a second search and an
+    /// unknown tool, `sleep:<secs>` in total (default 3), then the answer.
+    fn lookup(&mut self) -> Result<(), String> {
+        let ms = parse_sleep_secs(self.message) * 1_000;
+        let first = self.tool_id();
+        self.tool_start(
+            &first,
+            "mcp__peckboard__search_web",
+            json!({ "query": "weather in Berlin tomorrow" }),
+        )?;
+        if !self.wait_ms(ms / 2)? {
+            return Ok(());
+        }
+        self.tool_end_ok(&first, "sunny")?;
+        let second = self.tool_id();
+        let third = self.tool_id();
+        self.tool_start(&second, "search_web", json!({ "query": "Berlin forecast" }))?;
+        self.tool_start(&third, "mystery_tool", json!({ "id": "abc123def456" }))?;
+        if !self.wait_ms(ms - ms / 2)? {
+            return Ok(());
+        }
+        self.tool_end_ok(&second, "sunny")?;
+        self.tool_end_ok(&third, "ok")?;
+        self.emit_text("It will be sunny in Berlin tomorrow.")
     }
 
     /// Wait `ms`, polling the stop flag every 100ms so an interrupt lands
