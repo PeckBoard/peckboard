@@ -5,6 +5,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import '@xterm/xterm/css/xterm.css'
 import { getToken } from '../../store/auth'
+import { copyText } from '../../lib/clipboard'
 import type { TerminalStatus } from '../../store/terminals'
 import { mirrorInlineStyles } from './cspStyles'
 import './Terminal.css'
@@ -43,16 +44,16 @@ const THEME = {
   brightWhite: '#ffffff',
 }
 
-/** Put an OSC 52 payload (`<targets>;<base64>`) on the clipboard. */
-function copyFromOsc52(data: string) {
+/** Decode an OSC 52 payload (`<targets>;<base64>`); `null` for a read
+ *  query (`?`) or anything that isn't base64 text. */
+function decodeOsc52(data: string): string | null {
   const payload = data.slice(data.indexOf(';') + 1)
-  if (!payload || payload === '?') return
+  if (!payload || payload === '?') return null
   try {
     const bin = atob(payload)
-    const text = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)))
-    void navigator.clipboard?.writeText(text).catch(() => {})
+    return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)))
   } catch {
-    /* not base64 */
+    return null
   }
 }
 
@@ -70,10 +71,13 @@ interface Props {
  * this is the shell itself.
  *
  * Copy/paste: selecting copies — in a tmux-backed shell a drag selects in
- * tmux, which hands the text over as OSC 52 (see `copyFromOsc52`); Shift+drag
- * always makes a native selection. Ctrl+Shift+C / Ctrl+Shift+V; right-click
- * pastes (or copies an active selection). Ctrl + / Ctrl - / Ctrl 0 change
- * the font size (remembered per browser).
+ * tmux, which hands the text over as OSC 52. That arrives over the socket,
+ * outside any user gesture, so some browsers (Safari, Firefox, plain-HTTP
+ * origins) refuse to write it; the text is then kept and the next Cmd+C /
+ * Ctrl+Shift+C / right-click copies it. Shift+drag (Option+drag on macOS)
+ * always makes a native selection, copied on mouse-up. Ctrl+Shift+C /
+ * Ctrl+Shift+V; right-click pastes (or copies an active selection).
+ * Ctrl + / Ctrl - / Ctrl 0 change the font size (remembered per browser).
  */
 export default function TerminalPane({ terminalId, active, onStatus }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
@@ -124,6 +128,10 @@ export default function TerminalPane({ terminalId, active, onStatus }: Props) {
       cursorBlink: true,
       scrollback: 10000,
       macOptionIsMeta: true,
+      // tmux runs with `mouse on`, so a plain drag goes to tmux; xterm's
+      // "force a native selection" modifier on macOS is Option, and only
+      // with this set.
+      macOptionClickForcesSelection: true,
       allowProposedApi: true,
       theme: THEME,
     })
@@ -133,11 +141,30 @@ export default function TerminalPane({ terminalId, active, onStatus }: Props) {
     // OSC 52 "set clipboard": tmux sends it for a drag selection (with an
     // empty target, which @xterm/addon-clipboard ignores), vim/neovim for
     // yanks. Read queries (`?`) are never answered — the remote host must
-    // not be able to read the browser's clipboard.
+    // not be able to read the browser's clipboard. If the browser refuses
+    // the write (no user gesture), keep the text for the next copy key.
+    let pendingCopy: string | null = null
     term.parser.registerOscHandler(52, (data) => {
-      copyFromOsc52(data)
+      const text = decodeOsc52(data)
+      if (text) {
+        // The newest selection wins over an older native one.
+        term.clearSelection()
+        pendingCopy = text
+        void copyText(text).then((ok) => {
+          if (ok && pendingCopy === text) pendingCopy = null
+        })
+      }
       return true
     })
+    /** Copy the native selection, else a tmux selection the browser
+     *  refused earlier. Must run inside a user gesture. */
+    const copyNow = (): boolean => {
+      const text = term.getSelection() || pendingCopy
+      if (!text) return false
+      pendingCopy = null
+      void copyText(text)
+      return true
+    }
     // Before `open`: xterm injects its renderer styles there.
     const stopStyleMirror = mirrorInlineStyles(el)
     term.open(el)
@@ -175,7 +202,11 @@ export default function TerminalPane({ terminalId, active, onStatus }: Props) {
     // land in the shell as typed garbage. Drop input until it's parsed.
     let replaying = false
     term.onData((d) => {
-      if (!replaying) sendInput(d)
+      if (replaying) return
+      // Typing into the shell drops a refused tmux copy: right-click
+      // goes back to pasting.
+      pendingCopy = null
+      sendInput(d)
     })
     term.onBinary((d) => {
       if (replaying) return
@@ -184,10 +215,12 @@ export default function TerminalPane({ terminalId, active, onStatus }: Props) {
       sendInput(bytes)
     })
 
-    // Copy on select (like most terminals); clipboard failures are silent.
+    // Copy on select (like most terminals). xterm fires this from its own
+    // mouse-up handler, so the copy still runs inside the user gesture;
+    // clipboard failures are silent.
     term.onSelectionChange(() => {
       const sel = term.getSelection()
-      if (sel) void navigator.clipboard?.writeText(sel).catch(() => {})
+      if (sel) void copyText(sel)
     })
     const paste = () => {
       void navigator.clipboard
@@ -207,8 +240,20 @@ export default function TerminalPane({ terminalId, active, onStatus }: Props) {
       if (e.type !== 'keydown') return true
       const mod = e.ctrlKey || e.metaKey
       if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
-        const sel = term.getSelection()
-        if (sel) void navigator.clipboard?.writeText(sel).catch(() => {})
+        copyNow()
+        e.preventDefault()
+        return false
+      }
+      // Cmd+C (macOS) with no native selection copies a refused tmux
+      // selection. Ctrl+C stays ^C; a native selection is xterm's own copy.
+      if (
+        e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        (e.key === 'c' || e.key === 'C') &&
+        !term.hasSelection() &&
+        copyNow()
+      ) {
         e.preventDefault()
         return false
       }
@@ -236,9 +281,7 @@ export default function TerminalPane({ terminalId, active, onStatus }: Props) {
     })
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault()
-      const sel = term.getSelection()
-      if (sel) {
-        void navigator.clipboard?.writeText(sel).catch(() => {})
+      if (copyNow()) {
         term.clearSelection()
       } else {
         paste()

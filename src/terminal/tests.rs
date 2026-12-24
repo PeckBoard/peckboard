@@ -216,3 +216,15 @@ async fn reconnects_and_reattaches_tmux_across_restart() {
     assert!(gone.is_ok(), "closing killed the tmux session");
     assert!(db.list_terminals(Some("u1")).await.unwrap().is_empty());
 }
+
+/// tmux < 3.2 only forwards a selection as OSC 52 when the outer terminal
+/// advertises `Ms`; the attach script declares it (one shell-level `\E`).
+#[test]
+fn tmux_attach_script_declares_osc52_clipboard() {
+    let script = tmux_attach_script("sock", "peck-t", 80, 24);
+    assert!(
+        script.contains(r"'xterm-256color:Tc:Ms=\E]52;%p1%s;%p2%s\007'"),
+        "{script}"
+    );
+    assert!(script.contains("set -g set-clipboard on"));
+}

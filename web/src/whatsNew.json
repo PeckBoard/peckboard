@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.2.18",
+    "date": "2026-12-24",
+    "highlights": [
+      "Copying text from an SSH terminal works again, including when you open Peckboard over plain HTTP on your home network.",
+      "Select with Shift+drag (Option+drag on a Mac) and the text is copied as soon as you let go.",
+      "If your browser blocks the copy after a normal drag, press Cmd+C or Ctrl+Shift+C, or right-click, to copy what you selected."
+    ]
+  },
+  {
     "version": "0.2.17",
     "date": "2026-12-18",
     "highlights": [

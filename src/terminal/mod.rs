@@ -698,7 +698,9 @@ impl TerminalManager {
 ///   wheel scrolls the shell's history, and a drag selection is copied to
 ///   the browser clipboard over OSC 52 (`set-clipboard on`). The right-click
 ///   menu is unbound — right-click pastes in the browser instead;
-/// - `Tc`: truecolor passes through.
+/// - `Tc`: truecolor passes through; `Ms`: tmux older than 3.2 only emits
+///   OSC 52 when the outer terminal advertises it, which `xterm-256color`
+///   terminfo doesn't.
 pub(crate) fn tmux_attach_script(socket: &str, session: &str, cols: u16, rows: u16) -> String {
     let t = format!("tmux -u -L {socket}");
     // One invocation sets the long-standing options BEFORE the session's
@@ -707,7 +709,7 @@ pub(crate) fn tmux_attach_script(socket: &str, session: &str, cols: u16, rows: u
     format!(
         "{t} -f /dev/null start-server \\; set -g status off \\; set -g escape-time 0 \\; \
          set -g history-limit 50000 \\; set -g default-terminal screen-256color \\; \
-         set -g terminal-overrides 'xterm-256color:Tc' \\; \
+         set -g terminal-overrides 'xterm-256color:Tc:Ms=\\E]52;%p1%s;%p2%s\\007' \\; \
          new-session -d -s {session} -x {cols} -y {rows} >/dev/null 2>&1; \
          {t} set -g prefix None >/dev/null 2>&1; \
          {t} set -g prefix2 None >/dev/null 2>&1; \
