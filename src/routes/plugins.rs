@@ -674,7 +674,7 @@ async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             .collect();
     let running = registry::peckboard_version();
 
-    let client = crate::http_client::client();
+    let client = registry::client();
     let mut repo_statuses = Vec::new();
     let mut plugins = Vec::new();
     let mut releases = std::collections::HashMap::new();
@@ -968,7 +968,7 @@ async fn install_provider_release(
             .chain(std::iter::once(registry::PROVIDER_CATALOG_URL.to_owned()))
             .collect()
     };
-    let client = crate::http_client::client();
+    let client = registry::client();
     for source in sources {
         let index = match registry::fetch_index_following_v2(&client, &source).await {
             Ok(index) => index,
@@ -1063,7 +1063,7 @@ async fn install_registry(
         ));
     }
 
-    let client = crate::http_client::client();
+    let client = registry::client();
     // Find the entry for `id` in the candidate repositories.
     let mut found: Option<registry::RegistryEntry> = None;
     for (_, url, _) in &candidates {

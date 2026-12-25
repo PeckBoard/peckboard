@@ -400,6 +400,29 @@ test('repositories tab adds and removes a repository', async ({ request, page, b
   expect(state.lastRemove?.url).toContain('octo/cat')
 })
 
+/** Not mocked: the server itself fails to reach the repository. */
+test('a repository that cannot be reached says why', async ({ request, page, baseURL }) => {
+  expect(baseURL).toBeTruthy()
+  const token = await authenticate(request)
+  const headers = { authorization: `Bearer ${token}` }
+  // Nothing listens on port 1.
+  const url = 'http://127.0.0.1:1/registry-v2.json'
+  const added = await request.post('/api/plugins/repositories', {
+    headers,
+    data: { repository: url },
+  })
+  expect(added.ok(), await added.text()).toBeTruthy()
+  try {
+    await loadAppAt(page, token, '/plugin-registry')
+    await page.getByTestId('registry-tab-repositories').click()
+    const row = page.locator(`[data-repo-url="${url}"]`)
+    await expect(row).toContainText('Unreachable', { timeout: 30_000 })
+    await expect(row).toContainText(/refused.*\(tried 3 times\)/i)
+  } finally {
+    await request.delete('/api/plugins/repositories', { headers, data: { url } })
+  }
+})
+
 /**
  * Aggregate Browse: wasm plugins and MCP server templates in one searchable
  * view — kind chips, category dropdown, tag chips — and the MCP add flow

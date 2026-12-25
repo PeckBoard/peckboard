@@ -31,6 +31,29 @@ const DOWNLOAD_CAP: u64 = 64 * 1024 * 1024;
 /// tens of kilobytes).
 const INDEX_CAP: u64 = 4 * 1024 * 1024;
 
+/// How often [`fetch_index`] tries before it reports a repository as down:
+/// one dropped connection must not show a working registry as "Unreachable".
+const INDEX_ATTEMPTS: u32 = 3;
+
+/// Pause before the second attempt; the third waits twice as long.
+const INDEX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Longest one attempt at the index may take, body included.
+const INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Longest a connection to a registry host may take to open. Without it an
+/// address that swallows packets (a broken IPv6 route, say) holds the
+/// request until the OS gives up, minutes later.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The HTTP client for registry indexes and plugin downloads.
+pub fn client() -> reqwest::Client {
+    crate::http_client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .expect("reqwest client with a connect timeout")
+}
+
 pub(crate) const PROVIDER_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/PeckBoard/peckboard/provider-catalog/provider-index.json";
 
@@ -336,10 +359,55 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
     }
 }
 
-/// Fetch and parse the registry index from `url`. The body is read in
-/// chunks and refused as soon as it passes [`INDEX_CAP`].
+/// Fetch and parse the registry index from `url`, trying again after a
+/// failure that may pass (see [`may_pass`]). The error's text names every
+/// underlying cause: reqwest's own text stops at "error sending request".
 pub async fn fetch_index(client: &reqwest::Client, url: &str) -> anyhow::Result<RegistryIndex> {
-    let resp = client.get(url).send().await?.error_for_status()?;
+    let mut attempt = 1;
+    loop {
+        let err = match fetch_index_once(client, url).await {
+            Ok(index) => return Ok(index),
+            Err(e) => e,
+        };
+        if attempt < INDEX_ATTEMPTS && may_pass(&err) {
+            tokio::time::sleep(INDEX_RETRY_DELAY * attempt).await;
+            attempt += 1;
+            continue;
+        }
+        let mut text = format!("{err:#}");
+        if attempt > 1 {
+            text.push_str(&format!(" (tried {attempt} times)"));
+        }
+        tracing::warn!("registry index {url}: {text}");
+        // `context` keeps the reqwest error reachable for `old_format_reason`.
+        return Err(err.context(text));
+    }
+}
+
+/// Whether a second attempt can succeed: the connection failed, timed out
+/// or broke off, or the server answered 408 or 5xx. Any other status, and an
+/// index that does not parse or is too large, stays as it is.
+fn may_pass(err: &anyhow::Error) -> bool {
+    let Some(e) = err.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    match e.status() {
+        Some(s) => s.is_server_error() || s == reqwest::StatusCode::REQUEST_TIMEOUT,
+        None => !e.is_builder() && !e.is_redirect(),
+    }
+}
+
+/// One attempt of [`fetch_index`]. The body is read in chunks and refused as
+/// soon as it passes [`INDEX_CAP`]. The URL is left out of the error: the
+/// callers that show it name the repository themselves.
+async fn fetch_index_once(client: &reqwest::Client, url: &str) -> anyhow::Result<RegistryIndex> {
+    let resp = client
+        .get(url)
+        .timeout(INDEX_TIMEOUT)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.without_url())?;
     let body = read_capped(resp, INDEX_CAP, "registry index").await?;
     let index: RegistryIndex = serde_json::from_slice(&body)?;
     Ok(index)
@@ -701,6 +769,89 @@ mod tests {
             }
         });
         (addr, sent)
+    }
+
+    /// A server that answers its n-th request with `answers[n]` (the last one
+    /// from then on; an empty answer closes the connection). Returns its
+    /// address and the number of requests so far.
+    async fn scripted_server(
+        answers: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let answer = &answers[n.min(answers.len() - 1)];
+                let _ = s.write_all(answer.as_bytes()).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    fn http_answer(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A dropped connection and a 503 are tried again, so a passing failure
+    /// never reaches the page.
+    #[tokio::test]
+    async fn a_passing_failure_is_tried_again() {
+        use std::sync::atomic::Ordering;
+        let (addr, hits) = scripted_server(vec![
+            String::new(),
+            http_answer("503 Service Unavailable", ""),
+            http_answer("200 OK", r#"{"schema_version":2,"plugins":[]}"#),
+        ])
+        .await;
+        let index = fetch_index(&client(), &format!("http://{addr}/{REGISTRY_FILE}"))
+            .await
+            .unwrap();
+        assert!(index.is_v2());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// A lasting failure says why and how often it was tried; an answer that
+    /// will not change (404, not an index) is asked for once.
+    #[tokio::test]
+    async fn a_lasting_failure_names_its_cause() {
+        use std::sync::atomic::Ordering;
+        // A port nobody listens on.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err = fetch_index(&client(), &format!("http://{addr}/{REGISTRY_FILE}"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.to_lowercase().contains("refused"), "{err}");
+        assert!(err.ends_with("(tried 3 times)"), "{err}");
+
+        for (answer, want) in [
+            (http_answer("404 Not Found", ""), "404"),
+            (http_answer("200 OK", "<html>"), "expected value"),
+        ] {
+            let (addr, hits) = scripted_server(vec![answer]).await;
+            let err = fetch_index(&client(), &format!("http://{addr}/{REGISTRY_FILE}"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{err}");
+            assert!(!err.contains("tried"), "{err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// An index served chunked without end is refused once it passes the

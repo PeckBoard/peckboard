@@ -2658,7 +2658,7 @@ impl PluginManager {
         if repos.is_empty() {
             anyhow::bail!("no plugin registry configured");
         }
-        let client = crate::http_client::client();
+        let client = registry::client();
         let mut found: Option<registry::RegistryEntry> = None;
         for url in &repos {
             if let Ok(index) = registry::fetch_index_following_v2(&client, url).await

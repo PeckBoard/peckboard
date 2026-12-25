@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.19",
+    "date": "2026-12-25",
+    "highlights": [
+      "The plugin registry no longer shows \"Unreachable\" after a single failed attempt: Peckboard now tries up to three times and gives up quickly on a connection that hangs.",
+      "If a repository really can't be reached, its line now says why, such as a timeout or a refused connection."
+    ]
+  },
+  {
     "version": "0.2.18",
     "date": "2026-12-24",
     "highlights": [

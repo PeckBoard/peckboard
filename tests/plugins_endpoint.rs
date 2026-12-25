@@ -785,8 +785,9 @@ async fn an_old_format_repository_is_reported_and_offers_nothing() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|s| s["id"] != "datadog"),
-        "no MCP row from an old index: {json}"
+            // Online, the built-in repository lists its own rows.
+            .all(|s| s["repository"] != url.as_str()),
+        "no MCP row from an old index"
     );
 
     let app = router(state.clone()).with_state(state.clone());
