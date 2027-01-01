@@ -52,6 +52,25 @@ pub const TRANSCRIPT_WINDOW_SHARE_PCT: i64 = 60;
 /// mid-turn, and the reset itself is durable.
 static RECOVERED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// End the session's overflow streak without a clean turn. "Clear session"
+/// calls this: the user has started over, so the next overflow gets its one
+/// automatic recovery again instead of only the stuck notice.
+pub async fn forget_streak(session_id: &str) {
+    RECOVERED.lock().await.remove(session_id);
+}
+
+/// The provider's error text for the log, cut short. The events that carry
+/// it are wiped by "Clear session", so the log must hold it too.
+fn reason_for_log(completion: &ProcessCompletion) -> String {
+    completion
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect()
+}
+
 /// Completion-listener entry point. Called for every settled turn, ahead of
 /// [`crate::provider::auth_recovery::handle_completion`] (which drops the
 /// replay snapshot this needs) and of the queue drain that delivers the
@@ -95,6 +114,7 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
     if !first {
         tracing::warn!(
             session_id = %session_id,
+            reason = %reason_for_log(completion),
             "Context overflow again right after a fresh-context recovery; not retrying"
         );
         append_event(
@@ -182,6 +202,7 @@ pub async fn handle_completion(state: &Arc<AppState>, completion: &ProcessComple
         session_id = %session_id,
         model = %model,
         tokens,
+        reason = %reason_for_log(completion),
         "Context overflow: restarting the conversation fresh with the transcript carried over"
     );
 
@@ -456,5 +477,31 @@ mod tests {
                 .count(),
             2
         );
+
+        // "Clear session" ends the streak too: the overflow after it is
+        // recovered again, not left with only the stuck notice.
+        crate::routes::sessions::clear_session_core(&state, "ovf")
+            .await
+            .unwrap();
+        assert!(kinds(&state, "ovf").await.is_empty());
+        let after_clear = dispatch(&state, "ovf").await;
+        handle_completion(
+            &state,
+            &completion("ovf", after_clear, false, Some(CrashKind::ContextOverflow)),
+        )
+        .await;
+        let k = kinds(&state, "ovf").await;
+        assert_eq!(k.iter().filter(|k| *k == "handover").count(), 1);
+        assert!(!k.iter().any(|k| k == OVERFLOW_STUCK_KIND));
+    }
+
+    #[test]
+    fn the_logged_reason_is_the_providers_text_cut_short() {
+        let mut c = completion("s", 1, false, Some(CrashKind::ContextOverflow));
+        assert_eq!(reason_for_log(&c), "Prompt is too long");
+        c.error = Some("x".repeat(1000));
+        assert_eq!(reason_for_log(&c).len(), 300);
+        c.error = None;
+        assert_eq!(reason_for_log(&c), "");
     }
 }

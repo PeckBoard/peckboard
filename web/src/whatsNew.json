@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.2.20",
+    "date": "2027-01-01",
+    "highlights": [
+      "After \"Clear session\", a session that had run out of context gets its automatic fresh start again if that happens once more, and no longer only says it is stuck.",
+      "When a session runs out of context, the server log now records the reason the AI provider gave, so the cause can still be found after the session was cleared."
+    ]
+  },
+  {
     "version": "0.2.19",
     "date": "2026-12-25",
     "highlights": [

@@ -88,8 +88,9 @@ test('a slow 30d batch cannot overwrite the 24h window selected after it', async
   await expect.poll(() => intercepted).toBe(OPERATION_LEG_COUNT)
   await page.getByTestId('usage-range-24h').click()
 
-  // The 24h batch is fast, so it commits first.
-  await expect(caption).toContainText(`Showing ${day24h} –`, { timeout: 15_000 })
+  // The 24h batch is fast, so it commits first. (No dash after the date: on
+  // 1 January the window spans two years and the caption adds the year.)
+  await expect(caption).toContainText(`Showing ${day24h}`, { timeout: 15_000 })
 
   // Then let the held-back 30d batch land in full and assert it changed nothing.
   release()
@@ -97,7 +98,7 @@ test('a slow 30d batch cannot overwrite the 24h window selected after it', async
     'data-json-paint-count',
     String(OPERATION_LEG_COUNT),
   )
-  await expect(caption).toContainText(`Showing ${day24h} –`)
+  await expect(caption).toContainText(`Showing ${day24h}`)
   await expect(caption).not.toContainText(day30)
   await expect(page.getByTestId('usage-range-24h')).toHaveAttribute('aria-pressed', 'true')
 })

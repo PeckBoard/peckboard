@@ -1291,6 +1291,9 @@ pub(crate) async fn clear_session_core(state: &AppState, id: &str) -> anyhow::Re
     // conversation in-process. Kill it unconditionally so the next message
     // spawns fresh. No-op when nothing is tracked.
     state.session_manager.cancel_and_wait(id).await;
+    // Starting over also ends a context-overflow streak, so the next
+    // overflow gets its automatic recovery again.
+    crate::provider::context_recovery::forget_streak(id).await;
 
     state.db.delete_events_by_session(id).await?;
     state
